@@ -13,6 +13,10 @@ import {
   type DelegateTaskResult,
   type McpCallerScope,
   type McpToolName,
+  type OrchestrationMode,
+  type OrchestrationRecipeId,
+  type OrchestratorCliAdapterStatus,
+  type OrchestratorCliCheckResult,
   type OrchestratorHostService,
   type OrchestratorPluginConfig,
   type OrchestratorRole,
@@ -27,6 +31,7 @@ import {
   type SessionInjectionResult,
   type WatchdogStage,
 } from '../../../src/plugins/agent-orchestrator/types';
+import { resolveEffectiveRecipe } from '../../../src/plugins/agent-orchestrator/benchmarks';
 import { QuotaCooldownStore } from './cooldownStore';
 import {
   AgentAwaits,
@@ -48,7 +53,7 @@ import {
   evaluateRouteFallback,
   type RouterAdapterAvailability,
 } from './quotaRouter';
-import { inferQuotaScope } from './quotaSnapshot';
+import { evaluateQuotaScope, inferQuotaScope } from './quotaSnapshot';
 import { hashDelegationPrompt, resolveDelegatedChatMode } from './security';
 import { ProviderSlotBroker, type SlotLease } from './slotBroker';
 import {
@@ -65,6 +70,9 @@ const PARTIAL_PREVIEW_MAX_CHARS = 1_200;
 
 export const DEFAULT_ORCHESTRATOR_CONFIG: Readonly<OrchestratorPluginConfig> = Object.freeze({
   enabled: true,
+  orchestrationMode: 'efficiency',
+  moonshotBoost: false,
+  recipePreset: 'auto',
   enableMcpInjection: true,
   usageReservePolicy: 'auto',
   warningThresholdPct: 70,
@@ -72,7 +80,7 @@ export const DEFAULT_ORCHESTRATOR_CONFIG: Readonly<OrchestratorPluginConfig> = O
   maxDelegationDepth: 3,
   agyMaxConcurrency: 3,
   claudeMaxConcurrency: 2,
-  codexMaxConcurrency: 3,
+  codexMaxConcurrency: 4,
   plannerAdapter: 'agent-agy',
   coderAdapter: 'agent-codex',
   reviewerAdapter: 'agent-claude',
@@ -231,11 +239,82 @@ function parseIsoOrMs(value: string | null | undefined): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
-function buildOrchestratorSystemPromptAppend(params: {
+function normalizeOrchestrationMode(raw: unknown): OrchestrationMode {
+  if (raw === 'solo' || raw === 'efficiency' || raw === 'performance') return raw;
+  return 'efficiency';
+}
+
+function normalizeRecipePreset(raw: unknown): OrchestrationRecipeId {
+  if (
+    raw === 'auto' ||
+    raw === 'efficiency_astra' ||
+    raw === 'performance_3way' ||
+    raw === 'performance_opus' ||
+    raw === 'claude_astra'
+  ) {
+    return raw;
+  }
+  return 'auto';
+}
+
+function parseCliInstalledVersion(info: unknown): {
+  installed: boolean;
+  cliVersion: string | null;
+} {
+  if (!info || typeof info !== 'object' || !('cliVersion' in info)) {
+    return { installed: true, cliVersion: null };
+  }
+  const raw = (info as { cliVersion?: unknown }).cliVersion;
+  const rawVer = typeof raw === 'string' ? raw.trim() : '';
+  if (!rawVer) return { installed: true, cliVersion: null };
+  if (rawVer === '미설치' || /^not installed$/i.test(rawVer)) {
+    return { installed: false, cliVersion: null };
+  }
+  return { installed: true, cliVersion: rawVer };
+}
+
+function isAdapterCliInstalled(adapter: AgentAdapterHostService | undefined): {
+  installed: boolean;
+  cliVersion: string | null;
+} {
+  if (!adapter) return { installed: false, cliVersion: null };
+  try {
+    const info = adapter.getRuntimeInfo?.();
+    if (info && typeof (info as PromiseLike<unknown>).then === 'function') {
+      return { installed: true, cliVersion: null };
+    }
+    return parseCliInstalledVersion(info);
+  } catch {
+    return { installed: true, cliVersion: null };
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return fallback;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function buildOrchestratorSystemPromptAppend(params: {
   depth: number;
   maxDepth: number;
   parentTaskId: string | null;
+  orchestrationMode?: OrchestrationMode;
+  moonshotBoost?: boolean;
+  recipePreset?: OrchestrationRecipeId;
 }): string {
+  const mode = params.orchestrationMode ?? 'efficiency';
+  const recipe = params.recipePreset ?? 'auto';
   const lines = [
     `[agy-desk Multi-Model Orchestrator (${ORCHESTRATOR_MCP_SERVER_NAME})]`,
     'Available MCP tools: orchestrator_capabilities, delegate_task, task_status, task_cancel, send_message, list_tasks.',
@@ -247,9 +326,28 @@ function buildOrchestratorSystemPromptAppend(params: {
       `- You are executing delegated task "${params.parentTaskId}". Finish the requested work completely and report concise results clearly (or call send_message to report back early).`
     );
   } else {
+    if (mode === 'performance') {
+      if (recipe === 'performance_opus') {
+        lines.push(
+          '- Mode: PERFORMANCE (Opus x2). Split complex work into 2 independent parallel delegate_task calls (role="coder" + role="reviewer") without pinDirect=true or hardcoded targetAdapter/targetModel so automatic quota fallback stays active (Claude limit -> Astra x2).'
+        );
+      } else {
+        lines.push(
+          '- Mode: PERFORMANCE (3-provider cross-check). Split complex work into complementary parallel delegate_task calls using role="coder" (Astra) + role="reviewer" (Opus) in the same turn, WITHOUT pinDirect=true or hardcoded targetAdapter/targetModel so quota exhaustion seamlessly auto-switches (Codex limit -> Opus x2; Claude limit -> Astra x2).'
+        );
+      }
+    } else {
+      lines.push(
+        '- Mode: EFFICIENCY (fast parallel). When delegating independent subtasks, issue 2 parallel delegate_task calls in the same turn using role="coder" (routes to Astra x2, auto-falls back to Opus if Codex quota runs low) without pinDirect=true or hardcoded targetAdapter.'
+      );
+    }
+    if (params.moonshotBoost) {
+      lines.push(
+        '- Moonshot Boost (ON): For optimization, algorithmic, or hard-breakthrough tasks, first establish an objective numeric evaluation benchmark, then fan out 3 orthodox workers + 1 bold unorthodox Moonshot worker in parallel (role="coder", waitMode="async" when launching 3-4 workers). Inspect real eval numbers directly before steering (never use blind open-loop relays), and run 1 final role="reviewer" bug-audit pass on the best candidate.'
+      );
+    }
     lines.push(
-      '- When delegating independent subtasks, issue multiple delegate_task calls in parallel in the same turn instead of running them sequentially.',
-      '- When synthesizing delegated results for the user, write a clean standalone final answer and never mention internal workers, delegation steps, worker comparisons, or model names unless the user explicitly asks.'
+      '- Start immediately with the final deliverable itself — never write an opening status/meta sentence (such as "의견 수집이 끝나...", "교차 검증 결과..."), and never mention internal workers, delegation steps, worker comparisons, or model names unless the user explicitly asks.'
     );
   }
   return lines.join('\n');
@@ -476,6 +574,9 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     return {
       ...DEFAULT_ORCHESTRATOR_CONFIG,
       ...raw,
+      orchestrationMode: normalizeOrchestrationMode(raw.orchestrationMode),
+      moonshotBoost: Boolean(raw.moonshotBoost ?? DEFAULT_ORCHESTRATOR_CONFIG.moonshotBoost),
+      recipePreset: normalizeRecipePreset(raw.recipePreset),
       maxDelegationDepth: Math.max(
         1,
         Math.min(4, Number(raw.maxDelegationDepth ?? DEFAULT_ORCHESTRATOR_CONFIG.maxDelegationDepth) || 3)
@@ -490,7 +591,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       ),
       codexMaxConcurrency: Math.max(
         1,
-        Math.min(8, Number(raw.codexMaxConcurrency ?? DEFAULT_ORCHESTRATOR_CONFIG.codexMaxConcurrency) || 3)
+        Math.min(8, Number(raw.codexMaxConcurrency ?? DEFAULT_ORCHESTRATOR_CONFIG.codexMaxConcurrency) || 4)
       ),
     };
   }
@@ -500,7 +601,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     // In-place resize (#3464): never replace ResizableSemaphore instances.
     this.slotBroker.setLimit('agent-agy', Math.max(1, Math.floor(merged.agyMaxConcurrency || 3)));
     this.slotBroker.setLimit('agent-claude', Math.max(1, Math.floor(merged.claudeMaxConcurrency || 2)));
-    this.slotBroker.setLimit('agent-codex', Math.max(1, Math.floor(merged.codexMaxConcurrency || 3)));
+    this.slotBroker.setLimit('agent-codex', Math.max(1, Math.floor(merged.codexMaxConcurrency || 4)));
     this.emitStateSnapshot();
   }
 
@@ -545,7 +646,14 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     delegatedFrom?: AgentDelegationMetadata;
   }): SessionInjectionResult | null {
     const cfg = this.getEffectiveConfig();
-    if (!cfg.enabled || !cfg.enableMcpInjection || !this.mcpServer.isListening) {
+    const depth = params.delegatedFrom?.depth ?? 0;
+    const mode = cfg.orchestrationMode ?? 'efficiency';
+    if (
+      !cfg.enabled ||
+      !cfg.enableMcpInjection ||
+      !this.mcpServer.isListening ||
+      (depth === 0 && mode === 'solo')
+    ) {
       return null;
     }
 
@@ -555,7 +663,6 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       mode: params.mode,
     });
 
-    const depth = params.delegatedFrom?.depth ?? 0;
     const maxDepth = Math.min(4, params.delegatedFrom?.maxDepth ?? cfg.maxDelegationDepth);
     const parentTaskId = params.delegatedFrom?.taskId ?? null;
     const signature = `${params.adapterId}|${params.cwd}|${params.mode}|${depth}|${maxDepth}|${parentTaskId ?? ''}`;
@@ -587,7 +694,114 @@ export class OrchestratorCoreService implements OrchestratorHostService {
 
     return {
       mcpServer,
-      systemPromptAppend: buildOrchestratorSystemPromptAppend({ depth, maxDepth, parentTaskId }),
+      systemPromptAppend: buildOrchestratorSystemPromptAppend({
+        depth,
+        maxDepth,
+        parentTaskId,
+        orchestrationMode: mode,
+        moonshotBoost: Boolean(cfg.moonshotBoost),
+        recipePreset: cfg.recipePreset ?? 'auto',
+      }),
+    };
+  }
+
+  async checkCliConnections(): Promise<OrchestratorCliCheckResult> {
+    const startedMs = this.now();
+    const cfg = this.getEffectiveConfig();
+    const canonicalIds: AgentAdapterId[] = ['agent-agy', 'agent-claude', 'agent-codex'];
+    const registered = this.opts.adapters.getAdapters();
+    const extraIds = registered
+      .map((a) => a.id)
+      .filter((id) => !canonicalIds.includes(id));
+    const allIds: AgentAdapterId[] = [...canonicalIds, ...extraIds];
+
+    const fallbackLabels: Record<string, string> = {
+      'agent-agy': '반중력 (agy)',
+      'agent-claude': 'Claude Code',
+      'agent-codex': 'Codex CLI',
+    };
+
+    const statuses: OrchestratorCliAdapterStatus[] = await Promise.all(
+      allIds.map(async (adapterId): Promise<OrchestratorCliAdapterStatus> => {
+        const adapter = this.opts.adapters.getAdapter(adapterId);
+        const displayName = adapter?.displayName || fallbackLabels[adapterId] || adapterId;
+        if (!adapter) {
+          return {
+            adapterId,
+            displayName,
+            installed: false,
+            cliVersion: null,
+            modelCount: 0,
+            quotaState: 'unknown',
+            maxUsedPct: null,
+            inCooldown: false,
+          };
+        }
+
+        const rawInfo = await withTimeout(
+          Promise.resolve(adapter.getRuntimeInfo?.()),
+          3_000,
+          null
+        );
+        const { installed, cliVersion } = parseCliInstalledVersion(rawInfo);
+        let models = this.modelsCache.get(adapterId) ?? [];
+        let quotaSnap = this.quotaSnapshots.get(adapterId) ?? null;
+
+        if (installed) {
+          const [freshModels, freshQuota] = await Promise.all([
+            withTimeout(adapter.listModels(false), 7_500, models),
+            withTimeout(adapter.getQuota(false), 7_500, quotaSnap),
+          ]);
+          if (Array.isArray(freshModels) && freshModels.length > 0) {
+            models = freshModels;
+            this.modelsCache.set(adapterId, [...freshModels]);
+          }
+          if (freshQuota) {
+            quotaSnap = freshQuota;
+            this.quotaSnapshots.set(adapterId, freshQuota);
+          }
+        }
+
+        const primaryScope: QuotaScopeKey =
+          adapterId === 'agent-agy' ? 'gemini' : adapterId === 'agent-claude' ? 'claude' : 'codex';
+        const qEval = evaluateQuotaScope({
+          adapterId,
+          quotaScope: primaryScope,
+          snapshot: quotaSnap,
+          warningThresholdPct: cfg.warningThresholdPct,
+          dangerThresholdPct: cfg.dangerThresholdPct,
+          nowMs: this.now(),
+        });
+        const inCooldown = this.cooldowns.isInCooldown(adapterId, primaryScope);
+
+        return {
+          adapterId,
+          displayName,
+          installed,
+          cliVersion,
+          modelCount: models.length,
+          quotaState: qEval.state,
+          maxUsedPct: qEval.maxUsedPct,
+          inCooldown,
+        };
+      })
+    );
+
+    const installedIds = statuses.filter((s) => s.installed).map((s) => s.adapterId);
+    const resolved = resolveEffectiveRecipe({
+      mode: cfg.orchestrationMode ?? 'efficiency',
+      recipePreset: cfg.recipePreset ?? 'auto',
+      installedAdapters: installedIds,
+    });
+
+    this.emitStateSnapshot();
+
+    return {
+      checkedAtMs: this.now(),
+      durationMs: Math.max(0, this.now() - startedMs),
+      adapters: statuses,
+      installedIds,
+      activeRecipeId: resolved.id,
     };
   }
 
@@ -600,21 +814,28 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       if (t.status === 'running' || t.status === 'awaiting_user') activeTaskCount += 1;
       else if (t.status === 'queued') queuedTaskCount += 1;
     }
+    const registeredAdapters = this.opts.adapters.getAdapters();
     const adapterIds: AgentAdapterId[] = [
       'agent-agy',
       'agent-claude',
       'agent-codex',
-      ...this.opts.adapters
-        .getAdapters()
+      ...registeredAdapters
         .map((a) => a.id)
         .filter((id) => id !== 'agent-agy' && id !== 'agent-claude' && id !== 'agent-codex'),
     ];
+    const installedAdapters = registeredAdapters
+      .filter((a) => isAdapterCliInstalled(a).installed)
+      .map((a) => a.id);
     const brakeInfo = this.brake.getState();
 
     return {
       enabled: cfg.enabled,
       mcpListening: this.mcpServer.isListening,
       mcpPort: this.mcpServer.port,
+      orchestrationMode: cfg.orchestrationMode ?? 'efficiency',
+      moonshotBoost: Boolean(cfg.moonshotBoost),
+      recipePreset: cfg.recipePreset ?? 'auto',
+      installedAdapters,
       activeTaskCount,
       queuedTaskCount,
       tasks: taskList,
@@ -2035,7 +2256,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
   private getRouterAdapterAvailabilities(): readonly RouterAdapterAvailability[] {
     return this.opts.adapters.getAdapters().map((adapter) => ({
       adapterId: adapter.id,
-      installed: true,
+      installed: isAdapterCliInstalled(adapter).installed,
       models: this.modelsCache.get(adapter.id) ?? [],
     }));
   }

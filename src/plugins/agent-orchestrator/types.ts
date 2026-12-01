@@ -17,6 +17,7 @@ export const ORCHESTRATOR_RPC = {
   ROUTING_PREVIEW: 'agent-orchestrator:routing.preview',
   COOLDOWNS_CLEAR: 'agent-orchestrator:cooldowns.clear',
   BRAKE_RESET: 'agent-orchestrator:brake.reset',
+  CLI_CHECK: 'agent-orchestrator:cli.check',
 } as const;
 
 export const ORCHESTRATOR_BUS = {
@@ -31,6 +32,15 @@ export const ORCHESTRATOR_BUS = {
 // ============================================================================
 
 export type OrchestratorRole = 'planner' | 'coder' | 'reviewer' | 'researcher' | 'fast' | 'general';
+
+export type OrchestrationMode = 'solo' | 'efficiency' | 'performance';
+
+export type OrchestrationRecipeId =
+  | 'auto'
+  | 'efficiency_astra'
+  | 'performance_3way'
+  | 'performance_opus'
+  | 'claude_astra';
 
 export type QuotaScopeKey = 'gemini' | 'claude' | 'codex';
 
@@ -261,10 +271,33 @@ export interface ProviderSlotSnapshot {
   readonly queued: number;
 }
 
+export interface OrchestratorCliAdapterStatus {
+  readonly adapterId: AgentAdapterId;
+  readonly displayName: string;
+  readonly installed: boolean;
+  readonly cliVersion: string | null;
+  readonly modelCount: number;
+  readonly quotaState: QuotaHealthState;
+  readonly maxUsedPct: number | null;
+  readonly inCooldown: boolean;
+}
+
+export interface OrchestratorCliCheckResult {
+  readonly checkedAtMs: number;
+  readonly durationMs: number;
+  readonly adapters: readonly OrchestratorCliAdapterStatus[];
+  readonly installedIds: readonly AgentAdapterId[];
+  readonly activeRecipeId: Exclude<OrchestrationRecipeId, 'auto'> | 'solo' | 'single_cli';
+}
+
 export interface OrchestratorStatusSnapshot {
   readonly enabled: boolean;
   readonly mcpListening: boolean;
   readonly mcpPort: number | null;
+  readonly orchestrationMode?: OrchestrationMode;
+  readonly moonshotBoost?: boolean;
+  readonly recipePreset?: OrchestrationRecipeId;
+  readonly installedAdapters?: readonly AgentAdapterId[];
   readonly activeTaskCount: number;
   readonly queuedTaskCount: number;
   readonly tasks: readonly OrchestratorTaskRecord[];
@@ -312,6 +345,9 @@ export interface OrchestratorHostService {
 
 export interface OrchestratorPluginConfig extends Record<string, unknown> {
   enabled: boolean;
+  orchestrationMode?: OrchestrationMode;
+  moonshotBoost?: boolean;
+  recipePreset?: OrchestrationRecipeId;
   enableMcpInjection: boolean;
   usageReservePolicy: UsageReservePolicy;
   warningThresholdPct: number;

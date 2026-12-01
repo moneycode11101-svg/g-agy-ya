@@ -8,23 +8,27 @@ import {
   RotateCcw,
   Settings2,
   ShieldAlert,
+  Sparkles,
   Square,
   X,
 } from 'lucide-react';
 import { create } from 'zustand';
 import {
   PANE_WIDGET_ANCHORS,
-  SchemaSettingsForm,
   type ClientPluginModule,
   type DeskClientContext,
   type PaneTabRecord,
 } from '../../kernel/client';
 import { fmtAgo, shortModelLabel } from '../../utils/formatKo';
+import { ORCHESTRATION_MODE_META } from './benchmarks';
 import { AGENT_ORCHESTRATOR_MANIFEST } from './manifest';
+import { OrchestratorSettingsPanel } from './SettingsPanel';
 import {
   ORCHESTRATOR_BUS,
   ORCHESTRATOR_RPC,
   type CooldownRecord,
+  type OrchestrationMode,
+  type OrchestratorCliCheckResult,
   type OrchestratorPluginConfig,
   type OrchestratorRole,
   type OrchestratorStatusSnapshot,
@@ -136,6 +140,8 @@ function extractTaskRecord(val: unknown): OrchestratorTaskRecord | null {
 
 interface OrchestratorUiStoreState {
   snapshot: OrchestratorStatusSnapshot | null;
+  cliCheck: OrchestratorCliCheckResult | null;
+  checkingCli: boolean;
   routingPreviews: Partial<Record<OrchestratorRole, RouteResolutionDecision>>;
   loading: boolean;
   loadingRouting: boolean;
@@ -145,6 +151,8 @@ interface OrchestratorUiStoreState {
   lastError: string | null;
 
   setSnapshot: (snap: OrchestratorStatusSnapshot) => void;
+  setCliCheck: (res: OrchestratorCliCheckResult | null) => void;
+  setCheckingCli: (v: boolean) => void;
   upsertTask: (task: OrchestratorTaskRecord) => void;
   setRoutingPreviews: (next: Partial<Record<OrchestratorRole, RouteResolutionDecision>>) => void;
   setLoading: (v: boolean) => void;
@@ -158,6 +166,8 @@ interface OrchestratorUiStoreState {
 
 const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
   snapshot: null,
+  cliCheck: null,
+  checkingCli: false,
   routingPreviews: {},
   loading: false,
   loadingRouting: false,
@@ -167,6 +177,8 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
   lastError: null,
 
   setSnapshot: (snapshot) => set({ snapshot, lastError: null }),
+  setCliCheck: (cliCheck) => set({ cliCheck }),
+  setCheckingCli: (checkingCli) => set({ checkingCli }),
 
   upsertTask: (task) =>
     set((prev) => {
@@ -207,6 +219,8 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
   reset: () =>
     set({
       snapshot: null,
+      cliCheck: null,
+      checkingCli: false,
       routingPreviews: {},
       loading: false,
       loadingRouting: false,
@@ -354,6 +368,7 @@ const OrchestratorPopoverPanel: React.FC<{
   return createPortal(
     <div
       ref={panelRef}
+      data-orchestrator-drawer="true"
       onClick={(e) => e.stopPropagation()}
       className="fixed z-[160] w-[392px] max-w-[calc(100vw-24px)] rounded-2xl border flex flex-col overflow-hidden text-xs"
       style={{
@@ -373,7 +388,7 @@ const OrchestratorPopoverPanel: React.FC<{
       >
         <div className="flex items-center gap-2 min-w-0">
           <Network size={14} style={{ color: 'var(--accent)' }} className="shrink-0" />
-          <span className="font-semibold text-[12.5px] truncate">멀티모델 오케스트레이터</span>
+          <span className="font-semibold text-[12.5px] truncate">멀티모델 협업</span>
           <span
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-mono shrink-0"
             style={{
@@ -1018,6 +1033,26 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       }
     };
 
+    const checkCliConnections = async () => {
+      store.getState().setCheckingCli(true);
+      try {
+        const res = await ctx.rpc.invoke<OrchestratorCliCheckResult>(ORCHESTRATOR_RPC.CLI_CHECK);
+        if (res && Array.isArray(res.adapters)) {
+          store.getState().setCliCheck(res);
+          const connected = res.installedIds.length;
+          ctx.ui.toast(`CLI 연결 확인 완료 (${connected}개 연결됨 · ${(res.durationMs / 1000).toFixed(1)}초)`, 'info');
+        }
+        await refreshStatus();
+      } catch (err) {
+        ctx.ui.toast(
+          `CLI 연결 확인 실패: ${err instanceof Error ? err.message : String(err)}`,
+          'warn'
+        );
+      } finally {
+        store.getState().setCheckingCli(false);
+      }
+    };
+
     const actions: OrchestratorActions = {
       refreshStatus,
       refreshRoutingPreviews,
@@ -1079,6 +1114,13 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const [open, setOpen] = useState(false);
       const btnRef = useRef<HTMLButtonElement | null>(null);
 
+      const mode: OrchestrationMode =
+        cfg.orchestrationMode === 'solo' ||
+        cfg.orchestrationMode === 'efficiency' ||
+        cfg.orchestrationMode === 'performance'
+          ? cfg.orchestrationMode
+          : 'efficiency';
+      const moonshotBoost = Boolean(cfg.moonshotBoost) && mode !== 'solo';
       const active = snapshot?.activeTaskCount ?? 0;
       const queued = snapshot?.queuedTaskCount ?? 0;
       const cooldownCount = snapshot?.cooldowns.length ?? 0;
@@ -1092,6 +1134,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           <button
             ref={btnRef}
             type="button"
+            data-orchestrator-chip="true"
             onClick={() => setOpen((v) => !v)}
             className="relative inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] app-no-drag"
             style={{
@@ -1114,12 +1157,12 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
             }}
             title={
               brakeOpen
-                ? 'L3 오케스트레이터 — 서킷 브레이크 활성 (클릭해 상세 보기)'
+                ? '멀티모델 협업 — 서킷 브레이크 활성 (클릭해 상세 보기)'
                 : cooldownCount > 0
-                  ? `L3 오케스트레이터 — 쿨다운 ${cooldownCount}건 (클릭해 상세 보기)`
+                  ? `멀티모델 협업 — 쿨다운 ${cooldownCount}건 (클릭해 상세 보기)`
                   : busy
-                    ? `L3 오케스트레이터 — 위임 워커 ${active}개 실행 중${queued > 0 ? ` · ${queued}개 대기` : ''}`
-                    : `L3 오케스트레이터 (${isEnabled && snapshot?.mcpListening ? 'MCP 활성' : '대기'})`
+                    ? `멀티모델 협업 — 워커 ${active}개 실행 중${queued > 0 ? ` · ${queued}개 대기` : ''}`
+                    : `멀티모델 협업 · ${ORCHESTRATION_MODE_META[mode].label} 모드${moonshotBoost ? ' (+문샷)' : ''} (${isEnabled && snapshot?.mcpListening ? '활성' : '대기'})`
             }
           >
             <Network size={13} className="shrink-0" />
@@ -1136,13 +1179,24 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
                 <span className="num">워커 {active + queued}</span>
               </>
             ) : (
-              <span
-                className="w-1.5 h-1.5 rounded-full shrink-0"
-                style={{
-                  background: isEnabled && snapshot?.mcpListening ? 'var(--ok)' : 'var(--border-strong)',
-                  opacity: isEnabled ? 0.9 : 0.45,
-                }}
-              />
+              <>
+                <span
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{
+                    background:
+                      mode === 'solo'
+                        ? 'var(--border-strong)'
+                        : isEnabled && snapshot?.mcpListening
+                          ? 'var(--ok)'
+                          : 'var(--border-strong)',
+                    opacity: isEnabled ? 0.9 : 0.45,
+                  }}
+                />
+                <span>{ORCHESTRATION_MODE_META[mode].label}</span>
+                {moonshotBoost && (
+                  <Sparkles size={10} style={{ color: 'var(--warn)' }} className="shrink-0" />
+                )}
+              </>
             )}
             {hasAlert && busy && (
               <span
@@ -1163,7 +1217,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       );
     };
 
-    // 2. 채팅 컴포저 컴팩트 배지 (`PANE_WIDGET_ANCHORS.CHAT_COMPOSER_BADGE`)
+    // 2. 채팅 컴포저 3모드 스위치 (`단독 | 효율 | 성능` + `문샷` + 상태 팝오버)
     const ComposerOrchestratorBadge: React.FC<{ groupId: string; tab: PaneTabRecord }> = () => {
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
       const cfg = ctx.config.useConfig();
@@ -1172,74 +1226,153 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
       if (cfg.enabled === false) return null;
 
+      const mode: OrchestrationMode =
+        cfg.orchestrationMode === 'solo' ||
+        cfg.orchestrationMode === 'efficiency' ||
+        cfg.orchestrationMode === 'performance'
+          ? cfg.orchestrationMode
+          : 'efficiency';
+      const moonshotBoost = Boolean(cfg.moonshotBoost) && mode !== 'solo';
       const active = snapshot?.activeTaskCount ?? 0;
       const queued = snapshot?.queuedTaskCount ?? 0;
       const cooldownCount = snapshot?.cooldowns.length ?? 0;
       const brakeOpen = snapshot != null && snapshot.brakeState !== 'closed';
       const busy = active > 0 || queued > 0;
 
+      const handleSelectMode = (nextMode: OrchestrationMode) => {
+        void ctx.config.set({ orchestrationMode: nextMode, recipePreset: 'auto' });
+      };
+
+      const handleToggleMoonshot = () => {
+        void ctx.config.set({ moonshotBoost: !cfg.moonshotBoost });
+      };
+
       return (
-        <>
-          <button
-            ref={btnRef}
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              setOpen((v) => !v);
-            }}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] cursor-pointer transition-colors hover:bg-[var(--surface)]"
-            style={{
-              background: open
-                ? 'var(--surface-active)'
-                : brakeOpen
-                  ? 'color-mix(in srgb, var(--danger) 12%, transparent)'
-                  : cooldownCount > 0
-                    ? 'color-mix(in srgb, var(--warn) 12%, transparent)'
-                    : busy
-                      ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
-                      : 'transparent',
-              color: brakeOpen
-                ? 'var(--danger)'
-                : cooldownCount > 0
-                  ? 'var(--warn)'
-                  : busy
-                    ? 'var(--accent)'
-                    : 'var(--muted)',
-              fontWeight: busy || brakeOpen || cooldownCount > 0 ? 600 : 400,
-            }}
-            title="멀티모델 오케스트레이터 (L3) — 위임 태스크·슬롯·쿨다운·워치독 보기"
+        <div
+          data-orchestrator-composer="true"
+          className="inline-flex items-center gap-1 shrink-0"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {/* 3모드 세그먼트 스위치: 단독 / 효율 / 성능 */}
+          <div
+            className="inline-flex items-center rounded-lg p-[2px] border text-[11px]"
+            style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+            role="group"
+            aria-label="멀티모델 협업 모드"
           >
-            {brakeOpen ? (
-              <>
-                <ShieldAlert size={11} />
-                <span>브레이크</span>
-              </>
-            ) : cooldownCount > 0 ? (
-              <>
-                <AlertTriangle size={11} />
-                <span className="num">쿨다운 {cooldownCount}</span>
-              </>
-            ) : busy ? (
-              <>
-                <span
-                  className="w-1.5 h-1.5 rounded-full animate-pulse"
-                  style={{ background: 'var(--accent)' }}
-                />
-                <span className="num">워커 {active + queued}</span>
-              </>
-            ) : (
-              <>
+            {(['solo', 'efficiency', 'performance'] as const).map((m) => {
+              const selected = mode === m;
+              const meta = ORCHESTRATION_MODE_META[m];
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  data-orchestrator-mode={m}
+                  aria-pressed={selected}
+                  onClick={() => handleSelectMode(m)}
+                  className="px-1.5 py-[2px] rounded-md cursor-pointer transition-all leading-tight"
+                  style={{
+                    background: selected ? 'var(--card)' : 'transparent',
+                    color: selected
+                      ? m === 'performance'
+                        ? 'var(--accent)'
+                        : 'var(--fg)'
+                      : 'var(--muted)',
+                    fontWeight: selected ? 600 : 400,
+                    boxShadow: selected ? 'var(--shadow-sm)' : undefined,
+                  }}
+                  title={meta.tooltip}
+                >
+                  {meta.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* + 문샷 토글 (협업 모드에서만 노출, 기본 OFF) */}
+          {mode !== 'solo' && (
+            <button
+              type="button"
+              data-orchestrator-moonshot="true"
+              aria-pressed={moonshotBoost}
+              onClick={handleToggleMoonshot}
+              className="inline-flex items-center gap-0.5 px-1.5 py-[3px] rounded-lg border text-[10.5px] cursor-pointer transition-colors leading-tight"
+              style={{
+                background: moonshotBoost
+                  ? 'color-mix(in srgb, var(--warn) 14%, var(--card))'
+                  : 'transparent',
+                borderColor: moonshotBoost
+                  ? 'color-mix(in srgb, var(--warn) 45%, var(--border))'
+                  : 'var(--border)',
+                color: moonshotBoost ? 'var(--warn)' : 'var(--muted)',
+                fontWeight: moonshotBoost ? 600 : 400,
+              }}
+              title="문샷 별동대 — 최적화·난제 돌파 시 파격 가설 워커 1개 병렬 투입 (일상 개발 OFF 권장)"
+            >
+              <Sparkles size={10} />
+              <span>문샷</span>
+            </button>
+          )}
+
+          {/* 활성 워커/쿨다운/브레이크 또는 상태 팝오버 트리거 */}
+          {(busy || brakeOpen || cooldownCount > 0 || mode !== 'solo') && (
+            <button
+              ref={btnRef}
+              type="button"
+              data-orchestrator-popover-trigger="true"
+              onClick={() => setOpen((v) => !v)}
+              className="inline-flex items-center gap-1 px-1.5 py-[3px] rounded-lg text-[10.5px] cursor-pointer transition-colors hover:bg-[var(--surface)]"
+              style={{
+                background: open
+                  ? 'var(--surface-active)'
+                  : brakeOpen
+                    ? 'color-mix(in srgb, var(--danger) 12%, transparent)'
+                    : cooldownCount > 0
+                      ? 'color-mix(in srgb, var(--warn) 12%, transparent)'
+                      : busy
+                        ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
+                        : 'transparent',
+                color: brakeOpen
+                  ? 'var(--danger)'
+                  : cooldownCount > 0
+                    ? 'var(--warn)'
+                    : busy
+                      ? 'var(--accent)'
+                      : 'var(--muted)',
+                fontWeight: busy || brakeOpen || cooldownCount > 0 ? 600 : 400,
+              }}
+              title="멀티모델 협업 — 실행 워커·슬롯·쿨다운·자동 우회 상태 보기"
+            >
+              {brakeOpen ? (
+                <>
+                  <ShieldAlert size={11} />
+                  <span>브레이크</span>
+                </>
+              ) : cooldownCount > 0 ? (
+                <>
+                  <AlertTriangle size={11} />
+                  <span className="num">쿨다운 {cooldownCount}</span>
+                </>
+              ) : busy ? (
+                <>
+                  <span
+                    className="w-1.5 h-1.5 rounded-full animate-pulse"
+                    style={{ background: 'var(--accent)' }}
+                  />
+                  <span className="num">워커 {active + queued}</span>
+                </>
+              ) : (
                 <span
                   className="w-1.5 h-1.5 rounded-full"
                   style={{
                     background: snapshot?.mcpListening ? 'var(--ok)' : 'var(--border-strong)',
-                    opacity: snapshot?.mcpListening ? 0.85 : 0.5,
+                    opacity: snapshot?.mcpListening ? 0.9 : 0.5,
                   }}
                 />
-                <span className="opacity-75">L3</span>
-              </>
-            )}
-          </button>
+              )}
+            </button>
+          )}
+
           <OrchestratorPopoverPanel
             open={open}
             anchorRef={btnRef}
@@ -1248,14 +1381,16 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
             ctx={ctx}
             actions={actions}
           />
-        </>
+        </div>
       );
     };
 
-    // 3. 설정 섹션 (`settings.section` — SchemaSettingsForm + 실시간 상태 카드)
-    const OrchestratorSettingsPanel: React.FC = () => {
+    // 3. 설정 섹션 (`settings.section` — 핵심 3설정 + CLI 연결 확인 + 우승 레시피 + 14-Way 벤치 + 접이식 고급 설정)
+    const OrchestratorSettingsSection: React.FC = () => {
       const cfg = ctx.config.useConfig();
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+      const cliCheck = useOrchestratorUiStore((s) => s.cliCheck);
+      const checkingCli = useOrchestratorUiStore((s) => s.checkingCli);
       const loading = useOrchestratorUiStore((s) => s.loading);
       const resettingBrake = useOrchestratorUiStore((s) => s.resettingBrake);
       const clearingCooldownKey = useOrchestratorUiStore((s) => s.clearingCooldownKey);
@@ -1265,95 +1400,20 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       }, []);
 
       return (
-        <div className="space-y-5">
-          <div className="space-y-2">
-            <div className="flex items-center justify-between px-0.5">
-              <div className="text-[12px] font-semibold" style={{ color: 'var(--muted)' }}>
-                실시간 L3 런타임 상태
-              </div>
-              <button
-                type="button"
-                onClick={() => void refreshStatus()}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11.5px] cursor-pointer hover:bg-[var(--surface)]"
-                style={{ color: 'var(--muted)' }}
-              >
-                <RefreshCw size={11} className={loading ? 'animate-spin' : ''} />
-                <span>새로고침</span>
-              </button>
-            </div>
-            <div
-              className="rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px]"
-              style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
-            >
-              <div className="flex items-center gap-4 flex-wrap">
-                <span className="inline-flex items-center gap-1.5">
-                  <span
-                    className="w-2 h-2 rounded-full"
-                    style={{ background: snapshot?.mcpListening ? 'var(--ok)' : 'var(--muted)' }}
-                  />
-                  <span className="font-medium">
-                    MCP {snapshot?.mcpListening && snapshot.mcpPort ? `127.0.0.1:${snapshot.mcpPort}` : '대기'}
-                  </span>
-                </span>
-                <span style={{ color: 'var(--muted)' }}>
-                  실행 워커 <strong className="num" style={{ color: 'var(--fg)' }}>{snapshot?.activeTaskCount ?? 0}</strong>
-                </span>
-                <span style={{ color: 'var(--muted)' }}>
-                  대기 <strong className="num" style={{ color: 'var(--fg)' }}>{snapshot?.queuedTaskCount ?? 0}</strong>
-                </span>
-                <span style={{ color: 'var(--muted)' }}>
-                  쿨다운{' '}
-                  <strong
-                    className="num"
-                    style={{ color: (snapshot?.cooldowns.length ?? 0) > 0 ? 'var(--warn)' : 'var(--fg)' }}
-                  >
-                    {snapshot?.cooldowns.length ?? 0}
-                  </strong>
-                </span>
-                <span style={{ color: 'var(--muted)' }}>
-                  브레이크{' '}
-                  <strong
-                    style={{
-                      color: snapshot && snapshot.brakeState !== 'closed' ? 'var(--danger)' : 'var(--ok)',
-                    }}
-                  >
-                    {snapshot?.brakeState ?? 'closed'}
-                  </strong>
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                {(snapshot?.cooldowns.length ?? 0) > 0 && (
-                  <button
-                    type="button"
-                    disabled={clearingCooldownKey !== null}
-                    onClick={() => void clearCooldown()}
-                    className="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer hover:bg-[var(--surface)] disabled:opacity-50"
-                    style={{ background: 'var(--surface)', color: 'var(--fg-soft)' }}
-                  >
-                    쿨다운 해제
-                  </button>
-                )}
-                {snapshot && snapshot.brakeState !== 'closed' && (
-                  <button
-                    type="button"
-                    disabled={resettingBrake}
-                    onClick={() => void resetBrake()}
-                    className="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer disabled:opacity-50"
-                    style={{ background: 'var(--danger)', color: '#fff' }}
-                  >
-                    브레이크 리셋
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <SchemaSettingsForm
-            schema={AGENT_ORCHESTRATOR_MANIFEST.configSchema || []}
-            values={cfg}
-            onChange={(patch) => void ctx.config.set(patch as Partial<OrchestratorPluginConfig>)}
-          />
-        </div>
+        <OrchestratorSettingsPanel
+          cfg={cfg}
+          snapshot={snapshot}
+          cliCheck={cliCheck}
+          checkingCli={checkingCli}
+          loading={loading}
+          resettingBrake={resettingBrake}
+          clearingCooldownKey={clearingCooldownKey}
+          onPatchConfig={(patch) => void ctx.config.set(patch)}
+          onCheckCli={() => void checkCliConnections()}
+          onRefreshStatus={() => void refreshStatus()}
+          onClearCooldown={() => void clearCooldown()}
+          onResetBrake={() => void resetBrake()}
+        />
       );
     };
 
@@ -1375,18 +1435,18 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
     ctx.slots.register('settings.section', {
       id: 'agent-orchestrator-settings',
       group: '에이전트 · 모델',
-      title: '멀티모델 오케스트레이터 (L3)',
-      description: '루프백 MCP 양방향 위임, 쿼타 라우팅, 동시성 슬롯 및 워치독 정책을 구성합니다.',
+      title: '멀티모델 협업',
+      description: '단독·효율·성능 협업 모드, 검증 레시피, 공식 14-Way 벤치마크 및 자동 한도 우회를 설정합니다.',
       icon: Network,
       order: 26,
       schema: AGENT_ORCHESTRATOR_MANIFEST.configSchema,
-      Component: OrchestratorSettingsPanel,
+      Component: OrchestratorSettingsSection,
       searchEntries: [
         {
           id: 'agent-orchestrator:overview',
-          title: '멀티모델 오케스트레이터 · 위임 · 쿼타 라우터',
-          description: 'agy ↔ Claude ↔ Codex 루프백 MCP 위임, 70%/85% 쿼타 폴백, 쿨다운, 워치독',
-          keywords: '오케스트레이터 orchestrator delegate 위임 mcp 라우팅 쿼타 쿨다운 워치독 브레이크',
+          title: '멀티모델 협업 · 효율/성능 · 14-Way 벤치마크 · 자동 우회',
+          description: '단독/효율/성능 3모드, 문샷 별동대, 네온·아스트라·오푸스 우승 레시피, 한도 85% 자동 우회',
+          keywords: '멀티모델 협업 오케스트레이터 효율 성능 단독 문샷 벤치마크 아스트라 오푸스 네온 쿼타 자동우회',
         },
       ],
     });

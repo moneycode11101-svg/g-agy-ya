@@ -15,6 +15,7 @@ import {
   ORCHESTRATOR_RPC,
   ORCHESTRATOR_SERVICE_TOKEN,
   type DelegateTaskInput,
+  type OrchestratorCliCheckResult,
   type OrchestratorHostService,
   type OrchestratorPluginConfig,
   type OrchestratorStatusSnapshot,
@@ -238,6 +239,10 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
       ok: true,
       snapshot: service.resetBrake(payload?.reason),
     }));
+
+    ctx.rpc.handle<void, OrchestratorCliCheckResult>(ORCHESTRATOR_RPC.CLI_CHECK, () =>
+      service.checkCliConnections()
+    );
 
     ctx.scope.onDispose(async () => {
       unsubWhenAvailable();

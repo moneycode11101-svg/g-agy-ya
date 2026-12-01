@@ -6,10 +6,15 @@ import {
 } from '../electron/plugins/agent-orchestrator/cooldownStore';
 import {
   QuotaRouter,
+  ROLE_PRESETS,
   buildRoleRoutingSnapshots,
   evaluateRouteFallback,
   type RouterAdapterAvailability,
 } from '../electron/plugins/agent-orchestrator/quotaRouter';
+import {
+  VERIFIED_RECIPES,
+  resolveEffectiveRecipe,
+} from '../src/plugins/agent-orchestrator/benchmarks';
 import {
   evaluateAllQuotaScopes,
   evaluateQuotaScope,
@@ -599,9 +604,9 @@ describe('quotaRouter: snapshots, 6-stage resolution, __direct__, exactServedRun
     assert.equal(Object.isFrozen(snaps.planner), true);
     assert.equal(snaps.planner.primary.adapterId, 'agent-agy');
     assert.equal(snaps.planner.primary.model, 'gemini-4-neon-high');
-    // User override promoted agent-claude to coder primary; served model resolved from catalog
+    // User override promoted agent-claude to coder primary; served model resolved via Claude tier alias 'opus' -> 'claude-opus-4-6'
     assert.equal(snaps.coder.primary.adapterId, 'agent-claude');
-    assert.equal(snaps.coder.primary.model, 'claude-sonnet-4-6');
+    assert.equal(snaps.coder.primary.model, 'claude-opus-4-6');
     // Codex fallback resolved to actually served gpt-5.4 rather than unavailable gpt-6.2-sol
     const codexRung = snaps.coder.fallbacks.find((f) => f.adapterId === 'agent-codex');
     assert.equal(codexRung?.model, 'gpt-5.4');
@@ -735,11 +740,11 @@ describe('quotaRouter: snapshots, 6-stage resolution, __direct__, exactServedRun
       now: () => nowMs,
     });
 
-    // 1. coder primary (agent-codex) is at 90% danger; auto policy falls back to agent-claude (fable)
+    // 1. coder primary (agent-codex / gpt-6.2-astra) is at 90% danger; auto policy falls back to agent-claude (opus)
     const autoDecision = router.resolve({ role: 'coder', reservePolicy: 'auto' });
     assert.equal(autoDecision.ok, true);
     assert.equal(autoDecision.selected?.adapterId, 'agent-claude');
-    assert.equal(autoDecision.selected?.model, 'fable');
+    assert.equal(autoDecision.selected?.model, 'opus');
     assert.equal(autoDecision.provenance, 'quota_fallback');
 
     // 2. confirm policy suggests fallback and requiresConfirmation
@@ -912,6 +917,167 @@ describe('quotaRouter: snapshots, 6-stage resolution, __direct__, exactServedRun
       evaluateRouteFallback({ textEmitted: false, toolDispatched: false }, 'permission_denied'),
       'stay'
     );
+  });
+
+  it('excludes Carbon from all ROLE_PRESETS and auto-switches Astra+Opus -> Opus x2 (Codex limit) or Astra x2 (Claude limit) -> Neon', () => {
+    // 1. Zero Carbon anywhere in default ROLE_PRESETS
+    for (const [role, rungs] of Object.entries(ROLE_PRESETS)) {
+      for (const r of rungs) {
+        assert.equal(
+          r.model.toLowerCase().includes('carbon'),
+          false,
+          `ROLE_PRESETS.${role} must not contain Carbon model (${r.model})`
+        );
+      }
+    }
+
+    const nowMs = Date.parse('2026-12-01T12:00:00Z');
+    const cooldowns = new QuotaCooldownStore({ now: () => nowMs });
+    const quotaMap = new Map<string, AccountQuotaSnapshot>();
+    let currentConfig = makeDefaultConfig({ orchestrationMode: 'performance', recipePreset: 'auto' });
+
+    const router = new QuotaRouter({
+      getConfig: () => currentConfig,
+      cooldowns,
+      getAdapters: () => makeFullAdapters(),
+      getQuotaSnapshots: () => quotaMap,
+      now: () => nowMs,
+    });
+
+    // Healthy 3-provider state: coder -> gpt-6.2-astra, reviewer -> opus
+    const coderHealthy = router.resolve({ role: 'coder' });
+    const reviewerHealthy = router.resolve({ role: 'reviewer' });
+    assert.equal(coderHealthy.selected?.adapterId, 'agent-codex');
+    assert.equal(coderHealthy.selected?.model, 'gpt-6.2-astra');
+    assert.equal(reviewerHealthy.selected?.adapterId, 'agent-claude');
+    assert.equal(reviewerHealthy.selected?.model, 'opus');
+
+    // Scenario A: Codex quota exhausted (92% danger) -> BOTH coder & reviewer automatically become Claude Opus (Opus x2!)
+    quotaMap.set(
+      'agent-codex',
+      makeQuotaSnap('agent-codex', [
+        {
+          id: 'codex-5h',
+          group: 'codex',
+          window: '5h',
+          remainingFraction: 0.08,
+          resetInSeconds: 3600,
+          resetTime: null,
+        },
+      ])
+    );
+    quotaMap.set(
+      'agent-claude',
+      makeQuotaSnap('agent-claude', [
+        {
+          id: 'claude-5h',
+          group: 'claude',
+          window: '5h',
+          remainingFraction: 0.8,
+          resetInSeconds: 10800,
+          resetTime: null,
+        },
+      ])
+    );
+    const coderAfterCodexLimit = router.resolve({ role: 'coder' });
+    const reviewerAfterCodexLimit = router.resolve({ role: 'reviewer' });
+    assert.equal(coderAfterCodexLimit.ok, true);
+    assert.equal(coderAfterCodexLimit.selected?.adapterId, 'agent-claude');
+    assert.equal(coderAfterCodexLimit.selected?.model, 'opus');
+    assert.equal(coderAfterCodexLimit.provenance, 'quota_fallback');
+    assert.equal(reviewerAfterCodexLimit.selected?.adapterId, 'agent-claude');
+    assert.equal(reviewerAfterCodexLimit.selected?.model, 'opus');
+
+    // Scenario B: Claude hits 429 cooldown while Codex is healthy -> BOTH coder & reviewer become Astra x2!
+    quotaMap.delete('agent-codex');
+    quotaMap.delete('agent-claude');
+    cooldowns.markCooldown({
+      adapterId: 'agent-claude',
+      quotaScope: 'claude',
+      errorClass: 'rate_limited',
+      reason: '429 Claude rate limit',
+    });
+    const coderAfterClaudeCd = router.resolve({ role: 'coder' });
+    const reviewerAfterClaudeCd = router.resolve({ role: 'reviewer' });
+    assert.equal(coderAfterClaudeCd.selected?.adapterId, 'agent-codex');
+    assert.equal(coderAfterClaudeCd.selected?.model, 'gpt-6.2-astra');
+    assert.equal(reviewerAfterClaudeCd.selected?.adapterId, 'agent-codex');
+    assert.equal(reviewerAfterClaudeCd.selected?.model, 'gpt-6.2-astra');
+    assert.equal(reviewerAfterClaudeCd.provenance, 'cooldown_fallback');
+
+    // Scenario C: Both Codex & Claude in cooldown -> falls back to Gemini 4 Neon High (NEVER Carbon!)
+    cooldowns.markCooldown({
+      adapterId: 'agent-codex',
+      quotaScope: 'codex',
+      errorClass: 'usage_limit',
+      reason: 'Codex depleted',
+    });
+    const coderBothOut = router.resolve({ role: 'coder' });
+    const reviewerBothOut = router.resolve({ role: 'reviewer' });
+    assert.equal(coderBothOut.selected?.adapterId, 'agent-agy');
+    assert.equal(coderBothOut.selected?.model, 'gemini-4-neon-high');
+    assert.equal(reviewerBothOut.selected?.adapterId, 'agent-agy');
+    assert.equal(reviewerBothOut.selected?.model, 'gemini-4-neon-high');
+
+    // Scenario D: Explicit `performance_opus` recipe promotes Opus to coder primary, Astra fallback
+    cooldowns.clearCooldown();
+    currentConfig = makeDefaultConfig({
+      orchestrationMode: 'performance',
+      recipePreset: 'performance_opus',
+    });
+    const opusPresetCoder = router.resolve({ role: 'coder' });
+    assert.equal(opusPresetCoder.selected?.adapterId, 'agent-claude');
+    assert.equal(opusPresetCoder.selected?.model, 'opus');
+
+    cooldowns.dispose();
+  });
+
+  it('resolves Carbon-free recipes cleanly across all installed CLI subsets', () => {
+    for (const card of VERIFIED_RECIPES) {
+      assert.equal(card.title.includes('카본'), false);
+      assert.equal(card.workersLabel.includes('카본'), false);
+    }
+
+    assert.equal(
+      resolveEffectiveRecipe({ mode: 'solo', installedAdapters: ['agent-agy', 'agent-claude', 'agent-codex'] }).id,
+      'solo'
+    );
+    assert.equal(
+      resolveEffectiveRecipe({ mode: 'efficiency', installedAdapters: ['agent-agy', 'agent-claude', 'agent-codex'] }).id,
+      'efficiency_astra'
+    );
+    assert.equal(
+      resolveEffectiveRecipe({ mode: 'performance', installedAdapters: ['agent-agy', 'agent-claude', 'agent-codex'] }).id,
+      'performance_3way'
+    );
+    assert.equal(
+      resolveEffectiveRecipe({ mode: 'performance', installedAdapters: ['agent-agy', 'agent-claude'] }).id,
+      'performance_opus'
+    );
+    assert.equal(
+      resolveEffectiveRecipe({ mode: 'efficiency', installedAdapters: ['agent-claude', 'agent-codex'] }).id,
+      'claude_astra'
+    );
+    assert.equal(
+      resolveEffectiveRecipe({ mode: 'performance', installedAdapters: ['agent-agy', 'agent-codex'] }).id,
+      'efficiency_astra'
+    );
+    assert.equal(
+      resolveEffectiveRecipe({ mode: 'efficiency', installedAdapters: ['agent-agy'] }).id,
+      'single_cli'
+    );
+    assert.equal(
+      resolveEffectiveRecipe({ mode: 'performance', installedAdapters: [] }).id,
+      'single_cli'
+    );
+    // Pinned recipe requiring uninstalled CLI gracefully auto-matches with warning
+    const degraded = resolveEffectiveRecipe({
+      mode: 'performance',
+      recipePreset: 'performance_3way',
+      installedAdapters: ['agent-claude', 'agent-codex'],
+    });
+    assert.equal(degraded.id, 'claude_astra');
+    assert.ok(degraded.warning);
   });
 });
 

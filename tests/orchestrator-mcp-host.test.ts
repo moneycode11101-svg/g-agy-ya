@@ -1117,7 +1117,7 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       assert.equal(waitRes.ok, true);
       assert.equal(waitRes.adapterId, 'agent-codex');
       assert.equal(waitRes.status, 'completed');
-      assert.match(waitRes.output ?? '', /\[agent-codex:gpt-6\.2-sol\] done/);
+      assert.match(waitRes.output ?? '', /\[agent-codex:gpt-6\.2-astra\] done/);
       // Confirm child received MCP injection + delegation metadata
       assert.equal(codex.sentPrompts.length, 1);
       assert.equal(codex.sentPrompts[0].delegatedFrom?.parentAdapterId, 'agent-agy');
@@ -1639,14 +1639,15 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       });
       assert.ok(rootInjection);
       assert.ok(
-        rootInjection.systemPromptAppend.includes(
-          'When delegating independent subtasks, issue multiple delegate_task calls in parallel in the same turn instead of running them sequentially.'
-        )
+        rootInjection.systemPromptAppend?.includes('issue 2 parallel delegate_task calls in the same turn')
       );
       assert.ok(
-        rootInjection.systemPromptAppend.includes(
-          'When synthesizing delegated results for the user, write a clean standalone final answer and never mention internal workers, delegation steps, worker comparisons, or model names unless the user explicitly asks.'
-        )
+        rootInjection.systemPromptAppend?.includes(
+          'Start immediately with the final deliverable itself'
+        ) &&
+          rootInjection.systemPromptAppend?.includes(
+            'never mention internal workers, delegation steps, worker comparisons, or model names unless the user explicitly asks.'
+          )
       );
 
       const childInjection = service.prepareSessionInjection({
@@ -1884,6 +1885,90 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       );
       assert.equal(stayAfterPlan.ok, false);
       assert.equal(claude.sentPrompts.length, claudeBefore, 'Must not hop after plan_proposed marked textEmitted');
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('supports solo/efficiency/performance/+moonshot injection and safe CLI_CHECK probing', async () => {
+    let serviceRef: OrchestratorCoreService | null = null;
+    const { agy, claude, codex, registry } = makeHealthyRegistry((ev) => serviceRef?.onAgentEvent(ev));
+
+    // Simulate agent-codex uninstalled (`미설치`) in a later check
+    let codexVersion = '0.9.1';
+    codex.service.getRuntimeInfo = () => ({
+      appVersion: '0.1.3',
+      cliVersion: codexVersion,
+      hostname: 'localhost',
+      email: null,
+      planTier: null,
+    });
+    assert.ok(agy && claude);
+
+    let cfg: OrchestratorPluginConfig = { ...DEFAULT_ORCHESTRATOR_CONFIG };
+    const service = new OrchestratorCoreService({
+      adapters: registry,
+      getConfig: () => cfg,
+      stdioBridgePath: resolveBuiltStdioBridgePath(),
+    });
+    serviceRef = service;
+    await service.start();
+
+    try {
+      // 1. solo mode -> returns null for root session (zero MCP overhead!)
+      cfg = { ...DEFAULT_ORCHESTRATOR_CONFIG, orchestrationMode: 'solo' };
+      const soloInj = service.prepareSessionInjection({
+        tabSessionId: 'tab-solo',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+      });
+      assert.equal(soloInj, null);
+
+      // 2. efficiency mode (default) -> injects Astra x2 guidance + zero-preamble meta guard
+      cfg = { ...DEFAULT_ORCHESTRATOR_CONFIG, orchestrationMode: 'efficiency', moonshotBoost: false };
+      const effInj = service.prepareSessionInjection({
+        tabSessionId: 'tab-eff',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+      });
+      assert.ok(effInj);
+      assert.match(effInj.systemPromptAppend ?? '', /Mode: EFFICIENCY/);
+      assert.match(effInj.systemPromptAppend ?? '', /Start immediately with the final deliverable/);
+      assert.equal((effInj.systemPromptAppend ?? '').includes('Moonshot Boost'), false);
+
+      // 3. performance + moonshotBoost -> injects 3-provider auto-switch + Moonshot + Opus audit guidance
+      cfg = { ...DEFAULT_ORCHESTRATOR_CONFIG, orchestrationMode: 'performance', moonshotBoost: true };
+      const perfMoonInj = service.prepareSessionInjection({
+        tabSessionId: 'tab-perf',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+      });
+      assert.ok(perfMoonInj);
+      assert.match(perfMoonInj.systemPromptAppend ?? '', /Mode: PERFORMANCE \(3-provider cross-check\)/);
+      assert.match(perfMoonInj.systemPromptAppend ?? '', /Codex limit -> Opus x2/);
+      assert.match(perfMoonInj.systemPromptAppend ?? '', /Moonshot Boost \(ON\)/);
+      assert.match(perfMoonInj.systemPromptAppend ?? '', /bug-audit/);
+
+      // 4. CLI_CHECK with all 3 installed -> activeRecipeId = performance_3way
+      const checkAll = await service.checkCliConnections();
+      assert.deepEqual(checkAll.installedIds, ['agent-agy', 'agent-claude', 'agent-codex']);
+      assert.equal(checkAll.activeRecipeId, 'performance_3way');
+      assert.equal(checkAll.adapters.every((a) => a.installed && a.modelCount > 0), true);
+
+      // 5. CLI_CHECK when codex reports `미설치` -> automatically falls back to performance_opus (Opus x2)!
+      codexVersion = '미설치';
+      const checkNoCodex = await service.checkCliConnections();
+      assert.deepEqual(checkNoCodex.installedIds, ['agent-agy', 'agent-claude']);
+      assert.equal(checkNoCodex.activeRecipeId, 'performance_opus');
+
+      // Also verify QuotaRouter automatically skips uninstalled codex and routes coder -> Claude Opus!
+      const routeNoCodex = service.previewRoute({ role: 'coder' });
+      assert.equal(routeNoCodex.ok, true);
+      assert.equal(routeNoCodex.selected?.adapterId, 'agent-claude');
+      assert.equal(routeNoCodex.selected?.model, 'opus');
     } finally {
       await service.dispose();
     }

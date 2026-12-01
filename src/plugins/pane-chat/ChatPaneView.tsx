@@ -1836,8 +1836,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
             />
 
             {/* 컴포저 내부 하단 컨트롤 바 */}
-            <div className="mt-2 flex items-center justify-between gap-1.5 text-[12.5px] min-w-0">
-              <div className="flex items-center gap-1 min-w-0 flex-1 relative">
+            <div className="mt-2 flex items-end justify-between gap-2 text-[12.5px] min-w-0">
+              <div className="flex items-center flex-wrap gap-x-1 gap-y-1.5 min-w-0 flex-1 relative">
                 {/* + 컨텍스트 추가 메뉴 (순정 Antigravity 동일 구성) */}
                 <div className="relative shrink-0">
                   <button
@@ -2028,8 +2028,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   <span className="truncate">{state.cwd.split('/').pop() || '/'}</span>
                 </button>
 
-                {/* 동적 플러그인 슬롯: chat:composer-badge (런타임 자산 배지, 외부 로컬 타이머 배지 등) */}
-                <div className="hidden @[480px]:flex items-center gap-1 shrink-0">
+                {/* 동적 플러그인 슬롯: chat:composer-badge (멀티모델 협업 3모드 스위치, 런타임 자산 배지 등) */}
+                <div className="flex items-center flex-wrap gap-1 shrink-0">
                   <SlotOutlet
                     slotId="pane.widget"
                     targetPaneType="chat"

@@ -425,6 +425,7 @@ async function main() {
   let cdp = null;
   const screenshotPaths = {
     mainDrawer: path.join(SCREENSHOT_DIR, 'e2e-main-orchestrator-drawer.png'),
+    settingsScorecard: path.join(SCREENSHOT_DIR, 'e2e-settings-scorecard.png'),
     pluginStudio: path.join(SCREENSHOT_DIR, 'e2e-plugin-studio.png'),
   };
 
@@ -485,7 +486,7 @@ async function main() {
     // Wait until orchestrator chip renders in header and MCP server is listening
     await cdp.waitFor(
       `(() => {
-        const btn = document.querySelector('header button[title^="L3 오케스트레이터"]');
+        const btn = document.querySelector('header button[data-orchestrator-chip="true"]');
         return Boolean(btn && btn.getBoundingClientRect().width > 0);
       })()`,
       { timeoutMs: 12_000, label: 'orchestrator titlebar chip' }
@@ -520,7 +521,7 @@ async function main() {
 
     // Click titlebar orchestrator chip via real CDP mouse event
     const chipRect = await cdp.eval(`(() => {
-      const btn = document.querySelector('header button[title^="L3 오케스트레이터"]');
+      const btn = document.querySelector('header button[data-orchestrator-chip="true"]');
       const r = btn.getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2, title: btn.title };
     })()`);
@@ -530,7 +531,7 @@ async function main() {
     const drawerInfo = await cdp.waitFor(
       `(() => {
         const spans = Array.from(document.querySelectorAll('span'));
-        const titleSpan = spans.find(s => s.textContent?.trim() === '멀티모델 오케스트레이터');
+        const titleSpan = spans.find(s => s.textContent?.trim() === '멀티모델 협업');
         if (!titleSpan) return null;
         const panel = titleSpan.closest('.fixed');
         if (!panel) return null;
@@ -565,7 +566,7 @@ async function main() {
 
     const healthPanelText = await cdp.waitFor(
       `(() => {
-        const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 오케스트레이터');
+        const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 협업');
         const panel = titleSpan?.closest('.fixed');
         if (!panel) return null;
         const txt = panel.innerText;
@@ -598,7 +599,7 @@ async function main() {
 
     const routingPanelText = await cdp.waitFor(
       `(() => {
-        const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 오케스트레이터');
+        const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 협업');
         const panel = titleSpan?.closest('.fixed');
         if (!panel) return null;
         const txt = panel.innerText;
@@ -609,7 +610,7 @@ async function main() {
 
     // Click `재계산` button inside routing tab
     const recalcPt = await cdp.eval(`(() => {
-      const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 오케스트레이터');
+      const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 협업');
       const panel = titleSpan?.closest('.fixed');
       const btn = Array.from(panel.querySelectorAll('button')).find(b => b.textContent?.includes('재계산'));
       if (!btn) return null;
@@ -633,7 +634,7 @@ async function main() {
       await sleep(250);
     }
 
-    // Verify direct RPCs: ROUTING_PREVIEW (all 5 roles), BRAKE_RESET, COOLDOWNS_CLEAR, TASKS_LIST
+    // Verify direct RPCs: ROUTING_PREVIEW (all 5 roles), BRAKE_RESET, COOLDOWNS_CLEAR, TASKS_LIST, CLI_CHECK
     const rpcChecks = await cdp.eval(`(async () => {
       const roles = ['planner', 'coder', 'reviewer', 'researcher', 'fast'];
       const previews = {};
@@ -643,9 +644,11 @@ async function main() {
       const brakeRes = await window.deskKernel.rpc.invoke('agent-orchestrator:brake.reset', { reason: 'e2e-check' });
       const cdRes = await window.deskKernel.rpc.invoke('agent-orchestrator:cooldowns.clear', {});
       const tasks = await window.deskKernel.rpc.invoke('agent-orchestrator:tasks.list', { limit: 10 });
-      return { previews, brakeRes, cdRes, tasksCount: Array.isArray(tasks) ? tasks.length : -1 };
+      const cliCheck = await window.deskKernel.rpc.invoke('agent-orchestrator:cli.check');
+      return { previews, brakeRes, cdRes, tasksCount: Array.isArray(tasks) ? tasks.length : -1, cliCheck };
     })()`);
     const allRolePreviewsOk = Object.values(rpcChecks?.previews || {}).every((d) => d && d.ok && d.selected?.adapterId);
+    const cliCheckOk = Boolean(rpcChecks?.cliCheck && Array.isArray(rpcChecks.cliCheck.adapters) && rpcChecks.cliCheck.adapters.length >= 3);
 
     // Click Settings icon in drawer header
     const settingsBtnPt = await cdp.eval(`(() => {
@@ -657,19 +660,44 @@ async function main() {
     if (!settingsBtnPt) throw new Error('Could not find 오케스트레이터 설정 열기 button');
     await cdp.clickPoint(settingsBtnPt.x, settingsBtnPt.y);
 
+    // Verify core settings + built-in 14-Way bench scorecard + collapsible Advanced Settings
     const orchSettingsText = await cdp.waitFor(
       `(() => {
         const body = document.body.textContent || '';
-        return body.includes('실시간 L3 런타임 상태') && body.includes('브레이크') ? body : null;
+        return body.includes('검증된 우승 레시피') && body.includes('공식 검증 벤치 스코어카드') && body.includes('14-Way 듀얼 심판') ? body : null;
       })()`,
       { timeoutMs: 6_000, label: 'orchestrator settings section' }
     );
-    const settingsShowsMcp = orchSettingsText.includes(`127.0.0.1:${statusBefore.mcpPort}`);
+    const advancedCollapsedInitially = !orchSettingsText.includes('실시간 런타임 상태');
+
+    await sleep(250);
+    await cdp.screenshot(screenshotPaths.settingsScorecard);
+    console.log(`[E2E] Saved screenshot settings -> ${screenshotPaths.settingsScorecard}`);
+
+    // Expand `고급 설정` drawer and verify MCP host:port is shown inside
+    const advTogglePt = await cdp.eval(`(() => {
+      const btn = document.querySelector('button[data-orchestrator-advanced-toggle="true"]');
+      if (!btn) return null;
+      btn.scrollIntoView({ block: 'center' });
+      const r = btn.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    if (!advTogglePt) throw new Error('Could not find 고급 설정 toggle button');
+    await cdp.clickPoint(advTogglePt.x, advTogglePt.y);
+
+    const expandedSettingsText = await cdp.waitFor(
+      `(() => {
+        const body = document.body.textContent || '';
+        return body.includes('실시간 런타임 상태') && body.includes('브레이크') ? body : null;
+      })()`,
+      { timeoutMs: 5_000, label: 'orchestrator advanced settings expanded' }
+    );
+    const settingsShowsMcp = expandedSettingsText.includes(`127.0.0.1:${statusBefore.mcpPort}`);
 
     // Close settings modal with Escape and confirm it unmounted
     await cdp.pressKey({ key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
     await cdp.waitFor(
-      `!(document.body.textContent || '').includes('실시간 L3 런타임 상태')`,
+      `!(document.body.textContent || '').includes('공식 검증 벤치 스코어카드')`,
       { timeoutMs: 5_000, label: 'settings modal closed' }
     );
     await sleep(200);
@@ -682,6 +710,8 @@ async function main() {
       quotaStatesShown &&
       Boolean(routingPanelText) &&
       allRolePreviewsOk &&
+      cliCheckOk &&
+      advancedCollapsedInitially &&
       rpcChecks?.brakeRes?.ok === true &&
       rpcChecks?.brakeRes?.snapshot?.brakeState === 'closed' &&
       rpcChecks?.cdRes?.ok === true &&
@@ -691,7 +721,7 @@ async function main() {
     record(
       '검증 2: 오케스트레이터 UI & RPC 실동작',
       orchOk,
-      `mcpPort=:${statusBefore.mcpPort}, slots=${statusBefore.slots.map((s) => `${s.adapterId}:${s.active}/${s.limit}`).join(',')}, quotaStates=${statusBefore.quotaStates.length}, rolesOk=${allRolePreviewsOk}, drawerInViewport=${drawerInViewport}, titlebarOverlaps=${titlebarOverlap.length}, brakeResetOk=${rpcChecks?.brakeRes?.ok}, settingsMcp=${settingsShowsMcp}`
+      `mcpPort=:${statusBefore.mcpPort}, slots=${statusBefore.slots.map((s) => `${s.adapterId}:${s.active}/${s.limit}`).join(',')}, quotaStates=${statusBefore.quotaStates.length}, rolesOk=${allRolePreviewsOk}, cliCheckOk=${cliCheckOk}, advCollapsed=${advancedCollapsedInitially}, drawerInViewport=${drawerInViewport}, titlebarOverlaps=${titlebarOverlap.length}, brakeResetOk=${rpcChecks?.brakeRes?.ok}, settingsMcp=${settingsShowsMcp}`
     );
 
     // =========================================================================
@@ -763,9 +793,9 @@ async function main() {
     await sleep(450);
 
     const afterOffState = await cdp.eval(`(async () => {
-      const chipCount = document.querySelectorAll('header button[title^="L3 오케스트레이터"]').length;
-      const drawerCount = Array.from(document.querySelectorAll('span')).filter(s => s.textContent?.trim() === '멀티모델 오케스트레이터').length;
-      const badgeCount = document.querySelectorAll('button[title^="멀티모델 오케스트레이터 (L3)"]').length;
+      const chipCount = document.querySelectorAll('header button[data-orchestrator-chip="true"]').length;
+      const drawerCount = document.querySelectorAll('[data-orchestrator-drawer="true"]').length;
+      const badgeCount = document.querySelectorAll('[data-orchestrator-composer="true"]').length;
       const snap = await window.deskKernel.introspection.getSnapshot();
       const lifecycle = snap?.plugins?.['agent-orchestrator']?.lifecycleState;
       let rpcRejectedWhileOff = false;
@@ -815,20 +845,20 @@ async function main() {
 
     // Verify chip restored and live drawer reopens cleanly with active MCP server
     await cdp.waitFor(
-      `document.querySelectorAll('header button[title^="L3 오케스트레이터"]').length === 1`,
+      `document.querySelectorAll('header button[data-orchestrator-chip="true"]').length === 1`,
       { timeoutMs: 8_000, label: 'orchestrator titlebar chip restored after re-enable' }
     );
     const statusRestored = await cdp.eval(`window.deskKernel.rpc.invoke('agent-orchestrator:status.get')`);
 
     const chipRect2 = await cdp.eval(`(() => {
-      const btn = document.querySelector('header button[title^="L3 오케스트레이터"]');
+      const btn = document.querySelector('header button[data-orchestrator-chip="true"]');
       const r = btn.getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
     })()`);
     await cdp.clickPoint(chipRect2.x, chipRect2.y);
     const reopenedDrawerOk = await cdp.waitFor(
       `(() => {
-        const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 오케스트레이터');
+        const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 협업');
         const panel = titleSpan?.closest('.fixed');
         return Boolean(panel && (panel.textContent || '').includes(':' + ${JSON.stringify(String(statusRestored?.mcpPort || ''))}));
       })()`,
@@ -889,7 +919,7 @@ async function main() {
       for (const label of ['반중력', 'Claude', 'Codex', '반중력']) {
         const pt = await cdp.eval(`(() => {
           const btns = Array.from(document.querySelectorAll('main button'));
-          const pill = btns.find(b => b.textContent?.trim() === ${JSON.stringify(label)} && b.querySelector('.rounded-full'));
+          const pill = btns.find(b => !b.title && b.textContent?.trim() === ${JSON.stringify(label)} && b.querySelector('.rounded-full'));
           if (!pill) return null;
           const r = pill.getBoundingClientRect();
           return r.width > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
@@ -934,6 +964,46 @@ async function main() {
           modelPickerOpened,
         });
       }
+    }
+
+    // Verify new chat composer 3-mode switch (`단독 | 효율 | 성능` + `문샷`)
+    let composerModeSwitchOk = false;
+    if (emptyChatReady) {
+      const modesToTest = ['performance', 'solo', 'efficiency'];
+      const observedModes = [];
+      let moonshotToggledOk = false;
+      for (const m of modesToTest) {
+        const pt = await cdp.eval(`(() => {
+          const btn = document.querySelector('[data-orchestrator-composer="true"] button[data-orchestrator-mode="' + ${JSON.stringify(m)} + '"]');
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return r.width > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+        })()`);
+        if (!pt) break;
+        await cdp.clickPoint(pt.x, pt.y);
+        await sleep(220);
+        const snap = await cdp.eval(`window.deskKernel.rpc.invoke('agent-orchestrator:status.get')`);
+        observedModes.push(snap?.orchestrationMode);
+        if (m === 'performance') {
+          const msPt = await cdp.eval(`(() => {
+            const btn = document.querySelector('[data-orchestrator-composer="true"] button[data-orchestrator-moonshot="true"]');
+            if (!btn) return null;
+            const r = btn.getBoundingClientRect();
+            return r.width > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+          })()`);
+          if (msPt) {
+            await cdp.clickPoint(msPt.x, msPt.y);
+            await sleep(180);
+            const sOn = await cdp.eval(`window.deskKernel.rpc.invoke('agent-orchestrator:status.get')`);
+            await cdp.clickPoint(msPt.x, msPt.y);
+            await sleep(180);
+            const sOff = await cdp.eval(`window.deskKernel.rpc.invoke('agent-orchestrator:status.get')`);
+            moonshotToggledOk = sOn?.moonshotBoost === true && sOff?.moonshotBoost === false;
+          }
+        }
+      }
+      composerModeSwitchOk =
+        observedModes.join(',') === 'performance,solo,efficiency' && moonshotToggledOk;
     }
 
     // Open Settings Modal (`⌘,` or sidebar `설정` button)
@@ -1048,9 +1118,9 @@ async function main() {
     const pendingOk = pendingModePersisted === 'auto';
 
     record(
-      '검증 4: 채팅창 3사 전환 & 설정 UI (pendingMessageMode + 다크/라이트)',
-      emptyChatReady && allProvidersSwitched && pendingOk && themeOk,
-      `switches=${providerSwitchResults.map((r) => `${r.label}:${r.ok}`).join(',')}, pendingMessageMode=${pendingModePersisted}, dark=${themeStates.dark?.datasetTheme}(${themeStates.dark?.bgVar}), light=${themeStates.light?.datasetTheme}(${themeStates.light?.bgVar})`
+      '검증 4: 채팅창 3사·3모드 전환 & 설정 UI (pendingMessageMode + 다크/라이트)',
+      emptyChatReady && allProvidersSwitched && composerModeSwitchOk && pendingOk && themeOk,
+      `switches=${providerSwitchResults.map((r) => `${r.label}:${r.ok}(badge=${r.badgeText},picker=${r.modelPickerOpened})`).join(',')}, composer3Mode=${composerModeSwitchOk}, pendingMessageMode=${pendingModePersisted}, dark=${themeStates.dark?.datasetTheme}(${themeStates.dark?.bgVar}), light=${themeStates.light?.datasetTheme}(${themeStates.light?.bgVar})`
     );
 
     // =========================================================================

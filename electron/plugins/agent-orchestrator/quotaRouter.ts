@@ -36,36 +36,42 @@ const ALL_ROLES: readonly OrchestratorRole[] = [
   'general',
 ];
 
-const ROLE_PRESETS: Readonly<Record<OrchestratorRole, readonly PresetRung[]>> = {
+/**
+ * 14-Way 듀얼 블라인드 벤치마크(Spearman ρ=0.82) 검증 기반 역할 프리셋.
+ * - 카본(gemini-4-carbon-*)은 단가가 높아 자동 라우팅/폴백 프리셋에서 완전히 제외.
+ * - coder: Codex 6.2 Astra → Claude Opus → Gemini 4 Neon (Codex 고갈 시 자동으로 Opus×2 구성!)
+ * - reviewer: Claude Opus → Codex 6.2 Astra → Gemini 4 Neon (Claude 고갈 시 자동으로 Astra×2 구성!)
+ */
+export const ROLE_PRESETS: Readonly<Record<OrchestratorRole, readonly PresetRung[]>> = {
   planner: [
     { adapterId: 'agent-agy', model: 'gemini-4-neon-high' },
     { adapterId: 'agent-claude', model: 'opus' },
-    { adapterId: 'agent-codex', model: 'gpt-6.2-sol' },
+    { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
   ],
   coder: [
-    { adapterId: 'agent-codex', model: 'gpt-6.2-sol' },
-    { adapterId: 'agent-claude', model: 'fable' },
+    { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
+    { adapterId: 'agent-claude', model: 'opus' },
     { adapterId: 'agent-agy', model: 'gemini-4-neon-high' },
   ],
   reviewer: [
     { adapterId: 'agent-claude', model: 'opus' },
-    { adapterId: 'agent-codex', model: 'gpt-6.2-sol' },
-    { adapterId: 'agent-agy', model: 'gemini-4-carbon-high' },
+    { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
+    { adapterId: 'agent-agy', model: 'gemini-4-neon-high' },
   ],
   researcher: [
     { adapterId: 'agent-agy', model: 'gemini-4-neon-high' },
-    { adapterId: 'agent-claude', model: 'sonnet' },
+    { adapterId: 'agent-claude', model: 'opus' },
     { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
   ],
   fast: [
     { adapterId: 'agent-agy', model: 'gemini-3.8-flash-medium' },
     { adapterId: 'agent-claude', model: 'haiku' },
-    { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
+    { adapterId: 'agent-codex', model: 'gpt-6.2-sol' },
   ],
   general: [
     { adapterId: 'agent-agy', model: 'gemini-4-neon-high' },
-    { adapterId: 'agent-claude', model: 'fable' },
-    { adapterId: 'agent-codex', model: 'gpt-6.2-sol' },
+    { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
+    { adapterId: 'agent-claude', model: 'opus' },
   ],
 };
 
@@ -224,14 +230,25 @@ function orderedPresetForRole(
 ): readonly PresetRung[] {
   const base = ROLE_PRESETS[role];
   const configuredPrimary = getConfiguredRolePrimaryAdapter(config, role);
-  if (!configuredPrimary || configuredPrimary === base[0]!.adapterId) {
-    return base;
+  const defaultPrimary = base[0]!.adapterId;
+
+  // 1. Explicit user role adapter override (Advanced Settings) always takes top precedence.
+  if (configuredPrimary && configuredPrimary !== defaultPrimary) {
+    const matching = base.find((r) => r.adapterId === configuredPrimary);
+    const rest = base.filter((r) => r.adapterId !== configuredPrimary);
+    const promoted: PresetRung = matching ?? { adapterId: configuredPrimary, model: 'default' };
+    return [promoted, ...rest];
   }
 
-  const matching = base.find((r) => r.adapterId === configuredPrimary);
-  const rest = base.filter((r) => r.adapterId !== configuredPrimary);
-  const promoted: PresetRung = matching ?? { adapterId: configuredPrimary, model: 'default' };
-  return [promoted, ...rest];
+  // 2. Recipe-aware promotion when user kept default role adapters:
+  // `performance_opus` (`네온 → 오푸스 × 2`) routes both coder & reviewer to Opus primary (Astra fallback).
+  if (config.recipePreset === 'performance_opus' && role === 'coder') {
+    const matching = base.find((r) => r.adapterId === 'agent-claude');
+    const rest = base.filter((r) => r.adapterId !== 'agent-claude');
+    if (matching) return [matching, ...rest];
+  }
+
+  return base;
 }
 
 /**
