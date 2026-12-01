@@ -50,7 +50,7 @@ export const agentAgyClientPlugin: ClientPluginModule<AgyPluginConfig> = {
         sessionHistory: true,
         interactiveApproval: true,
         userQuestions: false,
-        steering: false,
+        steering: true,
       },
       fallbackModels: FALLBACK_AGY_MODELS,
     };
@@ -200,7 +200,7 @@ export const agentAgyClientPlugin: ClientPluginModule<AgyPluginConfig> = {
                     <div>
                       <span>런타임 정보 · </span>
                       <span className="font-mono">
-                        agy {runtimeInfo.agyCliVersion}
+                        agy {runtimeInfo.cliVersion || runtimeInfo.agyCliVersion}
                         {runtimeInfo.email ? ` · ${runtimeInfo.email}` : ''}
                       </span>
                     </div>

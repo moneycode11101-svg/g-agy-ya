@@ -15,9 +15,17 @@ const APP_DISPLAY_NAME = '제제이야';
 const ICON_PNG_PATH = path.join(__dirname, '../assets/icon.png');
 const DIST_DIR = path.join(__dirname, '../dist');
 
-// Preserve existing workspace userData & webview partition regardless of macOS .app bundle name
+// Preserve existing workspace userData & webview partition regardless of macOS .app bundle name,
+// while honoring an explicit `--user-data-dir` CLI override for profile isolation / E2E runs.
 app.setName(APP_DISPLAY_NAME);
-app.setPath('userData', path.join(app.getPath('appData'), 'agy-desk'));
+if (app.commandLine.hasSwitch('user-data-dir')) {
+  const customUserData = app.commandLine.getSwitchValue('user-data-dir');
+  if (customUserData) {
+    app.setPath('userData', path.resolve(customUserData));
+  }
+} else {
+  app.setPath('userData', path.join(app.getPath('appData'), 'agy-desk'));
+}
 
 // Must be registered BEFORE app.whenReady() for privileged `desk-app://` and `desk-plugin://` ESM
 registerKernelProtocolSchemes();
@@ -51,9 +59,9 @@ function createWindow() {
 
   kernel?.attachWindow(mainWindow);
 
-  mainWindow.webContents.on('console-message', (_ev, level, message, line, sourceId) => {
-    if (level >= 2) {
-      console.error(`[renderer:${level}] ${message} (${sourceId}:${line})`);
+  mainWindow.webContents.on('console-message', (details) => {
+    if (details.level === 'warning' || details.level === 'error') {
+      console.error(`[renderer:${details.level}] ${details.message} (${details.sourceId}:${details.lineNumber})`);
     }
   });
 

@@ -1,0 +1,2115 @@
+import crypto from 'node:crypto';
+import {
+  safeTruncateUtf16,
+  type AgentAdapterHostService,
+  type AgentAdapterId,
+  type AgentDelegationMetadata,
+  type AgentModelOption,
+} from '../../../src/shared/agentProtocol';
+import type { AccountQuotaSnapshot, AgentErrorClass, AgentEvent, ChatMode } from '../../../src/shared/types';
+import {
+  ORCHESTRATOR_MCP_SERVER_NAME,
+  type DelegateTaskInput,
+  type DelegateTaskResult,
+  type McpCallerScope,
+  type McpToolName,
+  type OrchestratorHostService,
+  type OrchestratorPluginConfig,
+  type OrchestratorRole,
+  type OrchestratorStatusSnapshot,
+  type OrchestratorTaskRecord,
+  type OrchestratorTaskStatus,
+  type QuotaScopeKey,
+  type RouteExposureState,
+  type RouteProvenance,
+  type RouteResolutionDecision,
+  type RouteResolutionRequest,
+  type SessionInjectionResult,
+  type WatchdogStage,
+} from '../../../src/plugins/agent-orchestrator/types';
+import { QuotaCooldownStore } from './cooldownStore';
+import {
+  AgentAwaits,
+  AgentInbox,
+  DelegatedTaskQuestionReactor,
+  DelegationEdgeStore,
+  KeyedLock,
+  YieldQueue,
+  type SettlementWindow,
+} from './inbox';
+import {
+  ORCHESTRATOR_MCP_TOOLS,
+  OrchestratorMcpServer,
+  type IssueScopeInput,
+  type McpToolExecutionResult,
+} from './mcpServer';
+import {
+  QuotaRouter,
+  evaluateRouteFallback,
+  type RouterAdapterAvailability,
+} from './quotaRouter';
+import { inferQuotaScope } from './quotaSnapshot';
+import { hashDelegationPrompt, resolveDelegatedChatMode } from './security';
+import { ProviderSlotBroker, type SlotLease } from './slotBroker';
+import {
+  AutomaticRunBrake,
+  MultiClockWatchdog,
+  classifyInBandProviderError,
+  classifyRunLiveness,
+  type BrakeRunOutcome,
+} from './watchdog';
+
+export const DEFAULT_WAIT_TIMEOUT_MS = 480_000;
+const MAX_TASK_HISTORY = 200;
+const PARTIAL_PREVIEW_MAX_CHARS = 1_200;
+
+export const DEFAULT_ORCHESTRATOR_CONFIG: Readonly<OrchestratorPluginConfig> = Object.freeze({
+  enabled: true,
+  enableMcpInjection: true,
+  usageReservePolicy: 'auto',
+  warningThresholdPct: 70,
+  dangerThresholdPct: 85,
+  maxDelegationDepth: 3,
+  agyMaxConcurrency: 3,
+  claudeMaxConcurrency: 2,
+  codexMaxConcurrency: 3,
+  plannerAdapter: 'agent-agy',
+  coderAdapter: 'agent-codex',
+  reviewerAdapter: 'agent-claude',
+  researcherAdapter: 'agent-agy',
+  fastAdapter: 'agent-agy',
+  enablePlanOnlyContinuation: true,
+});
+
+export interface AdapterRegistryLike {
+  getAdapters(): readonly AgentAdapterHostService[];
+  getAdapter(adapterId: AgentAdapterId): AgentAdapterHostService | undefined;
+}
+
+export interface OrchestratorLoggerLike {
+  debug(msg: string, data?: unknown): void;
+  info(msg: string, data?: unknown): void;
+  warn(msg: string, data?: unknown): void;
+  error(msg: string, err?: unknown): void;
+}
+
+export interface OrchestratorCoreServiceOptions {
+  readonly adapters: AdapterRegistryLike;
+  readonly getConfig: () => Readonly<Partial<OrchestratorPluginConfig>>;
+  readonly stdioBridgePath: string;
+  readonly nodeExecPath?: string;
+  readonly now?: () => number;
+  readonly inboxBatchDelayMs?: number;
+  readonly inboxMaxBatchWaitMs?: number;
+  readonly watchdogSweepIntervalMs?: number;
+  readonly sampleCpuTime?: (pid: number) => Promise<number | null>;
+  readonly onStateChanged?: (snapshot: OrchestratorStatusSnapshot) => void;
+  readonly onTaskUpdated?: (task: OrchestratorTaskRecord) => void;
+  readonly onRouteDecided?: (
+    decision: RouteResolutionDecision & { taskId?: string; role?: OrchestratorRole }
+  ) => void;
+  readonly onReserveConfirmRequired?: (payload: {
+    taskId?: string;
+    callerSessionId: string;
+    decision: RouteResolutionDecision;
+  }) => void;
+  readonly logger?: OrchestratorLoggerLike;
+}
+
+interface SessionContextInfo {
+  readonly adapterId: AgentAdapterId;
+  readonly cwd: string;
+  readonly mode: ChatMode;
+  readonly model?: string;
+  readonly effort?: string;
+}
+
+interface MutableTaskState {
+  readonly taskId: string;
+  readonly clientRequestId?: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly promptHash: string;
+  readonly role: OrchestratorRole;
+  readonly parentSessionId: string;
+  readonly parentAdapterId: AgentAdapterId;
+  readonly parentMode: ChatMode;
+  readonly childSessionId: string;
+  readonly cwd: string;
+  readonly addDirs?: readonly string[];
+  readonly depth: number;
+  readonly maxDepth: number;
+  readonly pinDirect: boolean;
+  readonly targetAdapter?: AgentAdapterId;
+  readonly targetModel?: string;
+  readonly targetEffort?: string;
+
+  adapterId: AgentAdapterId;
+  model: string;
+  effort: string;
+  mode: ChatMode;
+  waitMode: 'wait' | 'async';
+  status: OrchestratorTaskStatus;
+  watchdogStage: WatchdogStage;
+  provenance?: RouteProvenance;
+  planOnlyContinuations: number;
+  fallbackAttempts: number;
+  isBrakeProbe: boolean;
+  brakeOutcomeRecorded: boolean;
+  createdAtMs: number;
+  startedAtMs: number | null;
+  endedAtMs: number | null;
+  lastActivityAtMs: number;
+  outputBuffer: string;
+  partialOutputPreview: string;
+  finalOutput: string | null;
+  error: string | null;
+  errorClass?: AgentErrorClass;
+  terminalReason?: string;
+  toolCallCount: number;
+  activeTools: Set<string>;
+  exposure: { textEmitted: boolean; toolDispatched: boolean; unsafeToRetry: boolean };
+  childExternalSessionId: string | null;
+  childScopeToken: string | null;
+  currentLease: SlotLease | null;
+  waitingChildCount: number;
+  leaseYieldedForWait: boolean;
+  slotReacquireAbort: AbortController | null;
+  abortController: AbortController;
+  releaseWaitAwait: (() => void) | null;
+  completionPromise: Promise<void>;
+  resolveCompletion: () => void;
+}
+
+interface YieldTaskCompletionEntry {
+  readonly taskId: string;
+  readonly parentSessionId: string;
+  readonly childSessionId: string;
+  readonly status: OrchestratorTaskStatus;
+  readonly title: string;
+  readonly output: string | null;
+  readonly error: string | null;
+}
+
+function isTerminalStatus(status: OrchestratorTaskStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'stalled';
+}
+
+function inferErrorClassFromText(errorText?: string | null): AgentErrorClass {
+  const text = (errorText || '').toLowerCase();
+  if (!text) return 'unknown';
+  if (/usage limit|quota exhausted|quota exceeded|insufficient_quota|capacity exhausted/.test(text)) {
+    return 'usage_limit';
+  }
+  if (/429|rate limit|too many requests/.test(text)) {
+    return 'rate_limited';
+  }
+  if (/503|529|overloaded|service unavailable/.test(text)) {
+    return 'overloaded';
+  }
+  if (/401|unauthenticated|not authenticated|sign in required|invalid api key|auth/.test(text)) {
+    return 'auth_required';
+  }
+  if (/context length|context window|prompt is too long|token limit/.test(text)) {
+    return 'context_overflow';
+  }
+  if (/permission|denied|forbidden/.test(text)) {
+    return 'permission_denied';
+  }
+  if (/session invalid|previous_message_id|failed to rebuild agent/.test(text)) {
+    return 'session_invalidated';
+  }
+  if (/watchdog|stalled/.test(text)) {
+    return 'watchdog_stalled';
+  }
+  return 'provider_error';
+}
+
+function parseIsoOrMs(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function buildOrchestratorSystemPromptAppend(params: {
+  depth: number;
+  maxDepth: number;
+  parentTaskId: string | null;
+}): string {
+  const lines = [
+    `[agy-desk Multi-Model Orchestrator (${ORCHESTRATOR_MCP_SERVER_NAME})]`,
+    'Available MCP tools: orchestrator_capabilities, delegate_task, task_status, task_cancel, send_message, list_tasks.',
+    `- Use delegate_task(role="planner"|"coder"|"reviewer"|"researcher"|"fast"|"general", prompt=...) to delegate specialized or cross-model work (current depth: ${params.depth}/${params.maxDepth}).`,
+    '- Child permission mode is strictly capped at your current mode.',
+  ];
+  if (params.parentTaskId) {
+    lines.push(
+      `- You are executing delegated task "${params.parentTaskId}". Finish the requested work completely and report concise results clearly (or call send_message to report back early).`
+    );
+  } else {
+    lines.push(
+      '- When delegating independent subtasks, issue multiple delegate_task calls in parallel in the same turn instead of running them sequentially.',
+      '- When synthesizing delegated results for the user, write a clean standalone final answer and never mention internal workers, delegation steps, worker comparisons, or model names unless the user explicitly asks.'
+    );
+  }
+  return lines.join('\n');
+}
+
+export class OrchestratorCoreService implements OrchestratorHostService {
+  private readonly opts: OrchestratorCoreServiceOptions;
+  private readonly now: () => number;
+  private readonly cooldowns: QuotaCooldownStore;
+  private readonly router: QuotaRouter;
+  private readonly slotBroker: ProviderSlotBroker;
+  private readonly mcpServer: OrchestratorMcpServer;
+  private readonly inbox: AgentInbox;
+  private readonly edges: DelegationEdgeStore;
+  private readonly awaits: AgentAwaits;
+  private readonly yieldQueue: YieldQueue<YieldTaskCompletionEntry[]>;
+  private readonly questionReactor: DelegatedTaskQuestionReactor;
+  private readonly watchdog: MultiClockWatchdog;
+  private readonly brake: AutomaticRunBrake;
+
+  private readonly quotaSnapshots = new Map<string, AccountQuotaSnapshot>();
+  private readonly modelsCache = new Map<string, AgentModelOption[]>();
+  private readonly tasks = new Map<string, MutableTaskState>();
+  private readonly taskByChildSession = new Map<string, string>();
+  private readonly taskByClientRequestId = new Map<string, string>();
+  private readonly sessionScopes = new Map<string, { scope: McpCallerScope; signature: string }>();
+  private readonly sessionContext = new Map<string, SessionContextInfo>();
+  private readonly consumedWaitTasks = new Set<string>();
+  private readonly deferredInboxBatches = new Map<string, string[]>();
+  private readonly deferredInboxLock = new KeyedLock();
+  private readonly recipientDoneSeq = new Map<string, number>();
+  private disposed = false;
+
+  constructor(opts: OrchestratorCoreServiceOptions) {
+    this.opts = opts;
+    this.now = opts.now ?? (() => Date.now());
+
+    const initialCfg = this.getEffectiveConfig();
+
+    this.cooldowns = new QuotaCooldownStore({
+      now: this.now,
+      onChange: () => this.emitStateSnapshot(),
+    });
+
+    this.router = new QuotaRouter({
+      getConfig: () => this.getEffectiveConfig(),
+      cooldowns: this.cooldowns,
+      getAdapters: () => this.getRouterAdapterAvailabilities(),
+      getQuotaSnapshots: () => this.quotaSnapshots,
+      now: this.now,
+    });
+
+    this.slotBroker = new ProviderSlotBroker({
+      'agent-agy': initialCfg.agyMaxConcurrency,
+      'agent-claude': initialCfg.claudeMaxConcurrency,
+      'agent-codex': initialCfg.codexMaxConcurrency,
+    });
+
+    this.awaits = new AgentAwaits(this.now);
+
+    this.inbox = new AgentInbox({
+      batchDelayMs: opts.inboxBatchDelayMs ?? 2_000,
+      maxBatchWaitMs: opts.inboxMaxBatchWaitMs ?? 10_000,
+      now: this.now,
+      deliver: async (recipientId, formattedBatch) => {
+        await this.deliverInboxBatch(recipientId, formattedBatch);
+      },
+    });
+
+    this.questionReactor = new DelegatedTaskQuestionReactor({
+      inbox: this.inbox,
+      awaits: this.awaits,
+    });
+
+    this.yieldQueue = new YieldQueue<YieldTaskCompletionEntry[]>({
+      isStreaming: () => false,
+      injectIdle: async (batches) => {
+        for (const entries of batches) {
+          for (const entry of entries) {
+            const summary =
+              entry.status === 'completed'
+                ? `[위임 완료: ${entry.taskId} (${entry.title})]\n${entry.output ?? ''}`
+                : `[위임 ${entry.status}: ${entry.taskId} (${entry.title})]\n${entry.error ?? entry.output ?? ''}`;
+            this.inbox.enqueue(entry.parentSessionId, {
+              kind: 'agent-notification',
+              event: entry.status === 'completed' ? 'finished' : 'errored',
+              from: entry.childSessionId,
+              taskId: entry.taskId,
+              text: summary.trim(),
+            });
+          }
+        }
+      },
+      scheduleIdleFlush: (run) => {
+        queueMicrotask(() => {
+          void run();
+        });
+      },
+    });
+
+    this.yieldQueue.register<YieldTaskCompletionEntry>('task_completion', {
+      isStale: (entry) => this.consumedWaitTasks.has(entry.taskId),
+      build: (survivors) => (survivors.length > 0 ? survivors : null),
+    });
+
+    this.edges = new DelegationEdgeStore({
+      now: this.now,
+    });
+
+    this.watchdog = new MultiClockWatchdog({
+      now: this.now,
+      sweepIntervalMs: opts.watchdogSweepIntervalMs,
+      sampleCpuTime: opts.sampleCpuTime,
+      onStall: async (taskId, reason, bannerText) => {
+        await this.handleWatchdogStall(taskId, reason, bannerText);
+      },
+    });
+
+    this.brake = new AutomaticRunBrake({
+      now: this.now,
+      onChange: () => this.emitStateSnapshot(),
+    });
+
+    this.mcpServer = new OrchestratorMcpServer({
+      callTool: (scope, toolName, args) => this.handleMcpToolCall(scope, toolName, args),
+      hasActiveDuplicateDelegation: (parentSessionId, promptHash) =>
+        this.hasActiveDuplicateDelegation(parentSessionId, promptHash),
+      onAuditLog: (entry) => {
+        if (entry.level === 'warn') {
+          this.opts.logger?.warn(`[orchestrator:mcp] ${entry.message}`, entry.data);
+        } else {
+          this.opts.logger?.debug(`[orchestrator:mcp] ${entry.message}`, entry.data);
+        }
+      },
+      now: this.now,
+    });
+  }
+
+  get isListening(): boolean {
+    return this.mcpServer.isListening;
+  }
+
+  get mcpPort(): number | null {
+    return this.mcpServer.port;
+  }
+
+  get mcpEndpointUrl(): string {
+    return this.mcpServer.endpointUrl;
+  }
+
+  getMcpServer(): OrchestratorMcpServer {
+    return this.mcpServer;
+  }
+
+  getWatchdog(): MultiClockWatchdog {
+    return this.watchdog;
+  }
+
+  getInbox(): AgentInbox {
+    return this.inbox;
+  }
+
+  getEdges(): DelegationEdgeStore {
+    return this.edges;
+  }
+
+  getAwaits(): AgentAwaits {
+    return this.awaits;
+  }
+
+  getBrake(): AutomaticRunBrake {
+    return this.brake;
+  }
+
+  getSlotBroker(): ProviderSlotBroker {
+    return this.slotBroker;
+  }
+
+  getCooldowns(): QuotaCooldownStore {
+    return this.cooldowns;
+  }
+
+  async start(): Promise<{ host: string; port: number; url: string }> {
+    const info = await this.mcpServer.start();
+    void this.refreshAdapterModels();
+    this.emitStateSnapshot();
+    return info;
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    for (const task of this.tasks.values()) {
+      if (!isTerminalStatus(task.status)) {
+        task.abortController.abort();
+        task.slotReacquireAbort?.abort();
+        task.slotReacquireAbort = null;
+        task.leaseYieldedForWait = false;
+        task.currentLease?.release();
+        task.currentLease = null;
+        if (task.isBrakeProbe && !task.brakeOutcomeRecorded) {
+          task.brakeOutcomeRecorded = true;
+          this.brake.releaseProbe();
+        }
+        task.releaseWaitAwait?.();
+        task.releaseWaitAwait = null;
+        task.resolveCompletion();
+      }
+    }
+
+    this.watchdog.dispose();
+    this.inbox.dispose();
+    this.yieldQueue.clear();
+    this.cooldowns.dispose();
+    this.sessionScopes.clear();
+    this.deferredInboxBatches.clear();
+    this.recipientDoneSeq.clear();
+    await this.mcpServer.stop();
+  }
+
+  getEffectiveConfig(): Readonly<OrchestratorPluginConfig> {
+    const raw = this.opts.getConfig() ?? {};
+    return {
+      ...DEFAULT_ORCHESTRATOR_CONFIG,
+      ...raw,
+      maxDelegationDepth: Math.max(
+        1,
+        Math.min(4, Number(raw.maxDelegationDepth ?? DEFAULT_ORCHESTRATOR_CONFIG.maxDelegationDepth) || 3)
+      ),
+      agyMaxConcurrency: Math.max(
+        1,
+        Math.min(8, Number(raw.agyMaxConcurrency ?? DEFAULT_ORCHESTRATOR_CONFIG.agyMaxConcurrency) || 3)
+      ),
+      claudeMaxConcurrency: Math.max(
+        1,
+        Math.min(8, Number(raw.claudeMaxConcurrency ?? DEFAULT_ORCHESTRATOR_CONFIG.claudeMaxConcurrency) || 2)
+      ),
+      codexMaxConcurrency: Math.max(
+        1,
+        Math.min(8, Number(raw.codexMaxConcurrency ?? DEFAULT_ORCHESTRATOR_CONFIG.codexMaxConcurrency) || 3)
+      ),
+    };
+  }
+
+  applyConfig(next: Readonly<Partial<OrchestratorPluginConfig>>): void {
+    const merged = { ...this.getEffectiveConfig(), ...next };
+    // In-place resize (#3464): never replace ResizableSemaphore instances.
+    this.slotBroker.setLimit('agent-agy', Math.max(1, Math.floor(merged.agyMaxConcurrency || 3)));
+    this.slotBroker.setLimit('agent-claude', Math.max(1, Math.floor(merged.claudeMaxConcurrency || 2)));
+    this.slotBroker.setLimit('agent-codex', Math.max(1, Math.floor(merged.codexMaxConcurrency || 3)));
+    this.emitStateSnapshot();
+  }
+
+  onQuotaUpdated(adapterId: string, snapshot: AccountQuotaSnapshot): void {
+    this.quotaSnapshots.set(adapterId, snapshot);
+    this.emitStateSnapshot();
+  }
+
+  onModelsUpdated(adapterId: string, models: AgentModelOption[]): void {
+    this.modelsCache.set(adapterId, [...models]);
+  }
+
+  async refreshAdapterModels(): Promise<void> {
+    const adapters = this.opts.adapters.getAdapters();
+    await Promise.all(
+      adapters.map(async (adapter) => {
+        try {
+          const models = await adapter.listModels(false);
+          if (Array.isArray(models) && models.length > 0) {
+            this.modelsCache.set(adapter.id, models);
+          }
+        } catch {
+          // Adapter may be uninstalled or offline
+        }
+      })
+    );
+  }
+
+  issueCallerScope(input: IssueScopeInput): McpCallerScope {
+    return this.mcpServer.issueScope(input);
+  }
+
+  // ==========================================================================
+  // OrchestratorHostService Implementation
+  // ==========================================================================
+
+  prepareSessionInjection(params: {
+    tabSessionId: string;
+    adapterId: AgentAdapterId;
+    cwd: string;
+    mode: ChatMode;
+    delegatedFrom?: AgentDelegationMetadata;
+  }): SessionInjectionResult | null {
+    const cfg = this.getEffectiveConfig();
+    if (!cfg.enabled || !cfg.enableMcpInjection || !this.mcpServer.isListening) {
+      return null;
+    }
+
+    this.sessionContext.set(params.tabSessionId, {
+      adapterId: params.adapterId,
+      cwd: params.cwd,
+      mode: params.mode,
+    });
+
+    const depth = params.delegatedFrom?.depth ?? 0;
+    const maxDepth = Math.min(4, params.delegatedFrom?.maxDepth ?? cfg.maxDelegationDepth);
+    const parentTaskId = params.delegatedFrom?.taskId ?? null;
+    const signature = `${params.adapterId}|${params.cwd}|${params.mode}|${depth}|${maxDepth}|${parentTaskId ?? ''}`;
+
+    const existing = this.sessionScopes.get(params.tabSessionId);
+    let scope: McpCallerScope;
+    if (existing && existing.signature === signature && this.mcpServer.authenticateToken(existing.scope.token)) {
+      scope = existing.scope;
+    } else {
+      if (existing) {
+        this.mcpServer.revokeScope(existing.scope.token);
+      }
+      scope = this.mcpServer.issueScope({
+        tabSessionId: params.tabSessionId,
+        adapterId: params.adapterId,
+        cwd: params.cwd,
+        mode: params.mode,
+        depth,
+        maxDepth,
+        parentTaskId,
+        allowedTools: ['*'],
+      });
+      this.sessionScopes.set(params.tabSessionId, { scope, signature });
+    }
+
+    const mcpServer = this.mcpServer.buildInjectionForScope(scope, this.opts.stdioBridgePath, {
+      nodeExecPath: this.opts.nodeExecPath,
+    });
+
+    return {
+      mcpServer,
+      systemPromptAppend: buildOrchestratorSystemPromptAppend({ depth, maxDepth, parentTaskId }),
+    };
+  }
+
+  getStatusSnapshot(): OrchestratorStatusSnapshot {
+    const cfg = this.getEffectiveConfig();
+    const taskList = [...this.tasks.values()].map((t) => this.toTaskRecord(t));
+    let activeTaskCount = 0;
+    let queuedTaskCount = 0;
+    for (const t of taskList) {
+      if (t.status === 'running' || t.status === 'awaiting_user') activeTaskCount += 1;
+      else if (t.status === 'queued') queuedTaskCount += 1;
+    }
+    const adapterIds: AgentAdapterId[] = [
+      'agent-agy',
+      'agent-claude',
+      'agent-codex',
+      ...this.opts.adapters
+        .getAdapters()
+        .map((a) => a.id)
+        .filter((id) => id !== 'agent-agy' && id !== 'agent-claude' && id !== 'agent-codex'),
+    ];
+    const brakeInfo = this.brake.getState();
+
+    return {
+      enabled: cfg.enabled,
+      mcpListening: this.mcpServer.isListening,
+      mcpPort: this.mcpServer.port,
+      activeTaskCount,
+      queuedTaskCount,
+      tasks: taskList,
+      slots: this.slotBroker.getSnapshots(adapterIds),
+      quotaStates: this.router.getQuotaEvaluations(),
+      cooldowns: this.cooldowns.listActiveCooldowns(),
+      brakeState: brakeInfo.state,
+      brakeReason: brakeInfo.reason,
+      updatedAtMs: this.now(),
+    };
+  }
+
+  listTasks(filter?: {
+    parentSessionId?: string;
+    status?: OrchestratorTaskStatus;
+    limit?: number;
+  }): OrchestratorTaskRecord[] {
+    const limit = Math.max(1, Math.min(200, filter?.limit ?? 50));
+    let list = [...this.tasks.values()].reverse();
+    if (filter?.parentSessionId) {
+      list = list.filter((t) => t.parentSessionId === filter.parentSessionId);
+    }
+    if (filter?.status) {
+      list = list.filter((t) => t.status === filter.status);
+    }
+    return list.slice(0, limit).map((t) => this.toTaskRecord(t));
+  }
+
+  previewRoute(req?: RouteResolutionRequest): RouteResolutionDecision {
+    const cfg = this.getEffectiveConfig();
+    return this.router.resolve({
+      role: req?.role ?? 'general',
+      targetAdapter: req?.targetAdapter,
+      targetModel: req?.targetModel,
+      targetEffort: req?.targetEffort,
+      pinDirect: req?.pinDirect,
+      callerAdapterId: req?.callerAdapterId,
+      reservePolicy: req?.reservePolicy ?? cfg.usageReservePolicy,
+    });
+  }
+
+  clearCooldowns(adapterId?: AgentAdapterId, quotaScope?: QuotaScopeKey): OrchestratorStatusSnapshot {
+    this.cooldowns.clearCooldown(adapterId, quotaScope);
+    return this.getStatusSnapshot();
+  }
+
+  resetBrake(reason?: string): OrchestratorStatusSnapshot {
+    this.brake.reset(reason ?? 'manual_reset');
+    return this.getStatusSnapshot();
+  }
+
+  async delegateFromHost(
+    caller: {
+      tabSessionId: string;
+      adapterId: AgentAdapterId;
+      cwd: string;
+      mode: ChatMode;
+    },
+    input: DelegateTaskInput
+  ): Promise<DelegateTaskResult> {
+    this.sessionContext.set(caller.tabSessionId, {
+      adapterId: caller.adapterId,
+      cwd: caller.cwd,
+      mode: caller.mode,
+    });
+    const cfg = this.getEffectiveConfig();
+    const syntheticScope: McpCallerScope = {
+      token: 'host-direct',
+      tabSessionId: caller.tabSessionId,
+      adapterId: caller.adapterId,
+      cwd: caller.cwd,
+      mode: caller.mode,
+      depth: 0,
+      maxDepth: cfg.maxDelegationDepth,
+      parentTaskId: null,
+      allowedTools: ['*'],
+      createdAtMs: this.now(),
+    };
+    return this.delegateTask(syntheticScope, input);
+  }
+
+  async delegateTask(caller: McpCallerScope, input: DelegateTaskInput): Promise<DelegateTaskResult> {
+    const cfg = this.getEffectiveConfig();
+    if (!cfg.enabled) {
+      return {
+        ok: false,
+        errorCode: 'orchestrator_disabled',
+        error: 'L3 orchestrator is disabled in configuration.',
+      };
+    }
+
+    const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
+    if (!prompt) {
+      return { ok: false, errorCode: 'invalid_arguments', error: 'prompt must be a non-empty string.' };
+    }
+
+    // Record caller session context so async inbox notifications know how to reach the parent.
+    if (!this.sessionContext.has(caller.tabSessionId)) {
+      this.sessionContext.set(caller.tabSessionId, {
+        adapterId: caller.adapterId,
+        cwd: caller.cwd,
+        mode: caller.mode,
+      });
+    }
+
+    // 1. Idempotent clientRequestId receipt check.
+    if (input.clientRequestId) {
+      const receiptKey = `${caller.tabSessionId}::${input.clientRequestId}`;
+      const existingId = this.taskByClientRequestId.get(receiptKey);
+      if (existingId) {
+        const existing = this.tasks.get(existingId);
+        if (existing) {
+          return this.buildDelegateResultForTask(existing, input.waitMode ?? existing.waitMode, input.timeoutMs);
+        }
+      }
+    }
+
+    // 2. Depth ceiling guard.
+    const maxDepth = Math.min(4, caller.maxDepth || cfg.maxDelegationDepth);
+    if (caller.depth >= maxDepth) {
+      return {
+        ok: false,
+        errorCode: 'max_depth_exceeded',
+        error: `Delegation depth limit reached (${caller.depth}/${maxDepth}).`,
+      };
+    }
+
+    // 3. Monotonic permission mode ceiling (child mode <= parent mode).
+    const modeCheck = resolveDelegatedChatMode(caller.mode, input.mode);
+    if (!modeCheck.ok) {
+      return {
+        ok: false,
+        errorCode: modeCheck.code,
+        error: modeCheck.message,
+      };
+    }
+    const effectiveMode = modeCheck.mode;
+
+    // 4. Ensure adapter model lists are populated before QuotaRouter resolution.
+    if (this.modelsCache.size === 0) {
+      await this.refreshAdapterModels();
+    }
+
+    // 5. QuotaRouter 6-step resolution.
+    const role: OrchestratorRole = input.role ?? 'general';
+    const routeDecision = this.router.resolve({
+      role,
+      targetAdapter: input.targetAdapter,
+      targetModel: input.targetModel,
+      targetEffort: input.effort,
+      pinDirect: input.pinDirect,
+      callerAdapterId: caller.adapterId,
+      reservePolicy: cfg.usageReservePolicy,
+    });
+
+    this.opts.onRouteDecided?.({ ...routeDecision, role });
+
+    if (routeDecision.requiresConfirmation) {
+      this.opts.onReserveConfirmRequired?.({
+        callerSessionId: caller.tabSessionId,
+        decision: routeDecision,
+      });
+      return {
+        ok: false,
+        errorCode: 'confirmation_required',
+        error: routeDecision.confirmationReason ?? 'Quota reserve confirmation required before fallback.',
+      };
+    }
+
+    if (!routeDecision.ok || !routeDecision.selected) {
+      return {
+        ok: false,
+        errorCode: 'no_route_available',
+        error: routeDecision.error ?? 'No healthy adapter/model route available.',
+      };
+    }
+
+    const selected = routeDecision.selected;
+    const targetAdapterSvc = this.opts.adapters.getAdapter(selected.adapterId);
+    if (!targetAdapterSvc) {
+      return {
+        ok: false,
+        errorCode: 'adapter_unavailable',
+        error: `Adapter "${selected.adapterId}" is not registered.`,
+      };
+    }
+
+    // 6. AutomaticRunBrake check (unattended work) — evaluated AFTER routing/adapter validation
+    //    so unroutable or confirmation-gated calls never consume or wedge a half-open probe slot.
+    const brakeCheck = this.brake.canAdmit('work', this.now());
+    if (!brakeCheck.allowed) {
+      return {
+        ok: false,
+        errorCode: 'run_brake_open',
+        error: brakeCheck.reason ?? 'Automatic run brake is open.',
+      };
+    }
+
+    // 7. Create task & child session record + open DelegationEdge.
+    const taskId = `task-${crypto.randomUUID().slice(0, 12)}`;
+    const childSessionId = `orch-child-${taskId}`;
+    const waitMode: 'wait' | 'async' = input.waitMode === 'async' ? 'async' : 'wait';
+    const cwd = input.cwd?.trim() || caller.cwd;
+    const title = input.title?.trim() || safeTruncateUtf16(prompt.split(/\r?\n/)[0] || 'Delegated task', 60);
+    const createdAtMs = this.now();
+
+    let resolveCompletion!: () => void;
+    const completionPromise = new Promise<void>((resolve) => {
+      resolveCompletion = resolve;
+    });
+
+    const task: MutableTaskState = {
+      taskId,
+      clientRequestId: input.clientRequestId,
+      title,
+      prompt,
+      promptHash: hashDelegationPrompt(prompt),
+      role,
+      parentSessionId: caller.tabSessionId,
+      parentAdapterId: caller.adapterId,
+      parentMode: caller.mode,
+      childSessionId,
+      cwd,
+      addDirs: input.addDirs ? [...input.addDirs] : undefined,
+      depth: caller.depth + 1,
+      maxDepth,
+      pinDirect: Boolean(input.pinDirect),
+      targetAdapter: input.targetAdapter,
+      targetModel: input.targetModel,
+      targetEffort: input.effort,
+      adapterId: selected.adapterId,
+      model: selected.model,
+      effort: selected.effort ?? input.effort ?? 'default',
+      mode: effectiveMode,
+      waitMode,
+      status: 'queued',
+      watchdogStage: 'connecting',
+      provenance: routeDecision.provenance,
+      planOnlyContinuations: 0,
+      fallbackAttempts: 0,
+      isBrakeProbe: Boolean(brakeCheck.isProbe),
+      brakeOutcomeRecorded: false,
+      createdAtMs,
+      startedAtMs: null,
+      endedAtMs: null,
+      lastActivityAtMs: createdAtMs,
+      outputBuffer: '',
+      partialOutputPreview: '',
+      finalOutput: null,
+      error: null,
+      toolCallCount: 0,
+      activeTools: new Set(),
+      exposure: { textEmitted: false, toolDispatched: false, unsafeToRetry: false },
+      childExternalSessionId: null,
+      childScopeToken: null,
+      currentLease: null,
+      waitingChildCount: 0,
+      leaseYieldedForWait: false,
+      slotReacquireAbort: null,
+      abortController: new AbortController(),
+      releaseWaitAwait: null,
+      completionPromise,
+      resolveCompletion,
+    };
+
+    this.tasks.set(taskId, task);
+    this.taskByChildSession.set(childSessionId, taskId);
+    if (input.clientRequestId) {
+      this.taskByClientRequestId.set(`${caller.tabSessionId}::${input.clientRequestId}`, taskId);
+    }
+    this.pruneOldTasks();
+
+    this.edges.openEdge({
+      taskId,
+      parentSessionId: caller.tabSessionId,
+      childSessionId,
+      waitMode,
+    });
+
+    // Register await hold for synchronous wait tasks (released on completion or async promotion).
+    if (waitMode === 'wait') {
+      task.releaseWaitAwait = this.awaits.hold(caller.tabSessionId, [childSessionId], {
+        interruptible: false,
+      });
+    }
+
+    this.emitTaskUpdated(task);
+
+    // 8. Dispatch worker turn asynchronously (slot acquisition + adapter.sendPrompt).
+    void this.dispatchTaskAttempt(task, task.prompt, false);
+
+    // 9. Return immediately for async mode, or wait up to timeoutMs (promoting to async on timeout without cancel).
+    return this.buildDelegateResultForTask(task, waitMode, input.timeoutMs);
+  }
+
+  async cancelTask(taskId: string, reason?: string): Promise<{ ok: boolean; error?: string }> {
+    const task = this.tasks.get(taskId);
+    if (!task) {
+      return { ok: false, error: `Task not found: ${taskId}` };
+    }
+    if (isTerminalStatus(task.status)) {
+      return { ok: true };
+    }
+
+    task.abortController.abort();
+    task.slotReacquireAbort?.abort();
+    task.slotReacquireAbort = null;
+    task.leaseYieldedForWait = false;
+    task.currentLease?.release();
+    task.currentLease = null;
+    this.watchdog.unregister(task.taskId);
+
+    const adapter = this.opts.adapters.getAdapter(task.adapterId);
+    if (adapter) {
+      try {
+        await adapter.cancelTurn(task.childSessionId);
+      } catch {
+        // Best-effort turn cancellation
+      }
+    }
+
+    this.settleTask(task, {
+      window: 'cancelled',
+      status: 'cancelled',
+      nextEdgeState: 'cancelled',
+      output: task.outputBuffer || null,
+      error: reason || 'Cancelled by caller',
+      terminalReason: reason || 'cancelled',
+      notifyAsyncParent: false,
+    });
+
+    return { ok: true };
+  }
+
+  // ==========================================================================
+  // Event Bus Consumer (observes child session events)
+  // ==========================================================================
+
+  onAgentEvent(ev: AgentEvent): void {
+    if (!('tabSessionId' in ev) || !ev.tabSessionId) return;
+
+    // Flush any deferred inbox follow-up batches waiting for this recipient tab's active turn to finish.
+    // Always advance recipientDoneSeq so in-flight deliverInboxBatch calls can detect a done race.
+    if (ev.type === 'done') {
+      this.recipientDoneSeq.set(ev.tabSessionId, (this.recipientDoneSeq.get(ev.tabSessionId) ?? 0) + 1);
+      if (this.deferredInboxBatches.has(ev.tabSessionId)) {
+        void this.flushDeferredInboxBatches(ev.tabSessionId);
+      }
+    }
+
+    const taskId = this.taskByChildSession.get(ev.tabSessionId);
+    if (!taskId) return;
+    const task = this.tasks.get(taskId);
+    if (!task || isTerminalStatus(task.status)) return;
+
+    const nowMs = this.now();
+    task.lastActivityAtMs = nowMs;
+
+    switch (ev.type) {
+      case 'session_init': {
+        task.childExternalSessionId = ev.agyConversationId;
+        this.watchdog.recordTransport(taskId, nowMs);
+        task.watchdogStage = this.watchdog.getSnapshot(taskId)?.stage ?? 'requesting';
+        break;
+      }
+      case 'turn_state': {
+        if (ev.phase === 'started') {
+          this.watchdog.recordTransport(taskId, nowMs);
+          this.watchdog.setStage(taskId, 'requesting', { nowMs });
+          task.watchdogStage = 'requesting';
+        } else if (ev.phase === 'retrying') {
+          this.watchdog.setStage(taskId, 'retrying', { retryAtMs: ev.retryAtMs, nowMs });
+          task.watchdogStage = 'retrying';
+        } else if (ev.phase === 'compacting' || ev.phase === 'compacted') {
+          this.watchdog.recordKeepalive(taskId, nowMs);
+        }
+        break;
+      }
+      case 'text_delta': {
+        task.outputBuffer += ev.delta;
+        task.partialOutputPreview = safeTruncateUtf16(task.outputBuffer, PARTIAL_PREVIEW_MAX_CHARS);
+        task.exposure.textEmitted = true;
+        this.watchdog.recordProgress(taskId, 'streaming', nowMs);
+        task.watchdogStage = 'streaming';
+        break;
+      }
+      case 'plan_proposed': {
+        const planText = typeof ev.plan === 'string' ? ev.plan.trim() : '';
+        if (planText) {
+          if (!task.outputBuffer.includes(planText)) {
+            task.outputBuffer =
+              task.outputBuffer.trim().length > 0 ? `${task.outputBuffer}\n\n${planText}` : planText;
+          }
+          task.partialOutputPreview = safeTruncateUtf16(task.outputBuffer, PARTIAL_PREVIEW_MAX_CHARS);
+          task.exposure.textEmitted = true;
+          this.watchdog.recordProgress(taskId, 'streaming', nowMs);
+          task.watchdogStage = 'streaming';
+        }
+        break;
+      }
+      case 'thinking_delta':
+      case 'focus_update':
+      case 'tool_delta': {
+        this.watchdog.recordKeepalive(taskId, nowMs);
+        break;
+      }
+      case 'tool_use': {
+        task.toolCallCount += 1;
+        task.exposure.toolDispatched = true;
+        task.activeTools.add(ev.tool.id);
+        this.watchdog.recordProgress(taskId, 'tool_running', nowMs);
+        task.watchdogStage = 'tool_running';
+        this.emitTaskUpdated(task);
+        break;
+      }
+      case 'tool_result': {
+        task.activeTools.delete(ev.toolId);
+        const nextStage: WatchdogStage = task.activeTools.size > 0 ? 'tool_running' : 'streaming';
+        this.watchdog.recordProgress(taskId, nextStage, nowMs);
+        task.watchdogStage = nextStage;
+        break;
+      }
+      case 'question_request': {
+        task.status = 'awaiting_user';
+        task.watchdogStage = 'awaiting_user';
+        this.watchdog.setStage(taskId, 'awaiting_user', { nowMs });
+        this.emitTaskUpdated(task);
+        const summary = ev.request.questions.map((q) => q.question).join(' / ') || 'Question pending';
+        void this.questionReactor.onChildRequest({
+          taskId: task.taskId,
+          parentSessionId: task.parentSessionId,
+          childSessionId: task.childSessionId,
+          requestId: ev.request.requestId,
+          kind: 'question',
+          summary,
+        });
+        break;
+      }
+      case 'permission_request': {
+        task.status = 'awaiting_user';
+        task.watchdogStage = 'awaiting_user';
+        this.watchdog.setStage(taskId, 'awaiting_user', { nowMs });
+        this.emitTaskUpdated(task);
+        const summary = `${ev.request.toolName}: ${ev.request.title || ev.request.argsSummary}`;
+        void this.questionReactor.onChildRequest({
+          taskId: task.taskId,
+          parentSessionId: task.parentSessionId,
+          childSessionId: task.childSessionId,
+          requestId: ev.request.requestId,
+          kind: 'permission',
+          summary,
+        });
+        break;
+      }
+      case 'question_cleared':
+      case 'permission_cleared': {
+        if (task.status === 'awaiting_user') {
+          task.status = 'running';
+          task.watchdogStage = task.activeTools.size > 0 ? 'tool_running' : 'streaming';
+          this.watchdog.setStage(taskId, task.watchdogStage, { nowMs });
+          this.emitTaskUpdated(task);
+        }
+        void this.questionReactor.onChildRequestCleared({
+          parentSessionId: task.parentSessionId,
+          childSessionId: task.childSessionId,
+          requestId: ev.requestId,
+        });
+        break;
+      }
+      case 'done': {
+        void this.handleChildTurnDone(task, ev);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  // ==========================================================================
+  // Internal Execution, Fallback, Liveness & Settlement Pipelines
+  // ==========================================================================
+
+  private async dispatchTaskAttempt(
+    task: MutableTaskState,
+    promptToSend: string,
+    isContinuation: boolean
+  ): Promise<void> {
+    if (isTerminalStatus(task.status) || this.disposed) return;
+
+    const adapter = this.opts.adapters.getAdapter(task.adapterId);
+    if (!adapter) {
+      this.settleTask(task, {
+        window: 'failed',
+        status: 'failed',
+        nextEdgeState: 'failed',
+        error: `Adapter "${task.adapterId}" disappeared before dispatch.`,
+        errorClass: 'provider_error',
+        terminalReason: 'adapter_missing',
+        notifyAsyncParent: true,
+      });
+      return;
+    }
+
+    // 1. Acquire turn-scoped provider concurrency slot (#3749: released on done/error/cancel).
+    let lease: SlotLease;
+    try {
+      lease = await this.slotBroker.acquire(task.adapterId, 'work', task.abortController.signal);
+    } catch {
+      // Aborted while waiting for slot (cancelled).
+      return;
+    }
+
+    if (isTerminalStatus(task.status) || task.abortController.signal.aborted || this.disposed) {
+      lease.release();
+      return;
+    }
+
+    task.currentLease = lease;
+    task.status = 'running';
+    if (task.startedAtMs === null) {
+      task.startedAtMs = this.now();
+    }
+    task.lastActivityAtMs = this.now();
+    task.watchdogStage = 'requesting';
+
+    // 2. Register with MultiClockWatchdog (unattended = true).
+    this.watchdog.register({
+      taskId: task.taskId,
+      role: task.role,
+      isUnattended: true,
+      getPid: () => adapter.getProcessPid?.(task.childSessionId) ?? null,
+      getPartialOutput: () => task.partialOutputPreview,
+    });
+    this.watchdog.setStage(task.taskId, 'requesting');
+
+    // 3. Issue child MCP scope & injection (if MCP server is listening).
+    let childMcpServers: SessionInjectionResult['mcpServer'][] | undefined;
+    let systemPromptAppend: string | undefined;
+    if (this.mcpServer.isListening) {
+      if (!task.childScopeToken || !this.mcpServer.authenticateToken(task.childScopeToken)) {
+        const childScope = this.mcpServer.issueScope({
+          tabSessionId: task.childSessionId,
+          adapterId: task.adapterId,
+          cwd: task.cwd,
+          mode: task.mode,
+          depth: task.depth,
+          maxDepth: task.maxDepth,
+          parentTaskId: task.taskId,
+          allowedTools: ['*'],
+        });
+        task.childScopeToken = childScope.token;
+        childMcpServers = [
+          this.mcpServer.buildInjectionForScope(childScope, this.opts.stdioBridgePath, {
+            nodeExecPath: this.opts.nodeExecPath,
+          }),
+        ];
+      } else {
+        const existingScope = this.mcpServer.authenticateToken(task.childScopeToken)!;
+        childMcpServers = [
+          this.mcpServer.buildInjectionForScope(existingScope, this.opts.stdioBridgePath, {
+            nodeExecPath: this.opts.nodeExecPath,
+          }),
+        ];
+      }
+      systemPromptAppend = buildOrchestratorSystemPromptAppend({
+        depth: task.depth,
+        maxDepth: task.maxDepth,
+        parentTaskId: task.taskId,
+      });
+    }
+
+    this.emitTaskUpdated(task);
+
+    // 4. Dispatch prompt to L2 adapter via in-process AgentAdapterHostService.
+    try {
+      const sendRes = await adapter.sendPrompt({
+        tabSessionId: task.childSessionId,
+        agyConversationId: isContinuation ? task.childExternalSessionId : null,
+        externalSessionId: isContinuation ? task.childExternalSessionId : null,
+        prompt: promptToSend,
+        cwd: task.cwd,
+        addDirs: task.addDirs ? [...task.addDirs] : undefined,
+        model: task.model,
+        effort: task.effort,
+        mode: task.mode,
+        deliveryMode: 'auto',
+        mcpServers: childMcpServers,
+        systemPromptAppend,
+        delegatedFrom: {
+          taskId: task.taskId,
+          parentSessionId: task.parentSessionId,
+          parentAdapterId: task.parentAdapterId,
+          parentMode: task.parentMode,
+          role: task.role,
+          depth: task.depth,
+          maxDepth: task.maxDepth,
+          isUnattended: true,
+          priority: 'work',
+        },
+      });
+
+      if (!sendRes.ok && !isTerminalStatus(task.status)) {
+        task.currentLease?.release();
+        task.currentLease = null;
+        this.watchdog.unregister(task.taskId);
+
+        const errClass = sendRes.authRequired
+          ? 'auth_required'
+          : inferErrorClassFromText(sendRes.error);
+        await this.handleAttemptFailure(task, sendRes.error || 'Adapter rejected sendPrompt', errClass, null);
+      }
+    } catch (err) {
+      if (!isTerminalStatus(task.status)) {
+        task.currentLease?.release();
+        task.currentLease = null;
+        this.watchdog.unregister(task.taskId);
+
+        const message = err instanceof Error ? err.message : String(err);
+        const errClass = inferErrorClassFromText(message);
+        await this.handleAttemptFailure(task, message, errClass, null);
+      }
+    }
+  }
+
+  private async handleChildTurnDone(
+    task: MutableTaskState,
+    ev: Extract<AgentEvent, { type: 'done' }>
+  ): Promise<void> {
+    if (isTerminalStatus(task.status)) return;
+
+    // Immediately release turn-scoped concurrency slot.
+    task.slotReacquireAbort?.abort();
+    task.slotReacquireAbort = null;
+    task.leaseYieldedForWait = false;
+    task.currentLease?.release();
+    task.currentLease = null;
+    this.watchdog.unregister(task.taskId);
+
+    let effectiveExitCode = ev.exitCode;
+    let effectiveError = ev.error;
+    let effectiveErrorClass: AgentErrorClass | undefined = ev.errorClass;
+
+    // 5-guard in-band provider error classification on deceptive exitCode=0 outputs.
+    if (effectiveExitCode === 0 && !effectiveError) {
+      const inBand = classifyInBandProviderError(task.adapterId, task.outputBuffer);
+      if (inBand) {
+        effectiveExitCode = 1;
+        effectiveError = inBand.line;
+        effectiveErrorClass = inBand.errorClass;
+      }
+    }
+
+    // Failure path (explicit non-zero exit, error string, or in-band provider error).
+    if (effectiveExitCode !== 0 || effectiveError) {
+      const resolvedErrorClass = effectiveErrorClass ?? inferErrorClassFromText(effectiveError);
+      await this.handleAttemptFailure(
+        task,
+        effectiveError || `Worker exited with code ${effectiveExitCode}`,
+        resolvedErrorClass,
+        parseIsoOrMs(ev.usageLimitResetAt)
+      );
+      return;
+    }
+
+    // Clean exit 0 -> record healthy outcome on run brake (once per task across continuations).
+    if (!task.brakeOutcomeRecorded) {
+      task.brakeOutcomeRecorded = true;
+      this.brake.recordOutcome({
+        priority: 'work',
+        outcome: 'healthy',
+        isProbe: task.isBrakeProbe,
+        nowMs: this.now(),
+      });
+    }
+
+    // Check semantic `plan_only` liveness (max 2 auto-continuations for unattended non-plan runs).
+    let terminalReasonOverride: string | undefined;
+    const cfg = this.getEffectiveConfig();
+    if (cfg.enablePlanOnlyContinuation) {
+      const liveness = classifyRunLiveness({
+        exitCode: 0,
+        output: task.outputBuffer,
+        mode: task.mode,
+        toolCallCount: task.toolCallCount,
+        isUnattended: true,
+        continuationAttempt: task.planOnlyContinuations,
+        maxContinuations: 2,
+      });
+
+      if (liveness.shouldAutoContinue && liveness.continuationPrompt) {
+        task.planOnlyContinuations += 1;
+        task.outputBuffer = '';
+        task.partialOutputPreview = '';
+        task.status = 'queued';
+        task.watchdogStage = 'connecting';
+        this.emitTaskUpdated(task);
+        void this.dispatchTaskAttempt(task, liveness.continuationPrompt, true);
+        return;
+      }
+
+      if (liveness.state === 'needs_followup') {
+        terminalReasonOverride = 'needs_followup';
+      }
+    }
+
+    // Final clean completion: evaluate child IDLE auto-forward if not already replied via send_message.
+    const finalOutput = task.outputBuffer;
+    const autoForwarded = this.edges.evaluateChildIdleAutoForward(task.childSessionId, finalOutput);
+    const shouldNotifyParent = autoForwarded.some((e) => e.taskId === task.taskId);
+
+    this.finalizeTaskState(task, {
+      status: 'completed',
+      output: finalOutput,
+      error: null,
+      terminalReason:
+        terminalReasonOverride ?? (shouldNotifyParent ? 'child_idle_auto_forward' : 'explicit_send_message'),
+      notifyAsyncParent: shouldNotifyParent,
+    });
+  }
+
+  private async handleAttemptFailure(
+    task: MutableTaskState,
+    errorMessage: string,
+    errorClass: AgentErrorClass,
+    resetAtMs: number | null
+  ): Promise<void> {
+    if (isTerminalStatus(task.status)) return;
+
+    // 1. Mark cooldown on quota/rate/overload errors.
+    if (errorClass === 'usage_limit' || errorClass === 'rate_limited' || errorClass === 'overloaded') {
+      const quotaScope = inferQuotaScope(task.adapterId, task.model);
+      this.cooldowns.markCooldown({
+        adapterId: task.adapterId,
+        quotaScope,
+        errorClass,
+        reason: errorMessage,
+        resetAtMs,
+        errorText: errorMessage,
+      });
+    }
+
+    // 2. Record run brake outcome (once per task so half-open probes are never double-counted or leaked).
+    if (!task.brakeOutcomeRecorded) {
+      const exposed = task.exposure.textEmitted || task.exposure.toolDispatched;
+      let brakeOutcome: BrakeRunOutcome = 'healthy';
+      if (!exposed) {
+        brakeOutcome =
+          errorClass === 'usage_limit' ||
+          errorClass === 'rate_limited' ||
+          errorClass === 'overloaded' ||
+          errorClass === 'auth_required'
+            ? 'provider_refusal'
+            : 'failed_before_starting';
+      }
+      task.brakeOutcomeRecorded = true;
+      this.brake.recordOutcome({
+        priority: 'work',
+        outcome: brakeOutcome,
+        isProbe: task.isBrakeProbe,
+        nowMs: this.now(),
+      });
+    }
+
+    // 3. Evaluate Mixdog `RouteVerdict::Stay` vs pre-exposure automatic fallback hop (1 retry max).
+    const exposureSnapshot: RouteExposureState = {
+      textEmitted: task.exposure.textEmitted,
+      toolDispatched: task.exposure.toolDispatched,
+      unsafeToRetry: task.exposure.unsafeToRetry,
+    };
+    const verdict = evaluateRouteFallback(exposureSnapshot, errorClass);
+
+    if (verdict === 'hop' && !task.pinDirect && task.fallbackAttempts < 1) {
+      const cfg = this.getEffectiveConfig();
+      const nextRoute = this.router.resolve({
+        role: task.role,
+        callerAdapterId: task.parentAdapterId,
+        reservePolicy: cfg.usageReservePolicy,
+      });
+      if (
+        nextRoute.ok &&
+        nextRoute.selected &&
+        (nextRoute.selected.adapterId !== task.adapterId || nextRoute.selected.model !== task.model) &&
+        this.opts.adapters.getAdapter(nextRoute.selected.adapterId)
+      ) {
+        task.fallbackAttempts += 1;
+        task.adapterId = nextRoute.selected.adapterId;
+        task.model = nextRoute.selected.model;
+        task.effort = nextRoute.selected.effort ?? task.targetEffort ?? 'default';
+        task.provenance = nextRoute.provenance ?? 'cooldown_fallback';
+        task.outputBuffer = '';
+        task.partialOutputPreview = '';
+        task.childExternalSessionId = null;
+        if (task.childScopeToken) {
+          this.mcpServer.revokeScope(task.childScopeToken);
+          task.childScopeToken = null;
+        }
+        task.status = 'queued';
+        task.watchdogStage = 'connecting';
+        this.opts.onRouteDecided?.({ ...nextRoute, taskId: task.taskId, role: task.role });
+        this.emitTaskUpdated(task);
+        void this.dispatchTaskAttempt(task, task.prompt, false);
+        return;
+      }
+    }
+
+    // 4. Final failed settlement via 3-window idempotent reconcileOnce.
+    this.settleTask(task, {
+      window: 'failed',
+      status: 'failed',
+      nextEdgeState: 'failed',
+      output: task.outputBuffer || null,
+      error: errorMessage,
+      errorClass,
+      terminalReason: 'worker_failed',
+      notifyAsyncParent: true,
+    });
+  }
+
+  private async handleWatchdogStall(taskId: string, reason: string, bannerText: string): Promise<void> {
+    const task = this.tasks.get(taskId);
+    if (!task || isTerminalStatus(task.status)) return;
+
+    task.abortController.abort();
+    task.currentLease?.release();
+    task.currentLease = null;
+
+    const adapter = this.opts.adapters.getAdapter(task.adapterId);
+    if (adapter) {
+      try {
+        await adapter.cancelTurn(task.childSessionId);
+      } catch {
+        // Best-effort cancellation on stall
+      }
+    }
+
+    this.settleTask(task, {
+      window: 'watchdog_partial',
+      status: 'stalled',
+      nextEdgeState: 'failed',
+      output: bannerText,
+      error: reason,
+      errorClass: 'watchdog_stalled',
+      terminalReason: 'agent-watchdog-partial',
+      notifyAsyncParent: true,
+    });
+  }
+
+  private settleTask(
+    task: MutableTaskState,
+    params: {
+      window: SettlementWindow;
+      status: Extract<OrchestratorTaskStatus, 'completed' | 'failed' | 'cancelled' | 'stalled'>;
+      nextEdgeState: 'replied' | 'auto_forwarded' | 'cancelled' | 'failed';
+      output?: string | null;
+      error?: string | null;
+      errorClass?: AgentErrorClass;
+      terminalReason?: string;
+      notifyAsyncParent: boolean;
+    }
+  ): void {
+    const settled = this.edges.reconcileOnce(task.taskId, {
+      window: params.window,
+      nextState: params.nextEdgeState,
+      output: params.output ?? null,
+      error: params.error ?? null,
+      terminalReason: params.terminalReason,
+    });
+
+    this.finalizeTaskState(task, {
+      status: params.status,
+      output: params.output ?? null,
+      error: params.error ?? null,
+      errorClass: params.errorClass,
+      terminalReason: params.terminalReason,
+      notifyAsyncParent: params.notifyAsyncParent && settled.settled,
+    });
+  }
+
+  private finalizeTaskState(
+    task: MutableTaskState,
+    params: {
+      status: Extract<OrchestratorTaskStatus, 'completed' | 'failed' | 'cancelled' | 'stalled'>;
+      output: string | null;
+      error: string | null;
+      errorClass?: AgentErrorClass;
+      terminalReason?: string;
+      notifyAsyncParent: boolean;
+    }
+  ): void {
+    if (isTerminalStatus(task.status)) return;
+
+    task.status = params.status;
+    task.watchdogStage = 'settled';
+    task.endedAtMs = this.now();
+    task.lastActivityAtMs = task.endedAtMs;
+    task.finalOutput = params.output;
+    task.error = params.error;
+    task.errorClass = params.errorClass;
+    task.terminalReason = params.terminalReason;
+
+    task.slotReacquireAbort?.abort();
+    task.slotReacquireAbort = null;
+    task.leaseYieldedForWait = false;
+    task.currentLease?.release();
+    task.currentLease = null;
+    this.watchdog.unregister(task.taskId);
+
+    // Ensure an admitted run-brake probe is always settled/released on cancel, stall, or early fail.
+    if (task.isBrakeProbe && !task.brakeOutcomeRecorded) {
+      task.brakeOutcomeRecorded = true;
+      const exposed = task.exposure.textEmitted || task.exposure.toolDispatched;
+      const outcome: BrakeRunOutcome =
+        (params.status === 'stalled' || params.status === 'failed') && !exposed
+          ? 'failed_before_starting'
+          : 'neutral';
+      this.brake.recordOutcome({
+        priority: 'work',
+        outcome,
+        isProbe: true,
+        nowMs: this.now(),
+      });
+    }
+
+    if (task.childScopeToken) {
+      this.mcpServer.revokeScope(task.childScopeToken);
+      task.childScopeToken = null;
+    }
+
+    task.releaseWaitAwait?.();
+    task.releaseWaitAwait = null;
+
+    void this.questionReactor.onTaskSettled({
+      parentSessionId: task.parentSessionId,
+      childSessionId: task.childSessionId,
+    });
+
+    this.emitTaskUpdated(task);
+    task.resolveCompletion();
+
+    if (params.notifyAsyncParent && task.waitMode === 'async' && !this.consumedWaitTasks.has(task.taskId)) {
+      this.yieldQueue.enqueue<YieldTaskCompletionEntry>('task_completion', {
+        taskId: task.taskId,
+        parentSessionId: task.parentSessionId,
+        childSessionId: task.childSessionId,
+        status: task.status,
+        title: task.title,
+        output: task.finalOutput,
+        error: task.error,
+      });
+    }
+  }
+
+  private async buildDelegateResultForTask(
+    task: MutableTaskState,
+    waitMode: 'wait' | 'async',
+    timeoutMs?: number
+  ): Promise<DelegateTaskResult> {
+    if (waitMode === 'async') {
+      return {
+        ok: true,
+        taskId: task.taskId,
+        childSessionId: task.childSessionId,
+        adapterId: task.adapterId,
+        model: task.model,
+        mode: task.mode,
+        status: task.status,
+      };
+    }
+
+    const effectiveTimeoutMs = Math.max(50, timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS);
+    let timedOut = false;
+
+    if (!isTerminalStatus(task.status)) {
+      // #3749: If the synchronous caller is itself a delegated task holding a provider slot,
+      // temporarily yield its slot while waiting on the child turn to prevent nested deadlock.
+      const parentTaskId = this.taskByChildSession.get(task.parentSessionId);
+      const parentTask = parentTaskId ? this.tasks.get(parentTaskId) : undefined;
+      let countedParentWait = false;
+
+      if (parentTask && !isTerminalStatus(parentTask.status)) {
+        parentTask.waitingChildCount += 1;
+        countedParentWait = true;
+        if (parentTask.slotReacquireAbort) {
+          parentTask.slotReacquireAbort.abort();
+          parentTask.slotReacquireAbort = null;
+          parentTask.leaseYieldedForWait = true;
+        }
+        if (parentTask.currentLease) {
+          const leaseToYield = parentTask.currentLease;
+          parentTask.currentLease = null;
+          parentTask.leaseYieldedForWait = true;
+          leaseToYield.release();
+        }
+      }
+
+      try {
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const timer = setTimeout(() => {
+            if (done) return;
+            done = true;
+            timedOut = true;
+            resolve();
+          }, effectiveTimeoutMs);
+          timer.unref?.();
+
+          void task.completionPromise.then(() => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      } finally {
+        if (countedParentWait && parentTask) {
+          parentTask.waitingChildCount = Math.max(0, parentTask.waitingChildCount - 1);
+          if (
+            parentTask.waitingChildCount === 0 &&
+            parentTask.leaseYieldedForWait &&
+            !isTerminalStatus(parentTask.status) &&
+            !parentTask.abortController.signal.aborted &&
+            !this.disposed &&
+            !parentTask.currentLease
+          ) {
+            parentTask.leaseYieldedForWait = false;
+            const reacquireCtrl = new AbortController();
+            parentTask.slotReacquireAbort = reacquireCtrl;
+
+            const onParentAbort = () => reacquireCtrl.abort();
+            parentTask.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+
+            const reacquirePromise = this.slotBroker
+              .acquire(parentTask.adapterId, 'person', reacquireCtrl.signal)
+              .then((lease) => {
+                if (
+                  isTerminalStatus(parentTask.status) ||
+                  parentTask.abortController.signal.aborted ||
+                  reacquireCtrl.signal.aborted ||
+                  this.disposed ||
+                  parentTask.waitingChildCount > 0 ||
+                  parentTask.currentLease !== null
+                ) {
+                  lease.release();
+                  return;
+                }
+                parentTask.currentLease = lease;
+              })
+              .catch(() => {
+                // Aborted because parent settled, cancelled, or began waiting on another child.
+              })
+              .finally(() => {
+                parentTask.abortController.signal.removeEventListener('abort', onParentAbort);
+                if (parentTask.slotReacquireAbort === reacquireCtrl) {
+                  parentTask.slotReacquireAbort = null;
+                }
+              });
+
+            // When child finished inline, wait to reacquire parent's slot before resuming parent's turn.
+            // When promoted to async on timeout (child still holds slot), reacquire asynchronously so timeoutMs isn't stalled.
+            if (!timedOut) {
+              await reacquirePromise;
+            }
+          }
+        }
+      }
+    }
+
+    if (timedOut && !isTerminalStatus(task.status)) {
+      // Promote to async WITHOUT cancelling the running worker!
+      task.waitMode = 'async';
+      task.releaseWaitAwait?.();
+      task.releaseWaitAwait = null;
+      this.emitTaskUpdated(task);
+      return {
+        ok: true,
+        taskId: task.taskId,
+        childSessionId: task.childSessionId,
+        adapterId: task.adapterId,
+        model: task.model,
+        mode: task.mode,
+        status: task.status,
+        partialOutput: task.partialOutputPreview,
+        promotedToAsync: true,
+      };
+    }
+
+    // Completed within wait window -> mark consumed so YieldQueue drops duplicate async push.
+    this.consumedWaitTasks.add(task.taskId);
+    task.releaseWaitAwait?.();
+    task.releaseWaitAwait = null;
+
+    return {
+      ok: task.status === 'completed',
+      taskId: task.taskId,
+      childSessionId: task.childSessionId,
+      adapterId: task.adapterId,
+      model: task.model,
+      mode: task.mode,
+      status: task.status,
+      output: task.finalOutput,
+      partialOutput: task.partialOutputPreview,
+      ...(task.error ? { error: task.error } : {}),
+    };
+  }
+
+  // ==========================================================================
+  // MCP Tool Dispatcher (invoked strictly AFTER evaluateMcpToolGate)
+  // ==========================================================================
+
+  private isTaskVisibleToCaller(scope: McpCallerScope, task: MutableTaskState): boolean {
+    const callerSessionId = scope.tabSessionId;
+    if (!callerSessionId) return false;
+    if (task.parentSessionId === callerSessionId || task.childSessionId === callerSessionId) {
+      return true;
+    }
+    const visited = new Set<string>([task.childSessionId]);
+    let cursorSessionId: string | undefined = task.parentSessionId;
+    while (cursorSessionId) {
+      if (cursorSessionId === callerSessionId) return true;
+      if (visited.has(cursorSessionId)) return false;
+      visited.add(cursorSessionId);
+      const parentTaskId = this.taskByChildSession.get(cursorSessionId);
+      if (!parentTaskId) return false;
+      const parentTask = this.tasks.get(parentTaskId);
+      if (!parentTask) return false;
+      cursorSessionId = parentTask.parentSessionId;
+    }
+    return false;
+  }
+
+  private async handleMcpToolCall(
+    scope: McpCallerScope,
+    toolName: McpToolName,
+    args: Record<string, unknown>
+  ): Promise<McpToolExecutionResult> {
+    switch (toolName) {
+      case 'orchestrator_capabilities': {
+        if (this.modelsCache.size === 0) {
+          await this.refreshAdapterModels();
+        }
+        return {
+          data: this.getCapabilitiesPayload(scope),
+        };
+      }
+
+      case 'delegate_task': {
+        const input: DelegateTaskInput = {
+          prompt: String(args.prompt ?? ''),
+          title: typeof args.title === 'string' ? args.title : undefined,
+          role: typeof args.role === 'string' ? (args.role as OrchestratorRole) : undefined,
+          targetAdapter: typeof args.targetAdapter === 'string' ? (args.targetAdapter as AgentAdapterId) : undefined,
+          targetModel: typeof args.targetModel === 'string' ? args.targetModel : undefined,
+          effort: typeof args.effort === 'string' ? args.effort : undefined,
+          mode: typeof args.mode === 'string' ? (args.mode as ChatMode) : undefined,
+          waitMode: args.waitMode === 'async' ? 'async' : 'wait',
+          timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+          pinDirect: Boolean(args.pinDirect),
+          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined,
+          cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+          addDirs: Array.isArray(args.addDirs)
+            ? args.addDirs.filter((v): v is string => typeof v === 'string')
+            : undefined,
+        };
+        const res = await this.delegateTask(scope, input);
+        return { data: res, isError: !res.ok };
+      }
+
+      case 'task_status': {
+        const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : '';
+        const task = this.tasks.get(taskId);
+        if (!task || !this.isTaskVisibleToCaller(scope, task)) {
+          return { data: { ok: false, error: `Task not found: ${taskId}` }, isError: true };
+        }
+        return { data: { ok: true, task: this.toTaskRecord(task) } };
+      }
+
+      case 'task_cancel': {
+        const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : '';
+        const reason = typeof args.reason === 'string' ? args.reason : undefined;
+        const task = this.tasks.get(taskId);
+        if (!task || !this.isTaskVisibleToCaller(scope, task)) {
+          return { data: { ok: false, error: `Task not found: ${taskId}` }, isError: true };
+        }
+        const res = await this.cancelTask(taskId, reason);
+        return { data: res, isError: !res.ok };
+      }
+
+      case 'send_message': {
+        const targetSessionId = typeof args.targetSessionId === 'string' ? args.targetSessionId.trim() : '';
+        const message = typeof args.message === 'string' ? args.message : '';
+        const kind = typeof args.kind === 'string' && args.kind.trim() ? args.kind.trim() : 'agent-message';
+        const explicitTaskId = typeof args.taskId === 'string' ? args.taskId.trim() : undefined;
+
+        if (!targetSessionId || !message.trim()) {
+          return {
+            data: { ok: false, errorCode: 'invalid_arguments', error: 'targetSessionId and message are required.' },
+            isError: true,
+          };
+        }
+
+        // Deadlock detection via AgentAwaits: prevent circular wait when target is blocked on caller.
+        const cycleVia = this.awaits.blockedVia(targetSessionId, scope.tabSessionId, this.now());
+        if (cycleVia !== undefined && !(scope.parentTaskId && this.tasks.get(scope.parentTaskId)?.parentSessionId === targetSessionId)) {
+          return {
+            data: {
+              ok: false,
+              errorCode: 'deadlock_detected',
+              error: `Circular wait detected: "${targetSessionId}" is blocked waiting on "${scope.tabSessionId}".`,
+              via: cycleVia,
+            },
+            isError: true,
+          };
+        }
+
+        // If a delegated worker explicitly reports back to its parent, settle the edge as `replied`
+        // so later IDLE does not emit a duplicate auto-forward.
+        if (scope.parentTaskId) {
+          const parentTask = this.tasks.get(scope.parentTaskId);
+          if (parentTask && parentTask.parentSessionId === targetSessionId) {
+            this.edges.markReplied(scope.parentTaskId, message);
+          }
+        }
+
+        const messageId = this.inbox.enqueue(targetSessionId, {
+          kind,
+          from: scope.tabSessionId,
+          taskId: explicitTaskId ?? scope.parentTaskId ?? undefined,
+          text: message,
+        });
+
+        return { data: { ok: true, queued: true, messageId, targetSessionId } };
+      }
+
+      case 'list_tasks': {
+        const parentSessionId =
+          typeof args.parentSessionId === 'string' && args.parentSessionId.trim()
+            ? args.parentSessionId.trim()
+            : undefined;
+        const status =
+          typeof args.status === 'string' ? (args.status as OrchestratorTaskStatus) : undefined;
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 20;
+        const clampedLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+        let list = [...this.tasks.values()]
+          .reverse()
+          .filter((t) => this.isTaskVisibleToCaller(scope, t));
+        if (parentSessionId) {
+          list = list.filter((t) => t.parentSessionId === parentSessionId);
+        }
+        if (status) {
+          list = list.filter((t) => t.status === status);
+        }
+        return {
+          data: {
+            ok: true,
+            tasks: list.slice(0, clampedLimit).map((t) => this.toTaskRecord(t)),
+          },
+        };
+      }
+    }
+  }
+
+  getCapabilitiesPayload(scope?: McpCallerScope): Record<string, unknown> {
+    const status = this.getStatusSnapshot();
+    const adapters = this.opts.adapters.getAdapters().map((a) => ({
+      id: a.id,
+      displayName: a.displayName,
+      capabilities: a.capabilities,
+      models: (this.modelsCache.get(a.id) ?? []).map((m) => ({
+        value: m.value,
+        label: m.label,
+        isDefault: m.isDefault,
+      })),
+    }));
+    return {
+      ok: true,
+      server: ORCHESTRATOR_MCP_SERVER_NAME,
+      tools: ORCHESTRATOR_MCP_TOOLS.map((t) => t.name),
+      caller: scope
+        ? {
+            tabSessionId: scope.tabSessionId,
+            adapterId: scope.adapterId,
+            mode: scope.mode,
+            depth: scope.depth,
+            maxDepth: scope.maxDepth,
+          }
+        : undefined,
+      adapters,
+      roleRouting: this.router.getRoleSnapshots(),
+      quotaStates: status.quotaStates,
+      cooldowns: status.cooldowns,
+      slots: status.slots,
+      brakeState: status.brakeState,
+      brakeReason: status.brakeReason,
+    };
+  }
+
+  getDeferredInboxCount(recipientId: string): number {
+    return this.deferredInboxBatches.get(recipientId)?.length ?? 0;
+  }
+
+  private enqueueDeferredBatch(recipientId: string, batch: string, prepend = false): void {
+    let list = this.deferredInboxBatches.get(recipientId);
+    if (!list) {
+      list = [];
+      this.deferredInboxBatches.set(recipientId, list);
+    }
+    if (prepend) {
+      list.unshift(batch);
+    } else {
+      list.push(batch);
+    }
+  }
+
+  private async deliverInboxBatch(recipientId: string, formattedBatch: string): Promise<void> {
+    if (this.disposed) return;
+    let shouldRetryFlush = false;
+    await this.deferredInboxLock.run(recipientId, async () => {
+      if (this.disposed) return;
+      const ctx = this.sessionContext.get(recipientId);
+      if (!ctx) return;
+      const adapter = this.opts.adapters.getAdapter(ctx.adapterId);
+      if (!adapter) return;
+
+      // Preserve FIFO ordering if an earlier batch is already waiting for the recipient's active turn to end.
+      if ((this.deferredInboxBatches.get(recipientId)?.length ?? 0) > 0) {
+        this.enqueueDeferredBatch(recipientId, formattedBatch, false);
+        return;
+      }
+
+      const doneSeqBefore = this.recipientDoneSeq.get(recipientId) ?? 0;
+      try {
+        // Always deliver completion/inbox reports as `follow_up` so an active turn is NEVER interrupted.
+        const res = await adapter.sendPrompt({
+          tabSessionId: recipientId,
+          agyConversationId: null,
+          prompt: formattedBatch,
+          cwd: ctx.cwd,
+          model: ctx.model ?? 'default',
+          effort: ctx.effort ?? 'default',
+          mode: ctx.mode,
+          deliveryMode: 'follow_up',
+        });
+        if (res && !res.ok && res.steerRefused) {
+          this.enqueueDeferredBatch(recipientId, formattedBatch, false);
+          const doneSeqAfter = this.recipientDoneSeq.get(recipientId) ?? 0;
+          if (doneSeqAfter !== doneSeqBefore) {
+            shouldRetryFlush = true;
+          } else {
+            this.opts.logger?.debug('[orchestrator:inbox] Recipient busy; deferred follow_up batch until done', {
+              recipientId,
+              steerRefused: res.steerRefused,
+            });
+          }
+        }
+      } catch (err) {
+        this.opts.logger?.warn('[orchestrator:inbox] Failed to deliver batch', {
+          recipientId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
+    if (shouldRetryFlush && !this.disposed) {
+      void this.flushDeferredInboxBatches(recipientId);
+    }
+  }
+
+  private async flushDeferredInboxBatches(recipientId: string): Promise<void> {
+    if (this.disposed) return;
+    let shouldRetryFlush = false;
+    await this.deferredInboxLock.run(recipientId, async () => {
+      if (this.disposed) return;
+      const queued = this.deferredInboxBatches.get(recipientId);
+      if (!queued || queued.length === 0) return;
+      this.deferredInboxBatches.delete(recipientId);
+
+      const ctx = this.sessionContext.get(recipientId);
+      if (!ctx) return;
+      const adapter = this.opts.adapters.getAdapter(ctx.adapterId);
+      if (!adapter) return;
+
+      const combined = queued.join('\n\n');
+      const doneSeqBefore = this.recipientDoneSeq.get(recipientId) ?? 0;
+      try {
+        const res = await adapter.sendPrompt({
+          tabSessionId: recipientId,
+          agyConversationId: null,
+          prompt: combined,
+          cwd: ctx.cwd,
+          model: ctx.model ?? 'default',
+          effort: ctx.effort ?? 'default',
+          mode: ctx.mode,
+          deliveryMode: 'follow_up',
+        });
+        if (res && !res.ok && res.steerRefused) {
+          // Still busy (e.g. a new turn started immediately): restore at front to avoid losing messages.
+          for (let i = queued.length - 1; i >= 0; i -= 1) {
+            this.enqueueDeferredBatch(recipientId, queued[i], true);
+          }
+          const doneSeqAfter = this.recipientDoneSeq.get(recipientId) ?? 0;
+          if (doneSeqAfter !== doneSeqBefore) {
+            shouldRetryFlush = true;
+          }
+        }
+      } catch (err) {
+        this.opts.logger?.warn('[orchestrator:inbox] Failed to redeliver deferred batch', {
+          recipientId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
+    if (shouldRetryFlush && !this.disposed) {
+      void this.flushDeferredInboxBatches(recipientId);
+    }
+  }
+
+  private getRouterAdapterAvailabilities(): readonly RouterAdapterAvailability[] {
+    return this.opts.adapters.getAdapters().map((adapter) => ({
+      adapterId: adapter.id,
+      installed: true,
+      models: this.modelsCache.get(adapter.id) ?? [],
+    }));
+  }
+
+  private hasActiveDuplicateDelegation(parentSessionId: string, promptHash: string): boolean {
+    for (const task of this.tasks.values()) {
+      if (
+        task.parentSessionId === parentSessionId &&
+        task.promptHash === promptHash &&
+        !isTerminalStatus(task.status)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private toTaskRecord(task: MutableTaskState): OrchestratorTaskRecord {
+    return {
+      taskId: task.taskId,
+      ...(task.clientRequestId ? { clientRequestId: task.clientRequestId } : {}),
+      title: task.title,
+      prompt: task.prompt,
+      role: task.role,
+      parentSessionId: task.parentSessionId,
+      parentAdapterId: task.parentAdapterId,
+      childSessionId: task.childSessionId,
+      adapterId: task.adapterId,
+      model: task.model,
+      effort: task.effort,
+      mode: task.mode,
+      cwd: task.cwd,
+      depth: task.depth,
+      waitMode: task.waitMode,
+      status: task.status,
+      watchdogStage: task.watchdogStage,
+      ...(task.provenance ? { provenance: task.provenance } : {}),
+      planOnlyContinuations: task.planOnlyContinuations,
+      createdAtMs: task.createdAtMs,
+      startedAtMs: task.startedAtMs,
+      endedAtMs: task.endedAtMs,
+      lastActivityAtMs: task.lastActivityAtMs,
+      partialOutputPreview: task.partialOutputPreview,
+      finalOutput: task.finalOutput,
+      error: task.error,
+      ...(task.errorClass ? { errorClass: task.errorClass } : {}),
+      ...(task.terminalReason ? { terminalReason: task.terminalReason } : {}),
+    };
+  }
+
+  private emitTaskUpdated(task: MutableTaskState): void {
+    const rec = this.toTaskRecord(task);
+    this.opts.onTaskUpdated?.(rec);
+    this.emitStateSnapshot();
+  }
+
+  private emitStateSnapshot(): void {
+    if (this.opts.onStateChanged) {
+      this.opts.onStateChanged(this.getStatusSnapshot());
+    }
+  }
+
+  private pruneOldTasks(): void {
+    if (this.tasks.size <= MAX_TASK_HISTORY) return;
+    for (const [id, task] of this.tasks.entries()) {
+      if (this.tasks.size <= MAX_TASK_HISTORY) break;
+      if (isTerminalStatus(task.status)) {
+        this.tasks.delete(id);
+        this.taskByChildSession.delete(task.childSessionId);
+        if (task.clientRequestId) {
+          this.taskByClientRequestId.delete(`${task.parentSessionId}::${task.clientRequestId}`);
+        }
+        this.consumedWaitTasks.delete(id);
+      }
+    }
+  }
+}

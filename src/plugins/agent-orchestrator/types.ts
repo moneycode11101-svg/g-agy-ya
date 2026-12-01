@@ -1,0 +1,329 @@
+import type {
+  AgentAdapterId,
+  AgentDelegationMetadata,
+  McpServerInjection,
+} from '../../shared/agentProtocol';
+import type { AgentErrorClass, ChatMode } from '../../shared/types';
+
+export const ORCHESTRATOR_PLUGIN_ID = 'agent-orchestrator' as const;
+export const ORCHESTRATOR_SERVICE_TOKEN = 'agent-orchestrator' as const;
+export const ORCHESTRATOR_MCP_SERVER_NAME = 'agy-desk-orchestrator' as const;
+
+export const ORCHESTRATOR_RPC = {
+  STATUS_GET: 'agent-orchestrator:status.get',
+  TASKS_LIST: 'agent-orchestrator:tasks.list',
+  TASKS_DELEGATE: 'agent-orchestrator:tasks.delegate',
+  TASKS_CANCEL: 'agent-orchestrator:tasks.cancel',
+  ROUTING_PREVIEW: 'agent-orchestrator:routing.preview',
+  COOLDOWNS_CLEAR: 'agent-orchestrator:cooldowns.clear',
+  BRAKE_RESET: 'agent-orchestrator:brake.reset',
+} as const;
+
+export const ORCHESTRATOR_BUS = {
+  STATE_UPDATED: 'agent-orchestrator:state.updated',
+  TASK_UPDATED: 'agent-orchestrator:task.updated',
+  ROUTE_DECIDED: 'agent-orchestrator:route.decided',
+  RESERVE_CONFIRM_REQUIRED: 'agent-orchestrator:reserve.confirm',
+} as const;
+
+// ============================================================================
+// Roles, Quota Evaluation, Cooldown & Routing Contracts
+// ============================================================================
+
+export type OrchestratorRole = 'planner' | 'coder' | 'reviewer' | 'researcher' | 'fast' | 'general';
+
+export type QuotaScopeKey = 'gemini' | 'claude' | 'codex';
+
+export type QuotaHealthState = 'healthy' | 'warning' | 'danger' | 'depleted' | 'unknown';
+
+export type UsageReservePolicy = 'auto' | 'confirm' | 'fail-closed';
+
+export type SlotPriority = 'person' | 'work' | 'recovery';
+
+export interface QuotaScopeEvaluation {
+  readonly adapterId: AgentAdapterId;
+  readonly quotaScope: QuotaScopeKey;
+  readonly state: QuotaHealthState;
+  readonly maxUsedPct: number | null;
+  readonly hasWarning: boolean;
+  readonly hasDanger: boolean;
+  readonly resetAtMs: number | null;
+  readonly updatedAt: string | null;
+}
+
+export interface CooldownRecord {
+  readonly adapterId: AgentAdapterId;
+  readonly quotaScope: QuotaScopeKey;
+  readonly reason: string;
+  readonly errorClass: AgentErrorClass;
+  readonly enteredAtMs: number;
+  readonly expiresAtMs: number;
+  readonly resetSource: 'quota_bucket' | 'parsed_clock' | 'backoff';
+}
+
+export interface RouteCandidate {
+  readonly adapterId: AgentAdapterId;
+  readonly model: string;
+  readonly effort?: string;
+  readonly quotaScope: QuotaScopeKey;
+}
+
+export interface RoleRoutingSnapshot {
+  readonly role: OrchestratorRole;
+  readonly primary: RouteCandidate;
+  readonly fallbacks: readonly RouteCandidate[];
+}
+
+export type RouteProvenance =
+  | 'direct_pin'
+  | 'explicit_target'
+  | 'user_role_override'
+  | 'role_primary'
+  | 'quota_fallback'
+  | 'cooldown_fallback'
+  | 'system_default';
+
+export interface RouteResolutionRequest {
+  readonly role?: OrchestratorRole;
+  readonly targetAdapter?: AgentAdapterId;
+  readonly targetModel?: string;
+  readonly targetEffort?: string;
+  /** Explicit `__direct__` pinning: never fall back to another adapter or model. */
+  readonly pinDirect?: boolean;
+  readonly callerAdapterId?: AgentAdapterId;
+  readonly reservePolicy?: UsageReservePolicy;
+}
+
+export interface RouteResolutionDecision {
+  readonly ok: boolean;
+  readonly selected?: RouteCandidate;
+  readonly provenance?: RouteProvenance;
+  readonly requiresConfirmation?: boolean;
+  readonly confirmationReason?: string;
+  readonly attempted: readonly string[];
+  readonly skippedReasons: readonly { readonly candidate: string; readonly reason: string }[];
+  readonly error?: string;
+}
+
+export interface RouteExposureState {
+  readonly textEmitted: boolean;
+  readonly toolDispatched: boolean;
+  readonly unsafeToRetry?: boolean;
+}
+
+export type RouteFallbackVerdict = 'stay' | 'hop' | 'context_overflow';
+
+// ============================================================================
+// Security, Delegation Ceiling & MCP Tool Gate Contracts
+// ============================================================================
+
+export type McpToolName =
+  | 'orchestrator_capabilities'
+  | 'delegate_task'
+  | 'task_status'
+  | 'task_cancel'
+  | 'send_message'
+  | 'list_tasks';
+
+export interface McpCallerScope {
+  readonly token: string;
+  readonly tabSessionId: string;
+  readonly adapterId: AgentAdapterId;
+  readonly cwd: string;
+  readonly mode: ChatMode;
+  readonly depth: number;
+  readonly maxDepth: number;
+  readonly parentTaskId: string | null;
+  /** `['*']` allows all orchestrator tools; explicit list restricts per-tool. */
+  readonly allowedTools: readonly string[];
+  readonly createdAtMs: number;
+}
+
+export type DelegatedModeResolutionResult =
+  | { readonly ok: true; readonly mode: ChatMode }
+  | { readonly ok: false; readonly code: 'mode_escalation_denied'; readonly message: string };
+
+export type McpToolGateResult =
+  | { readonly allowed: true; readonly exempt?: boolean }
+  | {
+      readonly allowed: false;
+      readonly code:
+        | 'unauthorized'
+        | 'forbidden_tool'
+        | 'max_depth_exceeded'
+        | 'self_recursion_denied'
+        | 'invalid_arguments';
+      readonly reason: string;
+    };
+
+// ============================================================================
+// Task Lifecycle, Inbox, Delegation Edge, Watchdog & Brake Contracts
+// ============================================================================
+
+export type OrchestratorTaskStatus =
+  | 'queued'
+  | 'running'
+  | 'awaiting_user'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'stalled';
+
+export type DelegationEdgeState = 'open' | 'replied' | 'auto_forwarded' | 'cancelled' | 'failed';
+
+export type RunBrakeState = 'closed' | 'open' | 'half_open';
+
+export type WatchdogStage =
+  | 'idle'
+  | 'connecting'
+  | 'requesting'
+  | 'streaming'
+  | 'tool_running'
+  | 'awaiting_user'
+  | 'retrying'
+  | 'settled';
+
+export type LivenessState =
+  | 'advanced'
+  | 'completed'
+  | 'blocked'
+  | 'plan_only'
+  | 'empty_response'
+  | 'needs_followup'
+  | 'failed';
+
+export interface OrchestratorTaskRecord {
+  readonly taskId: string;
+  readonly clientRequestId?: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly role: OrchestratorRole;
+  readonly parentSessionId: string;
+  readonly parentAdapterId: AgentAdapterId;
+  readonly childSessionId: string;
+  readonly adapterId: AgentAdapterId;
+  readonly model: string;
+  readonly effort: string;
+  readonly mode: ChatMode;
+  readonly cwd: string;
+  readonly depth: number;
+  readonly waitMode: 'wait' | 'async';
+  readonly status: OrchestratorTaskStatus;
+  readonly watchdogStage: WatchdogStage;
+  readonly provenance?: RouteProvenance;
+  readonly planOnlyContinuations: number;
+  readonly createdAtMs: number;
+  readonly startedAtMs: number | null;
+  readonly endedAtMs: number | null;
+  readonly lastActivityAtMs: number;
+  readonly partialOutputPreview: string;
+  readonly finalOutput: string | null;
+  readonly error: string | null;
+  readonly errorClass?: AgentErrorClass;
+  readonly terminalReason?: string;
+}
+
+export interface DelegateTaskInput {
+  readonly title?: string;
+  readonly prompt: string;
+  readonly role?: OrchestratorRole;
+  readonly targetAdapter?: AgentAdapterId;
+  readonly targetModel?: string;
+  readonly effort?: string;
+  readonly mode?: ChatMode;
+  readonly waitMode?: 'wait' | 'async';
+  readonly timeoutMs?: number;
+  readonly pinDirect?: boolean;
+  readonly clientRequestId?: string;
+  readonly cwd?: string;
+  readonly addDirs?: readonly string[];
+}
+
+export interface DelegateTaskResult {
+  readonly ok: boolean;
+  readonly taskId?: string;
+  readonly childSessionId?: string;
+  readonly adapterId?: AgentAdapterId;
+  readonly model?: string;
+  readonly mode?: ChatMode;
+  readonly status?: OrchestratorTaskStatus;
+  readonly output?: string | null;
+  readonly partialOutput?: string;
+  readonly promotedToAsync?: boolean;
+  readonly error?: string;
+  readonly errorCode?: string;
+}
+
+export interface ProviderSlotSnapshot {
+  readonly adapterId: AgentAdapterId;
+  readonly active: number;
+  readonly limit: number;
+  readonly queued: number;
+}
+
+export interface OrchestratorStatusSnapshot {
+  readonly enabled: boolean;
+  readonly mcpListening: boolean;
+  readonly mcpPort: number | null;
+  readonly activeTaskCount: number;
+  readonly queuedTaskCount: number;
+  readonly tasks: readonly OrchestratorTaskRecord[];
+  readonly slots: readonly ProviderSlotSnapshot[];
+  readonly quotaStates: readonly QuotaScopeEvaluation[];
+  readonly cooldowns: readonly CooldownRecord[];
+  readonly brakeState: RunBrakeState;
+  readonly brakeReason: string | null;
+  readonly updatedAtMs: number;
+}
+
+export interface SessionInjectionResult {
+  readonly mcpServer: McpServerInjection;
+  readonly systemPromptAppend?: string;
+}
+
+/**
+ * Host service registered under `ORCHESTRATOR_SERVICE_TOKEN` (`'agent-orchestrator'`)
+ * so L2 adapters can optionally pull session-scoped loopback MCP injection with zero hard coupling.
+ */
+export interface OrchestratorHostService {
+  prepareSessionInjection(params: {
+    tabSessionId: string;
+    adapterId: AgentAdapterId;
+    cwd: string;
+    mode: ChatMode;
+    delegatedFrom?: AgentDelegationMetadata;
+  }): SessionInjectionResult | null;
+  getStatusSnapshot(): OrchestratorStatusSnapshot;
+  delegateFromHost(
+    caller: {
+      tabSessionId: string;
+      adapterId: AgentAdapterId;
+      cwd: string;
+      mode: ChatMode;
+    },
+    input: DelegateTaskInput
+  ): Promise<DelegateTaskResult>;
+  cancelTask(taskId: string, reason?: string): Promise<{ ok: boolean; error?: string }>;
+}
+
+// ============================================================================
+// Plugin Config Schema Contract (1:1 with manifest.ts)
+// ============================================================================
+
+export interface OrchestratorPluginConfig extends Record<string, unknown> {
+  enabled: boolean;
+  enableMcpInjection: boolean;
+  usageReservePolicy: UsageReservePolicy;
+  warningThresholdPct: number;
+  dangerThresholdPct: number;
+  maxDelegationDepth: number;
+  agyMaxConcurrency: number;
+  claudeMaxConcurrency: number;
+  codexMaxConcurrency: number;
+  plannerAdapter: AgentAdapterId;
+  coderAdapter: AgentAdapterId;
+  reviewerAdapter: AgentAdapterId;
+  researcherAdapter: AgentAdapterId;
+  fastAdapter: AgentAdapterId;
+  enablePlanOnlyContinuation: boolean;
+}

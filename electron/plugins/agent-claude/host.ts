@@ -10,6 +10,10 @@ import {
   CLAUDE_RPC,
   type ClaudePluginConfig,
 } from '../../../src/plugins/agent-claude/types';
+import {
+  ORCHESTRATOR_SERVICE_TOKEN,
+  type OrchestratorHostService,
+} from '../../../src/plugins/agent-orchestrator/types';
 import { ClaudePluginBridge } from './bridge';
 import { resolveClaudeConfigDir } from './env';
 import { ClaudeQuotaService } from './quota';
@@ -72,10 +76,35 @@ export const agentClaudeHostPlugin: HostPluginModule<ClaudePluginConfig> = {
         sessionHistory: true,
         interactiveApproval: true,
         userQuestions: true,
-        steering: false,
+        steering: true,
       },
-      sendPrompt: (req) => bridge.sendPrompt(req),
+      sendPrompt: (req) => {
+        let enriched = req;
+        if (!req.mcpServers && req.deliveryMode !== 'steer') {
+          const orch = ctx.services.get<OrchestratorHostService>(ORCHESTRATOR_SERVICE_TOKEN);
+          const effectiveMode = req.mode || ctx.config.get().localPermission || 'auto';
+          const injection = orch?.prepareSessionInjection({
+            tabSessionId: req.tabSessionId,
+            adapterId: 'agent-claude',
+            cwd: req.cwd,
+            mode: effectiveMode,
+            delegatedFrom: req.delegatedFrom,
+          });
+          if (injection) {
+            const combinedAppend = [req.systemPromptAppend, injection.systemPromptAppend]
+              .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+              .join('\n\n');
+            enriched = {
+              ...req,
+              mcpServers: [injection.mcpServer],
+              ...(combinedAppend ? { systemPromptAppend: combinedAppend } : {}),
+            };
+          }
+        }
+        return bridge.sendPrompt(enriched);
+      },
       cancelTurn: (tabSessionId) => bridge.cancelTurn(tabSessionId),
+      getActiveTurnId: (tabSessionId) => bridge.getActiveTurnId(tabSessionId),
       startCliLogin: (methodId) => bridge.startCliLogin(methodId),
       cancelCliLogin: () => bridge.cancelCliLogin(),
       respondPermission: (tabSessionId, requestId, optionId) =>

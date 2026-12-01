@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  AgentErrorClass,
   AgentEvent,
   ChatMode,
   ChatStepItem,
@@ -17,22 +18,59 @@ import type {
 import {
   type AgentModelOption,
   type AgentSendPromptRequest,
+  type AgentSendPromptResult,
+  type McpServerInjection,
   safeTruncateUtf16,
   stripAnsi,
 } from '../../../src/shared/agentProtocol';
 import { FALLBACK_CLAUDE_MODELS, type ClaudePluginConfig } from '../../../src/plugins/agent-claude/types';
+import { ORCHESTRATOR_MCP_SERVER_NAME } from '../../../src/plugins/agent-orchestrator/types';
 import { TextDeltaCoalescer } from '../agent-core/textDeltaCoalescer';
 import { loadCachedAdapterModels, saveCachedAdapterModels } from '../shared/modelCache';
+import {
+  bypassApprovesAsk,
+  isPoisonedPreviousMessageIdError,
+  type ClaudeCanUseToolOptions,
+} from './bypassApproval';
 import {
   buildClaudeSpawnEnv,
   detectClaudeCliVersion,
   hasManagedMcpJson,
   loadClaudeAgentSdk,
   resolveClaudeBinary,
+  supportsInitializeMcpDelivery,
   suppressClaudeShadowedWarning,
 } from './env';
 import { normalizeClaudeSdkModels } from './models';
 import type { ClaudeQuotaService } from './quota';
+
+function hashConfigPart(input: string): string {
+  return input ? crypto.createHash('sha256').update(input).digest('hex').slice(0, 16) : '';
+}
+
+export function buildClaudeMcpServersConfig(
+  servers?: readonly McpServerInjection[]
+): Record<string, unknown> | undefined {
+  if (!servers || servers.length === 0) return undefined;
+  const mapped: Record<string, unknown> = {};
+  for (const srv of servers) {
+    if (!srv || !srv.name) continue;
+    if (srv.http) {
+      mapped[srv.name] = {
+        type: 'http',
+        url: srv.http.url,
+        ...(srv.http.headers ? { headers: { ...srv.http.headers } } : {}),
+      };
+    } else if (srv.stdio) {
+      mapped[srv.name] = {
+        command: srv.stdio.command,
+        args: [...srv.stdio.args],
+        ...(srv.stdio.env ? { env: { ...srv.stdio.env } } : {}),
+      };
+    }
+  }
+  return Object.keys(mapped).length > 0 ? mapped : undefined;
+}
 
 const ADAPTER_ID = 'agent-claude';
 const CLAUDE_AUTH_RE = /not logged in|please run.*login|authentication|unauthenticated|unauthorized|invalid api key|oauth.*expired|login required/i;
@@ -196,9 +234,11 @@ interface ClaudeWorkerSession {
   readonly gen: number;
   readonly tabSessionId: string;
   readonly cwd: string;
+  readonly baseConfigKey: string;
   readonly configKey: string;
   sessionId: string;
   hasCommittedTurn: boolean;
+  chatMode: ChatMode;
   openedPermissionMode: string;
   currentPermissionMode: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -207,12 +247,24 @@ interface ClaudeWorkerSession {
   inputQueue: AsyncMessageQueue<any>;
   abortController: AbortController;
   inTurn: boolean;
+  activeTurnUuid: string | null;
+  isCompacting: boolean;
+  unstartedMessageUuids: Set<string>;
+  awaitingQueuedSteerResult: boolean;
+  needsSteerSeparator: boolean;
   currentTurnId: string;
   emittedAnyAssistantText: boolean;
-  streamedTextBlockIds: Set<string>;
-  streamedThinkingBlockIds: Set<string>;
+  streamedTextCounts: Map<string, number>;
+  streamedThinkingCounts: Map<string, number>;
+  assistantTextCounts: Map<string, number>;
+  assistantThinkingCounts: Map<string, number>;
+  emittedTextByMsg: Map<string, Set<string>>;
+  emittedThinkingByMsg: Map<string, Set<string>>;
   emittedToolIds: Set<string>;
-  blockIndexToItemId: Map<number, { kind: 'text' | 'thinking'; itemId: string }>;
+  blockIndexToItemId: Map<
+    number,
+    { kind: 'text' | 'thinking'; itemId: string; msgId: string; counted: boolean; buf: string }
+  >;
   currentMessageId: string;
   noticeTexts: Set<string>;
   streamUsage: {
@@ -248,6 +300,8 @@ export class ClaudePluginBridge {
   private readonly quota: ClaudeQuotaService;
   private readonly emit: (ev: AgentEvent) => void;
   private readonly onModelsUpdated?: (models: AgentModelOption[]) => void;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly sdkLoader: () => Promise<any>;
   private readonly workers = new Map<string, ClaudeWorkerSession>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
@@ -265,11 +319,14 @@ export class ClaudePluginBridge {
     quota: ClaudeQuotaService;
     emit: (ev: AgentEvent) => void;
     onModelsUpdated?: (models: AgentModelOption[]) => void;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    sdkLoader?: () => Promise<any>;
   }) {
     this.getConfig = opts.getConfig;
     this.quota = opts.quota;
     this.emit = opts.emit;
     this.onModelsUpdated = opts.onModelsUpdated;
+    this.sdkLoader = opts.sdkLoader ?? loadClaudeAgentSdk;
 
     const persistedModels = loadCachedAdapterModels(ADAPTER_ID);
     if (persistedModels && persistedModels.length > 0) {
@@ -491,7 +548,7 @@ export class ClaudePluginBridge {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let q: any = null;
     try {
-      const sdk = await loadClaudeAgentSdk();
+      const sdk = await this.sdkLoader();
       q = sdk.query({
         prompt: idlePrompt(),
         options: {
@@ -543,23 +600,65 @@ export class ClaudePluginBridge {
     return true;
   }
 
+  getActiveTurnId(tabSessionId: string): string | null {
+    const w = this.workers.get(tabSessionId);
+    if (!w || w.closed || !w.inTurn) return null;
+    return w.activeTurnUuid;
+  }
+
+  private async withdrawUnstartedMessages(worker: ClaudeWorkerSession): Promise<void> {
+    const uuids = [...worker.unstartedMessageUuids];
+    worker.unstartedMessageUuids.clear();
+    if (uuids.length === 0) return;
+    const cancelFn = worker.queryRuntime?.cancelAsyncMessage;
+    if (typeof cancelFn !== 'function') return;
+    for (const uuid of uuids) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          cancelFn.call(worker.queryRuntime, uuid),
+          new Promise((r) => {
+            timer = setTimeout(r, 2000);
+          }),
+        ]);
+      } catch {
+        // ignore individual withdrawal errors
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+  }
+
   async cancelTurn(tabSessionId: string): Promise<void> {
     const w = this.workers.get(tabSessionId);
     if (!w || w.closed) return;
     this.clearWorkerBashTails(w);
     this.textCoalescer.flushTurn(w.currentTurnId);
     this.thinkingCoalescer.flushTurn(w.currentTurnId);
+    const hadAwaitingSteer = w.awaitingQueuedSteerResult;
+    await this.withdrawUnstartedMessages(w);
+    if (hadAwaitingSteer && w.inTurn && w.awaitingQueuedSteerResult && w.unstartedMessageUuids.size === 0) {
+      w.awaitingQueuedSteerResult = false;
+      this.finishTurn(w, 0);
+      return;
+    }
+    let interruptTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       await Promise.race([
         w.queryRuntime?.interrupt?.(),
-        new Promise((r) => setTimeout(r, 4000)),
+        new Promise((r) => {
+          interruptTimer = setTimeout(r, 4000);
+        }),
       ]);
     } catch {
       this.closeWorker(tabSessionId);
+    } finally {
+      if (interruptTimer) clearTimeout(interruptTimer);
+      await this.withdrawUnstartedMessages(w);
     }
   }
 
-  async sendPrompt(req: AgentSendPromptRequest): Promise<{ ok: boolean; error?: string; authRequired?: boolean }> {
+  async sendPrompt(req: AgentSendPromptRequest): Promise<AgentSendPromptResult> {
     suppressClaudeShadowedWarning();
     const cfg = this.getConfig();
     const cwd = req.cwd && fs.existsSync(req.cwd) ? req.cwd : os.homedir();
@@ -584,14 +683,26 @@ export class ClaudePluginBridge {
     const effectiveMode: ChatMode = req.mode || cfg.localPermission || 'auto';
     const permMode = mapChatModeToClaudePermissionMode(effectiveMode);
     const requestedSessionId = req.externalSessionId ?? req.agyConversationId ?? null;
+    const mcpConfigKey =
+      req.mcpServers && req.mcpServers.length > 0 ? hashConfigPart(JSON.stringify(req.mcpServers)) : '';
+    const systemPromptHash = req.systemPromptAppend?.trim() ? hashConfigPart(req.systemPromptAppend) : '';
 
-    // Config key that determines whether an existing live worker can be reused
+    // Base config key (for safe mid-turn steering) and full config key (including MCP/systemPrompt)
+    const baseConfigKey = JSON.stringify({
+      cwd,
+      addDirs: req.addDirs || [],
+      permMode,
+      configDir: cfg.configDir || '',
+      cliPath: cfg.cliPath || '',
+    });
     const configKey = JSON.stringify({
       cwd,
       addDirs: req.addDirs || [],
       permMode,
       configDir: cfg.configDir || '',
       cliPath: cfg.cliPath || '',
+      mcpConfigKey,
+      systemPromptHash,
     });
 
     let worker = this.workers.get(req.tabSessionId);
@@ -602,6 +713,56 @@ export class ClaudePluginBridge {
       !worker.closed &&
       worker.configKey === configKey &&
       sessionMatches;
+
+    // Mid-turn steering (`priority: "next"`) without interrupting active tools/subagents
+    if (worker && !worker.closed && worker.inTurn && sessionMatches) {
+      if (req.deliveryMode === 'follow_up') {
+        return { ok: false, steerRefused: 'not_steerable' };
+      }
+      if (
+        req.deliveryMode === 'steer' ||
+        (req.deliveryMode === 'auto' && (canReuse || worker.baseConfigKey === baseConfigKey))
+      ) {
+        if (req.prompt.trim().startsWith('/')) {
+          return { ok: false, steerRefused: 'not_steerable' };
+        }
+        if (req.expectedTurnId && req.expectedTurnId !== worker.activeTurnUuid) {
+          return { ok: false, steerRefused: 'turn_conflict' };
+        }
+        const steerUuid = crypto.randomUUID();
+        const finalText = this.formatPrompt(req);
+        worker.unstartedMessageUuids.add(steerUuid);
+        try {
+          worker.inputQueue.push({
+            type: 'user',
+            uuid: steerUuid,
+            session_id: worker.sessionId,
+            parent_tool_use_id: null,
+            priority: 'next',
+            message: {
+              role: 'user',
+              content: [{ type: 'text', text: finalText }],
+            },
+          });
+        } catch (err) {
+          worker.unstartedMessageUuids.delete(steerUuid);
+          throw err;
+        }
+        return {
+          ok: true,
+          steered: true,
+          turnId: worker.activeTurnUuid || undefined,
+        };
+      }
+    }
+
+    // Explicit steer requested when no active turn is running: refuse without starting a fresh turn
+    if (req.deliveryMode === 'steer') {
+      return {
+        ok: false,
+        steerRefused: req.expectedTurnId ? 'turn_conflict' : 'not_steerable',
+      };
+    }
 
     if (canReuse && worker) {
       // Live model/effort/plan-mode recovery without respawning process!
@@ -643,9 +804,13 @@ export class ClaudePluginBridge {
         addDirs: req.addDirs || [],
         model: effectiveModel,
         effort: effectiveEffort,
+        chatMode: effectiveMode,
         permMode,
         resumeSessionId: requestedSessionId,
+        baseConfigKey,
         configKey,
+        mcpServers: req.mcpServers,
+        systemPromptAppend: req.systemPromptAppend,
       });
       if (!opened.ok) {
         if (CLAUDE_AUTH_RE.test(opened.error)) {
@@ -663,15 +828,32 @@ export class ClaudePluginBridge {
     // Prepare turn state (always fresh UUID per turn to avoid CLI dedup-skipping)
     const turnUuid = crypto.randomUUID();
     worker.inTurn = true;
+    worker.activeTurnUuid = turnUuid;
+    worker.isCompacting = false;
+    worker.awaitingQueuedSteerResult = false;
+    worker.needsSteerSeparator = false;
+    worker.unstartedMessageUuids.add(turnUuid);
     worker.turnStartedAt = Date.now();
     worker.pendingToolNames = [];
     worker.currentTurnId = `${req.tabSessionId}::${turnUuid}`;
     worker.emittedAnyAssistantText = false;
-    worker.streamedTextBlockIds.clear();
-    worker.streamedThinkingBlockIds.clear();
+    worker.streamedTextCounts.clear();
+    worker.streamedThinkingCounts.clear();
+    worker.assistantTextCounts.clear();
+    worker.assistantThinkingCounts.clear();
+    worker.emittedTextByMsg.clear();
+    worker.emittedThinkingByMsg.clear();
     worker.emittedToolIds.clear();
     worker.blockIndexToItemId.clear();
     worker.noticeTexts.clear();
+
+    this.emit({
+      type: 'turn_state',
+      adapterId: ADAPTER_ID,
+      tabSessionId: req.tabSessionId,
+      phase: 'started',
+      turnId: turnUuid,
+    });
 
     const finalText = this.formatPrompt(req);
     // Construct SDKUserMessage content blocks (skill slash commands at start of final text block)
@@ -687,7 +869,7 @@ export class ClaudePluginBridge {
       },
     });
 
-    return { ok: true };
+    return { ok: true, turnId: turnUuid };
   }
 
   private formatPrompt(req: AgentSendPromptRequest): string {
@@ -704,9 +886,13 @@ export class ClaudePluginBridge {
     addDirs: string[];
     model: string;
     effort: string;
+    chatMode: ChatMode;
     permMode: string;
     resumeSessionId: string | null;
+    baseConfigKey: string;
     configKey: string;
+    mcpServers?: readonly McpServerInjection[];
+    systemPromptAppend?: string;
   }): Promise<{ ok: true; worker: ClaudeWorkerSession } | { ok: false; error: string }> {
     const cfg = this.getConfig();
     const gen = this.nextGen++;
@@ -719,19 +905,30 @@ export class ClaudePluginBridge {
       gen,
       tabSessionId: opts.tabSessionId,
       cwd: opts.cwd,
+      baseConfigKey: opts.baseConfigKey,
       configKey: opts.configKey,
       sessionId,
       hasCommittedTurn: isResume,
+      chatMode: opts.chatMode,
       openedPermissionMode: opts.permMode,
       currentPermissionMode: opts.permMode,
       queryRuntime: null,
       inputQueue,
       abortController,
       inTurn: false,
+      activeTurnUuid: null,
+      isCompacting: false,
+      unstartedMessageUuids: new Set(),
+      awaitingQueuedSteerResult: false,
+      needsSteerSeparator: false,
       currentTurnId: `${opts.tabSessionId}::init`,
       emittedAnyAssistantText: false,
-      streamedTextBlockIds: new Set(),
-      streamedThinkingBlockIds: new Set(),
+      streamedTextCounts: new Map(),
+      streamedThinkingCounts: new Map(),
+      assistantTextCounts: new Map(),
+      assistantThinkingCounts: new Map(),
+      emittedTextByMsg: new Map(),
+      emittedThinkingByMsg: new Map(),
       emittedToolIds: new Set(),
       blockIndexToItemId: new Map(),
       currentMessageId: '',
@@ -754,7 +951,7 @@ export class ClaudePluginBridge {
     };
 
     try {
-      const sdk = await loadClaudeAgentSdk();
+      const sdk = await this.sdkLoader();
       const stderrLines: string[] = [];
 
       const validAddDirs = [
@@ -762,21 +959,30 @@ export class ClaudePluginBridge {
         ...opts.addDirs.filter((d) => d && fs.existsSync(d)),
       ];
 
+      const mappedMcpServers = buildClaudeMcpServersConfig(opts.mcpServers);
+      const claudeBinary = resolveClaudeBinary(cfg.cliPath);
+      const mcpServersDelivery: 'initialize' | 'argv' =
+        mappedMcpServers && supportsInitializeMcpDelivery(claudeBinary) ? 'initialize' : 'argv';
+      const systemPrompt = opts.systemPromptAppend?.trim()
+        ? { type: 'preset', preset: 'claude_code', append: opts.systemPromptAppend }
+        : { type: 'preset', preset: 'claude_code' };
+
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const queryOptions: Record<string, any> = {
         cwd: opts.cwd,
         additionalDirectories: validAddDirs,
-        pathToClaudeCodeExecutable: resolveClaudeBinary(cfg.cliPath),
+        pathToClaudeCodeExecutable: claudeBinary,
         env: buildClaudeSpawnEnv({ configDir: cfg.configDir, isResume }),
         includePartialMessages: true,
         thinking: { type: 'adaptive', display: 'summarized' },
-        systemPrompt: { type: 'preset', preset: 'claude_code' },
+        systemPrompt,
         tools: { type: 'preset', preset: 'claude_code' },
         permissionMode: opts.permMode,
         ...(opts.permMode === 'bypassPermissions' ? { allowDangerouslySkipPermissions: true } : {}),
         ...(isResume ? { resume: sessionId } : { sessionId }),
         ...(opts.model && opts.model !== 'default' ? { model: opts.model } : {}),
         ...(opts.effort && opts.effort !== 'default' ? { effort: opts.effort } : {}),
+        ...(mappedMcpServers ? { mcpServers: mappedMcpServers, mcpServersDelivery } : {}),
         settings: { showThinkingSummaries: true },
         abortController,
         stderr: (chunk: string) => {
@@ -786,15 +992,9 @@ export class ClaudePluginBridge {
         canUseTool: async (
           toolName: string,
           toolInput: Record<string, unknown>,
-          callbackOptions: {
+          callbackOptions: ClaudeCanUseToolOptions & {
             signal: AbortSignal;
             toolUseID: string;
-            title?: string;
-            description?: string;
-            decisionReason?: string;
-            suggestions?: Array<Record<string, unknown>>;
-            matchedAskRule?: unknown;
-            suppressAlwaysAllowRule?: boolean;
           }
         ) => this.handleCanUseTool(worker, toolName, toolInput, callbackOptions),
       };
@@ -807,10 +1007,15 @@ export class ClaudePluginBridge {
       void this.consumeWorkerStream(worker, q, stderrLines);
 
       // Wait for initializationResult (up to 30s) and harvest live models list
+      let initTimer: ReturnType<typeof setTimeout> | null = null;
       const init = (await Promise.race([
         q.initializationResult?.(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Claude Code 초기화 시간 초과(30s)')), 30_000)),
-      ])) as { models?: unknown } | undefined;
+        new Promise((_, reject) => {
+          initTimer = setTimeout(() => reject(new Error('Claude Code 초기화 시간 초과(30s)')), 30_000);
+        }),
+      ]).finally(() => {
+        if (initTimer) clearTimeout(initTimer);
+      })) as { models?: unknown } | undefined;
       if (init?.models) {
         const discovered = normalizeClaudeSdkModels(init.models);
         if (discovered.length > 0) {
@@ -834,15 +1039,9 @@ export class ClaudePluginBridge {
     worker: ClaudeWorkerSession,
     toolName: string,
     toolInput: Record<string, unknown>,
-    callbackOptions: {
+    callbackOptions: ClaudeCanUseToolOptions & {
       signal: AbortSignal;
       toolUseID: string;
-      title?: string;
-      description?: string;
-      decisionReason?: string;
-      suggestions?: Array<Record<string, unknown>>;
-      matchedAskRule?: unknown;
-      suppressAlwaysAllowRule?: boolean;
     }
   ): Promise<Record<string, unknown>> {
     const toolUseID = callbackOptions.toolUseID;
@@ -889,14 +1088,7 @@ export class ClaudePluginBridge {
       }));
 
       const requestId = `claude-q-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`;
-      this.emit({
-        type: 'question_request',
-        adapterId: ADAPTER_ID,
-        tabSessionId: worker.tabSessionId,
-        request: { requestId, questions },
-      });
-
-      const answers = await this.awaitWithAbort(
+      const answers = await this.awaitWithAbort<Record<string, string | string[]>>(
         (resolve) => {
           this.pendingQuestions.set(requestId, { resolve });
         },
@@ -904,7 +1096,15 @@ export class ClaudePluginBridge {
           this.pendingQuestions.delete(requestId);
           this.emit({ type: 'question_cleared', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId, requestId });
         },
-        callbackOptions.signal
+        callbackOptions.signal,
+        () => {
+          this.emit({
+            type: 'question_request',
+            adapterId: ADAPTER_ID,
+            tabSessionId: worker.tabSessionId,
+            request: { requestId, questions },
+          });
+        }
       );
 
       this.emit({ type: 'question_cleared', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId, requestId });
@@ -944,6 +1144,30 @@ export class ClaudePluginBridge {
       };
     }
 
+    // 3.2. Internal agy-desk-orchestrator MCP auto-allow in non-strict modes (including plan mode).
+    // Monotonic permission caps (child mode <= caller mode) are strictly enforced server-side.
+    if (
+      toolName.startsWith(`mcp__${ORCHESTRATOR_MCP_SERVER_NAME}__`) &&
+      worker.chatMode !== 'strict' &&
+      callbackOptions.matchedAskRule === undefined
+    ) {
+      return {
+        behavior: 'allow',
+        updatedInput: toolInput,
+        toolUseID,
+      };
+    }
+
+    // 3.5. bypassApprovesAsk (paseo): in bypassPermissions, auto-approve only Claude's own checks
+    // while preserving user/org `permissions.ask` rules, `requiresUserInteraction`, and unknown checks.
+    if (worker.currentPermissionMode === 'bypassPermissions' && bypassApprovesAsk(toolName, callbackOptions)) {
+      return {
+        behavior: 'allow',
+        updatedInput: toolInput,
+        toolUseID,
+      };
+    }
+
     // 4. Interactive permission prompt card (reuses agy-desk PermissionPrompt UI)
     const requestId = `claude-perm-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`;
     const primaryLabel =
@@ -969,20 +1193,6 @@ export class ClaudePluginBridge {
       rawInput = undefined;
     }
 
-    this.emit({
-      type: 'permission_request',
-      adapterId: ADAPTER_ID,
-      tabSessionId: worker.tabSessionId,
-      request: {
-        requestId,
-        toolName,
-        title: callbackOptions.title || toolName,
-        argsSummary: safeTruncateUtf16(primaryLabel, 180),
-        rawInput,
-        options,
-      },
-    });
-
     const chosen = await this.awaitWithAbort<string | null>(
       (resolve) => {
         this.pendingPermissions.set(requestId, { resolve });
@@ -991,7 +1201,22 @@ export class ClaudePluginBridge {
         this.pendingPermissions.delete(requestId);
         this.emit({ type: 'permission_cleared', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId, requestId });
       },
-      callbackOptions.signal
+      callbackOptions.signal,
+      () => {
+        this.emit({
+          type: 'permission_request',
+          adapterId: ADAPTER_ID,
+          tabSessionId: worker.tabSessionId,
+          request: {
+            requestId,
+            toolName,
+            title: callbackOptions.title || toolName,
+            argsSummary: safeTruncateUtf16(primaryLabel, 180),
+            rawInput,
+            options,
+          },
+        });
+      }
     );
 
     this.emit({ type: 'permission_cleared', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId, requestId });
@@ -1031,7 +1256,8 @@ export class ClaudePluginBridge {
   private awaitWithAbort<T>(
     register: (resolve: (val: T | null) => void) => void,
     cleanup: () => void,
-    signal: AbortSignal
+    signal: AbortSignal,
+    afterRegister?: () => void
   ): Promise<T | null> {
     if (signal.aborted) return Promise.resolve(null);
     return new Promise<T | null>((resolve) => {
@@ -1048,6 +1274,17 @@ export class ClaudePluginBridge {
       };
       signal.addEventListener('abort', onAbort, { once: true });
       register((val) => done(val));
+      if (!settled) {
+        try {
+          afterRegister?.();
+        } catch (err) {
+          if (!settled) {
+            cleanup();
+            done(null);
+          }
+          throw err;
+        }
+      }
     });
   }
 
@@ -1064,14 +1301,37 @@ export class ClaudePluginBridge {
         const tail = stderrLines.join('').trim();
         const combined = `${rawErr}\n${tail}`;
         if (CLAUDE_AUTH_RE.test(combined)) {
-          this.finishTurn(worker, 1);
+          this.finishTurn(worker, 1, undefined, { errorClass: 'auth_required' });
           this.emitAuthRequired(worker.tabSessionId);
+        } else if (isPoisonedPreviousMessageIdError([rawErr, tail])) {
+          this.emit({
+            type: 'notice',
+            adapterId: ADAPTER_ID,
+            tabSessionId: worker.tabSessionId,
+            level: 'warn',
+            text: '이전 Claude 세션이 손상된 메시지 ID(previous_message_id)로 거부되어 자동 초기화했습니다. 다음 턴은 새 세션으로 자동 복구됩니다.',
+          });
+          this.finishTurn(
+            worker,
+            1,
+            rawErr || tail.slice(-300) || '손상된 Claude 세션이 초기화되었습니다.',
+            { errorClass: 'session_invalidated', sessionInvalidated: true }
+          );
+          this.closeWorker(worker.tabSessionId);
         } else {
           const isNoSession = tail.includes('No conversation found with session ID');
           const friendly = isNoSession
             ? '이전 Claude 세션을 찾을 수 없어 새 세션으로 시작해야 합니다.'
             : rawErr || tail.slice(-300) || 'Claude Code 프로세스가 종료되었습니다.';
-          this.finishTurn(worker, 1, friendly);
+          this.finishTurn(
+            worker,
+            1,
+            friendly,
+            isNoSession ? { errorClass: 'session_invalidated', sessionInvalidated: true } : undefined
+          );
+          if (isNoSession) {
+            this.closeWorker(worker.tabSessionId);
+          }
         }
       }
     } finally {
@@ -1090,6 +1350,25 @@ export class ClaudePluginBridge {
   private handleSdkMessage(worker: ClaudeWorkerSession, msg: Record<string, unknown>): void {
     const type = String(msg.type || '');
     const isSubagent = msg.parent_tool_use_id != null;
+
+    if (type === 'command_lifecycle') {
+      const state = String(msg.state || '');
+      const cmdUuid = typeof msg.command_uuid === 'string' ? msg.command_uuid : '';
+      if (cmdUuid && state && state !== 'queued') {
+        const wasUnstarted = worker.unstartedMessageUuids.delete(cmdUuid);
+        if (wasUnstarted && worker.awaitingQueuedSteerResult) {
+          if (state === 'started') {
+            worker.activeTurnUuid = cmdUuid;
+            worker.awaitingQueuedSteerResult = false;
+          } else if (worker.unstartedMessageUuids.size === 0) {
+            // Queued steer was cancelled/dropped before starting after Turn 1 result already held finishTurn.
+            worker.awaitingQueuedSteerResult = false;
+            this.finishTurn(worker, 0);
+          }
+        }
+      }
+      return;
+    }
 
     if (type === 'system') {
       this.handleSystemMessage(worker, msg);
@@ -1162,18 +1441,43 @@ export class ClaudePluginBridge {
         worker.currentPermissionMode = msg.permissionMode;
       }
       if (status === 'compacting') {
+        worker.isCompacting = true;
+        this.emit({
+          type: 'turn_state',
+          adapterId: ADAPTER_ID,
+          tabSessionId: worker.tabSessionId,
+          phase: 'compacting',
+          turnId: worker.activeTurnUuid || undefined,
+        });
         this.emit({
           type: 'focus_update',
           adapterId: ADAPTER_ID,
           tabSessionId: worker.tabSessionId,
           focus: '컨텍스트 자동 압축 중…',
         });
+      } else if (worker.isCompacting && (status === null || status === 'idle' || status === 'ready')) {
+        worker.isCompacting = false;
+        this.emit({
+          type: 'turn_state',
+          adapterId: ADAPTER_ID,
+          tabSessionId: worker.tabSessionId,
+          phase: 'compacted',
+          turnId: worker.activeTurnUuid || undefined,
+        });
       }
       return;
     }
 
     if (subtype === 'compact_boundary') {
+      worker.isCompacting = false;
       worker.streamUsage = null;
+      this.emit({
+        type: 'turn_state',
+        adapterId: ADAPTER_ID,
+        tabSessionId: worker.tabSessionId,
+        phase: 'compacted',
+        turnId: worker.activeTurnUuid || undefined,
+      });
       const meta = msg.compact_metadata as Record<string, unknown> | undefined;
       const postTokens = typeof meta?.post_tokens === 'number' ? meta.post_tokens : 0;
       if (postTokens > 0) {
@@ -1226,6 +1530,13 @@ export class ClaudePluginBridge {
     if (subtype === 'api_retry') {
       const attempt = Number(msg.attempt || 1);
       const max = Number(msg.max_retries || 3);
+      this.emit({
+        type: 'turn_state',
+        adapterId: ADAPTER_ID,
+        tabSessionId: worker.tabSessionId,
+        phase: 'retrying',
+        turnId: worker.activeTurnUuid || undefined,
+      });
       this.emit({
         type: 'focus_update',
         adapterId: ADAPTER_ID,
@@ -1310,6 +1621,25 @@ export class ClaudePluginBridge {
     worker.activeBashTails.clear();
   }
 
+  private emitTurnTextChunk(
+    worker: ClaudeWorkerSession,
+    itemId: string,
+    text: string,
+    mode: 'append' | 'complete'
+  ): void {
+    let payload = text;
+    if (worker.needsSteerSeparator) {
+      worker.needsSteerSeparator = false;
+      payload = `\n\n${payload}`;
+    }
+    worker.emittedAnyAssistantText = true;
+    if (mode === 'append') {
+      this.textCoalescer.append(worker.currentTurnId, itemId, payload);
+    } else {
+      this.textCoalescer.complete(worker.currentTurnId, itemId, payload);
+    }
+  }
+
   private handleStreamEvent(worker: ClaudeWorkerSession, ev?: Record<string, unknown>): void {
     if (!ev) return;
     const evType = String(ev.type || '');
@@ -1317,6 +1647,22 @@ export class ClaudePluginBridge {
     if (evType === 'message_start') {
       const m = ev.message as Record<string, unknown> | undefined;
       worker.currentMessageId = String(m?.id || `msg-${Date.now()}`);
+      if (worker.awaitingQueuedSteerResult && worker.unstartedMessageUuids.size > 0) {
+        const nextSteerUuid = worker.unstartedMessageUuids.values().next().value;
+        if (nextSteerUuid) {
+          worker.unstartedMessageUuids.delete(nextSteerUuid);
+          worker.activeTurnUuid = nextSteerUuid;
+        }
+        worker.awaitingQueuedSteerResult = false;
+      } else if (worker.activeTurnUuid) {
+        worker.unstartedMessageUuids.delete(worker.activeTurnUuid);
+      }
+      if (typeof ev.uuid === 'string' && ev.uuid) {
+        worker.unstartedMessageUuids.delete(ev.uuid);
+      }
+      if (typeof m?.uuid === 'string' && m.uuid) {
+        worker.unstartedMessageUuids.delete(m.uuid);
+      }
       worker.blockIndexToItemId.clear();
       const u = m?.usage as Record<string, unknown> | undefined;
       if (u) {
@@ -1370,20 +1716,26 @@ export class ClaudePluginBridge {
       const block = ev.content_block as Record<string, unknown> | undefined;
       if (!block || idx < 0) return;
       const bType = String(block.type || '');
+      const msgId = worker.currentMessageId;
       if (bType === 'text') {
-        const itemId = `${worker.currentMessageId}:text:${idx}`;
-        worker.blockIndexToItemId.set(idx, { kind: 'text', itemId });
-        worker.streamedTextBlockIds.add(itemId);
-        if (typeof block.text === 'string' && block.text) {
-          worker.emittedAnyAssistantText = true;
-          this.textCoalescer.append(worker.currentTurnId, itemId, block.text);
+        const itemId = `${msgId}:text:${idx}`;
+        const initialText = typeof block.text === 'string' ? block.text : '';
+        const entry = { kind: 'text' as const, itemId, msgId, counted: false, buf: initialText };
+        worker.blockIndexToItemId.set(idx, entry);
+        if (initialText) {
+          entry.counted = true;
+          worker.streamedTextCounts.set(msgId, (worker.streamedTextCounts.get(msgId) ?? 0) + 1);
+          this.emitTurnTextChunk(worker, itemId, initialText, 'append');
         }
       } else if (bType === 'thinking') {
-        const itemId = `${worker.currentMessageId}:thinking:${idx}`;
-        worker.blockIndexToItemId.set(idx, { kind: 'thinking', itemId });
-        worker.streamedThinkingBlockIds.add(itemId);
-        if (typeof block.thinking === 'string' && block.thinking) {
-          this.thinkingCoalescer.append(worker.currentTurnId, itemId, block.thinking);
+        const itemId = `${msgId}:thinking:${idx}`;
+        const initialThinking = typeof block.thinking === 'string' ? block.thinking : '';
+        const entry = { kind: 'thinking' as const, itemId, msgId, counted: false, buf: initialThinking };
+        worker.blockIndexToItemId.set(idx, entry);
+        if (initialThinking) {
+          entry.counted = true;
+          worker.streamedThinkingCounts.set(msgId, (worker.streamedThinkingCounts.get(msgId) ?? 0) + 1);
+          this.thinkingCoalescer.append(worker.currentTurnId, itemId, initialThinking);
         }
       }
       return;
@@ -1395,9 +1747,18 @@ export class ClaudePluginBridge {
       const mapped = worker.blockIndexToItemId.get(idx);
       if (!delta || !mapped) return;
       if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
-        worker.emittedAnyAssistantText = true;
-        this.textCoalescer.append(worker.currentTurnId, mapped.itemId, delta.text);
+        if (!mapped.counted) {
+          mapped.counted = true;
+          worker.streamedTextCounts.set(mapped.msgId, (worker.streamedTextCounts.get(mapped.msgId) ?? 0) + 1);
+        }
+        mapped.buf += delta.text;
+        this.emitTurnTextChunk(worker, mapped.itemId, delta.text, 'append');
       } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
+        if (!mapped.counted) {
+          mapped.counted = true;
+          worker.streamedThinkingCounts.set(mapped.msgId, (worker.streamedThinkingCounts.get(mapped.msgId) ?? 0) + 1);
+        }
+        mapped.buf += delta.thinking;
         this.thinkingCoalescer.append(worker.currentTurnId, mapped.itemId, delta.thinking);
       }
       return;
@@ -1408,8 +1769,27 @@ export class ClaudePluginBridge {
       const mapped = worker.blockIndexToItemId.get(idx);
       if (!mapped) return;
       worker.blockIndexToItemId.delete(idx);
-      if (mapped.kind === 'text') this.textCoalescer.complete(worker.currentTurnId, mapped.itemId);
-      else this.thinkingCoalescer.complete(worker.currentTurnId, mapped.itemId);
+      if (mapped.kind === 'text') {
+        if (mapped.buf) {
+          let set = worker.emittedTextByMsg.get(mapped.msgId);
+          if (!set) {
+            set = new Set();
+            worker.emittedTextByMsg.set(mapped.msgId, set);
+          }
+          set.add(mapped.buf);
+        }
+        this.textCoalescer.complete(worker.currentTurnId, mapped.itemId);
+      } else {
+        if (mapped.buf) {
+          let set = worker.emittedThinkingByMsg.get(mapped.msgId);
+          if (!set) {
+            set = new Set();
+            worker.emittedThinkingByMsg.set(mapped.msgId, set);
+          }
+          set.add(mapped.buf);
+        }
+        this.thinkingCoalescer.complete(worker.currentTurnId, mapped.itemId);
+      }
     }
   }
 
@@ -1422,23 +1802,36 @@ export class ClaudePluginBridge {
       worker.model = model;
     }
 
-    const msgId = String(inner.id || '');
+    const msgId = String(inner.id || worker.currentMessageId || '');
     const content = Array.isArray(inner.content) ? (inner.content as Array<Record<string, unknown>>) : [];
 
     content.forEach((b, idx) => {
       const bType = String(b.type || '');
       if (bType === 'text' && !isSubagent && typeof b.text === 'string' && b.text) {
-        const key = `${msgId}:text:${idx}`;
-        if (!worker.streamedTextBlockIds.has(key)) {
-          worker.streamedTextBlockIds.add(key);
-          worker.emittedAnyAssistantText = true;
-          this.textCoalescer.complete(worker.currentTurnId, key, b.text);
+        const ordinal = worker.assistantTextCounts.get(msgId) ?? 0;
+        worker.assistantTextCounts.set(msgId, ordinal + 1);
+        const streamedCount = worker.streamedTextCounts.get(msgId) ?? 0;
+        let emittedSet = worker.emittedTextByMsg.get(msgId);
+        if (ordinal >= streamedCount && !emittedSet?.has(b.text)) {
+          if (!emittedSet) {
+            emittedSet = new Set();
+            worker.emittedTextByMsg.set(msgId, emittedSet);
+          }
+          emittedSet.add(b.text);
+          this.emitTurnTextChunk(worker, `${msgId}:text:assistant:${ordinal}`, b.text, 'complete');
         }
       } else if (bType === 'thinking' && !isSubagent && typeof b.thinking === 'string' && b.thinking) {
-        const key = `${msgId}:thinking:${idx}`;
-        if (!worker.streamedThinkingBlockIds.has(key)) {
-          worker.streamedThinkingBlockIds.add(key);
-          this.thinkingCoalescer.complete(worker.currentTurnId, key, b.thinking);
+        const ordinal = worker.assistantThinkingCounts.get(msgId) ?? 0;
+        worker.assistantThinkingCounts.set(msgId, ordinal + 1);
+        const streamedCount = worker.streamedThinkingCounts.get(msgId) ?? 0;
+        let emittedSet = worker.emittedThinkingByMsg.get(msgId);
+        if (ordinal >= streamedCount && !emittedSet?.has(b.thinking)) {
+          if (!emittedSet) {
+            emittedSet = new Set();
+            worker.emittedThinkingByMsg.set(msgId, emittedSet);
+          }
+          emittedSet.add(b.thinking);
+          this.thinkingCoalescer.complete(worker.currentTurnId, `${msgId}:thinking:assistant:${ordinal}`, b.thinking);
         }
       } else if (bType === 'tool_use') {
         const toolId = String(b.id || `tc-${Date.now()}-${idx}`);
@@ -1492,6 +1885,13 @@ export class ClaudePluginBridge {
   }
 
   private handleUserMessage(worker: ClaudeWorkerSession, msg: Record<string, unknown>): void {
+    if (typeof msg.uuid === 'string' && msg.uuid) {
+      const wasUnstarted = worker.unstartedMessageUuids.delete(msg.uuid);
+      if (wasUnstarted && worker.awaitingQueuedSteerResult) {
+        worker.activeTurnUuid = msg.uuid;
+        worker.awaitingQueuedSteerResult = false;
+      }
+    }
     const inner = msg.message as Record<string, unknown> | undefined;
     const content = Array.isArray(inner?.content) ? (inner.content as Array<Record<string, unknown>>) : [];
     const results = content.filter((b) => b.type === 'tool_result' && typeof b.tool_use_id === 'string');
@@ -1515,6 +1915,18 @@ export class ClaudePluginBridge {
     const origin = msg.origin as Record<string, unknown> | undefined;
     if (origin?.kind === 'task-notification' && Number(msg.num_turns || 0) === 0 && msg.is_error !== true) {
       return;
+    }
+
+    // Mark the completing turn's UUID as started/completed so only still-unstarted `priority:"next"` steers remain.
+    if (worker.awaitingQueuedSteerResult) {
+      const nextSteerUuid = worker.unstartedMessageUuids.values().next().value;
+      if (nextSteerUuid) {
+        worker.unstartedMessageUuids.delete(nextSteerUuid);
+        worker.activeTurnUuid = nextSteerUuid;
+      }
+      worker.awaitingQueuedSteerResult = false;
+    } else if (worker.activeTurnUuid) {
+      worker.unstartedMessageUuids.delete(worker.activeTurnUuid);
     }
 
     worker.hasCommittedTurn = true;
@@ -1622,20 +2034,66 @@ export class ClaudePluginBridge {
 
     const isError = msg.is_error === true || (typeof msg.subtype === 'string' && msg.subtype !== 'success');
     const resultText = typeof msg.result === 'string' ? msg.result.trim() : '';
-    const errors = Array.isArray(msg.errors)
-      ? (msg.errors as unknown[]).map(String).filter((e) => !e.startsWith('[ede_diagnostic]'))
-      : [];
+    const rawErrors = Array.isArray(msg.errors) ? (msg.errors as unknown[]).map(String) : [];
+    const errors = rawErrors.filter((e) => !e.startsWith('[ede_diagnostic]'));
 
     if (!isError && !worker.emittedAnyAssistantText && resultText && !worker.noticeTexts.has(resultText)) {
+      let delta = resultText;
+      if (worker.needsSteerSeparator) {
+        worker.needsSteerSeparator = false;
+        delta = `\n\n${delta}`;
+      }
       worker.emittedAnyAssistantText = true;
-      this.emit({ type: 'text_delta', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId, delta: resultText });
+      this.emit({ type: 'text_delta', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId, delta });
     }
 
     const errText = isError
       ? errors.join('\n') || resultText || `Claude 종료 (${String(msg.subtype || msg.terminal_reason || 'error')})`
       : undefined;
 
-    this.finishTurn(worker, isError ? 1 : 0, errText);
+    if (isError) {
+      if (worker.unstartedMessageUuids.size > 0) {
+        void this.withdrawUnstartedMessages(worker);
+      }
+      if (isPoisonedPreviousMessageIdError([resultText, ...rawErrors])) {
+        this.emit({
+          type: 'notice',
+          adapterId: ADAPTER_ID,
+          tabSessionId: worker.tabSessionId,
+          level: 'warn',
+          text: '이전 Claude 세션이 손상된 메시지 ID(previous_message_id)로 거부되어 자동 초기화했습니다. 다음 턴은 새 세션으로 자동 복구됩니다.',
+        });
+        this.finishTurn(worker, 1, errText, {
+          errorClass: 'session_invalidated',
+          sessionInvalidated: true,
+        });
+        this.closeWorker(worker.tabSessionId);
+        return;
+      }
+      this.finishTurn(worker, 1, errText);
+      return;
+    }
+
+    // Hold `turn_state: idle` and `done` when a mid-turn `priority: "next"` steer is still queued
+    // so the steered follow-up turn streams before a single final `done` is emitted.
+    if (worker.unstartedMessageUuids.size > 0) {
+      worker.awaitingQueuedSteerResult = true;
+      worker.needsSteerSeparator = worker.needsSteerSeparator || worker.emittedAnyAssistantText;
+      worker.emittedAnyAssistantText = false;
+      worker.streamedTextCounts.clear();
+      worker.streamedThinkingCounts.clear();
+      worker.assistantTextCounts.clear();
+      worker.assistantThinkingCounts.clear();
+      worker.emittedTextByMsg.clear();
+      worker.emittedThinkingByMsg.clear();
+      worker.emittedToolIds.clear();
+      worker.blockIndexToItemId.clear();
+      worker.noticeTexts.clear();
+      worker.turnStartedAt = Date.now();
+      return;
+    }
+
+    this.finishTurn(worker, 0);
   }
 
   private emitContextUsage(worker: ClaudeWorkerSession): void {
@@ -1648,15 +2106,34 @@ export class ClaudePluginBridge {
     this.emit({ type: 'usage_delta', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId, used, size });
   }
 
-  private finishTurn(worker: ClaudeWorkerSession, exitCode: number, error?: string): void {
+  private finishTurn(
+    worker: ClaudeWorkerSession,
+    exitCode: number,
+    error?: string,
+    extra?: { errorClass?: AgentErrorClass; usageLimitResetAt?: string | null; sessionInvalidated?: boolean }
+  ): void {
     if (!worker.inTurn) return;
     worker.inTurn = false;
+    worker.activeTurnUuid = null;
+    worker.isCompacting = false;
+    worker.awaitingQueuedSteerResult = false;
+    worker.needsSteerSeparator = false;
+    worker.unstartedMessageUuids.clear();
+    this.emit({
+      type: 'turn_state',
+      adapterId: ADAPTER_ID,
+      tabSessionId: worker.tabSessionId,
+      phase: 'idle',
+    });
     this.emit({
       type: 'done',
       adapterId: ADAPTER_ID,
       tabSessionId: worker.tabSessionId,
       exitCode,
       error,
+      ...(extra?.errorClass ? { errorClass: extra.errorClass } : {}),
+      ...(extra?.usageLimitResetAt !== undefined ? { usageLimitResetAt: extra.usageLimitResetAt } : {}),
+      ...(extra?.sessionInvalidated ? { sessionInvalidated: true } : {}),
     });
   }
 

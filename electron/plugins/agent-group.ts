@@ -6,6 +6,7 @@ import type { BuiltinPluginPackage, DeskHostContext, HostPluginModule } from '..
 import { AGENT_AGY_MANIFEST } from '../../src/plugins/agent-agy/manifest';
 import { AGENT_CLAUDE_MANIFEST } from '../../src/plugins/agent-claude/manifest';
 import { AGENT_CODEX_MANIFEST } from '../../src/plugins/agent-codex/manifest';
+import { AGENT_ORCHESTRATOR_MANIFEST } from '../../src/plugins/agent-orchestrator/manifest';
 import { HUD_TOKEN_BAR_MANIFEST } from '../../src/plugins/hud-token-bar/manifest';
 import { PANE_CHAT_MANIFEST } from '../../src/plugins/pane-chat/manifest';
 import { RUNTIME_CONTEXT_INSPECTOR_MANIFEST } from '../../src/plugins/runtime-context-inspector/manifest';
@@ -13,6 +14,7 @@ import { SIDEBAR_WORKSPACE_MANIFEST } from '../../src/plugins/sidebar-workspace/
 import { agentAgyHostPlugin } from './agent-agy/host';
 import { agentClaudeHostPlugin } from './agent-claude/host';
 import { agentCodexHostPlugin } from './agent-codex/host';
+import { agentOrchestratorHostPlugin } from './agent-orchestrator/host';
 
 const MENTION_SKIP_DIRS = new Set([
   '.git',
@@ -266,6 +268,10 @@ export const AGENT_HOST_PLUGINS: BuiltinPluginPackage[] = [
   {
     manifest: AGENT_CODEX_MANIFEST,
     host: agentCodexHostPlugin as HostPluginModule,
+  },
+  {
+    manifest: AGENT_ORCHESTRATOR_MANIFEST,
+    host: agentOrchestratorHostPlugin as HostPluginModule,
   },
   {
     manifest: PANE_CHAT_MANIFEST,

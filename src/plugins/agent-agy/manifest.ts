@@ -81,7 +81,7 @@ export const AGENT_AGY_MANIFEST: PluginManifest = {
       group: '로컬 실행 권한 (agy CLI)',
       type: 'enum',
       widget: 'select',
-      defaultValue: 'turbo',
+      defaultValue: 'auto',
       options: [
         { value: 'turbo', label: '터보 (전체 자동 허용)' },
         { value: 'auto', label: '자동 (안전 기준 자동 승인)' },

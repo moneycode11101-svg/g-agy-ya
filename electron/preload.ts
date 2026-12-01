@@ -39,7 +39,41 @@ const envInfo = (ipcRenderer.sendSync(IPC.ENV_SYNC) as DeskKernelBridge['env'] |
   safeMode: false,
 };
 
-let introspectionSubCount = 0;
+const busSubscribers = new Set<{ pattern: string; handler: (env: EventEnvelope) => void }>();
+const dispatchBusEvent = (_ev: Electron.IpcRendererEvent, env: EventEnvelope) => {
+  if (!env) return;
+  for (const sub of Array.from(busSubscribers)) {
+    if (matchesTopicPattern(sub.pattern, env.topic)) {
+      try {
+        sub.handler(env);
+      } catch {
+        // Isolate subscriber errors so remaining listeners still receive events
+      }
+    }
+  }
+};
+
+const lifecycleSubscribers = new Set<{ handler: (ev: KernelPluginLifecycleEvent) => void }>();
+const dispatchLifecycleEvent = (_ev: Electron.IpcRendererEvent, ev: KernelPluginLifecycleEvent) => {
+  for (const sub of Array.from(lifecycleSubscribers)) {
+    try {
+      sub.handler(ev);
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
+};
+
+const introspectionSubscribers = new Set<{ handler: (delta: IntrospectionDelta) => void }>();
+const dispatchIntrospectionDelta = (_ev: Electron.IpcRendererEvent, delta: IntrospectionDelta) => {
+  for (const sub of Array.from(introspectionSubscribers)) {
+    try {
+      sub.handler(delta);
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
+};
 
 const deskKernel: DeskKernelBridge = {
   env: Object.freeze(envInfo),
@@ -57,14 +91,19 @@ const deskKernel: DeskKernelBridge = {
       ipcRenderer.send(IPC.BUS_PUBLISH, topic, payload, sourcePluginId);
     },
     subscribe: (pattern: string, handler: (env: EventEnvelope) => void) => {
-      const wrapped = (_ev: Electron.IpcRendererEvent, env: EventEnvelope) => {
-        if (env && matchesTopicPattern(pattern, env.topic)) {
-          handler(env);
-        }
-      };
-      ipcRenderer.on(IPC.BUS_EVENT, wrapped);
+      const entry = { pattern, handler };
+      if (busSubscribers.size === 0) {
+        ipcRenderer.on(IPC.BUS_EVENT, dispatchBusEvent);
+      }
+      busSubscribers.add(entry);
+      let unsubscribed = false;
       return () => {
-        ipcRenderer.removeListener(IPC.BUS_EVENT, wrapped);
+        if (unsubscribed) return;
+        unsubscribed = true;
+        busSubscribers.delete(entry);
+        if (busSubscribers.size === 0) {
+          ipcRenderer.removeListener(IPC.BUS_EVENT, dispatchBusEvent);
+        }
       };
     },
   },
@@ -72,10 +111,19 @@ const deskKernel: DeskKernelBridge = {
   plugins: {
     getBootstrap: () => ipcRenderer.invoke(IPC.PLUGINS_BOOTSTRAP),
     onLifecycleEvent: (handler: (ev: KernelPluginLifecycleEvent) => void) => {
-      const wrapped = (_ev: Electron.IpcRendererEvent, ev: KernelPluginLifecycleEvent) => handler(ev);
-      ipcRenderer.on(IPC.PLUGINS_LIFECYCLE, wrapped);
+      const entry = { handler };
+      if (lifecycleSubscribers.size === 0) {
+        ipcRenderer.on(IPC.PLUGINS_LIFECYCLE, dispatchLifecycleEvent);
+      }
+      lifecycleSubscribers.add(entry);
+      let unsubscribed = false;
       return () => {
-        ipcRenderer.removeListener(IPC.PLUGINS_LIFECYCLE, wrapped);
+        if (unsubscribed) return;
+        unsubscribed = true;
+        lifecycleSubscribers.delete(entry);
+        if (lifecycleSubscribers.size === 0) {
+          ipcRenderer.removeListener(IPC.PLUGINS_LIFECYCLE, dispatchLifecycleEvent);
+        }
       };
     },
   },
@@ -83,19 +131,19 @@ const deskKernel: DeskKernelBridge = {
   introspection: {
     getSnapshot: () => ipcRenderer.invoke(IPC.INTROSPECTION_SNAPSHOT),
     subscribe: (handler: (delta: IntrospectionDelta) => void) => {
-      const wrapped = (_ev: Electron.IpcRendererEvent, delta: IntrospectionDelta) => handler(delta);
-      ipcRenderer.on(IPC.INTROSPECTION_DELTA, wrapped);
-      introspectionSubCount += 1;
-      if (introspectionSubCount === 1) {
+      const entry = { handler };
+      if (introspectionSubscribers.size === 0) {
+        ipcRenderer.on(IPC.INTROSPECTION_DELTA, dispatchIntrospectionDelta);
         ipcRenderer.send(IPC.INTROSPECTION_SUBSCRIBE);
       }
+      introspectionSubscribers.add(entry);
       let unsubscribed = false;
       return () => {
         if (unsubscribed) return;
         unsubscribed = true;
-        ipcRenderer.removeListener(IPC.INTROSPECTION_DELTA, wrapped);
-        introspectionSubCount = Math.max(0, introspectionSubCount - 1);
-        if (introspectionSubCount === 0) {
+        introspectionSubscribers.delete(entry);
+        if (introspectionSubscribers.size === 0) {
+          ipcRenderer.removeListener(IPC.INTROSPECTION_DELTA, dispatchIntrospectionDelta);
           ipcRenderer.send(IPC.INTROSPECTION_UNSUBSCRIBE);
         }
       };

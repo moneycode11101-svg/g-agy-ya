@@ -104,6 +104,8 @@ export interface ChatMessage {
   createdAt: number;
   endedAt?: number;
   streaming?: boolean;
+  /** True when delivered mid-turn as steer guidance rather than starting a fresh turn */
+  steered?: boolean;
 }
 
 export interface ToolDeltaSummary {
@@ -236,10 +238,30 @@ export interface QuestionPrompt {
   questions: QuestionItem[];
 }
 
+export type AgentErrorClass =
+  | 'usage_limit'
+  | 'rate_limited'
+  | 'overloaded'
+  | 'auth_required'
+  | 'context_overflow'
+  | 'permission_denied'
+  | 'session_invalidated'
+  | 'watchdog_stalled'
+  | 'provider_error'
+  | 'unknown';
+
 export type AgyEvent =
   | { type: 'session_init'; adapterId?: string; tabSessionId: string; agyConversationId: string; model?: string }
   | { type: 'session_title'; adapterId?: string; tabSessionId: string; title: string }
   | { type: 'commands_update'; adapterId?: string; commands: Array<{ name: string; description: string }> }
+  | {
+      type: 'turn_state';
+      adapterId?: string;
+      tabSessionId: string;
+      phase: 'started' | 'compacting' | 'compacted' | 'retrying' | 'idle';
+      turnId?: string;
+      retryAtMs?: number;
+    }
   | { type: 'text_delta'; adapterId?: string; tabSessionId: string; delta: string }
   | { type: 'thinking_delta'; adapterId?: string; tabSessionId: string; delta: string }
   | { type: 'focus_update'; adapterId?: string; tabSessionId: string; focus: string }
@@ -266,7 +288,16 @@ export type AgyEvent =
     }
   | { type: 'auth_cleared'; adapterId?: string; tabSessionId?: string }
   | { type: 'metrics'; adapterId?: string; tabSessionId: string; metrics: SessionMetrics }
-  | { type: 'done'; adapterId?: string; tabSessionId: string; exitCode: number; error?: string };
+  | {
+      type: 'done';
+      adapterId?: string;
+      tabSessionId: string;
+      exitCode: number;
+      error?: string;
+      errorClass?: AgentErrorClass;
+      usageLimitResetAt?: string | null;
+      sessionInvalidated?: boolean;
+    };
 
 export type AgentEvent = AgyEvent;
 

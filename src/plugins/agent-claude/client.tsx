@@ -54,7 +54,7 @@ export const agentClaudeClientPlugin: ClientPluginModule<ClaudePluginConfig> = {
         sessionHistory: true,
         interactiveApproval: true,
         userQuestions: true,
-        steering: false,
+        steering: true,
       },
       fallbackModels: FALLBACK_CLAUDE_MODELS,
     };

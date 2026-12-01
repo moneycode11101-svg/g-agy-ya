@@ -1,7 +1,9 @@
 import { create } from 'zustand';
 import {
   agentRpc,
+  type AgentDeliveryMode,
   type AgentModelOption,
+  type AgentSendPromptResult,
   type ClientAgentAdapterDescriptor,
 } from '../../shared/agentProtocol';
 import type {
@@ -18,6 +20,20 @@ import type {
 import { FALLBACK_AGY_MODELS } from '../agent-agy/types';
 import { FALLBACK_CLAUDE_MODELS } from '../agent-claude/types';
 import { FALLBACK_CODEX_MODELS } from '../agent-codex/types';
+import {
+  buildAuthFailureMessage,
+  buildAuthRequestErrorMessage,
+  buildAuthRequiredFallbackMessage,
+  buildAuthSuccessNotice,
+  decideDelivery,
+  getAdapterCliLabel,
+  normalizeDeliveryMode,
+  resolveSteerRpcOutcome,
+  resolveTargetRuntimeState,
+  type ChatPromptDeliveryOption,
+} from './deliveryMatrix';
+
+export { getAdapterCliLabel, type ChatPromptDeliveryOption };
 
 function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -33,6 +49,29 @@ function closeOpenThinkingBlocks(blocks: ChatBlock[], now: number): ChatBlock[] 
     return b;
   });
   return changed ? next : blocks;
+}
+
+/**
+ * Locates the active streaming assistant message even when a mid-turn steered
+ * user message has been appended after it in the timeline.
+ */
+function findActiveAssistantIndex(list: ChatMessage[], toolId?: string): number {
+  if (toolId) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const msg = list[i];
+      if (msg.role === 'assistant' && msg.tools?.some((t) => t.id === toolId)) {
+        return i;
+      }
+    }
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    const msg = list[i];
+    if (msg.role === 'assistant' && msg.streaming) {
+      return i;
+    }
+  }
+  const lastIdx = list.length - 1;
+  return lastIdx >= 0 && list[lastIdx].role === 'assistant' ? lastIdx : -1;
 }
 
 const DEFAULT_FALLBACK_MODELS_BY_ADAPTER: Record<string, AgentModelOption[]> = {
@@ -64,7 +103,7 @@ export interface ChatTabState extends Record<string, unknown> {
 
 export interface ChatRuntimeBridgeCallbacks {
   invokeRpc: <TRes = unknown>(method: string, payload?: unknown) => Promise<TRes>;
-  getPendingMessageMode: () => 'queue' | 'immediate';
+  getPendingMessageMode: () => ChatPromptDeliveryOption;
   updateTabStateBySession: (tabSessionId: string, patch: Partial<ChatTabState>) => void;
   updateTabTitleIfDefault: (groupId: string, tabId: string, prompt: string) => void;
   updateTabTitleBySession: (tabSessionId: string, title: string) => void;
@@ -75,6 +114,8 @@ export interface ChatSessionStoreState {
   messagesBySession: Record<string, ChatMessage[]>;
   metricsBySession: Record<string, SessionMetrics>;
   runningSessions: Record<string, boolean>;
+  activeTurnIdBySession: Record<string, string | null>;
+  compactingSessions: Record<string, boolean>;
   queuedPromptsBySession: Record<string, QueuedPromptItem[]>;
   authPrompts: Record<string, AuthPrompt>;
   permissionPrompts: Record<string, PermissionPrompt>;
@@ -111,7 +152,8 @@ export interface ChatSessionStoreState {
     state: ChatTabState,
     prompt: string,
     images?: string[],
-    delivery?: 'queue' | 'immediate'
+    delivery?: ChatPromptDeliveryOption,
+    expectedTurnId?: string | null
   ) => Promise<void>;
   removeQueuedPrompt: (tabSessionId: string, queueId: string) => void;
   updateQueuedPrompt: (tabSessionId: string, queueId: string, nextPrompt: string) => void;
@@ -152,6 +194,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
   messagesBySession: {},
   metricsBySession: {},
   runningSessions: {},
+  activeTurnIdBySession: {},
+  compactingSessions: {},
   queuedPromptsBySession: {},
   authPrompts: {},
   permissionPrompts: {},
@@ -293,7 +337,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     }));
   },
 
-  sendPrompt: async (groupId, tabId, state, prompt, images, delivery) => {
+  sendPrompt: async (groupId, tabId, state, prompt, images, delivery, expectedTurnId) => {
     const trimmed = prompt.trim();
     const hasImages = Array.isArray(images) && images.length > 0;
     if (!trimmed && !hasImages) return;
@@ -303,18 +347,196 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     const sid = state.sessionId;
     const adapterId = state.adapterId || 'agent-agy';
 
-    if (get().runningSessions[sid]) {
-      const mode = delivery || cbs.getPendingMessageMode();
-      if (mode === 'queue') {
+    const enqueue = () => {
+      set((prev) => ({
+        queuedPromptsBySession: {
+          ...prev.queuedPromptsBySession,
+          [sid]: [...(prev.queuedPromptsBySession[sid] || []), { id: uid('q'), prompt: trimmed, images }],
+        },
+      }));
+    };
+
+    const snap = get();
+    const adapterDesc = snap.availableAdapters.find((a) => a.id === adapterId) || null;
+    const isAdapterOnline =
+      snap.availableAdapters.length > 0 ? Boolean(adapterDesc) : snap.adapterAvailable;
+    const adapterSupportsSteering = Boolean(adapterDesc?.capabilities?.steering);
+    const rawMode: ChatPromptDeliveryOption = delivery || cbs.getPendingMessageMode() || 'auto';
+
+    if (rawMode === 'immediate') {
+      if (!isAdapterOnline) {
+        enqueue();
+        return;
+      }
+      if (snap.runningSessions[sid]) {
+        await get().cancelTurn(sid, adapterId);
+      }
+    } else {
+      const deliveryMode = normalizeDeliveryMode(rawMode);
+      const targetState = resolveTargetRuntimeState({
+        adapterAvailable: isAdapterOnline,
+        hasQuestionPrompt: Boolean(snap.questionPrompts[sid]),
+        hasPermissionPrompt: Boolean(snap.permissionPrompts[sid]),
+        isCompacting: Boolean(snap.compactingSessions[sid]),
+        isRunning: Boolean(snap.runningSessions[sid]),
+      });
+      const activeTurnId = snap.activeTurnIdBySession[sid] ?? null;
+      const effectiveExpectedTurnId = expectedTurnId !== undefined ? expectedTurnId : activeTurnId;
+
+      const decision = decideDelivery({
+        state: targetState,
+        mode: deliveryMode,
+        expectedTurnId: effectiveExpectedTurnId,
+        activeTurnId,
+        adapterSupportsSteering,
+      });
+
+      if (decision.kind === 'queued_offline') {
+        enqueue();
+        return;
+      }
+
+      if (decision.kind === 'refuse') {
+        enqueue();
         set((prev) => ({
-          queuedPromptsBySession: {
-            ...prev.queuedPromptsBySession,
-            [sid]: [...(prev.queuedPromptsBySession[sid] || []), { id: uid('q'), prompt: trimmed, images }],
+          noticesBySession: {
+            ...prev.noticesBySession,
+            [sid]: [
+              ...(prev.noticesBySession[sid] || []).slice(-3),
+              {
+                id: uid('nt'),
+                level: 'info',
+                text:
+                  decision.reason === 'turn_conflict'
+                    ? '진행 중인 턴이 변경되어 스티어링 대신 대기열에 추가했습니다.'
+                    : '현재 상태에서는 스티어링할 수 없어 대기열에 추가했습니다.',
+              },
+            ],
           },
         }));
         return;
       }
-      await get().cancelTurn(sid, adapterId);
+
+      if (decision.deliverAs === 'follow_up' && decision.expect === 'queued') {
+        enqueue();
+        return;
+      }
+
+      if (decision.deliverAs === 'steer') {
+        const now = Date.now();
+        const convId = state.externalSessionId ?? state.agyConversationId ?? null;
+        const steerUserMsg: ChatMessage = {
+          id: uid('u'),
+          role: 'user',
+          text: trimmed,
+          images: images && images.length > 0 ? images : undefined,
+          createdAt: now,
+          steered: true,
+        };
+
+        try {
+          const res = await cbs.invokeRpc<AgentSendPromptResult>(agentRpc(adapterId, 'prompt.send'), {
+            tabSessionId: sid,
+            agyConversationId: convId,
+            externalSessionId: convId,
+            prompt: trimmed,
+            cwd: state.cwd,
+            addDirs: state.addDirs,
+            model: state.model,
+            effort: state.effort,
+            mode: state.mode,
+            images,
+            deliveryMode: 'steer' as AgentDeliveryMode,
+            expectedTurnId: decision.expectedTurnId ?? activeTurnId,
+          });
+
+          const outcome = resolveSteerRpcOutcome(res);
+          if (outcome.action === 'steered_in_flight') {
+            set((prev) => ({
+              messagesBySession: {
+                ...prev.messagesBySession,
+                [sid]: [...(prev.messagesBySession[sid] || []), steerUserMsg],
+              },
+              activeTurnIdBySession: outcome.turnId
+                ? { ...prev.activeTurnIdBySession, [sid]: outcome.turnId }
+                : prev.activeTurnIdBySession,
+              errorsBySession: { ...prev.errorsBySession, [sid]: '' },
+            }));
+            return;
+          }
+
+          if (outcome.action === 'downgrade_to_queue') {
+            enqueue();
+            // If the active turn already finished while the steer RPC was in flight, drain cleanly.
+            if (!get().runningSessions[sid] && !get().errorsBySession[sid]) {
+              const queued = get().queuedPromptsBySession[sid] || [];
+              const head = queued[0];
+              if (head) {
+                const target = cbs.findTabBySessionId(sid);
+                if (target) {
+                  get().removeQueuedPrompt(sid, head.id);
+                  setTimeout(() => {
+                    const fresh = cbs.findTabBySessionId(sid);
+                    if (fresh) {
+                      void get().sendPrompt(
+                        fresh.groupId,
+                        fresh.tabId,
+                        fresh.state,
+                        head.prompt,
+                        head.images,
+                        'follow_up'
+                      );
+                    }
+                  }, 80);
+                }
+              }
+            }
+            return;
+          }
+
+          if (outcome.action === 'auth_required') {
+            set((prev) => {
+              const existingAuth = prev.authPrompts[sid];
+              return {
+                authPrompts: {
+                  ...prev.authPrompts,
+                  [sid]: {
+                    ...existingAuth,
+                    mode: existingAuth?.mode || ('acp' as const),
+                    message: existingAuth?.message || buildAuthRequiredFallbackMessage(adapterId),
+                    pendingRetry: {
+                      groupId,
+                      tabId,
+                      prompt: trimmed,
+                      images,
+                    },
+                  },
+                },
+                errorsBySession: { ...prev.errorsBySession, [sid]: '' },
+              };
+            });
+            return;
+          }
+
+          enqueue();
+          set((prev) => ({
+            errorsBySession: { ...prev.errorsBySession, [sid]: outcome.error },
+          }));
+          return;
+        } catch (err) {
+          enqueue();
+          set((prev) => ({
+            errorsBySession: {
+              ...prev.errorsBySession,
+              [sid]:
+                err instanceof Error
+                  ? err.message
+                  : `에이전트 어댑터(${adapterId})가 비활성화되어 있습니다.`,
+            },
+          }));
+          return;
+        }
+      }
     }
 
     const now = Date.now();
@@ -346,12 +568,14 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         [sid]: [...(prev.messagesBySession[sid] || []), userMsg, assistantMsg],
       },
       runningSessions: { ...prev.runningSessions, [sid]: true },
+      activeTurnIdBySession: { ...prev.activeTurnIdBySession, [sid]: null },
+      compactingSessions: { ...prev.compactingSessions, [sid]: false },
       errorsBySession: { ...prev.errorsBySession, [sid]: '' },
     }));
 
     try {
       const convId = state.externalSessionId ?? state.agyConversationId ?? null;
-      const res = await cbs.invokeRpc<{ ok: boolean; error?: string; authRequired?: boolean }>(
+      const res = await cbs.invokeRpc<AgentSendPromptResult>(
         agentRpc(adapterId, 'prompt.send'),
         {
           tabSessionId: sid,
@@ -364,8 +588,34 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           effort: state.effort,
           mode: state.mode,
           images,
+          deliveryMode: 'follow_up' as AgentDeliveryMode,
         }
       );
+
+      if (res?.ok && res.turnId) {
+        set((prev) => {
+          if (!prev.runningSessions[sid] || prev.activeTurnIdBySession[sid]) return prev;
+          return {
+            activeTurnIdBySession: { ...prev.activeTurnIdBySession, [sid]: res.turnId! },
+          };
+        });
+      }
+
+      if (res && !res.ok && res.steerRefused) {
+        set((prev) => ({
+          messagesBySession: {
+            ...prev.messagesBySession,
+            [sid]: (prev.messagesBySession[sid] || []).filter(
+              (m) => m.id !== userMsg.id && m.id !== assistantMsg.id
+            ),
+          },
+          queuedPromptsBySession: {
+            ...prev.queuedPromptsBySession,
+            [sid]: [...(prev.queuedPromptsBySession[sid] || []), { id: uid('q'), prompt: trimmed, images }],
+          },
+        }));
+        return;
+      }
 
       if (res && !res.ok) {
         set((prev) => {
@@ -382,9 +632,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
                 [sid]: {
                   ...existingAuth,
                   mode: existingAuth?.mode || ('acp' as const),
-                  message:
-                    existingAuth?.message ||
-                    '로컬 agy CLI 로그인이 풀렸습니다. 아래 버튼으로 바로 다시 로그인할 수 있습니다.',
+                  message: existingAuth?.message || buildAuthRequiredFallbackMessage(adapterId),
                   pendingRetry: {
                     groupId,
                     tabId,
@@ -398,6 +646,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           return {
             messagesBySession: { ...prev.messagesBySession, [sid]: list },
             runningSessions: { ...prev.runningSessions, [sid]: false },
+            activeTurnIdBySession: { ...prev.activeTurnIdBySession, [sid]: null },
+            compactingSessions: { ...prev.compactingSessions, [sid]: false },
             authPrompts: nextAuthPrompts,
             errorsBySession: isAuthFlow
               ? { ...prev.errorsBySession, [sid]: '' }
@@ -413,6 +663,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         return {
           messagesBySession: { ...prev.messagesBySession, [sid]: list },
           runningSessions: { ...prev.runningSessions, [sid]: false },
+          activeTurnIdBySession: { ...prev.activeTurnIdBySession, [sid]: null },
+          compactingSessions: { ...prev.compactingSessions, [sid]: false },
           errorsBySession: {
             ...prev.errorsBySession,
             [sid]: err instanceof Error ? err.message : `에이전트 어댑터(${adapterId})가 비활성화되어 있습니다.`,
@@ -498,6 +750,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       return {
         messagesBySession: { ...prev.messagesBySession, [tabSessionId]: msgs },
         runningSessions: { ...prev.runningSessions, [tabSessionId]: false },
+        activeTurnIdBySession: { ...prev.activeTurnIdBySession, [tabSessionId]: null },
+        compactingSessions: { ...prev.compactingSessions, [tabSessionId]: false },
         permissionPrompts: nextPerms,
         questionPrompts: nextQs,
       };
@@ -586,7 +840,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
               ...prev.noticesBySession,
               [tabSessionId]: [
                 ...(prev.noticesBySession[tabSessionId] || []).slice(-3),
-                { id: uid('n'), level: 'info', text: 'agy CLI 로그인이 완료되었습니다.' },
+                { id: uid('n'), level: 'info', text: buildAuthSuccessNotice(adapterId) },
               ],
             },
           }));
@@ -594,7 +848,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         return { ok: true };
       }
 
-      const errMsg = res?.error || 'agy CLI 로그인에 실패했습니다.';
+      const errMsg = res?.error || buildAuthFailureMessage(adapterId);
       set((prev) => {
         const cur = prev.authPrompts[tabSessionId];
         if (!cur) return prev;
@@ -607,7 +861,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       });
       return { ok: false, error: errMsg };
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'agy CLI 로그인 요청에 실패했습니다.';
+      const errMsg = err instanceof Error ? err.message : buildAuthRequestErrorMessage(adapterId);
       set((prev) => {
         const cur = prev.authPrompts[tabSessionId];
         if (!cur) return prev;
@@ -757,6 +1011,43 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       return;
     }
 
+    if (ev.type === 'turn_state') {
+      set((prev) => {
+        if (ev.phase === 'started') {
+          return {
+            activeTurnIdBySession: {
+              ...prev.activeTurnIdBySession,
+              [sid]: ev.turnId || prev.activeTurnIdBySession[sid] || 'active',
+            },
+            compactingSessions: { ...prev.compactingSessions, [sid]: false },
+          };
+        }
+        if (ev.phase === 'compacting') {
+          return {
+            compactingSessions: { ...prev.compactingSessions, [sid]: true },
+          };
+        }
+        if (ev.phase === 'compacted') {
+          return {
+            compactingSessions: { ...prev.compactingSessions, [sid]: false },
+          };
+        }
+        if (ev.phase === 'retrying') {
+          return {
+            ...(ev.turnId
+              ? { activeTurnIdBySession: { ...prev.activeTurnIdBySession, [sid]: ev.turnId } }
+              : {}),
+            compactingSessions: { ...prev.compactingSessions, [sid]: false },
+          };
+        }
+        return {
+          activeTurnIdBySession: { ...prev.activeTurnIdBySession, [sid]: null },
+          compactingSessions: { ...prev.compactingSessions, [sid]: false },
+        };
+      });
+      return;
+    }
+
     if (ev.type === 'auth_required') {
       set((prev) => ({
         authPrompts: {
@@ -882,9 +1173,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     if (ev.type === 'focus_update') {
       set((prev) => {
         const list = [...(prev.messagesBySession[sid] || [])];
-        let last = list[list.length - 1];
-        if (!last || last.role !== 'assistant') {
-          last = {
+        const idx = findActiveAssistantIndex(list);
+        if (idx < 0) {
+          list.push({
             id: uid('a'),
             role: 'assistant',
             text: '',
@@ -893,10 +1184,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             focus: ev.focus,
             createdAt: Date.now(),
             streaming: true,
-          };
-          list.push(last);
+          });
         } else {
-          list[list.length - 1] = { ...last, focus: ev.focus };
+          list[idx] = { ...list[idx], focus: ev.focus };
         }
         return { messagesBySession: { ...prev.messagesBySession, [sid]: list } };
       });
@@ -906,9 +1196,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     if (ev.type === 'steps_update') {
       set((prev) => {
         const list = [...(prev.messagesBySession[sid] || [])];
-        let last = list[list.length - 1];
-        if (!last || last.role !== 'assistant') {
-          last = {
+        const idx = findActiveAssistantIndex(list);
+        if (idx < 0) {
+          list.push({
             id: uid('a'),
             role: 'assistant',
             text: '',
@@ -916,17 +1206,17 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             blocks: [{ id: uid('st'), type: 'steps', items: ev.steps }],
             createdAt: Date.now(),
             streaming: true,
-          };
-          list.push(last);
+          });
         } else {
-          const blocks = [...(last.blocks || [])];
+          const target = list[idx];
+          const blocks = [...(target.blocks || [])];
           const existingIdx = blocks.findIndex((b) => b.type === 'steps');
           if (existingIdx >= 0) {
             blocks[existingIdx] = { ...blocks[existingIdx], type: 'steps', items: ev.steps };
           } else {
             blocks.push({ id: uid('st'), type: 'steps', items: ev.steps });
           }
-          list[list.length - 1] = { ...last, blocks };
+          list[idx] = { ...target, blocks };
         }
         return { messagesBySession: { ...prev.messagesBySession, [sid]: list } };
       });
@@ -937,9 +1227,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       const now = Date.now();
       set((prev) => {
         const list = [...(prev.messagesBySession[sid] || [])];
-        let last = list[list.length - 1];
-        if (!last || last.role !== 'assistant') {
-          last = {
+        const idx = findActiveAssistantIndex(list);
+        if (idx < 0) {
+          list.push({
             id: uid('a'),
             role: 'assistant',
             text: '',
@@ -947,12 +1237,12 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             blocks: [{ id: uid('pl'), type: 'plan', text: ev.plan }],
             createdAt: now,
             streaming: true,
-          };
-          list.push(last);
+          });
         } else {
-          const blocks = closeOpenThinkingBlocks([...(last.blocks || [])], now);
+          const target = list[idx];
+          const blocks = closeOpenThinkingBlocks([...(target.blocks || [])], now);
           blocks.push({ id: uid('pl'), type: 'plan', text: ev.plan });
-          list[list.length - 1] = { ...last, blocks };
+          list[idx] = { ...target, blocks };
         }
         return { messagesBySession: { ...prev.messagesBySession, [sid]: list } };
       });
@@ -963,9 +1253,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       const now = Date.now();
       set((prev) => {
         const list = [...(prev.messagesBySession[sid] || [])];
-        let last = list[list.length - 1];
-        if (!last || last.role !== 'assistant') {
-          last = {
+        const idx = findActiveAssistantIndex(list);
+        if (idx < 0) {
+          list.push({
             id: uid('a'),
             role: 'assistant',
             text: '',
@@ -974,19 +1264,19 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             blocks: [{ id: uid('th'), type: 'thinking', text: ev.delta, startedAt: now }],
             createdAt: now,
             streaming: true,
-          };
-          list.push(last);
+          });
         } else {
-          const blocks = [...(last.blocks || [])];
+          const target = list[idx];
+          const blocks = [...(target.blocks || [])];
           const tail = blocks[blocks.length - 1];
           if (tail && tail.type === 'thinking' && !tail.endedAt) {
             blocks[blocks.length - 1] = { ...tail, text: tail.text + ev.delta };
           } else {
             blocks.push({ id: uid('th'), type: 'thinking', text: ev.delta, startedAt: now });
           }
-          list[list.length - 1] = {
-            ...last,
-            thinking: (last.thinking || '') + ev.delta,
+          list[idx] = {
+            ...target,
+            thinking: (target.thinking || '') + ev.delta,
             blocks,
           };
         }
@@ -999,9 +1289,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       const now = Date.now();
       set((prev) => {
         const list = [...(prev.messagesBySession[sid] || [])];
-        let last = list[list.length - 1];
-        if (!last || last.role !== 'assistant') {
-          last = {
+        const idx = findActiveAssistantIndex(list);
+        if (idx < 0) {
+          list.push({
             id: uid('a'),
             role: 'assistant',
             text: ev.delta,
@@ -1009,21 +1299,21 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             blocks: [{ id: uid('tx'), type: 'text', text: ev.delta }],
             createdAt: now,
             streaming: true,
-          };
-          list.push(last);
+          });
         } else {
-          const blocks = closeOpenThinkingBlocks([...(last.blocks || [])], now);
+          const target = list[idx];
+          const blocks = closeOpenThinkingBlocks([...(target.blocks || [])], now);
           const tail = blocks[blocks.length - 1];
-          let nextFullText = last.text;
+          let nextFullText = target.text;
           if (tail && tail.type === 'text') {
             blocks[blocks.length - 1] = { ...tail, text: tail.text + ev.delta };
-            nextFullText = last.text + ev.delta;
+            nextFullText = target.text + ev.delta;
           } else {
             blocks.push({ id: uid('tx'), type: 'text', text: ev.delta });
-            nextFullText = last.text ? `${last.text}\n\n${ev.delta}` : ev.delta;
+            nextFullText = target.text ? `${target.text}\n\n${ev.delta}` : ev.delta;
           }
-          list[list.length - 1] = {
-            ...last,
+          list[idx] = {
+            ...target,
             text: nextFullText,
             blocks,
           };
@@ -1037,9 +1327,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       const now = Date.now();
       set((prev) => {
         const list = [...(prev.messagesBySession[sid] || [])];
-        let last = list[list.length - 1];
-        if (!last || last.role !== 'assistant') {
-          last = {
+        const idx = findActiveAssistantIndex(list);
+        if (idx < 0) {
+          list.push({
             id: uid('a'),
             role: 'assistant',
             text: '',
@@ -1047,14 +1337,14 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             blocks: [{ id: `tb-${ev.tool.id}`, type: 'tool', tool: ev.tool }],
             createdAt: now,
             streaming: true,
-          };
-          list.push(last);
+          });
         } else {
-          const blocks = closeOpenThinkingBlocks([...(last.blocks || [])], now);
+          const target = list[idx];
+          const blocks = closeOpenThinkingBlocks([...(target.blocks || [])], now);
           blocks.push({ id: `tb-${ev.tool.id}`, type: 'tool', tool: ev.tool });
-          list[list.length - 1] = {
-            ...last,
-            tools: [...(last.tools || []), ev.tool],
+          list[idx] = {
+            ...target,
+            tools: [...(target.tools || []), ev.tool],
             blocks,
           };
         }
@@ -1066,18 +1356,19 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     if (ev.type === 'tool_delta') {
       set((prev) => {
         const list = [...(prev.messagesBySession[sid] || [])];
-        const last = list[list.length - 1];
-        if (!last || last.role !== 'assistant') return prev;
+        const idx = findActiveAssistantIndex(list, ev.toolId);
+        if (idx < 0) return prev;
+        const target = list[idx];
         const append = (cur?: string) => ((cur || '') + ev.delta).slice(-2400);
-        const tools = (last.tools || []).map((t) =>
+        const tools = (target.tools || []).map((t) =>
           t.id === ev.toolId ? { ...t, outputPreview: append(t.outputPreview) } : t
         );
-        const blocks = (last.blocks || []).map((b) =>
+        const blocks = (target.blocks || []).map((b) =>
           b.type === 'tool' && b.tool.id === ev.toolId
             ? { ...b, tool: { ...b.tool, outputPreview: append(b.tool.outputPreview) } }
             : b
         );
-        list[list.length - 1] = { ...last, tools, blocks };
+        list[idx] = { ...target, tools, blocks };
         return { messagesBySession: { ...prev.messagesBySession, [sid]: list } };
       });
       return;
@@ -1087,20 +1378,21 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       const now = Date.now();
       set((prev) => {
         const list = [...(prev.messagesBySession[sid] || [])];
-        const last = list[list.length - 1];
-        if (!last || last.role !== 'assistant') return prev;
+        const idx = findActiveAssistantIndex(list, ev.toolId);
+        if (idx < 0) return prev;
+        const target = list[idx];
         const nextStatus: 'done' | 'error' = ev.isError ? 'error' : 'done';
-        const tools = (last.tools || []).map((t) =>
+        const tools = (target.tools || []).map((t) =>
           t.id === ev.toolId || (!ev.toolId && t.status === 'running')
             ? { ...t, outputPreview: ev.output || t.outputPreview, status: nextStatus, endedAt: now }
             : t
         );
-        const blocks = (last.blocks || []).map((b) =>
+        const blocks = (target.blocks || []).map((b) =>
           b.type === 'tool' && (b.tool.id === ev.toolId || (!ev.toolId && b.tool.status === 'running'))
             ? { ...b, tool: { ...b.tool, outputPreview: ev.output || b.tool.outputPreview, status: nextStatus, endedAt: now } }
             : b
         );
-        list[list.length - 1] = { ...last, tools, blocks };
+        list[idx] = { ...target, tools, blocks };
         return { messagesBySession: { ...prev.messagesBySession, [sid]: list } };
       });
       return;
@@ -1108,9 +1400,17 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
 
     if (ev.type === 'done') {
       const now = Date.now();
+      if (ev.sessionInvalidated === true) {
+        cbs?.updateTabStateBySession(sid, {
+          externalSessionId: null,
+          agyConversationId: null,
+        });
+      }
+
       const queued = get().queuedPromptsBySession[sid] || [];
       const nextQueuedItem = queued[0];
-      const remainingQueue = queued.slice(1);
+      const shouldDequeue = Boolean(nextQueuedItem && !ev.error && cbs);
+      const remainingQueue = shouldDequeue ? queued.slice(1) : queued;
 
       set((prev) => {
         const list = (prev.messagesBySession[sid] || []).map((m) =>
@@ -1142,6 +1442,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         return {
           messagesBySession: { ...prev.messagesBySession, [sid]: list },
           runningSessions: { ...prev.runningSessions, [sid]: false },
+          activeTurnIdBySession: { ...prev.activeTurnIdBySession, [sid]: null },
+          compactingSessions: { ...prev.compactingSessions, [sid]: false },
           queuedPromptsBySession: { ...prev.queuedPromptsBySession, [sid]: remainingQueue },
           authPrompts: nextAuth,
           permissionPrompts: nextPerms,
@@ -1150,13 +1452,13 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         };
       });
 
-      if (nextQueuedItem && !ev.error && cbs) {
-        const target = cbs.findTabBySessionId(sid);
-        if (target) {
-          setTimeout(() => {
+      if (shouldDequeue && nextQueuedItem && cbs) {
+        setTimeout(() => {
+          const target = cbs.findTabBySessionId(sid);
+          if (target) {
             void get().sendPrompt(target.groupId, target.tabId, target.state, nextQueuedItem.prompt, nextQueuedItem.images);
-          }, 80);
-        }
+          }
+        }, 80);
       }
     }
   },
@@ -1166,6 +1468,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       const messagesBySession = { ...prev.messagesBySession };
       const metricsBySession = { ...prev.metricsBySession };
       const runningSessions = { ...prev.runningSessions };
+      const activeTurnIdBySession = { ...prev.activeTurnIdBySession };
+      const compactingSessions = { ...prev.compactingSessions };
       const queuedPromptsBySession = { ...prev.queuedPromptsBySession };
       const authPrompts = { ...prev.authPrompts };
       const permissionPrompts = { ...prev.permissionPrompts };
@@ -1175,6 +1479,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       delete messagesBySession[tabSessionId];
       delete metricsBySession[tabSessionId];
       delete runningSessions[tabSessionId];
+      delete activeTurnIdBySession[tabSessionId];
+      delete compactingSessions[tabSessionId];
       delete queuedPromptsBySession[tabSessionId];
       delete authPrompts[tabSessionId];
       delete permissionPrompts[tabSessionId];
@@ -1185,6 +1491,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         messagesBySession,
         metricsBySession,
         runningSessions,
+        activeTurnIdBySession,
+        compactingSessions,
         queuedPromptsBySession,
         authPrompts,
         permissionPrompts,

@@ -7,7 +7,7 @@ import {
 
 export interface PaneChatConfig extends Record<string, unknown> {
   sendKey: 'enter' | 'cmd-enter';
-  pendingMessageMode: 'queue' | 'immediate';
+  pendingMessageMode: 'auto' | 'queue' | 'immediate';
   confirmCloseRunning: boolean;
   defaultCwd: string;
   warnOnCacheReset: boolean;
@@ -55,16 +55,18 @@ export const PANE_CHAT_MANIFEST: PluginManifest = {
     {
       key: 'pendingMessageMode',
       label: '응답 중 후속 메시지',
-      description: '에이전트가 응답 중일 때 보낸 메시지를 대기열에 쌓거나 즉시 중단 후 보냅니다.',
+      description:
+        '에이전트가 응답 중일 때 지원 어댑터는 진행 중 턴에 스티어링하고, 미지원·질문 대기·압축 중에는 대기열에 안전하게 쌓습니다.',
       group: '입력 · 탭 안전장치',
       type: 'segmented',
       widget: 'segmented',
-      defaultValue: 'queue',
+      defaultValue: 'auto',
       options: [
+        { value: 'auto', label: '자동 (스티어링·대기열)' },
         { value: 'queue', label: '대기열에 추가' },
         { value: 'immediate', label: '즉시 보내기' },
       ],
-      keywords: ['대기 중인 메시지', '후속', '대기열', '즉시 전송', '큐'],
+      keywords: ['대기 중인 메시지', '후속', '대기열', '즉시 전송', '큐', '스티어링', 'steer', '자동'],
     },
     {
       key: 'confirmCloseRunning',

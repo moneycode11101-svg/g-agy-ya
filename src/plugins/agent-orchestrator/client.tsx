@@ -1,0 +1,1394 @@
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Activity,
+  AlertTriangle,
+  Network,
+  RefreshCw,
+  RotateCcw,
+  Settings2,
+  ShieldAlert,
+  Square,
+  X,
+} from 'lucide-react';
+import { create } from 'zustand';
+import {
+  PANE_WIDGET_ANCHORS,
+  SchemaSettingsForm,
+  type ClientPluginModule,
+  type DeskClientContext,
+  type PaneTabRecord,
+} from '../../kernel/client';
+import { fmtAgo, shortModelLabel } from '../../utils/formatKo';
+import { AGENT_ORCHESTRATOR_MANIFEST } from './manifest';
+import {
+  ORCHESTRATOR_BUS,
+  ORCHESTRATOR_RPC,
+  type CooldownRecord,
+  type OrchestratorPluginConfig,
+  type OrchestratorRole,
+  type OrchestratorStatusSnapshot,
+  type OrchestratorTaskRecord,
+  type OrchestratorTaskStatus,
+  type QuotaHealthState,
+  type QuotaScopeKey,
+  type RouteProvenance,
+  type RouteResolutionDecision,
+  type WatchdogStage,
+} from './types';
+
+const PREVIEW_ROLES: readonly OrchestratorRole[] = [
+  'planner',
+  'coder',
+  'reviewer',
+  'researcher',
+  'fast',
+];
+
+const ROLE_LABELS: Record<OrchestratorRole, string> = {
+  planner: '기획',
+  coder: '구현',
+  reviewer: '리뷰',
+  researcher: '조사',
+  fast: '고속',
+  general: '일반',
+};
+
+const WATCHDOG_LABELS: Record<WatchdogStage, string> = {
+  idle: '대기',
+  connecting: '연결 중',
+  requesting: '요청 중',
+  streaming: '스트리밍',
+  tool_running: '도구 실행',
+  awaiting_user: '사용자 대기',
+  retrying: '재시도 중',
+  settled: '완료',
+};
+
+const TASK_STATUS_META: Record<
+  OrchestratorTaskStatus,
+  { label: string; color: string; active: boolean }
+> = {
+  queued: { label: '대기', color: 'var(--muted)', active: true },
+  running: { label: '실행 중', color: 'var(--accent)', active: true },
+  awaiting_user: { label: '확인 대기', color: 'var(--warn)', active: true },
+  completed: { label: '완료', color: 'var(--ok)', active: false },
+  failed: { label: '실패', color: 'var(--danger)', active: false },
+  cancelled: { label: '취소됨', color: 'var(--muted)', active: false },
+  stalled: { label: '스톨 중단', color: 'var(--danger)', active: false },
+};
+
+const PROVENANCE_LABELS: Partial<Record<RouteProvenance, string>> = {
+  direct_pin: '직접 고정',
+  explicit_target: '명시 지정',
+  user_role_override: '역할 설정',
+  role_primary: '역할 기본',
+  quota_fallback: '쿼타 폴백',
+  cooldown_fallback: '쿨다운 폴백',
+  system_default: '시스템 기본',
+};
+
+const QUOTA_HEALTH_META: Record<QuotaHealthState, { label: string; color: string }> = {
+  healthy: { label: '정상', color: 'var(--ok)' },
+  warning: { label: '주의', color: 'var(--warn)' },
+  danger: { label: '위험', color: 'var(--danger)' },
+  depleted: { label: '고갈', color: 'var(--danger)' },
+  unknown: { label: '미조회', color: 'var(--muted)' },
+};
+
+function adapterMeta(adapterId: string): { label: string; color: string } {
+  if (adapterId === 'agent-agy') return { label: '반중력', color: '#3b82f6' };
+  if (adapterId === 'agent-claude') return { label: 'Claude', color: '#d97706' };
+  if (adapterId === 'agent-codex') return { label: 'Codex', color: '#10b981' };
+  return { label: adapterId, color: 'var(--muted)' };
+}
+
+function formatRemainingMs(expiresAtMs: number): string {
+  const sec = Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000));
+  if (sec < 60) return `${sec}초`;
+  const min = Math.ceil(sec / 60);
+  if (min < 60) return `${min}분`;
+  const h = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `${h}시간 ${remMin}분` : `${h}시간`;
+}
+
+function isStatusSnapshot(val: unknown): val is OrchestratorStatusSnapshot {
+  if (!val || typeof val !== 'object') return false;
+  const v = val as Record<string, unknown>;
+  return Array.isArray(v.tasks) && typeof v.brakeState === 'string';
+}
+
+function extractTaskRecord(val: unknown): OrchestratorTaskRecord | null {
+  if (!val || typeof val !== 'object') return null;
+  const v = val as Record<string, unknown>;
+  if (typeof v.taskId === 'string' && typeof v.status === 'string') {
+    return v as unknown as OrchestratorTaskRecord;
+  }
+  if (v.task && typeof v.task === 'object') {
+    const inner = v.task as Record<string, unknown>;
+    if (typeof inner.taskId === 'string' && typeof inner.status === 'string') {
+      return inner as unknown as OrchestratorTaskRecord;
+    }
+  }
+  return null;
+}
+
+interface OrchestratorUiStoreState {
+  snapshot: OrchestratorStatusSnapshot | null;
+  routingPreviews: Partial<Record<OrchestratorRole, RouteResolutionDecision>>;
+  loading: boolean;
+  loadingRouting: boolean;
+  cancellingTaskIds: Record<string, boolean>;
+  clearingCooldownKey: string | null;
+  resettingBrake: boolean;
+  lastError: string | null;
+
+  setSnapshot: (snap: OrchestratorStatusSnapshot) => void;
+  upsertTask: (task: OrchestratorTaskRecord) => void;
+  setRoutingPreviews: (next: Partial<Record<OrchestratorRole, RouteResolutionDecision>>) => void;
+  setLoading: (v: boolean) => void;
+  setLoadingRouting: (v: boolean) => void;
+  setCancellingTask: (taskId: string, v: boolean) => void;
+  setClearingCooldownKey: (key: string | null) => void;
+  setResettingBrake: (v: boolean) => void;
+  setLastError: (err: string | null) => void;
+  reset: () => void;
+}
+
+const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
+  snapshot: null,
+  routingPreviews: {},
+  loading: false,
+  loadingRouting: false,
+  cancellingTaskIds: {},
+  clearingCooldownKey: null,
+  resettingBrake: false,
+  lastError: null,
+
+  setSnapshot: (snapshot) => set({ snapshot, lastError: null }),
+
+  upsertTask: (task) =>
+    set((prev) => {
+      if (!prev.snapshot) return prev;
+      const existingIdx = prev.snapshot.tasks.findIndex((t) => t.taskId === task.taskId);
+      const nextTasks =
+        existingIdx >= 0
+          ? prev.snapshot.tasks.map((t, idx) => (idx === existingIdx ? task : t))
+          : [task, ...prev.snapshot.tasks].slice(0, 50);
+      const activeTaskCount = nextTasks.filter(
+        (t) => t.status === 'running' || t.status === 'awaiting_user'
+      ).length;
+      const queuedTaskCount = nextTasks.filter((t) => t.status === 'queued').length;
+      return {
+        snapshot: {
+          ...prev.snapshot,
+          tasks: nextTasks,
+          activeTaskCount,
+          queuedTaskCount,
+          updatedAtMs: Date.now(),
+        },
+      };
+    }),
+
+  setRoutingPreviews: (routingPreviews) => set({ routingPreviews }),
+  setLoading: (loading) => set({ loading }),
+  setLoadingRouting: (loadingRouting) => set({ loadingRouting }),
+  setCancellingTask: (taskId, v) =>
+    set((prev) => {
+      const next = { ...prev.cancellingTaskIds };
+      if (v) next[taskId] = true;
+      else delete next[taskId];
+      return { cancellingTaskIds: next };
+    }),
+  setClearingCooldownKey: (clearingCooldownKey) => set({ clearingCooldownKey }),
+  setResettingBrake: (resettingBrake) => set({ resettingBrake }),
+  setLastError: (lastError) => set({ lastError }),
+  reset: () =>
+    set({
+      snapshot: null,
+      routingPreviews: {},
+      loading: false,
+      loadingRouting: false,
+      cancellingTaskIds: {},
+      clearingCooldownKey: null,
+      resettingBrake: false,
+      lastError: null,
+    }),
+}));
+
+interface OrchestratorActions {
+  refreshStatus: () => Promise<void>;
+  refreshRoutingPreviews: () => Promise<void>;
+  cancelTask: (taskId: string) => Promise<void>;
+  clearCooldown: (adapterId?: string, quotaScope?: QuotaScopeKey) => Promise<void>;
+  resetBrake: () => Promise<void>;
+  openSettings: () => void;
+}
+
+const OrchestratorPopoverPanel: React.FC<{
+  open: boolean;
+  anchorRef: React.RefObject<HTMLButtonElement | null>;
+  placement: 'down' | 'up';
+  onClose: () => void;
+  ctx: DeskClientContext<OrchestratorPluginConfig>;
+  actions: OrchestratorActions;
+}> = ({ open, anchorRef, placement, onClose, ctx, actions }) => {
+  const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+  const routingPreviews = useOrchestratorUiStore((s) => s.routingPreviews);
+  const loading = useOrchestratorUiStore((s) => s.loading);
+  const loadingRouting = useOrchestratorUiStore((s) => s.loadingRouting);
+  const cancellingTaskIds = useOrchestratorUiStore((s) => s.cancellingTaskIds);
+  const clearingCooldownKey = useOrchestratorUiStore((s) => s.clearingCooldownKey);
+  const resettingBrake = useOrchestratorUiStore((s) => s.resettingBrake);
+  const lastError = useOrchestratorUiStore((s) => s.lastError);
+  const cfg = ctx.config.useConfig();
+
+  const [tab, setTab] = useState<'tasks' | 'health' | 'routing'>('tasks');
+  const [coords, setCoords] = useState<{ top: number; left: number; maxHeight: number } | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    void actions.refreshStatus();
+  }, [open, actions]);
+
+  useEffect(() => {
+    if (!open || tab !== 'routing') return;
+    void actions.refreshRoutingPreviews();
+  }, [open, tab, actions]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setCoords(null);
+      return;
+    }
+    const updatePosition = () => {
+      const btn = anchorRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      const panelWidth = Math.min(392, window.innerWidth - 24);
+      const estimatedMaxHeight = Math.min(480, window.innerHeight - 36);
+      const margin = 12;
+
+      let left = placement === 'down' ? rect.right - panelWidth : rect.left;
+      if (left + panelWidth > window.innerWidth - margin) {
+        left = window.innerWidth - panelWidth - margin;
+      }
+      if (left < margin) left = margin;
+
+      if (placement === 'down') {
+        const top = rect.bottom + 8;
+        const maxHeight = Math.max(220, Math.min(estimatedMaxHeight, window.innerHeight - top - margin));
+        setCoords({ top, left, maxHeight });
+      } else {
+        const availableAbove = rect.top - 8 - margin;
+        const maxHeight = Math.max(220, Math.min(estimatedMaxHeight, availableAbove));
+        const panelHeight = panelRef.current?.offsetHeight || maxHeight;
+        const top = Math.max(margin, rect.top - 8 - Math.min(panelHeight, maxHeight));
+        setCoords({ top, left, maxHeight });
+      }
+    };
+
+    updatePosition();
+    const raf = requestAnimationFrame(updatePosition);
+    window.addEventListener('resize', updatePosition);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', updatePosition);
+    };
+  }, [open, anchorRef, placement, tab, snapshot?.tasks.length, snapshot?.cooldowns.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (panelRef.current?.contains(target)) return;
+      if (anchorRef.current?.contains(target)) return;
+      onClose();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, anchorRef, onClose]);
+
+  if (!open || typeof document === 'undefined') return null;
+
+  const tasks = snapshot?.tasks ?? [];
+  const sortedTasks = [...tasks].sort((a, b) => {
+    const aActive = TASK_STATUS_META[a.status]?.active ? 1 : 0;
+    const bActive = TASK_STATUS_META[b.status]?.active ? 1 : 0;
+    if (aActive !== bActive) return bActive - aActive;
+    return b.createdAtMs - a.createdAtMs;
+  });
+  const activeCount = snapshot?.activeTaskCount ?? 0;
+  const queuedCount = snapshot?.queuedTaskCount ?? 0;
+  const cooldowns = snapshot?.cooldowns ?? [];
+  const slots = snapshot?.slots ?? [];
+  const quotaStates = snapshot?.quotaStates ?? [];
+  const brakeState = snapshot?.brakeState ?? 'closed';
+  const hasHealthAlert =
+    brakeState !== 'closed' ||
+    cooldowns.length > 0 ||
+    quotaStates.some((q) => q.state === 'danger' || q.state === 'depleted');
+
+  const roleConfigAdapter = (role: OrchestratorRole): string => {
+    if (role === 'planner') return String(cfg.plannerAdapter || 'agent-agy');
+    if (role === 'coder') return String(cfg.coderAdapter || 'agent-codex');
+    if (role === 'reviewer') return String(cfg.reviewerAdapter || 'agent-claude');
+    if (role === 'researcher') return String(cfg.researcherAdapter || 'agent-agy');
+    if (role === 'fast') return String(cfg.fastAdapter || 'agent-agy');
+    return 'agent-agy';
+  };
+
+  return createPortal(
+    <div
+      ref={panelRef}
+      onClick={(e) => e.stopPropagation()}
+      className="fixed z-[160] w-[392px] max-w-[calc(100vw-24px)] rounded-2xl border flex flex-col overflow-hidden text-xs"
+      style={{
+        top: coords ? `${coords.top}px` : '-9999px',
+        left: coords ? `${coords.left}px` : '-9999px',
+        maxHeight: coords ? `${coords.maxHeight}px` : '480px',
+        background: 'var(--card)',
+        borderColor: 'var(--border-strong)',
+        color: 'var(--fg)',
+        boxShadow: 'var(--shadow-popover)',
+      }}
+    >
+      {/* 헤더 */}
+      <div
+        className="px-3.5 py-2.5 border-b flex items-center justify-between gap-2 shrink-0"
+        style={{ borderColor: 'var(--border)' }}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <Network size={14} style={{ color: 'var(--accent)' }} className="shrink-0" />
+          <span className="font-semibold text-[12.5px] truncate">멀티모델 오케스트레이터</span>
+          <span
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-mono shrink-0"
+            style={{
+              background: 'var(--surface)',
+              color: snapshot?.mcpListening ? 'var(--ok)' : 'var(--muted)',
+            }}
+            title={
+              snapshot?.mcpListening && snapshot.mcpPort
+                ? `로컬 루프백 MCP 서버 127.0.0.1:${snapshot.mcpPort}`
+                : '루프백 MCP 서버 대기 중'
+            }
+          >
+            <span
+              className="w-1.5 h-1.5 rounded-full"
+              style={{ background: snapshot?.mcpListening ? 'var(--ok)' : 'var(--muted)' }}
+            />
+            <span>{snapshot?.mcpListening && snapshot.mcpPort ? `:${snapshot.mcpPort}` : '오프라인'}</span>
+          </span>
+        </div>
+
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => void actions.refreshStatus()}
+            className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
+            style={{ color: 'var(--muted)' }}
+            title="상태 새로고침"
+          >
+            <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              actions.openSettings();
+            }}
+            className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
+            style={{ color: 'var(--muted)' }}
+            title="오케스트레이터 설정 열기"
+          >
+            <Settings2 size={12} />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
+            style={{ color: 'var(--muted)' }}
+            title="닫기 (Esc)"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      </div>
+
+      {/* 서킷 브레이크 경고 배너 */}
+      {brakeState !== 'closed' && (
+        <div
+          className="px-3.5 py-2 border-b flex items-center justify-between gap-2 shrink-0"
+          style={{
+            background: 'color-mix(in srgb, var(--danger) 10%, var(--card))',
+            borderColor: 'color-mix(in srgb, var(--danger) 30%, var(--border))',
+          }}
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <ShieldAlert size={14} style={{ color: 'var(--danger)' }} className="shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="font-semibold text-[11.5px]" style={{ color: 'var(--danger)' }}>
+                {brakeState === 'open' ? '서킷 브레이크 열림 (비대면 위임 일시 차단)' : '서킷 브레이크 복구 프로브 중'}
+              </div>
+              {snapshot?.brakeReason && (
+                <div className="text-[11px] truncate" style={{ color: 'var(--fg-soft)' }}>
+                  {snapshot.brakeReason}
+                </div>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={resettingBrake}
+            onClick={() => void actions.resetBrake()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium cursor-pointer shrink-0 disabled:opacity-50"
+            style={{ background: 'var(--danger)', color: '#fff' }}
+          >
+            <RotateCcw size={10} className={resettingBrake ? 'animate-spin' : ''} />
+            <span>리셋</span>
+          </button>
+        </div>
+      )}
+
+      {/* 탭 바 */}
+      <div
+        className="px-3.5 pt-2 flex items-center gap-4 border-b shrink-0"
+        style={{ borderColor: 'var(--border)' }}
+      >
+        {(
+          [
+            ['tasks', `위임 태스크${activeCount + queuedCount > 0 ? ` (${activeCount + queuedCount})` : ''}`],
+            ['health', `슬롯 · 쿨다운${cooldowns.length > 0 ? ` (${cooldowns.length})` : ''}`],
+            ['routing', '역할 라우팅'],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setTab(key)}
+            className="pb-2 text-[11.5px] font-medium cursor-pointer transition-colors relative flex items-center gap-1"
+            style={{
+              color: tab === key ? 'var(--fg)' : 'var(--muted)',
+              borderBottom: tab === key ? '1.5px solid var(--fg)' : '1.5px solid transparent',
+            }}
+          >
+            <span>{label}</span>
+            {key === 'health' && hasHealthAlert && (
+              <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--warn)' }} />
+            )}
+          </button>
+        ))}
+      </div>
+
+      {/* 본문 스크롤 */}
+      <div className="flex-1 min-h-0 overflow-y-auto scroll-thin p-3 space-y-2.5">
+        {lastError && !snapshot && (
+          <div
+            className="rounded-xl border px-3 py-2 text-[11.5px]"
+            style={{
+              background: 'var(--surface)',
+              borderColor: 'var(--border)',
+              color: 'var(--muted)',
+            }}
+          >
+            호스트 오케스트레이터 응답 대기 중 ({lastError})
+          </div>
+        )}
+
+        {tab === 'tasks' && (
+          <>
+            {sortedTasks.length === 0 ? (
+              <div className="py-6 px-3 text-center space-y-1.5">
+                <div className="text-[12.5px] font-medium" style={{ color: 'var(--fg-soft)' }}>
+                  진행 중이거나 최근 완료된 위임 태스크가 없습니다
+                </div>
+                <div className="text-[11px] leading-relaxed" style={{ color: 'var(--muted)' }}>
+                  채팅 세션에서 <code className="font-mono">delegate_task</code>로 타 모델(반중력·Claude·Codex)에
+                  작업을 위임하면 이곳에서 워치독·슬롯·진행 상태를 실시간으로 확인하고 취소할 수 있습니다.
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {sortedTasks.slice(0, 12).map((t) => {
+                  const st = TASK_STATUS_META[t.status] || TASK_STATUS_META.running;
+                  const ad = adapterMeta(t.adapterId);
+                  const isCancelling = Boolean(cancellingTaskIds[t.taskId]);
+                  const provLabel = t.provenance ? PROVENANCE_LABELS[t.provenance] : undefined;
+                  return (
+                    <div
+                      key={t.taskId}
+                      className="rounded-xl border p-2.5 space-y-1.5"
+                      style={{
+                        background: st.active ? 'var(--bg)' : 'var(--surface)',
+                        borderColor: st.active ? 'var(--border-strong)' : 'var(--border)',
+                      }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span
+                              className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                              style={{ background: 'var(--surface-active)', color: 'var(--fg-soft)' }}
+                            >
+                              {ROLE_LABELS[t.role] || t.role}
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium">
+                              <span className="w-1.5 h-1.5 rounded-full" style={{ background: ad.color }} />
+                              <span>{ad.label}</span>
+                            </span>
+                            <span className="text-[10.5px] font-mono truncate max-w-[130px]" style={{ color: 'var(--muted)' }}>
+                              {shortModelLabel(t.model)}
+                            </span>
+                            {t.depth > 1 && (
+                              <span
+                                className="text-[10px] font-mono px-1 rounded"
+                                style={{ background: 'var(--surface)', color: 'var(--muted)' }}
+                              >
+                                d{t.depth}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 text-[12px] font-medium truncate" style={{ color: 'var(--fg)' }}>
+                            {t.title || t.prompt}
+                          </div>
+                        </div>
+
+                        {st.active && (
+                          <button
+                            type="button"
+                            disabled={isCancelling}
+                            onClick={() => void actions.cancelTask(t.taskId)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-medium cursor-pointer shrink-0 transition-opacity hover:opacity-90 disabled:opacity-50"
+                            style={{
+                              background: 'color-mix(in srgb, var(--danger) 12%, var(--surface))',
+                              color: 'var(--danger)',
+                            }}
+                            title="이 위임 태스크 중단"
+                          >
+                            <Square size={9} />
+                            <span>{isCancelling ? '취소 중' : '취소'}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="inline-flex items-center gap-1 font-medium" style={{ color: st.color }}>
+                            {t.status === 'running' && (
+                              <span
+                                className="w-1.5 h-1.5 rounded-full animate-pulse"
+                                style={{ background: st.color }}
+                              />
+                            )}
+                            <span>{st.label}</span>
+                          </span>
+                          <span>·</span>
+                          <span className="inline-flex items-center gap-1">
+                            <Activity size={10} />
+                            <span>{WATCHDOG_LABELS[t.watchdogStage] || t.watchdogStage}</span>
+                          </span>
+                          {provLabel && (t.provenance === 'quota_fallback' || t.provenance === 'cooldown_fallback' || t.provenance === 'direct_pin') && (
+                            <>
+                              <span>·</span>
+                              <span
+                                className="px-1 py-[1px] rounded text-[10px]"
+                                style={{
+                                  background:
+                                    t.provenance === 'direct_pin'
+                                      ? 'var(--surface-active)'
+                                      : 'color-mix(in srgb, var(--warn) 14%, var(--surface))',
+                                  color: t.provenance === 'direct_pin' ? 'var(--fg-soft)' : 'var(--warn)',
+                                }}
+                              >
+                                {provLabel}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        <span className="num shrink-0">{fmtAgo(t.startedAtMs || t.createdAtMs) || '방금'}</span>
+                      </div>
+
+                      {t.error ? (
+                        <div
+                          className="rounded-lg px-2 py-1 text-[11px] break-words"
+                          style={{
+                            background: 'color-mix(in srgb, var(--danger) 8%, var(--card))',
+                            color: 'var(--danger)',
+                          }}
+                        >
+                          {t.errorClass ? `[${t.errorClass}] ` : ''}
+                          {t.error}
+                        </div>
+                      ) : t.partialOutputPreview ? (
+                        <div
+                          className="text-[11px] line-clamp-2 break-words"
+                          style={{ color: 'var(--fg-soft)' }}
+                        >
+                          {t.partialOutputPreview}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        )}
+
+        {tab === 'health' && (
+          <div className="space-y-3">
+            {/* 프로바이더 슬롯 */}
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
+                프로바이더 동시성 슬롯 (턴 단위 세마포어)
+              </div>
+              <div
+                className="rounded-xl border divide-y overflow-hidden"
+                style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+              >
+                {slots.length > 0 ? (
+                  slots.map((s) => {
+                    const ad = adapterMeta(s.adapterId);
+                    const pct = s.limit > 0 ? Math.min(100, Math.round((s.active / s.limit) * 100)) : 0;
+                    return (
+                      <div
+                        key={s.adapterId}
+                        className="px-3 py-2 flex items-center gap-2.5"
+                        style={{ borderColor: 'var(--border)' }}
+                      >
+                        <span className="inline-flex items-center gap-1.5 w-16 shrink-0 text-[11.5px] font-medium">
+                          <span className="w-1.5 h-1.5 rounded-full" style={{ background: ad.color }} />
+                          <span>{ad.label}</span>
+                        </span>
+                        <div className="flex-1 track">
+                          <div
+                            className="track-fill"
+                            style={{ width: `${pct}%`, background: ad.color }}
+                          />
+                        </div>
+                        <span className="num text-[11px] font-semibold shrink-0">
+                          {s.active}/{s.limit}
+                        </span>
+                        {s.queued > 0 && (
+                          <span
+                            className="num text-[10px] px-1.5 py-0.5 rounded-full shrink-0"
+                            style={{
+                              background: 'color-mix(in srgb, var(--warn) 14%, var(--surface))',
+                              color: 'var(--warn)',
+                            }}
+                          >
+                            +{s.queued} 대기
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="px-3 py-2 text-[11px]" style={{ color: 'var(--muted)' }}>
+                    슬롯 정보를 불러오는 중입니다.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 쿼타 헬스 */}
+            {quotaStates.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
+                  쿼타 풀 상태 (70% 주의 · 85% 위험)
+                </div>
+                <div
+                  className="rounded-xl border divide-y overflow-hidden"
+                  style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                >
+                  {quotaStates.map((q) => {
+                    const ad = adapterMeta(q.adapterId);
+                    const hm = QUOTA_HEALTH_META[q.state] || QUOTA_HEALTH_META.unknown;
+                    return (
+                      <div
+                        key={`${q.adapterId}:${q.quotaScope}`}
+                        className="px-3 py-2 flex items-center justify-between gap-2 text-[11.5px]"
+                        style={{ borderColor: 'var(--border)' }}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: ad.color }} />
+                          <span className="font-medium">{ad.label}</span>
+                          <span className="font-mono text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                            {q.quotaScope}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {q.maxUsedPct != null && (
+                            <span className="num text-[11px]" style={{ color: 'var(--fg-soft)' }}>
+                              {Math.round(q.maxUsedPct)}%
+                            </span>
+                          )}
+                          <span
+                            className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                            style={{
+                              background: 'var(--surface)',
+                              color: hm.color,
+                            }}
+                          >
+                            {hm.label}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 활성 쿨다운 */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
+                  활성 쿨다운 ({cooldowns.length})
+                </span>
+                {cooldowns.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={clearingCooldownKey !== null}
+                    onClick={() => void actions.clearCooldown()}
+                    className="text-[11px] px-2 py-0.5 rounded-md hover:bg-[var(--surface)] cursor-pointer disabled:opacity-50"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    전체 해제
+                  </button>
+                )}
+              </div>
+              {cooldowns.length === 0 ? (
+                <div
+                  className="rounded-xl border px-3 py-2 text-[11px]"
+                  style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--muted)' }}
+                >
+                  현재 쿨다운에 걸린 프로바이더가 없습니다.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {cooldowns.map((cd: CooldownRecord) => {
+                    const key = `${cd.adapterId}::${cd.quotaScope}`;
+                    const ad = adapterMeta(cd.adapterId);
+                    const busy = clearingCooldownKey === key || clearingCooldownKey === '*';
+                    return (
+                      <div
+                        key={key}
+                        className="rounded-xl border px-3 py-2 flex items-center justify-between gap-2"
+                        style={{
+                          background: 'color-mix(in srgb, var(--warn) 8%, var(--bg))',
+                          borderColor: 'color-mix(in srgb, var(--warn) 30%, var(--border))',
+                        }}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-[11.5px] font-medium">
+                            <AlertTriangle size={11} style={{ color: 'var(--warn)' }} className="shrink-0" />
+                            <span>{ad.label}</span>
+                            <span className="font-mono text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                              ({cd.quotaScope})
+                            </span>
+                            <span className="num text-[10.5px]" style={{ color: 'var(--warn)' }}>
+                              {formatRemainingMs(cd.expiresAtMs)} 남음
+                            </span>
+                          </div>
+                          <div className="text-[10.5px] truncate mt-0.5" style={{ color: 'var(--muted)' }}>
+                            {cd.reason}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void actions.clearCooldown(cd.adapterId, cd.quotaScope)}
+                          className="px-2 py-1 rounded-lg text-[10.5px] font-medium cursor-pointer shrink-0 hover:bg-[var(--surface)] disabled:opacity-50"
+                          style={{ background: 'var(--card)', color: 'var(--fg-soft)', border: '1px solid var(--border)' }}
+                        >
+                          해제
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === 'routing' && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
+                역할별 실시간 라우팅 프리뷰
+              </span>
+              <button
+                type="button"
+                onClick={() => void actions.refreshRoutingPreviews()}
+                className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md hover:bg-[var(--surface)] cursor-pointer"
+                style={{ color: 'var(--muted)' }}
+              >
+                <RefreshCw size={10} className={loadingRouting ? 'animate-spin' : ''} />
+                <span>재계산</span>
+              </button>
+            </div>
+            <div
+              className="rounded-xl border divide-y overflow-hidden"
+              style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+            >
+              {PREVIEW_ROLES.map((role) => {
+                const dec = routingPreviews[role];
+                const fallbackAdapter = roleConfigAdapter(role);
+                const selectedAdapter = dec?.selected?.adapterId || fallbackAdapter;
+                const ad = adapterMeta(selectedAdapter);
+                const prov = dec?.provenance ? PROVENANCE_LABELS[dec.provenance] : undefined;
+                return (
+                  <div
+                    key={role}
+                    className="px-3 py-2 space-y-1"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold w-10 text-center shrink-0"
+                          style={{ background: 'var(--surface)', color: 'var(--fg-soft)' }}
+                        >
+                          {ROLE_LABELS[role]}
+                        </span>
+                        {dec && !dec.ok ? (
+                          <span className="text-[11px] truncate" style={{ color: 'var(--danger)' }}>
+                            {dec.error || '가용 후보 없음'}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                            <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: ad.color }} />
+                            <span className="font-medium shrink-0">{ad.label}</span>
+                            {dec?.selected?.model && (
+                              <span className="font-mono text-[10.5px] truncate" style={{ color: 'var(--muted)' }}>
+                                {shortModelLabel(dec.selected.model)}
+                              </span>
+                            )}
+                          </span>
+                        )}
+                      </div>
+                      {prov && (
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded-md shrink-0"
+                          style={{
+                            background: 'var(--surface)',
+                            color:
+                              dec?.provenance === 'quota_fallback' || dec?.provenance === 'cooldown_fallback'
+                                ? 'var(--warn)'
+                                : 'var(--muted)',
+                          }}
+                        >
+                          {prov}
+                        </span>
+                      )}
+                    </div>
+                    {dec?.requiresConfirmation && dec.confirmationReason && (
+                      <div className="text-[10.5px] pl-12" style={{ color: 'var(--warn)' }}>
+                        확인 필요: {dec.confirmationReason}
+                      </div>
+                    )}
+                    {dec && dec.skippedReasons.length > 0 && (
+                      <div className="text-[10px] pl-12 truncate" style={{ color: 'var(--muted)' }}>
+                        스킵: {dec.skippedReasons.map((s) => `${s.candidate}(${s.reason})`).join(', ')}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>,
+    document.body
+  );
+};
+
+export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPluginConfig> = {
+  activate(ctx: DeskClientContext<OrchestratorPluginConfig>) {
+    const store = useOrchestratorUiStore;
+
+    const refreshStatus = async () => {
+      store.getState().setLoading(true);
+      try {
+        const snap = await ctx.rpc.invoke<OrchestratorStatusSnapshot>(ORCHESTRATOR_RPC.STATUS_GET);
+        if (isStatusSnapshot(snap)) {
+          store.getState().setSnapshot(snap);
+        }
+      } catch (err) {
+        store.getState().setLastError(err instanceof Error ? err.message : String(err));
+      } finally {
+        store.getState().setLoading(false);
+      }
+    };
+
+    const refreshRoutingPreviews = async () => {
+      store.getState().setLoadingRouting(true);
+      try {
+        const results = await Promise.allSettled(
+          PREVIEW_ROLES.map(async (role) => {
+            const dec = await ctx.rpc.invoke<RouteResolutionDecision>(
+              ORCHESTRATOR_RPC.ROUTING_PREVIEW,
+              { role }
+            );
+            return [role, dec] as const;
+          })
+        );
+        const next: Partial<Record<OrchestratorRole, RouteResolutionDecision>> = {};
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value[1]) {
+            next[r.value[0]] = r.value[1];
+          }
+        }
+        store.getState().setRoutingPreviews(next);
+      } catch {
+        // ignore if host disabled
+      } finally {
+        store.getState().setLoadingRouting(false);
+      }
+    };
+
+    const cancelTask = async (taskId: string) => {
+      store.getState().setCancellingTask(taskId, true);
+      try {
+        const res = await ctx.rpc.invoke<{ ok: boolean; error?: string }>(
+          ORCHESTRATOR_RPC.TASKS_CANCEL,
+          { taskId, reason: '사용자 취소' }
+        );
+        if (res && !res.ok && res.error) {
+          ctx.ui.toast(`태스크 취소 실패: ${res.error}`, 'warn');
+        }
+        await refreshStatus();
+      } catch (err) {
+        ctx.ui.toast(
+          `태스크 취소 오류: ${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+      } finally {
+        store.getState().setCancellingTask(taskId, false);
+      }
+    };
+
+    const clearCooldown = async (adapterId?: string, quotaScope?: QuotaScopeKey) => {
+      const key = adapterId ? `${adapterId}::${quotaScope || '*'}` : '*';
+      store.getState().setClearingCooldownKey(key);
+      try {
+        await ctx.rpc.invoke(
+          ORCHESTRATOR_RPC.COOLDOWNS_CLEAR,
+          adapterId ? { adapterId, ...(quotaScope ? { quotaScope } : {}) } : {}
+        );
+        await refreshStatus();
+      } catch (err) {
+        ctx.ui.toast(
+          `쿨다운 해제 실패: ${err instanceof Error ? err.message : String(err)}`,
+          'warn'
+        );
+      } finally {
+        store.getState().setClearingCooldownKey(null);
+      }
+    };
+
+    const resetBrake = async () => {
+      store.getState().setResettingBrake(true);
+      try {
+        await ctx.rpc.invoke(ORCHESTRATOR_RPC.BRAKE_RESET, {});
+        await refreshStatus();
+      } catch (err) {
+        ctx.ui.toast(
+          `서킷 브레이크 리셋 실패: ${err instanceof Error ? err.message : String(err)}`,
+          'warn'
+        );
+      } finally {
+        store.getState().setResettingBrake(false);
+      }
+    };
+
+    const actions: OrchestratorActions = {
+      refreshStatus,
+      refreshRoutingPreviews,
+      cancelTask,
+      clearCooldown,
+      resetBrake,
+      openSettings: () => {
+        void ctx.commands.execute('settings:open', 'agent-orchestrator-settings');
+      },
+    };
+
+    // Initial snapshot load & real-time bus subscriptions (cleaned up automatically via ctx.scope)
+    void refreshStatus();
+
+    ctx.bus.subscribe<OrchestratorStatusSnapshot>(ORCHESTRATOR_BUS.STATE_UPDATED, (env) => {
+      if (isStatusSnapshot(env.payload)) {
+        store.getState().setSnapshot(env.payload);
+      }
+    });
+
+    ctx.bus.subscribe<unknown>(ORCHESTRATOR_BUS.TASK_UPDATED, (env) => {
+      const p = env.payload;
+      if (isStatusSnapshot(p)) {
+        store.getState().setSnapshot(p);
+        return;
+      }
+      const task = extractTaskRecord(p);
+      if (task) {
+        if (store.getState().snapshot) {
+          store.getState().upsertTask(task);
+        } else {
+          void refreshStatus();
+        }
+      }
+    });
+
+    ctx.bus.subscribe<{ reason?: string; message?: string }>(
+      ORCHESTRATOR_BUS.RESERVE_CONFIRM_REQUIRED,
+      (env) => {
+        const msg = env.payload?.reason || env.payload?.message;
+        if (msg) {
+          ctx.ui.toast(`쿼타 폴백 확인 필요: ${msg}`, 'warn');
+        }
+      }
+    );
+
+    ctx.config.onChange(() => {
+      void refreshStatus();
+    });
+
+    ctx.scope.onDispose(() => {
+      store.getState().reset();
+    }, 'agent-orchestrator:ui-store-reset');
+
+    // 1. 상단 타이틀바 상태 칩 (`titlebar.actions` 우측 — 토큰 밴드 옆 경량 칩)
+    const OrchestratorTitlebarChip: React.FC = () => {
+      const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+      const cfg = ctx.config.useConfig();
+      const [open, setOpen] = useState(false);
+      const btnRef = useRef<HTMLButtonElement | null>(null);
+
+      const active = snapshot?.activeTaskCount ?? 0;
+      const queued = snapshot?.queuedTaskCount ?? 0;
+      const cooldownCount = snapshot?.cooldowns.length ?? 0;
+      const brakeOpen = snapshot != null && snapshot.brakeState !== 'closed';
+      const isEnabled = cfg.enabled !== false && (snapshot ? snapshot.enabled : true);
+      const busy = active > 0 || queued > 0;
+      const hasAlert = brakeOpen || cooldownCount > 0;
+
+      return (
+        <>
+          <button
+            ref={btnRef}
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            className="relative inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] app-no-drag"
+            style={{
+              background: open
+                ? 'var(--surface-active)'
+                : brakeOpen
+                  ? 'color-mix(in srgb, var(--danger) 12%, transparent)'
+                  : cooldownCount > 0
+                    ? 'color-mix(in srgb, var(--warn) 12%, transparent)'
+                    : busy
+                      ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
+                      : 'transparent',
+              color: brakeOpen
+                ? 'var(--danger)'
+                : cooldownCount > 0
+                  ? 'var(--warn)'
+                  : busy
+                    ? 'var(--accent)'
+                    : 'var(--muted)',
+            }}
+            title={
+              brakeOpen
+                ? 'L3 오케스트레이터 — 서킷 브레이크 활성 (클릭해 상세 보기)'
+                : cooldownCount > 0
+                  ? `L3 오케스트레이터 — 쿨다운 ${cooldownCount}건 (클릭해 상세 보기)`
+                  : busy
+                    ? `L3 오케스트레이터 — 위임 워커 ${active}개 실행 중${queued > 0 ? ` · ${queued}개 대기` : ''}`
+                    : `L3 오케스트레이터 (${isEnabled && snapshot?.mcpListening ? 'MCP 활성' : '대기'})`
+            }
+          >
+            <Network size={13} className="shrink-0" />
+            {brakeOpen ? (
+              <span>브레이크</span>
+            ) : cooldownCount > 0 ? (
+              <span className="num">쿨다운 {cooldownCount}</span>
+            ) : busy ? (
+              <>
+                <span
+                  className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
+                  style={{ background: 'var(--accent)' }}
+                />
+                <span className="num">워커 {active + queued}</span>
+              </>
+            ) : (
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{
+                  background: isEnabled && snapshot?.mcpListening ? 'var(--ok)' : 'var(--border-strong)',
+                  opacity: isEnabled ? 0.9 : 0.45,
+                }}
+              />
+            )}
+            {hasAlert && busy && (
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ background: brakeOpen ? 'var(--danger)' : 'var(--warn)' }}
+              />
+            )}
+          </button>
+          <OrchestratorPopoverPanel
+            open={open}
+            anchorRef={btnRef}
+            placement="down"
+            onClose={() => setOpen(false)}
+            ctx={ctx}
+            actions={actions}
+          />
+        </>
+      );
+    };
+
+    // 2. 채팅 컴포저 컴팩트 배지 (`PANE_WIDGET_ANCHORS.CHAT_COMPOSER_BADGE`)
+    const ComposerOrchestratorBadge: React.FC<{ groupId: string; tab: PaneTabRecord }> = () => {
+      const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+      const cfg = ctx.config.useConfig();
+      const [open, setOpen] = useState(false);
+      const btnRef = useRef<HTMLButtonElement | null>(null);
+
+      if (cfg.enabled === false) return null;
+
+      const active = snapshot?.activeTaskCount ?? 0;
+      const queued = snapshot?.queuedTaskCount ?? 0;
+      const cooldownCount = snapshot?.cooldowns.length ?? 0;
+      const brakeOpen = snapshot != null && snapshot.brakeState !== 'closed';
+      const busy = active > 0 || queued > 0;
+
+      return (
+        <>
+          <button
+            ref={btnRef}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setOpen((v) => !v);
+            }}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] cursor-pointer transition-colors hover:bg-[var(--surface)]"
+            style={{
+              background: open
+                ? 'var(--surface-active)'
+                : brakeOpen
+                  ? 'color-mix(in srgb, var(--danger) 12%, transparent)'
+                  : cooldownCount > 0
+                    ? 'color-mix(in srgb, var(--warn) 12%, transparent)'
+                    : busy
+                      ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
+                      : 'transparent',
+              color: brakeOpen
+                ? 'var(--danger)'
+                : cooldownCount > 0
+                  ? 'var(--warn)'
+                  : busy
+                    ? 'var(--accent)'
+                    : 'var(--muted)',
+              fontWeight: busy || brakeOpen || cooldownCount > 0 ? 600 : 400,
+            }}
+            title="멀티모델 오케스트레이터 (L3) — 위임 태스크·슬롯·쿨다운·워치독 보기"
+          >
+            {brakeOpen ? (
+              <>
+                <ShieldAlert size={11} />
+                <span>브레이크</span>
+              </>
+            ) : cooldownCount > 0 ? (
+              <>
+                <AlertTriangle size={11} />
+                <span className="num">쿨다운 {cooldownCount}</span>
+              </>
+            ) : busy ? (
+              <>
+                <span
+                  className="w-1.5 h-1.5 rounded-full animate-pulse"
+                  style={{ background: 'var(--accent)' }}
+                />
+                <span className="num">워커 {active + queued}</span>
+              </>
+            ) : (
+              <>
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{
+                    background: snapshot?.mcpListening ? 'var(--ok)' : 'var(--border-strong)',
+                    opacity: snapshot?.mcpListening ? 0.85 : 0.5,
+                  }}
+                />
+                <span className="opacity-75">L3</span>
+              </>
+            )}
+          </button>
+          <OrchestratorPopoverPanel
+            open={open}
+            anchorRef={btnRef}
+            placement="up"
+            onClose={() => setOpen(false)}
+            ctx={ctx}
+            actions={actions}
+          />
+        </>
+      );
+    };
+
+    // 3. 설정 섹션 (`settings.section` — SchemaSettingsForm + 실시간 상태 카드)
+    const OrchestratorSettingsPanel: React.FC = () => {
+      const cfg = ctx.config.useConfig();
+      const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+      const loading = useOrchestratorUiStore((s) => s.loading);
+      const resettingBrake = useOrchestratorUiStore((s) => s.resettingBrake);
+      const clearingCooldownKey = useOrchestratorUiStore((s) => s.clearingCooldownKey);
+
+      useEffect(() => {
+        void refreshStatus();
+      }, []);
+
+      return (
+        <div className="space-y-5">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between px-0.5">
+              <div className="text-[12px] font-semibold" style={{ color: 'var(--muted)' }}>
+                실시간 L3 런타임 상태
+              </div>
+              <button
+                type="button"
+                onClick={() => void refreshStatus()}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11.5px] cursor-pointer hover:bg-[var(--surface)]"
+                style={{ color: 'var(--muted)' }}
+              >
+                <RefreshCw size={11} className={loading ? 'animate-spin' : ''} />
+                <span>새로고침</span>
+              </button>
+            </div>
+            <div
+              className="rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px]"
+              style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+            >
+              <div className="flex items-center gap-4 flex-wrap">
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    className="w-2 h-2 rounded-full"
+                    style={{ background: snapshot?.mcpListening ? 'var(--ok)' : 'var(--muted)' }}
+                  />
+                  <span className="font-medium">
+                    MCP {snapshot?.mcpListening && snapshot.mcpPort ? `127.0.0.1:${snapshot.mcpPort}` : '대기'}
+                  </span>
+                </span>
+                <span style={{ color: 'var(--muted)' }}>
+                  실행 워커 <strong className="num" style={{ color: 'var(--fg)' }}>{snapshot?.activeTaskCount ?? 0}</strong>
+                </span>
+                <span style={{ color: 'var(--muted)' }}>
+                  대기 <strong className="num" style={{ color: 'var(--fg)' }}>{snapshot?.queuedTaskCount ?? 0}</strong>
+                </span>
+                <span style={{ color: 'var(--muted)' }}>
+                  쿨다운{' '}
+                  <strong
+                    className="num"
+                    style={{ color: (snapshot?.cooldowns.length ?? 0) > 0 ? 'var(--warn)' : 'var(--fg)' }}
+                  >
+                    {snapshot?.cooldowns.length ?? 0}
+                  </strong>
+                </span>
+                <span style={{ color: 'var(--muted)' }}>
+                  브레이크{' '}
+                  <strong
+                    style={{
+                      color: snapshot && snapshot.brakeState !== 'closed' ? 'var(--danger)' : 'var(--ok)',
+                    }}
+                  >
+                    {snapshot?.brakeState ?? 'closed'}
+                  </strong>
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {(snapshot?.cooldowns.length ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    disabled={clearingCooldownKey !== null}
+                    onClick={() => void clearCooldown()}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer hover:bg-[var(--surface)] disabled:opacity-50"
+                    style={{ background: 'var(--surface)', color: 'var(--fg-soft)' }}
+                  >
+                    쿨다운 해제
+                  </button>
+                )}
+                {snapshot && snapshot.brakeState !== 'closed' && (
+                  <button
+                    type="button"
+                    disabled={resettingBrake}
+                    onClick={() => void resetBrake()}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                    style={{ background: 'var(--danger)', color: '#fff' }}
+                  >
+                    브레이크 리셋
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <SchemaSettingsForm
+            schema={AGENT_ORCHESTRATOR_MANIFEST.configSchema || []}
+            values={cfg}
+            onChange={(patch) => void ctx.config.set(patch as Partial<OrchestratorPluginConfig>)}
+          />
+        </div>
+      );
+    };
+
+    ctx.slots.register('titlebar.actions', {
+      id: 'orchestrator-titlebar-chip',
+      zone: 'right',
+      order: 15,
+      Component: OrchestratorTitlebarChip,
+    });
+
+    ctx.slots.register('pane.widget', {
+      id: 'orchestrator-composer-badge',
+      targetPaneType: 'chat',
+      anchor: PANE_WIDGET_ANCHORS.CHAT_COMPOSER_BADGE,
+      order: 20,
+      Component: ComposerOrchestratorBadge,
+    });
+
+    ctx.slots.register('settings.section', {
+      id: 'agent-orchestrator-settings',
+      group: '에이전트 · 모델',
+      title: '멀티모델 오케스트레이터 (L3)',
+      description: '루프백 MCP 양방향 위임, 쿼타 라우팅, 동시성 슬롯 및 워치독 정책을 구성합니다.',
+      icon: Network,
+      order: 26,
+      schema: AGENT_ORCHESTRATOR_MANIFEST.configSchema,
+      Component: OrchestratorSettingsPanel,
+      searchEntries: [
+        {
+          id: 'agent-orchestrator:overview',
+          title: '멀티모델 오케스트레이터 · 위임 · 쿼타 라우터',
+          description: 'agy ↔ Claude ↔ Codex 루프백 MCP 위임, 70%/85% 쿼타 폴백, 쿨다운, 워치독',
+          keywords: '오케스트레이터 orchestrator delegate 위임 mcp 라우팅 쿼타 쿨다운 워치독 브레이크',
+        },
+      ],
+    });
+  },
+};

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  AgentErrorClass,
   AgentEvent,
   ChatBlock,
   ChatMessage,
@@ -19,9 +20,13 @@ import type {
 import {
   type AgentModelOption,
   type AgentSendPromptRequest,
+  type AgentSendPromptResult,
+  type AgentSteerRefusalReason,
+  type McpServerInjection,
   safeTruncateUtf16,
 } from '../../../src/shared/agentProtocol';
 import { FALLBACK_CODEX_MODELS, type CodexPluginConfig } from '../../../src/plugins/agent-codex/types';
+import { ORCHESTRATOR_MCP_SERVER_NAME } from '../../../src/plugins/agent-orchestrator/types';
 import { TextDeltaCoalescer } from '../agent-core/textDeltaCoalescer';
 import type { CodexQuotaService } from './quota';
 import {
@@ -32,6 +37,7 @@ import {
   resolveCodexBinary,
   resolveCodexHome,
 } from './rpcClient';
+import { CodexUsageLimitTracker } from './usageLimitTracker';
 
 const ADAPTER_ID = 'agent-codex';
 const CODEX_AUTH_RE = /authentication required|not logged in|please log in|sign in|unauthorized|missing.*token|auth.*expired/i;
@@ -44,6 +50,121 @@ const CODEX_THREAD_CONFIG: Record<string, unknown> = {
   mcp_optional_startup_grace_ms: 10_000,
   'features.concurrent_reasoning_summaries': true,
 };
+
+/**
+ * Builds the `config` object passed to Codex `thread/start` and `thread/resume`,
+ * merging per-session `mcp_servers.<name>` overrides with `tool_timeout_sec: 600.0`
+ * and `omit_tools_from: ["deferred"]` (ported from t3code CodexAdapterV2 + CAO codex.py).
+ */
+export function buildCodexThreadConfig(
+  mcpServers?: readonly McpServerInjection[]
+): Record<string, unknown> {
+  const config: Record<string, unknown> = { ...CODEX_THREAD_CONFIG };
+  if (!mcpServers || mcpServers.length === 0) return config;
+
+  for (const srv of mcpServers) {
+    if (!srv || !srv.name) continue;
+    const toolTimeoutSec =
+      typeof srv.toolTimeoutSec === 'number' && Number.isFinite(srv.toolTimeoutSec)
+        ? srv.toolTimeoutSec
+        : 600.0;
+    const omitToolsFrom = srv.omitToolsFrom ? [...srv.omitToolsFrom] : ['deferred'];
+
+    if (srv.http) {
+      config[`mcp_servers.${srv.name}`] = {
+        url: srv.http.url,
+        ...(srv.http.headers ? { http_headers: { ...srv.http.headers } } : {}),
+        tool_timeout_sec: toolTimeoutSec,
+        omit_tools_from: omitToolsFrom,
+      };
+    } else if (srv.stdio) {
+      config[`mcp_servers.${srv.name}`] = {
+        command: srv.stdio.command,
+        args: [...srv.stdio.args],
+        ...(srv.stdio.env ? { env: { ...srv.stdio.env } } : {}),
+        tool_timeout_sec: toolTimeoutSec,
+        omit_tools_from: omitToolsFrom,
+      };
+    }
+  }
+  return config;
+}
+
+/**
+ * Recognizes Codex `mcpServer/elicitation/request` payloads targeting agy-desk's own
+ * internal orchestrator MCP server so `plan` mode can delegate cleanly while external
+ * MCP servers remain safely cancelled.
+ */
+export function isInternalOrchestratorElicitation(
+  params: Record<string, unknown>,
+  serverName: string = ORCHESTRATOR_MCP_SERVER_NAME
+): boolean {
+  const candidates = [
+    params.serverName,
+    params.mcpServer,
+    params.server,
+    params.server_name,
+    params.mcp_server,
+  ];
+  for (const cand of candidates) {
+    if (typeof cand === 'string' && cand.trim() === serverName) {
+      return true;
+    }
+  }
+  for (const nested of [params.server, params.mcpServer]) {
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const name = (nested as Record<string, unknown>).name;
+      if (typeof name === 'string' && name.trim() === serverName) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Classifies Codex `-32600` `turn/steer` RPC refusals into typed `AgentSteerRefusalReason`
+ * (ported from `agent-orchestrator/codexappserver/steer.go:152-193`) so callers safely
+ * downgrade to queue instead of tearing down the active session.
+ */
+export function classifyCodexSteerRefusal(err: unknown): AgentSteerRefusalReason | null {
+  if (!(err instanceof CodexRpcError) || err.code !== -32600) {
+    return null;
+  }
+  if (err.data && typeof err.data === 'object') {
+    const data = err.data as Record<string, unknown>;
+    const info = data.codexErrorInfo as Record<string, unknown> | undefined;
+    if (info && typeof info === 'object' && info.activeTurnNotSteerable) {
+      return 'not_steerable';
+    }
+  }
+  const msg = err.message.toLowerCase();
+  if (msg.includes('cannot steer') || msg.includes('not steerable') || msg.includes('compact turn')) {
+    return 'not_steerable';
+  }
+  if (
+    msg.includes('no active turn to steer') ||
+    msg.includes('no active turn') ||
+    msg.includes('expectedturnid') ||
+    msg.includes('turn mismatch')
+  ) {
+    return 'turn_conflict';
+  }
+  return null;
+}
+
+export interface CodexRpcClientFactoryOpts {
+  cliPath?: string;
+  codexHome?: string;
+  onNotification: (method: string, params: Record<string, unknown>) => void;
+  onServerRequest: (
+    method: string,
+    params: Record<string, unknown>,
+    requestId: string | number,
+    signal: AbortSignal
+  ) => Promise<unknown>;
+  onUnexpectedClose?: (reason: string) => void;
+}
 
 interface CodexPolicyMapping {
   approvalPolicy: unknown;
@@ -147,10 +268,14 @@ interface ActiveThreadState {
   cwd: string;
   mode: ChatMode;
   model: string;
+  mcpConfigKey: string;
   activeTurnId: string | null;
   pendingTurnStart: boolean;
+  turnStarted: boolean;
+  isCompacting: boolean;
   interrupting: boolean;
   overloadRetries: number;
+  usageLimitTracker: CodexUsageLimitTracker;
   emittedFinalTexts: Set<string>;
   activeToolIds: Set<string>;
   fileChangeCache: Map<string, RawFileChange[]>; // itemId -> changes (needed by requestApproval!)
@@ -185,6 +310,7 @@ interface PendingQuestion {
 export class CodexPluginBridge {
   private readonly getConfig: () => Readonly<CodexPluginConfig>;
   private readonly emit: (ev: AgentEvent) => void;
+  private readonly createClient?: (opts: CodexRpcClientFactoryOpts) => CodexAppServerClient;
   private quota: CodexQuotaService | null = null;
 
   private client: CodexAppServerClient | null = null;
@@ -207,9 +333,11 @@ export class CodexPluginBridge {
   constructor(opts: {
     getConfig: () => Readonly<CodexPluginConfig>;
     emit: (ev: AgentEvent) => void;
+    createClient?: (factoryOpts: CodexRpcClientFactoryOpts) => CodexAppServerClient;
   }) {
     this.getConfig = opts.getConfig;
     this.emit = opts.emit;
+    this.createClient = opts.createClient;
 
     this.textCoalescer = new TextDeltaCoalescer({
       flushIntervalMs: 50,
@@ -344,7 +472,7 @@ export class CodexPluginBridge {
     this.clientConfigKey = key;
     this.cachedSummarySetting = null;
     this.cachedDefaultModel = null;
-    this.client = new CodexAppServerClient({
+    const clientOpts: CodexRpcClientFactoryOpts = {
       cliPath: cfg.cliPath || undefined,
       codexHome: cfg.codexHome || undefined,
       onNotification: (method, params) => this.handleNotification(method, params),
@@ -355,6 +483,14 @@ export class CodexPluginBridge {
           if (state.activeTurnId || state.pendingTurnStart) {
             state.activeTurnId = null;
             state.pendingTurnStart = false;
+            state.turnStarted = false;
+            state.isCompacting = false;
+            this.emit({
+              type: 'turn_state',
+              adapterId: ADAPTER_ID,
+              tabSessionId: state.tabSessionId,
+              phase: 'idle',
+            });
             this.emit({
               type: 'done',
               adapterId: ADAPTER_ID,
@@ -365,7 +501,8 @@ export class CodexPluginBridge {
           }
         }
       },
-    });
+    };
+    this.client = this.createClient ? this.createClient(clientOpts) : new CodexAppServerClient(clientOpts);
     return this.client;
   }
 
@@ -639,6 +776,12 @@ export class CodexPluginBridge {
     return true;
   }
 
+  getActiveTurnId(tabSessionId: string): string | null {
+    const state = this.tabToThread.get(tabSessionId);
+    if (!state || !state.turnStarted || !state.activeTurnId) return null;
+    return state.activeTurnId;
+  }
+
   async cancelTurn(tabSessionId: string): Promise<void> {
     const state = this.tabToThread.get(tabSessionId);
     if (!state || !state.activeTurnId) return;
@@ -656,7 +799,7 @@ export class CodexPluginBridge {
     }
   }
 
-  async sendPrompt(req: AgentSendPromptRequest): Promise<{ ok: boolean; error?: string; authRequired?: boolean }> {
+  async sendPrompt(req: AgentSendPromptRequest): Promise<AgentSendPromptResult> {
     const cfg = this.getConfig();
     const cwd = req.cwd && fs.existsSync(req.cwd) ? req.cwd : os.homedir();
     const effectiveModel = req.model && req.model !== 'default' ? req.model : cfg.defaultModel || 'default';
@@ -686,32 +829,69 @@ export class CodexPluginBridge {
       const requestedThreadId = req.externalSessionId ?? req.agyConversationId ?? null;
       let state = this.tabToThread.get(req.tabSessionId);
 
-      // Steer active turn if user sent message while already running
-      if (state && state.activeTurnId && !state.interrupting) {
+      // Steer active turn with strict `turnStarted` + `expectedTurnId` preconditions
+      if (state && (state.activeTurnId || state.pendingTurnStart) && !state.interrupting) {
+        if (req.deliveryMode === 'follow_up') {
+          return { ok: false, steerRefused: 'not_steerable' };
+        }
+        if (!state.turnStarted || !state.activeTurnId || state.isCompacting) {
+          return { ok: false, steerRefused: 'not_steerable' };
+        }
+        if (req.expectedTurnId && req.expectedTurnId !== state.activeTurnId) {
+          return { ok: false, steerRefused: 'turn_conflict' };
+        }
+        const expectedTurnId = req.expectedTurnId || state.activeTurnId;
         const input = this.buildUserInput(req);
-        await client.request(
-          'turn/steer',
-          { threadId: state.threadId, expectedTurnId: state.activeTurnId, input },
-          30_000
-        );
-        return { ok: true };
+        try {
+          const steerRes = (await client.request(
+            'turn/steer',
+            { threadId: state.threadId, expectedTurnId, input },
+            30_000
+          )) as { turnId?: string } | undefined;
+          return { ok: true, steered: true, turnId: steerRes?.turnId || expectedTurnId };
+        } catch (steerErr) {
+          const refusal = classifyCodexSteerRefusal(steerErr);
+          if (refusal) {
+            return { ok: false, steerRefused: refusal };
+          }
+          throw steerErr;
+        }
       }
 
-      // Start or resume thread
-      if (!state || (requestedThreadId && state.threadId !== requestedThreadId)) {
+      // Explicit steer requested with no active turn: refuse safely without starting a fresh turn
+      if (req.deliveryMode === 'steer') {
+        return {
+          ok: false,
+          steerRefused: req.expectedTurnId ? 'turn_conflict' : 'not_steerable',
+        };
+      }
+
+      const mcpConfigKey = JSON.stringify({
+        mcpServers: req.mcpServers || [],
+        systemPromptAppend: req.systemPromptAppend || '',
+      });
+
+      // Start or resume thread (also re-resume if MCP servers or developerInstructions changed while idle)
+      if (
+        !state ||
+        (requestedThreadId && state.threadId !== requestedThreadId) ||
+        state.mcpConfigKey !== mcpConfigKey
+      ) {
         const threadParams: Record<string, unknown> = {
           cwd,
-          config: CODEX_THREAD_CONFIG,
+          config: buildCodexThreadConfig(req.mcpServers),
           approvalPolicy: policies.approvalPolicy,
           approvalsReviewer: policies.approvalsReviewer,
           sandbox: policies.sandbox,
           ...(effectiveModel && effectiveModel !== 'default' ? { model: effectiveModel } : {}),
+          ...(req.systemPromptAppend?.trim() ? { developerInstructions: req.systemPromptAppend } : {}),
         };
 
+        const resumeTargetId = requestedThreadId || (state ? state.threadId : null);
         let threadId: string;
         let resolvedModel = effectiveModel;
-        if (requestedThreadId) {
-          const resumed = await this.resumeThreadWithRecovery(client, requestedThreadId, threadParams);
+        if (resumeTargetId) {
+          const resumed = await this.resumeThreadWithRecovery(client, resumeTargetId, threadParams);
           threadId = resumed.threadId;
           if (resumed.model && effectiveModel === 'default') resolvedModel = resumed.model;
         } else {
@@ -726,43 +906,57 @@ export class CodexPluginBridge {
           if (started.model && effectiveModel === 'default') resolvedModel = started.model;
         }
 
-        state = {
-          tabSessionId: req.tabSessionId,
-          threadId,
-          cwd,
-          mode: effectiveMode,
-          model: resolvedModel,
-          activeTurnId: null,
-          pendingTurnStart: false,
-          interrupting: false,
-          overloadRetries: 0,
-          emittedFinalTexts: new Set(),
-          activeToolIds: new Set(),
-          fileChangeCache: new Map(),
-          sessionAllowance: new Set(),
-          latestErrorText: null,
-          tokenBaseline: null,
-          invocations: 0,
-          sessionCumulative: 0,
-          totalInputForCache: 0,
-          totalCacheRead: 0,
-          contextWindow: 400_000,
-          lastContextUsed: 0,
-          pendingToolNames: [],
-          toolDeltaMap: new Map(),
-          recentTurns: [],
-          turnStartedAt: 0,
-        };
-        this.tabToThread.set(req.tabSessionId, state);
-        this.threadToTab.set(threadId, req.tabSessionId);
+        if (state && state.threadId === threadId) {
+          state.cwd = cwd;
+          state.mcpConfigKey = mcpConfigKey;
+          if (state.mode !== effectiveMode) {
+            state.sessionAllowance.clear();
+            state.mode = effectiveMode;
+          }
+          if (resolvedModel !== 'default') state.model = resolvedModel;
+        } else {
+          state = {
+            tabSessionId: req.tabSessionId,
+            threadId,
+            cwd,
+            mode: effectiveMode,
+            model: resolvedModel,
+            mcpConfigKey,
+            activeTurnId: null,
+            pendingTurnStart: false,
+            turnStarted: false,
+            isCompacting: false,
+            interrupting: false,
+            overloadRetries: 0,
+            usageLimitTracker: new CodexUsageLimitTracker(),
+            emittedFinalTexts: new Set(),
+            activeToolIds: new Set(),
+            fileChangeCache: new Map(),
+            sessionAllowance: new Set(),
+            latestErrorText: null,
+            tokenBaseline: null,
+            invocations: 0,
+            sessionCumulative: 0,
+            totalInputForCache: 0,
+            totalCacheRead: 0,
+            contextWindow: 400_000,
+            lastContextUsed: 0,
+            pendingToolNames: [],
+            toolDeltaMap: new Map(),
+            recentTurns: [],
+            turnStartedAt: 0,
+          };
+          this.tabToThread.set(req.tabSessionId, state);
+          this.threadToTab.set(threadId, req.tabSessionId);
 
-        this.emit({
-          type: 'session_init',
-          adapterId: ADAPTER_ID,
-          tabSessionId: req.tabSessionId,
-          agyConversationId: threadId,
-          model: resolvedModel !== 'default' ? resolvedModel : undefined,
-        });
+          this.emit({
+            type: 'session_init',
+            adapterId: ADAPTER_ID,
+            tabSessionId: req.tabSessionId,
+            agyConversationId: threadId,
+            model: resolvedModel !== 'default' ? resolvedModel : undefined,
+          });
+        }
       } else {
         if (state.mode !== effectiveMode) {
           state.sessionAllowance.clear();
@@ -772,7 +966,10 @@ export class CodexPluginBridge {
       }
 
       // Register pendingTurnStart BEFORE turn/start RPC to eliminate turn/started arrival race!
+      // Keep turnStarted=false until provider explicitly emits `turn/started` (steer.go:39-42).
       state.pendingTurnStart = true;
+      state.turnStarted = false;
+      state.isCompacting = false;
       state.turnStartedAt = Date.now();
       state.pendingToolNames = [];
       state.interrupting = false;
@@ -820,11 +1017,14 @@ export class CodexPluginBridge {
       if (turnRes?.turn?.id && !state.activeTurnId) {
         state.activeTurnId = turnRes.turn.id;
       }
-      return { ok: true };
+      return { ok: true, turnId: turnRes?.turn?.id || state.activeTurnId || undefined };
     } catch (err) {
       const msg = this.formatFriendlyCodexError(err);
       const st = this.tabToThread.get(req.tabSessionId);
-      if (st) st.pendingTurnStart = false;
+      if (st) {
+        st.pendingTurnStart = false;
+        st.turnStarted = false;
+      }
       if (CODEX_AUTH_RE.test(msg)) {
         this.emitAuthRequired(req.tabSessionId);
         return { ok: false, authRequired: true, error: 'Codex CLI 로그인이 필요합니다.' };
@@ -917,7 +1117,15 @@ export class CodexPluginBridge {
   private handleNotification(method: string, params: Record<string, unknown>): void {
     if (method === 'account/rateLimits/updated') {
       const rl = params.rateLimits as Record<string, unknown> | undefined;
-      if (rl) this.quota?.applySparseUpdate(rl);
+      if (rl) {
+        this.quota?.applySparseUpdate(rl);
+        const nowMs = Date.now();
+        for (const st of this.tabToThread.values()) {
+          if (st.activeTurnId || st.pendingTurnStart) {
+            st.usageLimitTracker.onRateLimitsUpdated(rl, nowMs);
+          }
+        }
+      }
       return;
     }
 
@@ -933,6 +1141,29 @@ export class CodexPluginBridge {
 
     const state = this.getStateByThread(params.threadId);
     if (!state) return;
+
+    if (method === 'thread/status/changed') {
+      const statusVal = params.status;
+      const rawStatus =
+        typeof statusVal === 'string'
+          ? statusVal
+          : statusVal && typeof statusVal === 'object' && typeof (statusVal as Record<string, unknown>).type === 'string'
+            ? String((statusVal as Record<string, unknown>).type)
+            : '';
+      if (rawStatus) {
+        const res = state.usageLimitTracker.onThreadStatusChanged(rawStatus);
+        if (res.masked && res.effectiveStatus === 'idle') {
+          this.emit({
+            type: 'turn_state',
+            adapterId: ADAPTER_ID,
+            tabSessionId: state.tabSessionId,
+            phase: 'idle',
+          });
+        }
+      }
+      return;
+    }
+
     const turnId = String(params.turnId || state.activeTurnId || 'turn');
     const turnKey = `${state.tabSessionId}::${turnId}`;
 
@@ -942,6 +1173,18 @@ export class CodexPluginBridge {
         state.activeTurnId = turn.id;
       }
       state.pendingTurnStart = false;
+      state.turnStarted = true;
+      state.isCompacting = false;
+      if (state.activeTurnId) {
+        state.usageLimitTracker.onTurnStarted(state.threadId, state.activeTurnId);
+      }
+      this.emit({
+        type: 'turn_state',
+        adapterId: ADAPTER_ID,
+        tabSessionId: state.tabSessionId,
+        phase: 'started',
+        turnId: state.activeTurnId || undefined,
+      });
       return;
     }
 
@@ -1025,6 +1268,14 @@ export class CodexPluginBridge {
           tool: this.buildToolCallItem(item, 'running'),
         });
       } else if (iType === 'contextCompaction') {
+        state.isCompacting = true;
+        this.emit({
+          type: 'turn_state',
+          adapterId: ADAPTER_ID,
+          tabSessionId: state.tabSessionId,
+          phase: 'compacting',
+          turnId: state.activeTurnId || undefined,
+        });
         this.emit({
           type: 'focus_update',
           adapterId: ADAPTER_ID,
@@ -1040,6 +1291,18 @@ export class CodexPluginBridge {
       if (!item) return;
       const iType = String(item.type || '');
       const itemId = String(item.id || '');
+
+      if (iType === 'contextCompaction') {
+        state.isCompacting = false;
+        this.emit({
+          type: 'turn_state',
+          adapterId: ADAPTER_ID,
+          tabSessionId: state.tabSessionId,
+          phase: 'compacted',
+          turnId: state.activeTurnId || undefined,
+        });
+        return;
+      }
 
       if (iType === 'agentMessage') {
         this.textCoalescer.complete(turnKey, itemId);
@@ -1119,6 +1382,13 @@ export class CodexPluginBridge {
       const errMsg = typeof errObj?.message === 'string' ? errObj.message : 'Codex 오류';
       if (params.willRetry === true) {
         this.emit({
+          type: 'turn_state',
+          adapterId: ADAPTER_ID,
+          tabSessionId: state.tabSessionId,
+          phase: 'retrying',
+          turnId: state.activeTurnId || undefined,
+        });
+        this.emit({
           type: 'focus_update',
           adapterId: ADAPTER_ID,
           tabSessionId: state.tabSessionId,
@@ -1126,6 +1396,16 @@ export class CodexPluginBridge {
         });
       } else {
         state.latestErrorText = errMsg;
+        const errTurnId = typeof params.turnId === 'string' && params.turnId ? params.turnId : state.activeTurnId;
+        const tracked = state.usageLimitTracker.onTurnError(errTurnId, errMsg, errObj?.codexErrorInfo);
+        if (tracked.threadStatusCorrection === 'idle') {
+          this.emit({
+            type: 'turn_state',
+            adapterId: ADAPTER_ID,
+            tabSessionId: state.tabSessionId,
+            phase: 'idle',
+          });
+        }
       }
       return;
     }
@@ -1135,11 +1415,24 @@ export class CodexPluginBridge {
       const status = String(turn?.status || 'completed');
       const errObj = turn?.error as Record<string, unknown> | undefined;
       const codexErrInfo = errObj?.codexErrorInfo;
+      const completedTurnId =
+        (typeof turn?.id === 'string' && turn.id) ||
+        (typeof params.turnId === 'string' && params.turnId) ||
+        state.activeTurnId;
 
       // Auto-retry serverOverloaded with exponential backoff (t3code resilience)
       if (status === 'failed' && codexErrInfo === 'serverOverloaded' && state.overloadRetries < 3) {
         state.overloadRetries += 1;
+        state.turnStarted = false;
         const delayMs = Math.min(30_000, 2000 * 2 ** (state.overloadRetries - 1));
+        this.emit({
+          type: 'turn_state',
+          adapterId: ADAPTER_ID,
+          tabSessionId: state.tabSessionId,
+          phase: 'retrying',
+          turnId: completedTurnId || undefined,
+          retryAtMs: Date.now() + delayMs,
+        });
         this.emit({
           type: 'focus_update',
           adapterId: ADAPTER_ID,
@@ -1174,14 +1467,34 @@ export class CodexPluginBridge {
       state.activeToolIds.clear();
       state.activeTurnId = null;
       state.pendingTurnStart = false;
+      state.turnStarted = false;
+      state.isCompacting = false;
 
-      const isFailed = status === 'failed';
+      const limitResolved = state.usageLimitTracker.resolveTurnCompleted(completedTurnId, status, errObj);
+      const isFailed = status === 'failed' || limitResolved.isUsageLimit;
       const errText = isFailed
-        ? (typeof errObj?.message === 'string' && errObj.message) || state.latestErrorText || 'Codex 턴 실행 실패'
+        ? limitResolved.errorMessage ||
+          (typeof errObj?.message === 'string' && errObj.message) ||
+          state.latestErrorText ||
+          'Codex 턴 실행 실패'
         : undefined;
+
+      let errorClass: AgentErrorClass | undefined = limitResolved.errorClass;
+      if (!errorClass && isFailed) {
+        if (codexErrInfo === 'unauthorized') errorClass = 'auth_required';
+        else if (codexErrInfo === 'serverOverloaded') errorClass = 'overloaded';
+        else if (codexErrInfo === 'contextWindowExceeded') errorClass = 'context_overflow';
+      }
 
       // Refresh quota asynchronously on completion or rate limit (never await in notification loop!)
       void this.quota?.fetchLiveQuota(false);
+
+      this.emit({
+        type: 'turn_state',
+        adapterId: ADAPTER_ID,
+        tabSessionId: state.tabSessionId,
+        phase: 'idle',
+      });
 
       this.emit({
         type: 'done',
@@ -1189,6 +1502,10 @@ export class CodexPluginBridge {
         tabSessionId: state.tabSessionId,
         exitCode: isFailed ? 1 : 0,
         error: state.interrupting ? undefined : errText,
+        ...(isFailed && !state.interrupting && errorClass ? { errorClass } : {}),
+        ...(isFailed && !state.interrupting && limitResolved.usageLimitResetAt
+          ? { usageLimitResetAt: limitResolved.usageLimitResetAt }
+          : {}),
       });
       state.interrupting = false;
     }
@@ -1374,8 +1691,13 @@ export class CodexPluginBridge {
   ): Promise<unknown> {
     const state = this.getStateByThread(params.threadId || params.conversationId);
 
-    // 1. MCP Elicitation: return `"cancel"` when unsupported (NEVER `"decline"` — prevents permanent site block!)
+    // 1. MCP Elicitation: auto-accept internal agy-desk-orchestrator MCP requests so plan mode can delegate safely
+    // (monotonic permission ceiling is enforced server-side by OrchestratorCoreService).
+    // For external MCP servers, return `"cancel"` (NEVER `"decline"` — prevents permanent site block!).
     if (method === 'mcpServer/elicitation/request') {
+      if (isInternalOrchestratorElicitation(params)) {
+        return { action: 'accept', content: {} };
+      }
       return { action: 'cancel' };
     }
 

@@ -25,6 +25,8 @@ export function buildAgySpawnEnv(): NodeJS.ProcessEnv {
   return {
     ...process.env,
     PATH: `${path.join(HOME, '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`,
+    // Prevent background CLI self-update from swapping binaries under a live ACP daemon / one-shot run.
+    AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
   };
 }
 

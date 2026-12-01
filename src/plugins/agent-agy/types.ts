@@ -1,12 +1,11 @@
+import type { AgyEvent, ChatMode } from '../../shared/types';
 import type {
-  AccountQuotaSnapshot,
-  AgyEvent,
-  ChatMessage,
-  ChatMode,
-  SessionMetrics,
-  SessionSummary,
-} from '../../shared/types';
-import type { RuntimeAssetsProjection } from '../../kernel/shared/types';
+  AgentAdapterHostService,
+  AgentLoadedSession,
+  AgentModelOption,
+  AgentRuntimeInfo,
+  AgentSendPromptRequest,
+} from '../../shared/agentProtocol';
 
 export interface AgyPluginConfig extends Record<string, unknown> {
   defaultModel: string;
@@ -16,54 +15,11 @@ export interface AgyPluginConfig extends Record<string, unknown> {
   allowedCommands: string[];
 }
 
-export interface AgyModelOption {
-  value: string;
-  label: string;
-}
-
-export interface AgySendPromptRequest {
-  tabSessionId: string;
-  agyConversationId: string | null;
-  prompt: string;
-  cwd: string;
-  addDirs?: string[];
-  model: string;
-  effort: string;
-  mode: ChatMode;
-  images?: string[];
-}
-
-export interface AgyRuntimeInfo {
-  appVersion: string;
-  agyCliVersion: string;
-  hostname: string;
-  email: string | null;
-  planTier: string | null;
-}
-
-export interface AgyLoadedSession {
-  messages: ChatMessage[];
-  metrics: SessionMetrics | null;
-}
-
-export interface AgyAgentAdapterHostService {
-  readonly id: string;
-  readonly displayName: string;
-  sendPrompt(req: AgySendPromptRequest): Promise<{ ok: boolean; error?: string; authRequired?: boolean }> | { ok: boolean; error?: string; authRequired?: boolean };
-  cancelTurn(tabSessionId: string): void;
-  submitAuthCode(tabSessionId: string, code: string): boolean;
-  startCliLogin(methodId?: string): Promise<{ ok: boolean; error?: string }>;
-  cancelCliLogin(): boolean;
-  respondPermission(tabSessionId: string, requestId: string, optionId: string | null): boolean;
-  watchSession(tabSessionId: string, conversationId: string): SessionMetrics | null;
-  unwatchSession(tabSessionId: string): void;
-  listSessions(limit?: number): SessionSummary[];
-  loadSession(conversationId: string): AgyLoadedSession;
-  getQuota(force?: boolean): Promise<AccountQuotaSnapshot>;
-  listModels(force?: boolean): Promise<AgyModelOption[]>;
-  getRuntimeInfo(): AgyRuntimeInfo;
-  scanRuntimeAssets(cwd?: string): Promise<RuntimeAssetsProjection>;
-}
+export type AgyModelOption = AgentModelOption;
+export type AgySendPromptRequest = AgentSendPromptRequest;
+export type AgyRuntimeInfo = AgentRuntimeInfo;
+export type AgyLoadedSession = AgentLoadedSession;
+export type AgyAgentAdapterHostService = AgentAdapterHostService;
 
 export const FALLBACK_AGY_MODELS: AgyModelOption[] = [
   { value: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)' },
@@ -116,6 +72,7 @@ export const AGY_RPC = {
 export const AGY_BUS = {
   EVENT: 'agent-agy:event',
   QUOTA_UPDATED: 'agent-agy:quota.updated',
+  MODELS_UPDATED: 'agent-agy:models.updated',
   ASSETS_UPDATED: 'agent-agy:assets.updated',
 } as const;
 

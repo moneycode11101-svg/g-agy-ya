@@ -49,7 +49,12 @@ import { AssistantTurnView, UserMessageBubble } from './AssistantTurnView';
 import { ComposerAttachmentStrip } from './AttachmentThumbnail';
 import { ModelPickerPopover } from './ModelPickerPopover';
 import { QuestionPromptCard } from './QuestionPromptCard';
-import { useChatSessionStore, type ChatTabState, type QueuedPromptItem } from './chatStore';
+import {
+  useChatSessionStore,
+  type ChatPromptDeliveryOption,
+  type ChatTabState,
+  type QueuedPromptItem,
+} from './chatStore';
 import type { PaneChatConfig } from './manifest';
 import {
   BUILTIN_SLASH_COMMANDS,
@@ -146,6 +151,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const queuedPrompts = useChatSessionStore((s) => s.queuedPromptsBySession[sessionId]) ?? EMPTY_QUEUE;
   const metrics = useChatSessionStore((s) => s.metricsBySession[sessionId]);
   const isRunning = useChatSessionStore((s) => Boolean(s.runningSessions[sessionId]));
+  const activeTurnId = useChatSessionStore((s) => s.activeTurnIdBySession[sessionId] ?? null);
+  const isCompacting = useChatSessionStore((s) => Boolean(s.compactingSessions[sessionId]));
   const authPrompt = useChatSessionStore((s) => s.authPrompts[sessionId]);
   const permissionPrompt = useChatSessionStore((s) => s.permissionPrompts[sessionId]);
   const questionPrompt = useChatSessionStore((s) => s.questionPrompts[sessionId]);
@@ -240,17 +247,22 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     };
   }, [ctx.bus, groupId, tab.id, updateState]);
 
-  const lastMessage = messages[messages.length - 1];
+  const activeStreamingMessage = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].streaming) return messages[i];
+    }
+    return messages[messages.length - 1];
+  }, [messages]);
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [
     messages.length,
     queuedPrompts.length,
-    lastMessage?.text,
-    lastMessage?.thinking,
-    lastMessage?.blocks?.length,
-    lastMessage?.focus,
+    activeStreamingMessage?.text,
+    activeStreamingMessage?.thinking,
+    activeStreamingMessage?.blocks?.length,
+    activeStreamingMessage?.focus,
     permissionPrompt?.requestId,
   ]);
 
@@ -623,7 +635,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     }
   };
 
-  const handleSubmit = async (e?: React.FormEvent, delivery?: 'queue' | 'immediate') => {
+  const handleSubmit = async (e?: React.FormEvent, delivery?: ChatPromptDeliveryOption) => {
     e?.preventDefault();
     const ta = textareaRef.current;
     const raw = ta?.value ?? input;
@@ -1055,7 +1067,25 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
           ) : (
             messages.map((m) =>
               m.role === 'user' ? (
-                <UserMessageBubble key={m.id} message={m} />
+                <div key={m.id} className="space-y-1">
+                  {m.steered && (
+                    <div className="flex justify-end pr-1">
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium border"
+                        style={{
+                          background: 'color-mix(in srgb, var(--accent) 10%, var(--card))',
+                          borderColor: 'color-mix(in srgb, var(--accent) 30%, var(--border))',
+                          color: 'var(--accent)',
+                        }}
+                        title="진행 중인 턴을 중단하지 않고 미드턴 스티어링으로 전달되었습니다"
+                      >
+                        <Sparkles size={10} />
+                        <span>스티어링 전달</span>
+                      </span>
+                    </div>
+                  )}
+                  <UserMessageBubble message={m} />
+                </div>
               ) : (
                 <AssistantTurnView
                   key={m.id}
@@ -1402,6 +1432,22 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
             </div>
           )}
 
+          {isCompacting && (
+            <div
+              className="rounded-xl border px-3.5 py-2 flex items-center gap-2 text-xs"
+              style={{
+                background: 'color-mix(in srgb, var(--accent) 7%, var(--card))',
+                borderColor: 'color-mix(in srgb, var(--accent) 28%, var(--border))',
+                color: 'var(--fg-soft)',
+              }}
+            >
+              <Loader2 size={13} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+              <span className="truncate">
+                컨텍스트 압축 진행 중 — 지금 입력한 메시지는 압축 완료 후 대기열에서 안전하게 전송됩니다.
+              </span>
+            </div>
+          )}
+
           {/* 동적 플러그인 슬롯: chat:above-composer (hud-token-bar 등) */}
           <SlotOutlet
             slotId="pane.widget"
@@ -1433,7 +1479,13 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     {queuedPrompts.length}
                   </span>
                   <span className="text-[12px] truncate" style={{ color: 'var(--muted)' }}>
-                    에이전트 작업이 끝난 후 전송됨
+                    {!adapterAvailable
+                      ? '어댑터가 활성화되면 전송 가능'
+                      : questionPrompt || permissionPrompt
+                        ? '응답·승인 완료 후 순서대로 전송됨'
+                        : isCompacting
+                          ? '컨텍스트 압축 완료 후 전송됨'
+                          : '에이전트 작업이 끝난 후 전송됨'}
                   </span>
                 </div>
                 <button
@@ -2057,18 +2109,41 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   >
                     <span className="w-2.5 h-2.5 rounded-[2px]" style={{ background: '#ef4444' }} />
                   </button>
-                ) : (
-                  <button
-                    type="submit"
-                    disabled={(!input.trim() && attachedImages.length === 0) || !adapterAvailable}
-                    className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-all disabled:opacity-35 hover:opacity-90"
-                    style={{ background: 'var(--accent)', color: '#fff' }}
-                    title={isRunning ? '대기열에 추가 (Enter · ⌥Enter 즉시 전송)' : '전송 (Enter)'}
-                    aria-label={isRunning ? '대기열에 추가' : '전송'}
-                  >
-                    <ArrowRight size={15} strokeWidth={2.2} />
-                  </button>
-                )}
+                ) : (() => {
+                  const pendingMode = cfg.pendingMessageMode || 'auto';
+                  const willSteerNow =
+                    isRunning &&
+                    pendingMode === 'auto' &&
+                    !questionPrompt &&
+                    !permissionPrompt &&
+                    !isCompacting &&
+                    Boolean(currentAdapter?.capabilities?.steering) &&
+                    Boolean(activeTurnId);
+                  const submitTitle = willSteerNow
+                    ? '진행 중 턴에 스티어링 전송 (Enter · ⌥Enter 중단 후 즉시 전송)'
+                    : isRunning
+                      ? pendingMode === 'immediate'
+                        ? '중단 후 즉시 전송 (Enter)'
+                        : '대기열에 추가 (Enter · ⌥Enter 즉시 전송)'
+                      : '전송 (Enter)';
+                  const submitAria = willSteerNow
+                    ? '스티어링 전송'
+                    : isRunning && pendingMode !== 'immediate'
+                      ? '대기열에 추가'
+                      : '전송';
+                  return (
+                    <button
+                      type="submit"
+                      disabled={(!input.trim() && attachedImages.length === 0) || !adapterAvailable}
+                      className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-all disabled:opacity-35 hover:opacity-90"
+                      style={{ background: 'var(--accent)', color: '#fff' }}
+                      title={submitTitle}
+                      aria-label={submitAria}
+                    >
+                      <ArrowRight size={15} strokeWidth={2.2} />
+                    </button>
+                  );
+                })()}
               </div>
             </div>
           </form>

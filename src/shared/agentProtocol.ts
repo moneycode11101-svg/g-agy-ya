@@ -40,6 +40,55 @@ export interface AgentModelOption {
   readonly defaultEffort?: string;
 }
 
+export type AgentDeliveryMode = 'auto' | 'steer' | 'follow_up';
+
+export type AgentTargetRuntimeState = 'idle' | 'mid_turn' | 'waiting_question' | 'compacting' | 'offline';
+
+export type AgentSteerRefusalReason = 'not_steerable' | 'turn_conflict';
+
+export interface McpHttpTransportConfig {
+  readonly type: 'http';
+  readonly url: string;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+export interface McpStdioTransportConfig {
+  readonly type: 'stdio';
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+/**
+ * Runtime MCP server descriptor injected into a session by `agent-orchestrator` or callers.
+ * Carries both HTTP and stdio fallback transports so each L2 adapter picks the officially
+ * supported transport (e.g., `agy acp` 1.5.20 lacks `mcpCapabilities.http` and uses `stdio`,
+ * whereas Claude SDK / Codex use `http` or `stdio`).
+ */
+export interface McpServerInjection {
+  readonly name: string;
+  readonly http?: McpHttpTransportConfig;
+  readonly stdio?: McpStdioTransportConfig;
+  /** Codex MCP tool timeout in seconds (serialized as TOML float `600.0`). */
+  readonly toolTimeoutSec?: number;
+  /** Codex MCP `omit_tools_from` list (e.g. `['deferred']`). */
+  readonly omitToolsFrom?: readonly string[];
+  /** Marks agy-desk's own loopback orchestrator server for auto-approval in `auto`/`accept-edits`. */
+  readonly internalOrchestrator?: boolean;
+}
+
+export interface AgentDelegationMetadata {
+  readonly taskId: string;
+  readonly parentSessionId: string;
+  readonly parentAdapterId: AgentAdapterId;
+  readonly parentMode: ChatMode;
+  readonly role?: string;
+  readonly depth: number;
+  readonly maxDepth: number;
+  readonly isUnattended: boolean;
+  readonly priority?: 'person' | 'work' | 'recovery';
+}
+
 export interface AgentSendPromptRequest {
   tabSessionId: string;
   /** External provider session / thread ID (`agyConversationId` kept as alias for backward compat) */
@@ -52,6 +101,28 @@ export interface AgentSendPromptRequest {
   effort: string;
   mode: ChatMode;
   images?: string[];
+  /** 15-cell delivery matrix mode (`auto` | `steer` | `follow_up`). */
+  deliveryMode?: AgentDeliveryMode;
+  /** Turn ID precondition for safe mid-turn steering (`turn/steer`, Claude `priority: "next"`, `agy >= 1.5.4`). */
+  expectedTurnId?: string | null;
+  /** Optional runtime MCP servers injected for this session (e.g., orchestrator loopback MCP). */
+  mcpServers?: readonly McpServerInjection[];
+  /** Optional system prompt extension appended via official provider mechanism. */
+  systemPromptAppend?: string;
+  /** Present when dispatched by `agent-orchestrator` on behalf of a parent session. */
+  delegatedFrom?: AgentDelegationMetadata;
+}
+
+export interface AgentSendPromptResult {
+  ok: boolean;
+  error?: string;
+  authRequired?: boolean;
+  /** True when accepted as a mid-turn steer into an active turn without starting a new turn. */
+  steered?: boolean;
+  /** Present when steering could not be applied and the caller should gracefully queue instead. */
+  steerRefused?: AgentSteerRefusalReason;
+  /** Active provider turn ID if immediately known. */
+  turnId?: string;
 }
 
 export interface AgentLoadedSession {
@@ -62,6 +133,8 @@ export interface AgentLoadedSession {
 export interface AgentRuntimeInfo {
   appVersion: string;
   cliVersion: string;
+  /** @deprecated Backward-compat alias populated by `agent-agy` alongside `cliVersion`. */
+  agyCliVersion?: string;
   hostname: string;
   email: string | null;
   planTier: string | null;
@@ -72,7 +145,7 @@ export interface AgentAdapterHostService {
   readonly id: AgentAdapterId;
   readonly displayName: string;
   readonly capabilities: AgentCapabilities;
-  sendPrompt(req: AgentSendPromptRequest): Promise<{ ok: boolean; error?: string; authRequired?: boolean }> | { ok: boolean; error?: string; authRequired?: boolean };
+  sendPrompt(req: AgentSendPromptRequest): Promise<AgentSendPromptResult> | AgentSendPromptResult;
   cancelTurn(tabSessionId: string): Promise<void> | void;
   submitAuthCode?(tabSessionId: string, code: string): boolean;
   startCliLogin?(methodId?: string): Promise<{ ok: boolean; error?: string }>;
@@ -87,6 +160,10 @@ export interface AgentAdapterHostService {
   listModels(force?: boolean): Promise<AgentModelOption[]>;
   getRuntimeInfo(): Promise<AgentRuntimeInfo> | AgentRuntimeInfo;
   scanRuntimeAssets?(cwd?: string): Promise<RuntimeAssetsProjection>;
+  /** Returns the current active provider turn ID for a tab session, if running. */
+  getActiveTurnId?(tabSessionId: string): string | null;
+  /** Returns the OS PID associated with the session's active CLI process (for silent-build CPU monitoring). */
+  getProcessPid?(tabSessionId: string): number | null;
 }
 
 export interface ClientAgentAdapterDescriptor {

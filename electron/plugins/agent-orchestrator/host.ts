@@ -1,0 +1,251 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { DeskHostContext, HostPluginModule } from '../../../src/kernel/shared/types';
+import {
+  AGENT_BUS,
+  type AgentAdapterHostService,
+  type AgentAdapterId,
+  type AgentModelsBusPayload,
+  type AgentQuotaBusPayload,
+} from '../../../src/shared/agentProtocol';
+import type { AgentEvent, ChatMode } from '../../../src/shared/types';
+import {
+  ORCHESTRATOR_BUS,
+  ORCHESTRATOR_RPC,
+  ORCHESTRATOR_SERVICE_TOKEN,
+  type DelegateTaskInput,
+  type OrchestratorHostService,
+  type OrchestratorPluginConfig,
+  type OrchestratorStatusSnapshot,
+  type OrchestratorTaskRecord,
+  type OrchestratorTaskStatus,
+  type QuotaScopeKey,
+  type RouteResolutionDecision,
+  type RouteResolutionRequest,
+} from '../../../src/plugins/agent-orchestrator/types';
+import { OrchestratorCoreService, type AdapterRegistryLike } from './service';
+
+function resolveStdioBridgePath(): string {
+  const baseDir = typeof __dirname !== 'undefined' ? __dirname : null;
+  const candidates: string[] = [];
+  if (baseDir) {
+    candidates.push(
+      path.join(baseDir, 'mcp-stdio-bridge.cjs'),
+      path.resolve(baseDir, '../../../dist-electron/mcp-stdio-bridge.cjs')
+    );
+  }
+  candidates.push(path.resolve(process.cwd(), 'dist-electron/mcp-stdio-bridge.cjs'));
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return candidates[0];
+}
+
+function createKernelAdapterRegistry(ctx: DeskHostContext<OrchestratorPluginConfig>): AdapterRegistryLike {
+  return {
+    getAdapters(): readonly AgentAdapterHostService[] {
+      return ctx.services.getAll<AgentAdapterHostService>('agent-adapter').map((entry) => entry.impl);
+    },
+    getAdapter(adapterId: AgentAdapterId): AgentAdapterHostService | undefined {
+      const all = ctx.services.getAll<AgentAdapterHostService>('agent-adapter');
+      return all.find((entry) => entry.impl.id === adapterId)?.impl;
+    },
+  };
+}
+
+interface HostDelegateRpcPayload {
+  readonly caller?: {
+    readonly tabSessionId?: string;
+    readonly adapterId?: AgentAdapterId;
+    readonly cwd?: string;
+    readonly mode?: ChatMode;
+  };
+  readonly input?: DelegateTaskInput;
+  // Flat fallback fields for simpler callers
+  readonly tabSessionId?: string;
+  readonly adapterId?: AgentAdapterId;
+  readonly cwd?: string;
+  readonly mode?: ChatMode;
+  readonly prompt?: string;
+  readonly title?: string;
+  readonly role?: DelegateTaskInput['role'];
+  readonly targetAdapter?: AgentAdapterId;
+  readonly targetModel?: string;
+  readonly effort?: string;
+  readonly waitMode?: DelegateTaskInput['waitMode'];
+  readonly timeoutMs?: number;
+  readonly pinDirect?: boolean;
+  readonly clientRequestId?: string;
+  readonly addDirs?: readonly string[];
+}
+
+export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginConfig> = {
+  async activate(ctx: DeskHostContext<OrchestratorPluginConfig>): Promise<void> {
+    const adapterRegistry = createKernelAdapterRegistry(ctx);
+    const stdioBridgePath = resolveStdioBridgePath();
+
+    const service = new OrchestratorCoreService({
+      adapters: adapterRegistry,
+      getConfig: () => ctx.config.get(),
+      stdioBridgePath,
+      logger: ctx.logger,
+      onStateChanged: (snapshot) => {
+        ctx.bus.publish(ORCHESTRATOR_BUS.STATE_UPDATED, snapshot);
+      },
+      onTaskUpdated: (task) => {
+        ctx.bus.publish(ORCHESTRATOR_BUS.TASK_UPDATED, task);
+      },
+      onRouteDecided: (decision) => {
+        ctx.bus.publish(ORCHESTRATOR_BUS.ROUTE_DECIDED, decision);
+      },
+      onReserveConfirmRequired: (payload) => {
+        ctx.bus.publish(ORCHESTRATOR_BUS.RESERVE_CONFIRM_REQUIRED, {
+          ...payload,
+          reason: payload.decision.confirmationReason,
+        });
+      },
+    });
+
+    // Start local loopback MCP server (degrade gracefully if port bind fails).
+    try {
+      const bound = await service.start();
+      ctx.logger.info('[agent-orchestrator] Loopback MCP server listening', {
+        url: bound.url,
+        stdioBridgePath,
+      });
+    } catch (err) {
+      ctx.logger.warn('[agent-orchestrator] Loopback MCP server failed to bind; continuing degraded', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    // Dynamically track L2 adapters (`agent-agy`, `agent-claude`, `agent-codex`) without modifying kernel core.
+    const unsubWhenAvailable = ctx.services.whenAvailable<AgentAdapterHostService>(
+      'agent-adapter',
+      (adapter) => {
+        void (async () => {
+          try {
+            const models = await adapter.listModels(false);
+            if (Array.isArray(models) && models.length > 0) {
+              service.onModelsUpdated(adapter.id, models);
+            }
+          } catch {
+            // Optional warm-up
+          }
+          try {
+            const quota = await adapter.getQuota(false);
+            if (quota) {
+              service.onQuotaUpdated(adapter.id, quota);
+            }
+          } catch {
+            // Optional warm-up
+          }
+        })();
+      }
+    );
+
+    const unsubAgentEvent = ctx.bus.subscribe<AgentEvent>(AGENT_BUS.EVENT, (env) => {
+      if (env.payload) {
+        service.onAgentEvent(env.payload);
+      }
+    });
+
+    const unsubQuota = ctx.bus.subscribe<AgentQuotaBusPayload>(AGENT_BUS.QUOTA_UPDATED, (env) => {
+      if (env.payload?.adapterId && env.payload?.snapshot) {
+        service.onQuotaUpdated(env.payload.adapterId, env.payload.snapshot);
+      }
+    });
+
+    const unsubModels = ctx.bus.subscribe<AgentModelsBusPayload>(AGENT_BUS.MODELS_UPDATED, (env) => {
+      if (env.payload?.adapterId && Array.isArray(env.payload.models)) {
+        service.onModelsUpdated(env.payload.adapterId, env.payload.models);
+      }
+    });
+
+    const unsubConfig = ctx.config.onChange((next) => {
+      service.applyConfig(next);
+    });
+
+    const hostService: OrchestratorHostService = {
+      prepareSessionInjection: (params) => service.prepareSessionInjection(params),
+      getStatusSnapshot: () => service.getStatusSnapshot(),
+      delegateFromHost: (caller, input) => service.delegateFromHost(caller, input),
+      cancelTask: (taskId, reason) => service.cancelTask(taskId, reason),
+    };
+
+    ctx.services.provide(ORCHESTRATOR_SERVICE_TOKEN, hostService);
+
+    // Register all 7 ORCHESTRATOR_RPC handlers.
+    ctx.rpc.handle<void, OrchestratorStatusSnapshot>(ORCHESTRATOR_RPC.STATUS_GET, () =>
+      service.getStatusSnapshot()
+    );
+
+    ctx.rpc.handle<
+      { parentSessionId?: string; status?: OrchestratorTaskStatus; limit?: number } | undefined,
+      OrchestratorTaskRecord[]
+    >(ORCHESTRATOR_RPC.TASKS_LIST, (payload) => service.listTasks(payload));
+
+    ctx.rpc.handle<HostDelegateRpcPayload>(ORCHESTRATOR_RPC.TASKS_DELEGATE, (payload) => {
+      const caller = {
+        tabSessionId: payload?.caller?.tabSessionId || payload?.tabSessionId || 'host-ui',
+        adapterId: (payload?.caller?.adapterId || payload?.adapterId || 'agent-agy') as AgentAdapterId,
+        cwd: payload?.caller?.cwd || payload?.cwd || os.homedir(),
+        mode: (payload?.caller?.mode || payload?.mode || 'auto') as ChatMode,
+      };
+      const input: DelegateTaskInput = payload?.input ?? {
+        prompt: String(payload?.prompt ?? ''),
+        title: payload?.title,
+        role: payload?.role,
+        targetAdapter: payload?.targetAdapter,
+        targetModel: payload?.targetModel,
+        effort: payload?.effort,
+        mode: payload?.mode,
+        waitMode: payload?.waitMode,
+        timeoutMs: payload?.timeoutMs,
+        pinDirect: payload?.pinDirect,
+        clientRequestId: payload?.clientRequestId,
+        cwd: payload?.cwd,
+        addDirs: payload?.addDirs,
+      };
+      return service.delegateFromHost(caller, input);
+    });
+
+    ctx.rpc.handle<{ taskId: string; reason?: string }, { ok: boolean; error?: string }>(
+      ORCHESTRATOR_RPC.TASKS_CANCEL,
+      (payload) => service.cancelTask(String(payload?.taskId ?? ''), payload?.reason)
+    );
+
+    ctx.rpc.handle<RouteResolutionRequest | undefined, RouteResolutionDecision>(
+      ORCHESTRATOR_RPC.ROUTING_PREVIEW,
+      (payload) => service.previewRoute(payload)
+    );
+
+    ctx.rpc.handle<
+      { adapterId?: AgentAdapterId; quotaScope?: QuotaScopeKey } | undefined,
+      { ok: true; snapshot: OrchestratorStatusSnapshot }
+    >(ORCHESTRATOR_RPC.COOLDOWNS_CLEAR, (payload) => ({
+      ok: true,
+      snapshot: service.clearCooldowns(payload?.adapterId, payload?.quotaScope),
+    }));
+
+    ctx.rpc.handle<
+      { reason?: string } | undefined,
+      { ok: true; snapshot: OrchestratorStatusSnapshot }
+    >(ORCHESTRATOR_RPC.BRAKE_RESET, (payload) => ({
+      ok: true,
+      snapshot: service.resetBrake(payload?.reason),
+    }));
+
+    ctx.scope.onDispose(async () => {
+      unsubWhenAvailable();
+      unsubAgentEvent();
+      unsubQuota();
+      unsubModels();
+      unsubConfig();
+      await service.dispose();
+    }, 'agent-orchestrator:dispose');
+  },
+};

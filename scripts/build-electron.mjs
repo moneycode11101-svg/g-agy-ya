@@ -27,8 +27,13 @@ await Promise.all([
     entryPoints: [path.join(root, 'electron/preload.ts')],
     outfile: path.join(outDir, 'preload.cjs'),
   }),
+  esbuild.build({
+    ...common,
+    entryPoints: [path.join(root, 'electron/plugins/agent-orchestrator/mcpStdioBridge.ts')],
+    outfile: path.join(outDir, 'mcp-stdio-bridge.cjs'),
+  }),
 ]);
 
 fs.copyFileSync(path.join(root, 'electron/pty_helper.py'), path.join(outDir, 'pty_helper.py'));
 
-console.log('[build:electron] built dist-electron/main.cjs, preload.cjs & pty_helper.py');
+console.log('[build:electron] built dist-electron/main.cjs, preload.cjs, mcp-stdio-bridge.cjs & pty_helper.py');

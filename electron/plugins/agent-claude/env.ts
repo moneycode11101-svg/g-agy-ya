@@ -74,9 +74,126 @@ export function resolveClaudeConfigDir(configured?: string): string {
   return path.join(os.homedir(), '.claude');
 }
 
-export function resolveClaudeBinary(configured?: string): string {
+export const CLAUDE_INITIALIZE_MCP_MIN_VERSION = [2, 1, 325] as const;
+export const DEFAULT_CLAUDE_MCP_TOOL_TIMEOUT_MS = '660000';
+
+const CLAUDE_SDK_PKG = '@anthropic-ai/claude-agent-sdk';
+const initializeDeliverySupportCache = new Map<string, boolean>();
+
+function isMuslLinux(): boolean {
+  if (process.platform !== 'linux') return false;
+  try {
+    const report =
+      typeof process.report?.getReport === 'function'
+        ? (process.report.getReport() as { header?: { glibcVersionRuntime?: string } } | null)
+        : null;
+    return report != null && report.header?.glibcVersionRuntime === undefined;
+  } catch {
+    return false;
+  }
+}
+
+function getBundledBinarySubpaths(platform: NodeJS.Platform, arch: string): string[] {
+  const ext = platform === 'win32' ? '.exe' : '';
+  const pkgNames =
+    platform === 'android'
+      ? [`${CLAUDE_SDK_PKG}-linux-${arch}-android`]
+      : platform === 'linux'
+        ? isMuslLinux()
+          ? [`${CLAUDE_SDK_PKG}-linux-${arch}-musl`, `${CLAUDE_SDK_PKG}-linux-${arch}`]
+          : [`${CLAUDE_SDK_PKG}-linux-${arch}`, `${CLAUDE_SDK_PKG}-linux-${arch}-musl`]
+        : [`${CLAUDE_SDK_PKG}-${platform}-${arch}`];
+  return pkgNames.map((pkg) => `${pkg}/claude${ext}`);
+}
+
+/**
+ * Locates the Claude Code binary bundled with `@anthropic-ai/claude-agent-sdk`
+ * (platform native binary `@anthropic-ai/claude-agent-sdk-<platform>-<arch>/claude`,
+ * with fallback to `cli.js` inside the SDK package).
+ */
+export function resolveBundledClaudeBinary(opts?: {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  exists?: (p: string) => boolean;
+}): string | null {
+  const platform = opts?.platform ?? process.platform;
+  const arch = opts?.arch ?? process.arch;
+  const exists = opts?.exists ?? fs.existsSync;
+
+  const resolvers: NodeRequire[] = [];
+  if (typeof require === 'function' && typeof require.resolve === 'function') {
+    resolvers.push(require);
+  }
+  try {
+    resolvers.push(createRequire(path.join(process.cwd(), 'package.json')));
+  } catch {
+    // ignore
+  }
+
+  let sdkEntry: string | null = null;
+  for (const req of resolvers) {
+    try {
+      const resolved = req.resolve(CLAUDE_SDK_PKG);
+      if (resolved) {
+        sdkEntry = resolved;
+        break;
+      }
+    } catch {
+      // try next resolver
+    }
+  }
+  if (sdkEntry) {
+    try {
+      resolvers.unshift(createRequire(sdkEntry));
+    } catch {
+      // ignore
+    }
+  }
+
+  const checkExisting = (candidate: string): string | null => {
+    try {
+      if (candidate.includes('app.asar')) {
+        const unpacked = candidate.replace('app.asar', 'app.asar.unpacked');
+        if (exists(unpacked)) return unpacked;
+      }
+      if (exists(candidate)) return candidate;
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
+  const subpaths = getBundledBinarySubpaths(platform, arch);
+  for (const subpath of subpaths) {
+    for (const req of resolvers) {
+      try {
+        const resolved = req.resolve(subpath);
+        const found = checkExisting(resolved);
+        if (found) return found;
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  if (sdkEntry) {
+    const cliJs = path.join(path.dirname(sdkEntry), 'cli.js');
+    const found = checkExisting(cliJs);
+    if (found) return found;
+  }
+
+  return null;
+}
+
+export function resolveClaudeBinary(
+  configured?: string,
+  opts?: { bundledBinary?: string | null }
+): string {
   const custom = configured ? expandTilde(configured) : '';
   if (custom && fs.existsSync(custom)) return custom;
+
+  const bundled = opts && 'bundledBinary' in opts ? opts.bundledBinary : resolveBundledClaudeBinary();
+  if (bundled) return bundled;
 
   const home = os.homedir();
   const candidates = [
@@ -95,9 +212,30 @@ export function resolveClaudeBinary(configured?: string): string {
   return 'claude';
 }
 
-export function detectClaudeCliVersion(cliPath?: string): string {
+export function parseClaudeSemver(raw: string | null | undefined): readonly [number, number, number] | null {
+  if (!raw) return null;
+  const match = /(?:^|[^\d])v?(\d+)\.(\d+)\.(\d+)/i.exec(raw.trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+export function isClaudeSemverAtLeast(
+  raw: string | null | undefined,
+  min: readonly [number, number, number] = CLAUDE_INITIALIZE_MCP_MIN_VERSION
+): boolean {
+  const parsed = parseClaudeSemver(raw);
+  if (!parsed) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (parsed[i] !== min[i]) {
+      return parsed[i] > min[i];
+    }
+  }
+  return true;
+}
+
+function readExactBinaryVersion(binPath: string): string {
   try {
-    const out = execFileSync(resolveClaudeBinary(cliPath), ['--version'], {
+    const out = execFileSync(binPath, ['--version'], {
       encoding: 'utf8',
       timeout: 2500,
       env: buildClaudeSpawnEnv({}),
@@ -106,6 +244,41 @@ export function detectClaudeCliVersion(cliPath?: string): string {
   } catch {
     return '미설치';
   }
+}
+
+/**
+ * Checks whether the target Claude CLI supports `mcpServersDelivery: 'initialize'`
+ * (SDK bundled binary or explicit CLI `>= 2.1.325`). Falls back safely to `'argv'`
+ * for older user-configured binaries (e.g. global `2.1.321`) so startup never crashes.
+ */
+export function supportsInitializeMcpDelivery(
+  cliPath?: string,
+  opts?: {
+    detectVersion?: (bin: string) => string;
+    bundledBinary?: string | null;
+  }
+): boolean {
+  const target = cliPath ? expandTilde(cliPath) : resolveClaudeBinary();
+  const bundled = opts && 'bundledBinary' in opts ? opts.bundledBinary : resolveBundledClaudeBinary();
+  if (bundled && target && path.resolve(target) === path.resolve(bundled)) {
+    return true;
+  }
+  const cacheKey = target || 'claude';
+  if (!opts?.detectVersion && initializeDeliverySupportCache.has(cacheKey)) {
+    return initializeDeliverySupportCache.get(cacheKey)!;
+  }
+  const versionStr = opts?.detectVersion
+    ? opts.detectVersion(cacheKey)
+    : readExactBinaryVersion(cacheKey);
+  const supported = isClaudeSemverAtLeast(versionStr, CLAUDE_INITIALIZE_MCP_MIN_VERSION);
+  if (!opts?.detectVersion) {
+    initializeDeliverySupportCache.set(cacheKey, supported);
+  }
+  return supported;
+}
+
+export function detectClaudeCliVersion(cliPath?: string): string {
+  return readExactBinaryVersion(resolveClaudeBinary(cliPath));
 }
 
 export function hasManagedMcpJson(): boolean {
@@ -170,6 +343,10 @@ export function buildClaudeSpawnEnv(opts: {
     env.CLAUDE_CODE_ENTRYPOINT = 'agy-desk';
   }
 
+  if (!env.MCP_TOOL_TIMEOUT || !env.MCP_TOOL_TIMEOUT.trim()) {
+    env.MCP_TOOL_TIMEOUT = DEFAULT_CLAUDE_MCP_TOOL_TIMEOUT_MS;
+  }
+
   if (opts.isResume) {
     env.MCP_CONNECTION_NONBLOCKING = '0';
   }
@@ -195,7 +372,10 @@ export function loadClaudeAgentSdk(): Promise<any> {
     const dynamicImport = new Function('spec', 'return import(spec)') as (spec: string) => Promise<unknown>;
     let specifier = '@anthropic-ai/claude-agent-sdk';
     try {
-      const req = typeof require === 'function' ? require : createRequire(path.join(process.cwd(), 'package.json'));
+      const req =
+        typeof require === 'function' && typeof require.resolve === 'function'
+          ? require
+          : createRequire(path.join(process.cwd(), 'package.json'));
       const resolved = req.resolve('@anthropic-ai/claude-agent-sdk');
       if (resolved) {
         specifier = pathToFileURL(resolved).href;

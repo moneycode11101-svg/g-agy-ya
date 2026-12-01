@@ -1,0 +1,1321 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { registerHooks } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import {
+  bypassApprovesAsk,
+  isPoisonedPreviousMessageIdError,
+} from '../electron/plugins/agent-claude/bypassApproval.ts';
+import {
+  CodexUsageLimitTracker,
+  computeAutoResumeResetsAt,
+  extractCodexUsageLimitResetAtMs,
+  isCodexUsageLimitError,
+} from '../electron/plugins/agent-codex/usageLimitTracker.ts';
+import type { AgentEvent } from '../src/shared/types.ts';
+import type { AgentSendPromptRequest, McpServerInjection } from '../src/shared/agentProtocol.ts';
+
+// Allow direct `node --test tests/agent-claude-codex.test.ts` execution on Node 24 by
+// resolving bundler-style extensionless relative `.ts` imports inside `electron/` and `src/`.
+// When bundled with esbuild, these modules are already inlined and the hook is a no-op.
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+if (typeof registerHooks === 'function') {
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (
+        (specifier.startsWith('./') || specifier.startsWith('../')) &&
+        context.parentURL?.startsWith('file://')
+      ) {
+        const parentDir = path.dirname(fileURLToPath(context.parentURL));
+        if (parentDir.startsWith(REPO_ROOT) && !path.extname(specifier)) {
+          const base = path.resolve(parentDir, specifier);
+          for (const candidate of [`${base}.ts`, `${base}.tsx`, path.join(base, 'index.ts')]) {
+            if (fs.existsSync(candidate)) {
+              return { url: pathToFileURL(candidate).href, shortCircuit: true };
+            }
+          }
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+}
+
+const claudeBridgeMod = await import('../electron/plugins/agent-claude/bridge.ts');
+const claudeEnvMod = await import('../electron/plugins/agent-claude/env.ts');
+const codexBridgeMod = await import('../electron/plugins/agent-codex/bridge.ts');
+const codexRpcMod = await import('../electron/plugins/agent-codex/rpcClient.ts');
+
+const { ClaudePluginBridge, buildClaudeMcpServersConfig } = claudeBridgeMod;
+const {
+  DEFAULT_CLAUDE_MCP_TOOL_TIMEOUT_MS,
+  buildClaudeSpawnEnv,
+  isClaudeSemverAtLeast,
+  parseClaudeSemver,
+  resolveBundledClaudeBinary,
+  resolveClaudeBinary,
+  supportsInitializeMcpDelivery,
+} = claudeEnvMod;
+const {
+  CodexPluginBridge,
+  buildCodexThreadConfig,
+  classifyCodexSteerRefusal,
+  isInternalOrchestratorElicitation,
+} = codexBridgeMod;
+const { CodexRpcError } = codexRpcMod;
+
+// ============================================================================
+// 1. Claude bypassApprovesAsk & RED-978 Unit Tests
+// ============================================================================
+
+describe('Claude bypassApprovesAsk (permissions.ask preservation)', () => {
+  it('always returns false for interactive question/plan tools even with Claude own check types', () => {
+    assert.equal(bypassApprovesAsk('AskUserQuestion', { decisionReasonType: 'safetyCheck' }), false);
+    assert.equal(bypassApprovesAsk('ExitPlanMode', { decisionReasonType: 'mode' }), false);
+  });
+
+  it('always returns false when user/org matchedAskRule is set', () => {
+    assert.equal(
+      bypassApprovesAsk('Bash', {
+        decisionReasonType: 'safetyCheck',
+        matchedAskRule: { toolName: 'Bash', ruleContent: 'git push*' },
+      }),
+      false
+    );
+  });
+
+  it('always returns false when requiresUserInteraction is true', () => {
+    assert.equal(
+      bypassApprovesAsk('Bash', {
+        decisionReasonType: 'classifier',
+        requiresUserInteraction: true,
+      }),
+      false
+    );
+  });
+
+  it('always returns false for configured ask codes (outside_reads_blocked, org_ask_ceiling)', () => {
+    assert.equal(
+      bypassApprovesAsk('Read', {
+        decisionReasonType: 'workingDir',
+        decisionReasonCode: 'outside_reads_blocked',
+      }),
+      false
+    );
+    assert.equal(
+      bypassApprovesAsk('Bash', {
+        decisionReasonType: 'mode',
+        decisionReasonCode: 'org_ask_ceiling',
+      }),
+      false
+    );
+  });
+
+  it('returns true only for Claude own internal check types without user overrides', () => {
+    for (const reasonType of ['safetyCheck', 'workingDir', 'mode', 'classifier', 'asyncAgent']) {
+      assert.equal(
+        bypassApprovesAsk('Bash', { decisionReasonType: reasonType }),
+        true,
+        `expected ${reasonType} to be auto-approved in bypassPermissions`
+      );
+    }
+  });
+
+  it('fails closed (false) for missing, unknown, or container decisionReasonType', () => {
+    assert.equal(bypassApprovesAsk('Bash', {}), false);
+    assert.equal(bypassApprovesAsk('Bash', { decisionReasonType: 'subcommandResults' }), false);
+    assert.equal(bypassApprovesAsk('Bash', { decisionReasonType: 'sandboxOverride' }), false);
+    assert.equal(bypassApprovesAsk('Bash', { decisionReasonType: 'hook' }), false);
+    assert.equal(bypassApprovesAsk('Bash', { decisionReasonType: 'unknown_future_reason' }), false);
+  });
+});
+
+describe('Claude RED-978 isPoisonedPreviousMessageIdError', () => {
+  it('detects poisoned diagnostics.previous_message_id error', () => {
+    assert.equal(
+      isPoisonedPreviousMessageIdError([
+        'API Error: 400 {"error":{"message":"diagnostics.previous_message_id: String should match pattern that starts with `msg_`"}}',
+      ]),
+      true
+    );
+    assert.equal(
+      isPoisonedPreviousMessageIdError([
+        'normal error',
+        '[ede_diagnostic] invalid diagnostics.previous_message_id: value must starts with `msg_`',
+      ]),
+      true
+    );
+  });
+
+  it('does not false-positive on unrelated errors', () => {
+    assert.equal(isPoisonedPreviousMessageIdError([]), false);
+    assert.equal(isPoisonedPreviousMessageIdError(['rate limit exceeded', 'network timeout']), false);
+    assert.equal(isPoisonedPreviousMessageIdError(['previous_message_id missing']), false);
+  });
+});
+
+// ============================================================================
+// 2. ClaudePluginBridge Integration Tests (Mock SDK)
+// ============================================================================
+
+interface MockSdkRun {
+  options: Record<string, unknown>;
+  pushedInputs: Array<Record<string, unknown>>;
+  cancelledAsyncUuids: string[];
+  interruptCalls: number;
+  closed: boolean;
+  emitSdkMessage: (msg: Record<string, unknown>) => void;
+  endStream: () => void;
+  failStream: (err: Error) => void;
+}
+
+function createMockClaudeSdk() {
+  const runs: MockSdkRun[] = [];
+
+  const sdk = {
+    query({ prompt, options }: { prompt: AsyncIterable<Record<string, unknown>>; options: Record<string, unknown> }) {
+      const pushedInputs: Array<Record<string, unknown>> = [];
+      const cancelledAsyncUuids: string[] = [];
+      const msgQueue: Array<Record<string, unknown>> = [];
+      let waiter: ((res: IteratorResult<Record<string, unknown>>) => void) | null = null;
+      let streamError: Error | null = null;
+      let ended = false;
+
+      // Continuously drain input AsyncIterable into pushedInputs
+      void (async () => {
+        for await (const item of prompt) {
+          pushedInputs.push(item);
+        }
+      })();
+
+      const run: MockSdkRun = {
+        options,
+        pushedInputs,
+        cancelledAsyncUuids,
+        interruptCalls: 0,
+        closed: false,
+        emitSdkMessage(msg) {
+          if (waiter) {
+            const w = waiter;
+            waiter = null;
+            w({ value: msg, done: false });
+          } else {
+            msgQueue.push(msg);
+          }
+        },
+        endStream() {
+          ended = true;
+          if (waiter) {
+            const w = waiter;
+            waiter = null;
+            w({ value: undefined as unknown as Record<string, unknown>, done: true });
+          }
+        },
+        failStream(err) {
+          streamError = err;
+          if (waiter) {
+            const w = waiter;
+            waiter = null;
+            // Signal rejection via rejected promise in next()
+            w({ value: { __reject: err } as unknown as Record<string, unknown>, done: false });
+          }
+        },
+      };
+      runs.push(run);
+
+      const queryObj = {
+        async initializationResult() {
+          return { models: [] };
+        },
+        async interrupt() {
+          run.interruptCalls += 1;
+        },
+        async cancelAsyncMessage(uuid: string) {
+          cancelledAsyncUuids.push(uuid);
+          return true;
+        },
+        close() {
+          run.closed = true;
+          run.endStream();
+        },
+        [Symbol.asyncIterator]() {
+          return {
+            async next(): Promise<IteratorResult<Record<string, unknown>>> {
+              if (msgQueue.length > 0) {
+                return { value: msgQueue.shift()!, done: false };
+              }
+              if (streamError) {
+                const err = streamError;
+                streamError = null;
+                throw err;
+              }
+              if (ended) {
+                return { value: undefined as unknown as Record<string, unknown>, done: true };
+              }
+              const res = await new Promise<IteratorResult<Record<string, unknown>>>((resolve) => {
+                waiter = resolve;
+              });
+              if (!res.done && res.value && '__reject' in res.value) {
+                throw (res.value as unknown as { __reject: Error }).__reject;
+              }
+              return res;
+            },
+          };
+        },
+      };
+      return queryObj;
+    },
+  };
+
+  return { sdk, runs };
+}
+
+function makeFakeClaudeQuota() {
+  return {
+    getCachedSnapshot: () => ({ adapterId: 'agent-claude', buckets: [], updatedAt: null }),
+    getInflightModelsPromise: () => null,
+    applyStreamRateLimitEvent: () => {},
+    fetchLiveQuota: async () => ({ adapterId: 'agent-claude', buckets: [], updatedAt: null }),
+  } as unknown as import('../electron/plugins/agent-claude/quota.ts').ClaudeQuotaService;
+}
+
+function makeBaseReq(overrides: Partial<AgentSendPromptRequest> = {}): AgentSendPromptRequest {
+  return {
+    tabSessionId: 'tab-1',
+    agyConversationId: null,
+    prompt: 'hello',
+    cwd: process.cwd(),
+    model: 'sonnet',
+    effort: 'medium',
+    mode: 'auto',
+    ...overrides,
+  };
+}
+
+const flushMicrotasks = () => new Promise<void>((r) => setTimeout(r, 10));
+
+describe('ClaudePluginBridge L2 steering, bypassApproval, RED-978, and MCP injection', () => {
+  it('maps HTTP and stdio McpServerInjection into Claude SDK mcpServers config', () => {
+    const servers: McpServerInjection[] = [
+      {
+        name: 'agy-desk-orchestrator',
+        http: {
+          type: 'http',
+          url: 'http://127.0.0.1:4321/mcp',
+          headers: { Authorization: 'Bearer secret-tok' },
+        },
+        internalOrchestrator: true,
+      },
+      {
+        name: 'local-tool',
+        stdio: {
+          type: 'stdio',
+          command: '/usr/bin/node',
+          args: ['bridge.cjs'],
+          env: { MODE: '1' },
+        },
+      },
+    ];
+    const mapped = buildClaudeMcpServersConfig(servers);
+    assert.deepEqual(mapped, {
+      'agy-desk-orchestrator': {
+        type: 'http',
+        url: 'http://127.0.0.1:4321/mcp',
+        headers: { Authorization: 'Bearer secret-tok' },
+      },
+      'local-tool': {
+        command: '/usr/bin/node',
+        args: ['bridge.cjs'],
+        env: { MODE: '1' },
+      },
+    });
+  });
+
+  it('wires priority:"next" steering, expectedTurnId check, slash refusal, and cancelAsyncMessage withdrawal', async () => {
+    const { sdk, runs } = createMockClaudeSdk();
+    const events: AgentEvent[] = [];
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => ({ defaultModel: 'default', defaultEffort: 'default', localPermission: 'auto', configDir: '', cliPath: '' }),
+      quota: makeFakeClaudeQuota(),
+      emit: (ev) => events.push(ev),
+      sdkLoader: async () => sdk,
+    });
+
+    try {
+      // Explicit steer while idle must refuse without spawning worker
+      const idleSteer = await bridge.sendPrompt(makeBaseReq({ deliveryMode: 'steer', prompt: 'steer idle' }));
+      assert.equal(idleSteer.ok, false);
+      assert.equal(idleSteer.steerRefused, 'not_steerable');
+      assert.equal(runs.length, 0);
+
+      // Start a real turn with MCP + systemPromptAppend
+      const startRes = await bridge.sendPrompt(
+        makeBaseReq({
+          prompt: 'initial prompt',
+          systemPromptAppend: 'Use orchestrator tools when helpful.',
+          mcpServers: [
+            {
+              name: 'agy-desk-orchestrator',
+              http: { type: 'http', url: 'http://127.0.0.1:9999/mcp', headers: { Authorization: 'Bearer tok-1' } },
+            },
+          ],
+        })
+      );
+      assert.equal(startRes.ok, true);
+      assert.ok(startRes.turnId);
+      assert.equal(bridge.getActiveTurnId('tab-1'), startRes.turnId);
+      assert.equal(runs.length, 1);
+
+      // Verify MCP & systemPromptAppend injection
+      const opts = runs[0].options;
+      assert.deepEqual(opts.systemPrompt, {
+        type: 'preset',
+        preset: 'claude_code',
+        append: 'Use orchestrator tools when helpful.',
+      });
+      assert.deepEqual(opts.mcpServers, {
+        'agy-desk-orchestrator': {
+          type: 'http',
+          url: 'http://127.0.0.1:9999/mcp',
+          headers: { Authorization: 'Bearer tok-1' },
+        },
+      });
+      assert.equal(opts.mcpServersDelivery, 'initialize');
+      assert.ok(events.some((e) => e.type === 'turn_state' && e.phase === 'started' && e.turnId === startRes.turnId));
+
+      // Mid-turn slash command must be refused
+      const slashSteer = await bridge.sendPrompt(
+        makeBaseReq({ deliveryMode: 'steer', expectedTurnId: startRes.turnId, prompt: '/compact' })
+      );
+      assert.deepEqual(slashSteer, { ok: false, steerRefused: 'not_steerable' });
+
+      // Mid-turn mismatched expectedTurnId must return turn_conflict
+      const wrongTurn = await bridge.sendPrompt(
+        makeBaseReq({ deliveryMode: 'steer', expectedTurnId: 'other-turn', prompt: 'change plan' })
+      );
+      assert.deepEqual(wrongTurn, { ok: false, steerRefused: 'turn_conflict' });
+
+      // Mid-turn follow_up must not steer
+      const followUp = await bridge.sendPrompt(makeBaseReq({ deliveryMode: 'follow_up', prompt: 'next thing' }));
+      assert.deepEqual(followUp, { ok: false, steerRefused: 'not_steerable' });
+
+      // Mark initial prompt as started via message_start
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_1' } } });
+      await flushMicrotasks();
+
+      // Valid mid-turn steer with priority: "next"
+      const steerRes = await bridge.sendPrompt(
+        makeBaseReq({ deliveryMode: 'steer', expectedTurnId: startRes.turnId, prompt: 'focus on tests only' })
+      );
+      assert.equal(steerRes.ok, true);
+      assert.equal(steerRes.steered, true);
+      assert.equal(steerRes.turnId, startRes.turnId);
+      assert.equal(runs.length, 1, 'must reuse existing worker without respawn');
+      await flushMicrotasks();
+
+      const steerInput = runs[0].pushedInputs.at(-1);
+      assert.ok(steerInput);
+      assert.equal(steerInput.priority, 'next');
+      const steerUuid = String(steerInput.uuid);
+      assert.ok(steerUuid.length > 0);
+
+      // Compaction status emits turn_state('compacting') and compact_boundary emits turn_state('compacted')
+      runs[0].emitSdkMessage({ type: 'system', subtype: 'status', status: 'compacting' });
+      runs[0].emitSdkMessage({ type: 'system', subtype: 'compact_boundary', compact_metadata: { post_tokens: 12000 } });
+      await flushMicrotasks();
+      assert.ok(events.some((e) => e.type === 'turn_state' && e.phase === 'compacting'));
+      assert.ok(events.some((e) => e.type === 'turn_state' && e.phase === 'compacted'));
+
+      // Cancelling turn withdraws unstarted steer UUID via cancelAsyncMessage (initial prompt already started!)
+      await bridge.cancelTurn('tab-1');
+      assert.deepEqual(runs[0].cancelledAsyncUuids, [steerUuid]);
+      assert.equal(runs[0].interruptCalls, 1);
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('enforces bypassApprovesAsk in turbo mode: auto-allows safetyCheck but prompts on matchedAskRule', async () => {
+    const { sdk, runs } = createMockClaudeSdk();
+    const events: AgentEvent[] = [];
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => ({ defaultModel: 'default', defaultEffort: 'default', localPermission: 'turbo', configDir: '', cliPath: '' }),
+      quota: makeFakeClaudeQuota(),
+      emit: (ev) => events.push(ev),
+      sdkLoader: async () => sdk,
+    });
+
+    try {
+      await bridge.sendPrompt(makeBaseReq({ mode: 'turbo', prompt: 'run check' }));
+      const canUseTool = runs[0].options.canUseTool as (
+        name: string,
+        input: Record<string, unknown>,
+        opts: Record<string, unknown>
+      ) => Promise<Record<string, unknown>>;
+
+      const ac = new AbortController();
+      // Claude own check -> auto allowed
+      const allowRes = await canUseTool(
+        'Bash',
+        { command: 'ls -la' },
+        { signal: ac.signal, toolUseID: 'tu-1', decisionReasonType: 'safetyCheck' }
+      );
+      assert.equal(allowRes.behavior, 'allow');
+
+      // User matchedAskRule -> must emit interactive permission_request and wait for user
+      const askPromise = canUseTool(
+        'Bash',
+        { command: 'git push origin main' },
+        {
+          signal: ac.signal,
+          toolUseID: 'tu-2',
+          decisionReasonType: 'safetyCheck',
+          matchedAskRule: { toolName: 'Bash', ruleContent: 'git push*' },
+        }
+      );
+      await flushMicrotasks();
+      const permEv = events.find((e) => e.type === 'permission_request');
+      assert.ok(permEv && permEv.type === 'permission_request');
+      bridge.respondPermission('tab-1', permEv.request.requestId, 'decline');
+
+      const denyRes = await askPromise;
+      assert.equal(denyRes.behavior, 'deny');
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('drops poisoned RED-978 session automatically and emits sessionInvalidated', async () => {
+    const { sdk, runs } = createMockClaudeSdk();
+    const events: AgentEvent[] = [];
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => ({ defaultModel: 'default', defaultEffort: 'default', localPermission: 'auto', configDir: '', cliPath: '' }),
+      quota: makeFakeClaudeQuota(),
+      emit: (ev) => events.push(ev),
+      sdkLoader: async () => sdk,
+    });
+
+    try {
+      await bridge.sendPrompt(makeBaseReq({ prompt: 'resume broken session', externalSessionId: 'old-poisoned-sid' }));
+      assert.equal(runs.length, 1);
+
+      runs[0].emitSdkMessage({
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        errors: ['diagnostics.previous_message_id must starts with `msg_`'],
+      });
+      await flushMicrotasks();
+
+      const doneEv = events.find((e) => e.type === 'done');
+      assert.ok(doneEv && doneEv.type === 'done');
+      assert.equal(doneEv.exitCode, 1);
+      assert.equal(doneEv.errorClass, 'session_invalidated');
+      assert.equal(doneEv.sessionInvalidated, true);
+      assert.ok(events.some((e) => e.type === 'notice' && e.level === 'warn'));
+      assert.equal(runs[0].closed, true, 'poisoned worker must be closed immediately');
+      assert.equal(bridge.getActiveTurnId('tab-1'), null);
+
+      // Next turn without externalSessionId spawns a clean fresh worker
+      const nextRes = await bridge.sendPrompt(makeBaseReq({ prompt: 'fresh recovery turn' }));
+      assert.equal(nextRes.ok, true);
+      assert.equal(runs.length, 2);
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('deduplicates streamed thinking (idx 0) + text (idx 1) against 1-element assistant messages (idx 0)', async () => {
+    const { sdk, runs } = createMockClaudeSdk();
+    const events: AgentEvent[] = [];
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => ({ defaultModel: 'default', defaultEffort: 'default', localPermission: 'auto', configDir: '', cliPath: '' }),
+      quota: makeFakeClaudeQuota(),
+      emit: (ev) => events.push(ev),
+      sdkLoader: async () => sdk,
+    });
+
+    try {
+      const startRes = await bridge.sendPrompt(makeBaseReq({ prompt: 'list primes' }));
+      assert.equal(startRes.ok, true);
+
+      // Stream thinking at block index 0 and text at block index 1 (like real Claude Code 2.1.321)
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_dedup_1' } } });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } } });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Planning answer.' } } });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } });
+      // Claude 2.1.321 sends 1-element assistant frame for thinking at array index 0
+      runs[0].emitSdkMessage({ type: 'assistant', message: { id: 'msg_dedup_1', content: [{ type: 'thinking', thinking: 'Planning answer.' }] } });
+
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } } });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '1. **2** is prime.' } } });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_stop', index: 1 } });
+      // Claude 2.1.321 sends 1-element assistant frame for text at array index 0 (mismatching stream index 1!)
+      runs[0].emitSdkMessage({ type: 'assistant', message: { id: 'msg_dedup_1', content: [{ type: 'text', text: '1. **2** is prime.' }] } });
+      runs[0].emitSdkMessage({ type: 'result', subtype: 'success', is_error: false, result: '1. **2** is prime.' });
+      await new Promise((r) => setTimeout(r, 80));
+
+      const fullText = events
+        .filter((e): e is Extract<AgentEvent, { type: 'text_delta' }> => e.type === 'text_delta')
+        .map((e) => e.delta)
+        .join('');
+      const fullThinking = events
+        .filter((e): e is Extract<AgentEvent, { type: 'thinking_delta' }> => e.type === 'thinking_delta')
+        .map((e) => e.delta)
+        .join('');
+
+      assert.equal(fullText, '1. **2** is prime.');
+      assert.equal(fullThinking, 'Planning answer.');
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('holds done and turn_state:idle across queued priority:"next" steer until steered follow-up result arrives', async () => {
+    const { sdk, runs } = createMockClaudeSdk();
+    const events: AgentEvent[] = [];
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => ({ defaultModel: 'default', defaultEffort: 'default', localPermission: 'auto', configDir: '', cliPath: '' }),
+      quota: makeFakeClaudeQuota(),
+      emit: (ev) => events.push(ev),
+      sdkLoader: async () => sdk,
+    });
+
+    try {
+      const turn1 = await bridge.sendPrompt(makeBaseReq({ prompt: 'write long list' }));
+      assert.equal(turn1.ok, true);
+      const u1 = turn1.turnId!;
+
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_t1' } } });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Turn 1 partial' } } });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } });
+      await flushMicrotasks();
+
+      const steer = await bridge.sendPrompt(
+        makeBaseReq({ deliveryMode: 'steer', expectedTurnId: u1, prompt: 'output STEER_CLAUDE_88' })
+      );
+      assert.equal(steer.ok, true);
+      assert.equal(steer.steered, true);
+      await flushMicrotasks();
+      const u2 = String(runs[0].pushedInputs.at(-1)!.uuid);
+
+      // Exact Claude 2.1.321 sequence: queued(u2) -> Turn 1 result -> completed(u1) -> started(u2) -> Turn 2 text -> Turn 2 result
+      runs[0].emitSdkMessage({ type: 'command_lifecycle', state: 'queued', command_uuid: u2 });
+      runs[0].emitSdkMessage({ type: 'result', subtype: 'success', is_error: false, result: 'Turn 1 partial' });
+      await new Promise((r) => setTimeout(r, 80));
+
+      assert.equal(events.filter((e) => e.type === 'done').length, 0, 'must NOT emit premature done before steered turn runs');
+      assert.ok(bridge.getActiveTurnId('tab-1'), 'turn must remain active while queued steer is pending');
+
+      runs[0].emitSdkMessage({ type: 'command_lifecycle', state: 'completed', command_uuid: u1 });
+      runs[0].emitSdkMessage({ type: 'command_lifecycle', state: 'started', command_uuid: u2 });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_t2' } } });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'STEER_CLAUDE_88' } } });
+      runs[0].emitSdkMessage({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } });
+      runs[0].emitSdkMessage({ type: 'result', subtype: 'success', is_error: false, result: 'STEER_CLAUDE_88' });
+      await new Promise((r) => setTimeout(r, 80));
+
+      const doneEvents = events.filter((e) => e.type === 'done');
+      assert.equal(doneEvents.length, 1, 'must emit exactly one final done event');
+      const doneIdx = events.findIndex((e) => e.type === 'done');
+      const textBeforeDone = events
+        .slice(0, doneIdx)
+        .filter((e): e is Extract<AgentEvent, { type: 'text_delta' }> => e.type === 'text_delta')
+        .map((e) => e.delta)
+        .join('');
+      assert.ok(textBeforeDone.includes('Turn 1 partial'));
+      assert.ok(textBeforeDone.includes('STEER_CLAUDE_88'), `expected STEER_CLAUDE_88 before done, got: ${textBeforeDone}`);
+      assert.equal(bridge.getActiveTurnId('tab-1'), null);
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('prefers SDK bundled Claude binary, checks >= 2.1.325 for mcpServersDelivery, and falls back to argv on old explicit cliPath (Bug 6)', async () => {
+    const bundled = resolveBundledClaudeBinary();
+    assert.ok(bundled && fs.existsSync(bundled), `Expected SDK bundled binary to exist, got: ${bundled}`);
+    assert.ok(
+      bundled.includes(`@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}`),
+      `Expected platform SDK binary path, got: ${bundled}`
+    );
+
+    // Empty configured cliPath must prefer bundled SDK binary over global ~/.local/bin/claude
+    assert.equal(resolveClaudeBinary(''), bundled);
+    assert.equal(resolveClaudeBinary(undefined), bundled);
+
+    // Explicit existing custom path overrides bundled binary
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-claude-old-cli-'));
+    const oldCliPath = path.join(tmpDir, 'claude-2.1.321');
+    fs.writeFileSync(oldCliPath, '#!/bin/sh\necho "2.1.321 (Claude Code)"\n', { mode: 0o755 });
+
+    try {
+      assert.equal(resolveClaudeBinary(oldCliPath), oldCliPath);
+
+      // Semver parsing & version gate checks
+      assert.deepEqual(parseClaudeSemver('2.1.321 (Claude Code)'), [2, 1, 321]);
+      assert.deepEqual(parseClaudeSemver('2.1.332 (Claude Code)'), [2, 1, 332]);
+      assert.equal(isClaudeSemverAtLeast('2.1.321 (Claude Code)'), false);
+      assert.equal(isClaudeSemverAtLeast('2.1.325 (Claude Code)'), true);
+      assert.equal(isClaudeSemverAtLeast('2.1.332 (Claude Code)'), true);
+      assert.equal(isClaudeSemverAtLeast('미설치'), false);
+
+      // Bundled binary always supports 'initialize'
+      assert.equal(supportsInitializeMcpDelivery(bundled), true);
+      // Old explicit 2.1.321 binary must return false -> safe fallback to 'argv'
+      assert.equal(
+        supportsInitializeMcpDelivery('/custom/old-claude', {
+          bundledBinary: bundled,
+          detectVersion: () => '2.1.321 (Claude Code)',
+        }),
+        false
+      );
+      assert.equal(
+        supportsInitializeMcpDelivery('/custom/new-claude', {
+          bundledBinary: bundled,
+          detectVersion: () => '2.1.325 (Claude Code)',
+        }),
+        true
+      );
+      assert.equal(supportsInitializeMcpDelivery(oldCliPath), false);
+
+      // Bridge integration: old explicit cliPath falls back to mcpServersDelivery: 'argv'
+      const { sdk, runs } = createMockClaudeSdk();
+      const events: AgentEvent[] = [];
+      const bridge = new ClaudePluginBridge({
+        getConfig: () => ({
+          defaultModel: 'default',
+          defaultEffort: 'default',
+          localPermission: 'auto',
+          configDir: '',
+          cliPath: oldCliPath,
+        }),
+        quota: makeFakeClaudeQuota(),
+        emit: (ev) => events.push(ev),
+        sdkLoader: async () => sdk,
+      });
+      try {
+        const res = await bridge.sendPrompt(
+          makeBaseReq({
+            prompt: 'test old cli mcp delivery',
+            mcpServers: [
+              {
+                name: 'agy-desk-orchestrator',
+                http: { type: 'http', url: 'http://127.0.0.1:9999/mcp', headers: { Authorization: 'Bearer tok' } },
+              },
+            ],
+          })
+        );
+        assert.equal(res.ok, true);
+        assert.equal(runs[0].options.pathToClaudeCodeExecutable, oldCliPath);
+        assert.equal(runs[0].options.mcpServersDelivery, 'argv');
+      } finally {
+        bridge.dispose();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('injects MCP_TOOL_TIMEOUT=660000 in buildClaudeSpawnEnv when unset or blank and preserves explicit values (Bug 7)', () => {
+    const prev = process.env.MCP_TOOL_TIMEOUT;
+    try {
+      delete process.env.MCP_TOOL_TIMEOUT;
+      const envUnset = buildClaudeSpawnEnv({});
+      assert.equal(envUnset.MCP_TOOL_TIMEOUT, DEFAULT_CLAUDE_MCP_TOOL_TIMEOUT_MS);
+      assert.equal(envUnset.MCP_TOOL_TIMEOUT, '660000');
+
+      process.env.MCP_TOOL_TIMEOUT = '   ';
+      const envBlank = buildClaudeSpawnEnv({});
+      assert.equal(envBlank.MCP_TOOL_TIMEOUT, '660000');
+
+      process.env.MCP_TOOL_TIMEOUT = '900000';
+      const envExplicit = buildClaudeSpawnEnv({});
+      assert.equal(envExplicit.MCP_TOOL_TIMEOUT, '900000');
+    } finally {
+      if (prev === undefined) {
+        delete process.env.MCP_TOOL_TIMEOUT;
+      } else {
+        process.env.MCP_TOOL_TIMEOUT = prev;
+      }
+    }
+  });
+
+  it('registers pending permission/question handlers BEFORE emit (no sync listener race) and auto-allows internal orchestrator MCP in non-strict modes including plan (Bug 8)', async () => {
+    const { sdk, runs } = createMockClaudeSdk();
+    const syncRespondResults: Array<{ kind: string; ok: boolean }> = [];
+    const emitted: AgentEvent[] = [];
+
+    let bridge!: InstanceType<typeof ClaudePluginBridge>;
+    bridge = new ClaudePluginBridge({
+      getConfig: () => ({
+        defaultModel: 'default',
+        defaultEffort: 'default',
+        localPermission: 'strict',
+        configDir: '',
+        cliPath: '',
+      }),
+      quota: makeFakeClaudeQuota(),
+      emit: (ev) => {
+        emitted.push(ev);
+        // Synchronous listener responding inside `emit` MUST succeed without racing!
+        if (ev.type === 'permission_request') {
+          const ok = bridge.respondPermission(ev.tabSessionId, ev.request.requestId, 'accept');
+          syncRespondResults.push({ kind: 'permission', ok });
+        } else if (ev.type === 'question_request') {
+          const ok = bridge.respondQuestion(ev.tabSessionId, ev.request.requestId, {
+            'Which option?': 'Option A',
+          });
+          syncRespondResults.push({ kind: 'question', ok });
+        }
+      },
+      sdkLoader: async () => sdk,
+    });
+
+    try {
+      // 1. Strict mode: internal orchestrator MCP MUST still prompt (and sync listener resolves cleanly)
+      await bridge.sendPrompt(makeBaseReq({ tabSessionId: 'tab-strict', mode: 'strict', prompt: 'strict check' }));
+      const strictCanUseTool = runs[0].options.canUseTool as (
+        name: string,
+        input: Record<string, unknown>,
+        opts: Record<string, unknown>
+      ) => Promise<Record<string, unknown>>;
+      const ac = new AbortController();
+
+      const strictMcpRes = await strictCanUseTool(
+        'mcp__agy-desk-orchestrator__delegate_task',
+        { prompt: 'subtask' },
+        { signal: ac.signal, toolUseID: 'tu-strict-mcp' }
+      );
+      assert.equal(strictMcpRes.behavior, 'allow');
+      assert.equal(strictMcpRes.decisionClassification, 'user_temporary', 'strict mode must ask user rather than auto-allow');
+      assert.deepEqual(syncRespondResults.at(-1), { kind: 'permission', ok: true });
+
+      // 2. AskUserQuestion sync listener race test
+      const qRes = await strictCanUseTool(
+        'AskUserQuestion',
+        { questions: [{ question: 'Which option?', header: 'Choice', options: [{ label: 'Option A' }] }] },
+        { signal: ac.signal, toolUseID: 'tu-q-sync' }
+      );
+      assert.equal(qRes.behavior, 'allow');
+      assert.deepEqual((qRes.updatedInput as { answers: Record<string, string> }).answers, {
+        'Which option?': 'Option A',
+      });
+      assert.deepEqual(syncRespondResults.at(-1), { kind: 'question', ok: true });
+
+      // 3. Plan mode (and accept-edits / auto): internal orchestrator MCP auto-allows WITHOUT emitting permission_request
+      for (const mode of ['plan', 'accept-edits', 'auto'] as const) {
+        const permCountBefore = emitted.filter((e) => e.type === 'permission_request').length;
+        await bridge.sendPrompt(makeBaseReq({ tabSessionId: `tab-${mode}`, mode, prompt: `run in ${mode}` }));
+        const canUseTool = runs.at(-1)!.options.canUseTool as (
+          name: string,
+          input: Record<string, unknown>,
+          opts: Record<string, unknown>
+        ) => Promise<Record<string, unknown>>;
+
+        const allowRes = await canUseTool(
+          'mcp__agy-desk-orchestrator__delegate_task',
+          { prompt: 'plan review', role: 'reviewer' },
+          { signal: ac.signal, toolUseID: `tu-${mode}-orch` }
+        );
+        assert.equal(allowRes.behavior, 'allow');
+        assert.equal(allowRes.toolUseID, `tu-${mode}-orch`);
+        assert.equal(
+          emitted.filter((e) => e.type === 'permission_request').length,
+          permCountBefore,
+          `${mode} mode must auto-allow internal orchestrator MCP without prompting`
+        );
+
+        // Non-orchestrator external MCP tool in plan mode must still prompt!
+        if (mode === 'plan') {
+          const extRes = await canUseTool(
+            'mcp__external-server__write_db',
+            { sql: 'DROP TABLE x' },
+            { signal: ac.signal, toolUseID: 'tu-plan-ext' }
+          );
+          assert.equal(extRes.decisionClassification, 'user_temporary');
+          assert.equal(emitted.filter((e) => e.type === 'permission_request').length, permCountBefore + 1);
+        }
+      }
+    } finally {
+      bridge.dispose();
+    }
+  });
+});
+
+// ============================================================================
+// 3. Codex CodexUsageLimitTracker Unit Tests
+// ============================================================================
+
+describe('CodexUsageLimitTracker (usage_limit restoration, ambiguity, systemError -> idle, AutoResumeResetsAt)', () => {
+  it('captures 100% codex rateLimits/updated during turn and restores omitted error on turn/completed', () => {
+    const tracker = new CodexUsageLimitTracker();
+    const nowMs = Date.UTC(2026, 11, 1, 10, 0, 0);
+    const primaryResetSec = Math.floor((nowMs + 2 * 3600_000) / 1000);
+    const secondaryResetSec = Math.floor((nowMs + 5 * 24 * 3600_000) / 1000);
+
+    // Rate limit notification BEFORE turn starts must be ignored
+    tracker.onRateLimitsUpdated(
+      { limitId: 'codex', primary: { usedPercent: 100, resetsAt: primaryResetSec } },
+      nowMs
+    );
+    assert.equal(tracker.autoResumeResetsAt, null);
+
+    tracker.onTurnStarted('thr-1', 'turn-1');
+    tracker.onRateLimitsUpdated(
+      {
+        limitId: 'codex',
+        primary: { usedPercent: 100, resetsAt: primaryResetSec },
+        secondary: { usedPercent: 100, resetsAt: secondaryResetSec },
+      },
+      nowMs
+    );
+    // Latest exhausted window wins (secondary > primary)
+    assert.equal(tracker.autoResumeResetsAt, new Date(secondaryResetSec * 1000).toISOString());
+
+    const errRes = tracker.onTurnError('turn-1', 'You have hit your usage limit', 'usageLimitExceeded', nowMs);
+    assert.equal(errRes.isUsageLimit, true);
+    assert.equal(errRes.usageLimitResetAt, new Date(secondaryResetSec * 1000).toISOString());
+
+    // Codex omits `turn.error` on `turn/completed`: tracker must restore both error & resetAt!
+    const completed = tracker.resolveTurnCompleted('turn-1', 'failed', undefined, nowMs);
+    assert.equal(completed.isUsageLimit, true);
+    assert.equal(completed.errorClass, 'usage_limit');
+    assert.equal(completed.errorMessage, 'You have hit your usage limit');
+    assert.equal(completed.usageLimitResetAt, new Date(secondaryResetSec * 1000).toISOString());
+  });
+
+  it('marks turn ambiguous when a non-codex limitId arrives and suppresses misleading resetAt', () => {
+    const tracker = new CodexUsageLimitTracker();
+    const nowMs = Date.UTC(2026, 11, 1, 10, 0, 0);
+    const futureSec = Math.floor((nowMs + 3600_000) / 1000);
+
+    tracker.onTurnStarted('thr-1', 'turn-2');
+    tracker.onRateLimitsUpdated(
+      { limitId: 'codex', primary: { usedPercent: 100, resetsAt: futureSec } },
+      nowMs
+    );
+    // Secondary bucket with different limitId makes turn ambiguous
+    tracker.onRateLimitsUpdated(
+      { limitId: 'gpt-5-spark', primary: { usedPercent: 100, resetsAt: futureSec + 7200 } },
+      nowMs
+    );
+    assert.equal(tracker.isAmbiguous, true);
+    assert.equal(tracker.autoResumeResetsAt, null);
+
+    // Even a subsequent codex bucket in the same turn stays ambiguous
+    tracker.onRateLimitsUpdated(
+      { limitId: 'codex', primary: { usedPercent: 100, resetsAt: futureSec } },
+      nowMs
+    );
+    assert.equal(tracker.autoResumeResetsAt, null);
+
+    tracker.onTurnError('turn-2', 'Usage limit reached', 'usageLimitExceeded', nowMs);
+    const completed = tracker.resolveTurnCompleted('turn-2', 'failed', undefined, nowMs);
+    assert.equal(completed.isUsageLimit, true);
+    assert.equal(completed.errorClass, 'usage_limit');
+    assert.equal(completed.usageLimitResetAt, null);
+  });
+
+  it('masks systemError -> idle for quota refusals in both arrival orders and restores on non-quota error', () => {
+    const tracker = new CodexUsageLimitTracker();
+    const nowMs = Date.UTC(2026, 11, 1, 10, 0, 0);
+
+    // Order A: systemError arrives BEFORE usageLimitExceeded error
+    tracker.onTurnStarted('thr-1', 'turn-a');
+    assert.deepEqual(tracker.onThreadStatusChanged('systemError'), {
+      effectiveStatus: 'systemError',
+      masked: false,
+    });
+    const errRes = tracker.onTurnError('turn-a', 'usage limit exceeded', 'usageLimitExceeded', nowMs);
+    assert.equal(errRes.threadStatusCorrection, 'idle');
+    assert.equal(tracker.isSystemErrorHidden, true);
+
+    // Subsequent non-quota error restores hidden systemError
+    const nonQuotaRes = tracker.onTurnError('turn-a', 'internal server crash', 'internalError', nowMs);
+    assert.equal(nonQuotaRes.isUsageLimit, false);
+    assert.equal(nonQuotaRes.threadStatusCorrection, 'systemError');
+    assert.equal(tracker.isSystemErrorHidden, false);
+
+    // Order B: usageLimitExceeded arrives BEFORE systemError
+    tracker.onTurnStarted('thr-1', 'turn-b');
+    tracker.onTurnError('turn-b', 'rate limit exceeded', 'usageLimitExceeded', nowMs);
+    assert.deepEqual(tracker.onThreadStatusChanged('systemError'), {
+      effectiveStatus: 'idle',
+      masked: true,
+    });
+    assert.equal(tracker.isSystemErrorHidden, true);
+
+    // Next turn clears quotaRefused / systemErrorHidden
+    tracker.onTurnStarted('thr-1', 'turn-c');
+    assert.equal(tracker.isQuotaRefused, false);
+    assert.equal(tracker.isSystemErrorHidden, false);
+  });
+
+  it('computes AutoResumeResetsAt from full rateLimits envelope and rejects spend controls / partial / mismatches', () => {
+    const nowMs = Date.UTC(2026, 11, 1, 12, 0, 0);
+    const futureSec = Math.floor((nowMs + 7200_000) / 1000);
+
+    assert.equal(
+      computeAutoResumeResetsAt(
+        {
+          rateLimits: {
+            limitId: 'codex',
+            primary: { usedPercent: 100, resetsAt: futureSec },
+            secondary: { usedPercent: 45, resetsAt: futureSec + 86400 },
+          },
+          rateLimitsByLimitId: {
+            codex: {
+              limitId: 'codex',
+              primary: { usedPercent: 100, resetsAt: futureSec },
+              secondary: { usedPercent: 45, resetsAt: futureSec + 86400 },
+            },
+          },
+        },
+        nowMs,
+        false
+      ),
+      new Date(futureSec * 1000).toISOString()
+    );
+
+    // Partial snapshot rejected
+    assert.equal(
+      computeAutoResumeResetsAt(
+        { rateLimits: { limitId: 'codex', primary: { usedPercent: 100, resetsAt: futureSec } } },
+        nowMs,
+        true
+      ),
+      null
+    );
+
+    // Spend control rejected
+    assert.equal(
+      extractCodexUsageLimitResetAtMs(
+        { limitId: 'codex', spendControlReached: true, primary: { usedPercent: 100, resetsAt: futureSec } },
+        nowMs
+      ),
+      null
+    );
+
+    // Extra non-codex bucket in map rejected
+    assert.equal(
+      computeAutoResumeResetsAt(
+        {
+          rateLimits: { limitId: 'codex', primary: { usedPercent: 100, resetsAt: futureSec } },
+          rateLimitsByLimitId: {
+            codex: { limitId: 'codex', primary: { usedPercent: 100, resetsAt: futureSec } },
+            spark: { limitId: 'spark', primary: { usedPercent: 100, resetsAt: futureSec } },
+          },
+        },
+        nowMs,
+        false
+      ),
+      null
+    );
+
+    assert.equal(isCodexUsageLimitError('Usage limit reached', undefined), true);
+    assert.equal(isCodexUsageLimitError('', 'usageLimitExceeded'), true);
+    assert.equal(isCodexUsageLimitError('syntax error', 'invalidRequest'), false);
+  });
+});
+
+// ============================================================================
+// 4. CodexPluginBridge Integration Tests (Mock RPC Transport)
+// ============================================================================
+
+interface MockCodexRpcHarness {
+  requests: Array<{ method: string; params: Record<string, unknown> }>;
+  setHandler: (method: string, fn: (params: Record<string, unknown>) => unknown | Promise<unknown>) => void;
+  notify: (method: string, params: Record<string, unknown>) => void;
+  serverRequest: (
+    method: string,
+    params: Record<string, unknown>,
+    requestId?: string | number,
+    signal?: AbortSignal
+  ) => Promise<unknown>;
+}
+
+function createMockCodexBridge(events: AgentEvent[]) {
+  const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const handlers = new Map<string, (params: Record<string, unknown>) => unknown | Promise<unknown>>();
+  let onNotificationRef: ((method: string, params: Record<string, unknown>) => void) | null = null;
+  let onServerRequestRef:
+    | ((
+        method: string,
+        params: Record<string, unknown>,
+        requestId: string | number,
+        signal: AbortSignal
+      ) => Promise<unknown>)
+    | null = null;
+
+  handlers.set('config/read', () => ({ config: { model_reasoning_summary: 'auto', model: 'gpt-6.2-sol' } }));
+  handlers.set('thread/start', () => ({ thread: { id: 'thr-100' }, model: 'gpt-6.2-sol' }));
+  handlers.set('turn/start', () => ({ turn: { id: 'turn-100' } }));
+  handlers.set('turn/steer', (p) => ({ turnId: p.expectedTurnId }));
+
+  const bridge = new CodexPluginBridge({
+    getConfig: () => ({ defaultModel: 'default', defaultEffort: 'xhigh', localPermission: 'auto', codexHome: '', cliPath: '' }),
+    emit: (ev) => events.push(ev),
+    createClient: (opts) => {
+      onNotificationRef = opts.onNotification;
+      onServerRequestRef = opts.onServerRequest;
+      return {
+        isAlive: true,
+        async ensureStarted() {
+          return {};
+        },
+        async request<T = unknown>(method: string, params?: unknown): Promise<T> {
+          const p = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>;
+          requests.push({ method, params: p });
+          const fn = handlers.get(method);
+          if (!fn) return {} as T;
+          return (await fn(p)) as T;
+        },
+        dispose() {},
+      } as unknown as import('../electron/plugins/agent-codex/rpcClient.ts').CodexAppServerClient;
+    },
+  });
+
+  const harness: MockCodexRpcHarness = {
+    requests,
+    setHandler: (m, fn) => handlers.set(m, fn),
+    notify: (m, p) => onNotificationRef?.(m, p),
+    serverRequest: async (m, p, id = 'req-1', signal = new AbortController().signal) => {
+      if (!onServerRequestRef) throw new Error('Codex mock serverRequest handler not initialized');
+      return onServerRequestRef(m, p, id, signal);
+    },
+  };
+
+  return { bridge, harness };
+}
+
+describe('CodexPluginBridge L2 turn/steer preconditions, MCP 600.0/deferred, and UsageLimitTracker', () => {
+  it('injects MCP servers with tool_timeout_sec: 600.0, omit_tools_from: ["deferred"], and developerInstructions', async () => {
+    const config = buildCodexThreadConfig([
+      {
+        name: 'agy-desk-orchestrator',
+        http: {
+          type: 'http',
+          url: 'http://127.0.0.1:4567/mcp',
+          headers: { Authorization: 'Bearer tok' },
+        },
+        internalOrchestrator: true,
+      },
+      {
+        name: 'custom-stdio',
+        stdio: {
+          type: 'stdio',
+          command: '/usr/bin/node',
+          args: ['tool.cjs'],
+          env: { FOO: 'bar' },
+        },
+        toolTimeoutSec: 300.5,
+        omitToolsFrom: ['deferred', 'code_mode'],
+      },
+    ]);
+
+    assert.deepEqual(config['mcp_servers.agy-desk-orchestrator'], {
+      url: 'http://127.0.0.1:4567/mcp',
+      http_headers: { Authorization: 'Bearer tok' },
+      tool_timeout_sec: 600.0,
+      omit_tools_from: ['deferred'],
+    });
+    assert.deepEqual(config['mcp_servers.custom-stdio'], {
+      command: '/usr/bin/node',
+      args: ['tool.cjs'],
+      env: { FOO: 'bar' },
+      tool_timeout_sec: 300.5,
+      omit_tools_from: ['deferred', 'code_mode'],
+    });
+
+    const events: AgentEvent[] = [];
+    const { bridge, harness } = createMockCodexBridge(events);
+    try {
+      const res = await bridge.sendPrompt(
+        makeBaseReq({
+          prompt: 'delegate test',
+          systemPromptAppend: 'You can delegate subtasks via agy-desk-orchestrator.',
+          mcpServers: [
+            {
+              name: 'agy-desk-orchestrator',
+              http: { type: 'http', url: 'http://127.0.0.1:4567/mcp', headers: { Authorization: 'Bearer tok' } },
+            },
+          ],
+        })
+      );
+      assert.equal(res.ok, true);
+      const startCall = harness.requests.find((r) => r.method === 'thread/start');
+      assert.ok(startCall);
+      assert.equal(startCall.params.developerInstructions, 'You can delegate subtasks via agy-desk-orchestrator.');
+      const cfg = startCall.params.config as Record<string, unknown>;
+      assert.deepEqual(cfg['mcp_servers.agy-desk-orchestrator'], {
+        url: 'http://127.0.0.1:4567/mcp',
+        http_headers: { Authorization: 'Bearer tok' },
+        tool_timeout_sec: 600.0,
+        omit_tools_from: ['deferred'],
+      });
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('enforces turn/started precondition, expectedTurnId, compaction guard, and -32600 refusal downgrade', async () => {
+    const events: AgentEvent[] = [];
+    const { bridge, harness } = createMockCodexBridge(events);
+
+    try {
+      // 1. Start turn — `turn/start` returns id, but `turn/started` has NOT arrived yet
+      const started = await bridge.sendPrompt(makeBaseReq({ prompt: 'build feature' }));
+      assert.equal(started.ok, true);
+      assert.equal(started.turnId, 'turn-100');
+      assert.equal(bridge.getActiveTurnId('tab-1'), null, 'must not report steerable turn before turn/started');
+
+      // Premature steer before `turn/started` must be refused locally (no `turn/steer` RPC sent!)
+      const premature = await bridge.sendPrompt(
+        makeBaseReq({ deliveryMode: 'steer', expectedTurnId: 'turn-100', prompt: 'too early' })
+      );
+      assert.deepEqual(premature, { ok: false, steerRefused: 'not_steerable' });
+      assert.equal(harness.requests.filter((r) => r.method === 'turn/steer').length, 0);
+
+      // 2. Deliver `turn/started` notification
+      harness.notify('turn/started', { threadId: 'thr-100', turn: { id: 'turn-100' } });
+      assert.equal(bridge.getActiveTurnId('tab-1'), 'turn-100');
+      assert.ok(events.some((e) => e.type === 'turn_state' && e.phase === 'started' && e.turnId === 'turn-100'));
+
+      // 3. `follow_up` mid-turn must refuse steering
+      const followUp = await bridge.sendPrompt(makeBaseReq({ deliveryMode: 'follow_up', prompt: 'afterwards' }));
+      assert.deepEqual(followUp, { ok: false, steerRefused: 'not_steerable' });
+
+      // 4. Mismatched `expectedTurnId` must return `turn_conflict`
+      const conflict = await bridge.sendPrompt(
+        makeBaseReq({ deliveryMode: 'steer', expectedTurnId: 'turn-stale', prompt: 'wrong turn' })
+      );
+      assert.deepEqual(conflict, { ok: false, steerRefused: 'turn_conflict' });
+
+      // 5. Valid steer succeeds
+      const okSteer = await bridge.sendPrompt(
+        makeBaseReq({ deliveryMode: 'steer', expectedTurnId: 'turn-100', prompt: 'also update docs' })
+      );
+      assert.deepEqual(okSteer, { ok: true, steered: true, turnId: 'turn-100' });
+
+      // 6. Compaction blocks steering until item/completed
+      harness.notify('item/started', { threadId: 'thr-100', item: { id: 'cmp-1', type: 'contextCompaction' } });
+      assert.ok(events.some((e) => e.type === 'turn_state' && e.phase === 'compacting'));
+      const duringCompact = await bridge.sendPrompt(
+        makeBaseReq({ deliveryMode: 'steer', expectedTurnId: 'turn-100', prompt: 'during compact' })
+      );
+      assert.deepEqual(duringCompact, { ok: false, steerRefused: 'not_steerable' });
+
+      harness.notify('item/completed', { threadId: 'thr-100', item: { id: 'cmp-1', type: 'contextCompaction' } });
+      assert.ok(events.some((e) => e.type === 'turn_state' && e.phase === 'compacted'));
+
+      // 7. Provider -32600 refusal downgrades safely without throwing
+      harness.setHandler('turn/steer', () => {
+        throw new CodexRpcError(-32600, 'no active turn to steer');
+      });
+      const raceConflict = await bridge.sendPrompt(
+        makeBaseReq({ deliveryMode: 'steer', expectedTurnId: 'turn-100', prompt: 'race with finish' })
+      );
+      assert.deepEqual(raceConflict, { ok: false, steerRefused: 'turn_conflict' });
+
+      harness.setHandler('turn/steer', () => {
+        throw new CodexRpcError(-32600, 'cannot steer a compact turn', {
+          codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'compact' } },
+        });
+      });
+      const compactRefusal = await bridge.sendPrompt(
+        makeBaseReq({ deliveryMode: 'steer', expectedTurnId: 'turn-100', prompt: 'compact refusal' })
+      );
+      assert.deepEqual(compactRefusal, { ok: false, steerRefused: 'not_steerable' });
+
+      // Non -32600 errors are not misclassified as steer refusals
+      assert.equal(classifyCodexSteerRefusal(new CodexRpcError(-32603, 'internal error')), null);
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('wires UsageLimitTracker end-to-end through notifications to done(errorClass: usage_limit, usageLimitResetAt)', async () => {
+    const events: AgentEvent[] = [];
+    const { bridge, harness } = createMockCodexBridge(events);
+    const futureSec = Math.floor((Date.now() + 3 * 3600_000) / 1000);
+    const expectedIso = new Date(futureSec * 1000).toISOString();
+
+    try {
+      await bridge.sendPrompt(makeBaseReq({ prompt: 'heavy task' }));
+      harness.notify('turn/started', { threadId: 'thr-100', turn: { id: 'turn-100' } });
+      harness.notify('account/rateLimits/updated', {
+        rateLimits: {
+          limitId: 'codex',
+          primary: { usedPercent: 100, resetsAt: futureSec },
+          secondary: { usedPercent: 30, resetsAt: futureSec + 86400 },
+        },
+      });
+      // Codex emits systemError before error notification -> error must correct it to idle
+      harness.notify('thread/status/changed', { threadId: 'thr-100', status: { type: 'systemError' } });
+      harness.notify('error', {
+        threadId: 'thr-100',
+        turnId: 'turn-100',
+        willRetry: false,
+        error: { message: 'Usage limit reached for Codex', codexErrorInfo: 'usageLimitExceeded' },
+      });
+      // Codex omits turn.error on turn/completed
+      harness.notify('turn/completed', {
+        threadId: 'thr-100',
+        turn: { id: 'turn-100', status: 'failed' },
+      });
+
+      const doneEv = events.find((e) => e.type === 'done');
+      assert.ok(doneEv && doneEv.type === 'done');
+      assert.equal(doneEv.exitCode, 1);
+      assert.equal(doneEv.errorClass, 'usage_limit');
+      assert.equal(doneEv.usageLimitResetAt, expectedIso);
+      assert.equal(doneEv.error, 'Usage limit reached for Codex');
+      assert.ok(events.some((e) => e.type === 'turn_state' && e.phase === 'idle'));
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('auto-accepts internal agy-desk-orchestrator MCP elicitation in plan mode while cancelling external MCP servers (Bug 5)', async () => {
+    assert.equal(isInternalOrchestratorElicitation({ serverName: 'agy-desk-orchestrator' }), true);
+    assert.equal(isInternalOrchestratorElicitation({ mcpServer: 'agy-desk-orchestrator' }), true);
+    assert.equal(isInternalOrchestratorElicitation({ server: 'agy-desk-orchestrator' }), true);
+    assert.equal(isInternalOrchestratorElicitation({ server_name: 'agy-desk-orchestrator' }), true);
+    assert.equal(isInternalOrchestratorElicitation({ server: { name: 'agy-desk-orchestrator' } }), true);
+    assert.equal(isInternalOrchestratorElicitation({ serverName: 'external-mcp' }), false);
+    assert.equal(isInternalOrchestratorElicitation({}), false);
+
+    const events: AgentEvent[] = [];
+    const { bridge, harness } = createMockCodexBridge(events);
+    try {
+      await bridge.sendPrompt(makeBaseReq({ mode: 'plan', prompt: 'plan and delegate' }));
+
+      const internalVariants: Array<Record<string, unknown>> = [
+        { threadId: 'thr-100', serverName: 'agy-desk-orchestrator', toolName: 'delegate_task' },
+        { threadId: 'thr-100', mcpServer: 'agy-desk-orchestrator' },
+        { threadId: 'thr-100', server: 'agy-desk-orchestrator' },
+        { threadId: 'thr-100', server_name: 'agy-desk-orchestrator' },
+      ];
+      for (const params of internalVariants) {
+        const res = await harness.serverRequest('mcpServer/elicitation/request', params);
+        assert.deepEqual(res, { action: 'accept', content: {} });
+      }
+
+      // External MCP server elicitation MUST still return cancel (never accept or decline)
+      const extRes = await harness.serverRequest('mcpServer/elicitation/request', {
+        threadId: 'thr-100',
+        serverName: 'third-party-github',
+        message: 'Confirm external API call',
+      });
+      assert.deepEqual(extRes, { action: 'cancel' });
+    } finally {
+      bridge.dispose();
+    }
+  });
+});

@@ -50,9 +50,9 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
   const adapterId =
     typeof raw.adapterId === 'string' && raw.adapterId ? raw.adapterId : BUILTIN_PLUGIN_IDS.AGENT_AGY;
   const adapterCfg = getAdapterDefaults(adapterId);
-  const modeRaw = (raw.mode as ChatMode | undefined) || adapterCfg.localPermission || 'turbo';
+  const modeRaw = (raw.mode as ChatMode | undefined) || adapterCfg.localPermission || 'auto';
   const validModes: readonly ChatMode[] = ['turbo', 'auto', 'accept-edits', 'plan', 'strict'];
-  const mode: ChatMode = validModes.includes(modeRaw) ? modeRaw : 'turbo';
+  const mode: ChatMode = validModes.includes(modeRaw) ? modeRaw : 'auto';
   const externalSessionId =
     typeof raw.externalSessionId === 'string'
       ? raw.externalSessionId
@@ -106,7 +106,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
 
     store.setCallbacks({
       invokeRpc: (method, payload) => ctx.rpc.invoke(method, payload),
-      getPendingMessageMode: () => ctx.config.get().pendingMessageMode || 'queue',
+      getPendingMessageMode: () => ctx.config.get().pendingMessageMode || 'auto',
       updateTabStateBySession: (tabSessionId, patch) => {
         const s = useLayoutStore.getState();
         for (const grp of Object.values(s.groups)) {

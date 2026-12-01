@@ -1,13 +1,20 @@
 import os from 'node:os';
 import type { DeskHostContext, HostPluginModule } from '../../../src/kernel/shared/types';
-import { AGENT_BUS } from '../../../src/shared/agentProtocol';
+import {
+  AGENT_BUS,
+  type AgentAdapterHostService,
+  type AgentSendPromptRequest,
+  type AgentSendPromptResult,
+} from '../../../src/shared/agentProtocol';
 import {
   AGY_BUS,
   AGY_RPC,
-  type AgyAgentAdapterHostService,
   type AgyPluginConfig,
-  type AgySendPromptRequest,
 } from '../../../src/plugins/agent-agy/types';
+import {
+  ORCHESTRATOR_SERVICE_TOKEN,
+  type OrchestratorHostService,
+} from '../../../src/plugins/agent-orchestrator/types';
 import { AgyPluginBridge } from './bridge';
 import { ensureBundledAgyPluginsInstalled } from './bundledPlugins';
 import { AgyQuotaService } from './quota';
@@ -27,12 +34,18 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
     const bridge = new AgyPluginBridge({
       getConfig: () => ctx.config.get(),
       quota,
+      appVersion: ctx.host.appVersion,
+      onModelsUpdated: (models) => {
+        ctx.bus.publish(AGY_BUS.MODELS_UPDATED, models);
+        ctx.bus.publish(AGENT_BUS.MODELS_UPDATED, { adapterId: 'agent-agy', models });
+      },
       emit: (ev) => {
         const tagged = { ...ev, adapterId: 'agent-agy' };
         ctx.bus.publish(AGY_BUS.EVENT, tagged);
         ctx.bus.publish(AGENT_BUS.EVENT, tagged);
         if (ev.type === 'done' && !ev.error) {
-          void quota.fetchLiveQuota(true);
+          // Respect the 30s throttle instead of forcing `agy -p=/usage` on every single turn.
+          void quota.fetchLiveQuota(false);
         }
       },
     });
@@ -42,6 +55,7 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
         bridge.bumpAssetRevision();
         void assetProvider.scanAssets().then((proj) => {
           ctx.bus.publish(AGY_BUS.ASSETS_UPDATED, proj);
+          ctx.bus.publish(AGENT_BUS.ASSETS_UPDATED, { adapterId: 'agent-agy', projection: proj });
         });
       },
     });
@@ -68,10 +82,45 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
     // Register Layer 2 RuntimeAssetProvider with Host Kernel Introspection Hub
     ctx.host.registerRuntimeAssetProvider(assetProvider);
 
-    const adapterService: AgyAgentAdapterHostService = {
+    const adapterService: AgentAdapterHostService = {
       id: 'agent-agy',
       displayName: 'Antigravity CLI (agy)',
-      sendPrompt: (req) => bridge.sendPrompt(req),
+      capabilities: {
+        quota: true,
+        runtimeAssets: true,
+        sessionHistory: true,
+        interactiveApproval: true,
+        userQuestions: false,
+        get steering(): boolean {
+          return bridge.supportsSteering();
+        },
+      },
+      sendPrompt: (req) => {
+        if (req.mcpServers === undefined) {
+          const orchestrator = ctx.services.get<OrchestratorHostService>(ORCHESTRATOR_SERVICE_TOKEN);
+          if (orchestrator) {
+            const effectiveMode = req.mode || ctx.config.get().localPermission || 'auto';
+            const injection = orchestrator.prepareSessionInjection({
+              tabSessionId: req.tabSessionId,
+              adapterId: 'agent-agy',
+              cwd: req.cwd,
+              mode: effectiveMode,
+              delegatedFrom: req.delegatedFrom,
+            });
+            if (injection) {
+              const mergedPromptAppend = [req.systemPromptAppend, injection.systemPromptAppend]
+                .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+                .join('\n\n');
+              return bridge.sendPrompt({
+                ...req,
+                mcpServers: [injection.mcpServer],
+                ...(mergedPromptAppend ? { systemPromptAppend: mergedPromptAppend } : {}),
+              });
+            }
+          }
+        }
+        return bridge.sendPrompt(req);
+      },
       cancelTurn: (tabSessionId) => bridge.cancelTurn(tabSessionId),
       submitAuthCode: (tabSessionId, code) => bridge.submitAuthCode(tabSessionId, code),
       startCliLogin: (methodId) => bridge.startCliLogin(methodId),
@@ -97,15 +146,19 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
       listModels: (force = false) => bridge.listModels(force),
       getRuntimeInfo: () => {
         const meta = quota.getAccountMeta();
+        const ver = bridge.detectVersion();
         return {
           appVersion: ctx.host.appVersion,
-          agyCliVersion: bridge.detectVersion(),
+          cliVersion: ver,
+          agyCliVersion: ver,
           hostname: os.hostname(),
           email: meta.email,
           planTier: meta.planTier,
         };
       },
       scanRuntimeAssets: (cwd) => assetProvider.scanAssets(cwd),
+      getActiveTurnId: (tabSessionId) => bridge.getActiveTurnId(tabSessionId),
+      getProcessPid: (tabSessionId) => bridge.getProcessPid(tabSessionId),
     };
 
     ctx.services.provide('agent-adapter:agy', adapterService);
@@ -114,7 +167,7 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
     // Namespaced RPC endpoints (`agent-agy:*`)
     ctx.rpc.handle<{ limit?: number } | undefined, ReturnType<typeof listRecentSessions>>(
       AGY_RPC.SESSIONS_LIST,
-      (payload) => adapterService.listSessions(payload?.limit ?? 40)
+      (payload) => listRecentSessions(payload?.limit ?? 40)
     );
     ctx.rpc.handle<{ conversationId: string }, ReturnType<typeof adapterService.loadSession>>(
       AGY_RPC.SESSIONS_LOAD,
@@ -122,43 +175,43 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
     );
     ctx.rpc.handle<{ tabSessionId: string; conversationId: string }>(
       AGY_RPC.SESSIONS_WATCH,
-      (payload) => adapterService.watchSession(payload.tabSessionId, payload.conversationId)
+      (payload) => bridge.watchSession(payload.tabSessionId, payload.conversationId)
     );
     ctx.rpc.handle<{ tabSessionId: string }, void>(AGY_RPC.SESSIONS_UNWATCH, (payload) => {
-      adapterService.unwatchSession(payload.tabSessionId);
+      bridge.unwatchSession(payload.tabSessionId);
     });
-    ctx.rpc.handle<AgySendPromptRequest, { ok: boolean; error?: string }>(
+    ctx.rpc.handle<AgentSendPromptRequest, AgentSendPromptResult>(
       AGY_RPC.PROMPT_SEND,
       async (payload) => await adapterService.sendPrompt(payload)
     );
     ctx.rpc.handle<{ tabSessionId: string }, void>(AGY_RPC.PROMPT_CANCEL, (payload) => {
-      adapterService.cancelTurn(payload.tabSessionId);
+      bridge.cancelTurn(payload.tabSessionId);
     });
     ctx.rpc.handle<{ tabSessionId: string; code: string }, boolean>(
       AGY_RPC.AUTH_SUBMIT,
-      (payload) => adapterService.submitAuthCode(payload.tabSessionId, payload.code)
+      (payload) => bridge.submitAuthCode(payload.tabSessionId, payload.code)
     );
     ctx.rpc.handle<{ tabSessionId?: string; methodId?: string } | undefined, { ok: boolean; error?: string }>(
       AGY_RPC.AUTH_LOGIN,
-      async (payload) => await adapterService.startCliLogin(payload?.methodId)
+      async (payload) => await bridge.startCliLogin(payload?.methodId)
     );
     ctx.rpc.handle<{ tabSessionId?: string } | undefined, boolean>(
       AGY_RPC.AUTH_CANCEL,
-      () => adapterService.cancelCliLogin()
+      () => bridge.cancelCliLogin()
     );
     ctx.rpc.handle<{ tabSessionId: string; requestId: string; optionId: string | null }, boolean>(
       AGY_RPC.PERMISSION_RESPOND,
-      (payload) => adapterService.respondPermission(payload.tabSessionId, payload.requestId, payload.optionId)
+      (payload) => bridge.respondPermission(payload.tabSessionId, payload.requestId, payload.optionId)
     );
     ctx.rpc.handle<{ force?: boolean } | undefined>(AGY_RPC.QUOTA_GET, (payload) =>
       adapterService.getQuota(Boolean(payload?.force))
     );
     ctx.rpc.handle<{ force?: boolean } | undefined>(AGY_RPC.MODELS_LIST, (payload) =>
-      adapterService.listModels(Boolean(payload?.force))
+      bridge.listModels(Boolean(payload?.force))
     );
     ctx.rpc.handle<void>(AGY_RPC.RUNTIME_INFO, () => adapterService.getRuntimeInfo());
     ctx.rpc.handle<{ cwd?: string } | undefined>(AGY_RPC.ASSETS_SCAN, (payload) =>
-      adapterService.scanRuntimeAssets(payload?.cwd)
+      assetProvider.scanAssets(payload?.cwd)
     );
     ctx.rpc.handle<{ assetId: string; enabled: boolean; scope?: 'session' | 'workspace' | 'global'; cwd?: string }>(
       AGY_RPC.ASSETS_TOGGLE,
@@ -167,6 +220,7 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
         if (res.ok) {
           const proj = await assetProvider.scanAssets(payload.cwd);
           ctx.bus.publish(AGY_BUS.ASSETS_UPDATED, proj);
+          ctx.bus.publish(AGENT_BUS.ASSETS_UPDATED, { adapterId: 'agent-agy', projection: proj });
         }
         return res;
       }
