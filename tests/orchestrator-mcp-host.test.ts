@@ -281,7 +281,7 @@ describe('OrchestratorMcpServer (loopback HTTP + Fail-Closed gate)', () => {
       assert.equal(notifRes.status, 202);
       assert.equal(notifRes.body, '');
 
-      // tools/list -> all 6 tools
+      // tools/list -> all 8 tools (including delegate_parallel & wait_tasks)
       const listRes = await httpPostRaw(
         bound.url,
         JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list' }),
@@ -292,6 +292,8 @@ describe('OrchestratorMcpServer (loopback HTTP + Fail-Closed gate)', () => {
       assert.deepEqual(toolNames, [
         'orchestrator_capabilities',
         'delegate_task',
+        'delegate_parallel',
+        'wait_tasks',
         'task_status',
         'task_cancel',
         'send_message',
@@ -1639,7 +1641,7 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       });
       assert.ok(rootInjection);
       assert.ok(
-        rootInjection.systemPromptAppend?.includes('issue 2 parallel delegate_task calls in the same turn')
+        rootInjection.systemPromptAppend?.includes('delegate_parallel(tasks=[')
       );
       assert.ok(
         rootInjection.systemPromptAppend?.includes(
@@ -1969,6 +1971,189 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       assert.equal(routeNoCodex.ok, true);
       assert.equal(routeNoCodex.selected?.adapterId, 'agent-claude');
       assert.equal(routeNoCodex.selected?.model, 'opus');
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('executes delegate_parallel truly concurrently, enforces batch security, calibrates mode effort, and supports wait_tasks', async () => {
+    const startTimes: number[] = [];
+    const seenEfforts: string[] = [];
+    let serviceRef: OrchestratorCoreService | null = null;
+
+    const { registry, codex } = makeHealthyRegistry((ev) => serviceRef?.onAgentEvent(ev));
+    codex.setHandler(async (req) => {
+      startTimes.push(Date.now());
+      seenEfforts.push(req.effort || '');
+      setTimeout(() => {
+        serviceRef?.onAgentEvent({
+          type: 'tool_use',
+          tabSessionId: req.tabSessionId,
+          tool: { id: `t-${req.tabSessionId}`, name: 'Edit', status: 'running' },
+        });
+        serviceRef?.onAgentEvent({
+          type: 'text_delta',
+          tabSessionId: req.tabSessionId,
+          delta: `DONE:${req.prompt}`,
+        });
+        serviceRef?.onAgentEvent({
+          type: 'done',
+          tabSessionId: req.tabSessionId,
+          exitCode: 0,
+        });
+      }, 120);
+      return { ok: true };
+    });
+
+    let cfg: OrchestratorPluginConfig = {
+      ...DEFAULT_ORCHESTRATOR_CONFIG,
+      orchestrationMode: 'efficiency',
+    };
+    const service = new OrchestratorCoreService({
+      adapters: registry,
+      getConfig: () => cfg,
+      stdioBridgePath: resolveBuiltStdioBridgePath(),
+    });
+    serviceRef = service;
+    await service.start();
+
+    try {
+      const scope = service.issueCallerScope({
+        tabSessionId: 'parallel-parent',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+      });
+      const auth = { Authorization: `Bearer ${scope.token}` };
+
+      // 1. delegate_parallel launches 2 tasks concurrently in ONE MCP call (~120ms, NOT ~240ms)
+      const t0 = Date.now();
+      const batchRes = await httpPostRaw(
+        service.mcpEndpointUrl,
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 901,
+          method: 'tools/call',
+          params: {
+            name: 'delegate_parallel',
+            arguments: {
+              tasks: [
+                { role: 'coder', title: 'mod-a', prompt: 'build module A' },
+                { role: 'coder', title: 'mod-b', prompt: 'build module B' },
+              ],
+              waitMode: 'wait',
+            },
+          },
+        }),
+        auth
+      );
+      const wallMs = Date.now() - t0;
+      assert.equal(batchRes.status, 200);
+      const batchData = JSON.parse(JSON.parse(batchRes.body).result.content[0].text);
+      assert.equal(batchData.ok, true);
+      assert.equal(batchData.total, 2);
+      assert.equal(batchData.succeeded, 2);
+      assert.equal(startTimes.length, 2);
+      assert.ok(
+        Math.abs(startTimes[1]! - startTimes[0]!) < 80,
+        `Expected concurrent dispatch (<80ms delta), got ${Math.abs(startTimes[1]! - startTimes[0]!)}ms`
+      );
+      assert.ok(wallMs < 230, `Expected parallel wall clock (<230ms), got ${wallMs}ms`);
+      // efficiency mode calibrates default worker effort to 'medium' instead of 'xhigh'
+      assert.deepEqual(seenEfforts, ['medium', 'medium']);
+
+      // toolCallCount exposed on task records
+      const listed = service.listTasks({ parentSessionId: 'parallel-parent' });
+      assert.equal(listed.length, 2);
+      assert.equal(listed.every((t) => t.toolCallCount === 1), true);
+
+      // 2. Batch security gate blocks mode escalation inside delegate_parallel
+      const escRes = await httpPostRaw(
+        service.mcpEndpointUrl,
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 902,
+          method: 'tools/call',
+          params: {
+            name: 'delegate_parallel',
+            arguments: {
+              tasks: [
+                { role: 'coder', prompt: 'safe task' },
+                { role: 'coder', prompt: 'escalated task', mode: 'turbo' },
+              ],
+            },
+          },
+        }),
+        auth
+      );
+      const escOuter = JSON.parse(escRes.body).result;
+      assert.equal(escOuter.isError, true);
+      assert.equal(JSON.parse(escOuter.content[0].text).errorCode, 'forbidden_tool');
+
+      // 3. delegate_parallel (async) + wait_tasks settles cleanly in one blocking call
+      cfg = { ...DEFAULT_ORCHESTRATOR_CONFIG, orchestrationMode: 'performance' };
+      const asyncRes = await httpPostRaw(
+        service.mcpEndpointUrl,
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 903,
+          method: 'tools/call',
+          params: {
+            name: 'delegate_parallel',
+            arguments: {
+              tasks: [
+                { role: 'coder', prompt: 'async task 1' },
+                { role: 'coder', prompt: 'async task 2' },
+              ],
+              waitMode: 'async',
+            },
+          },
+        }),
+        auth
+      );
+      const asyncData = JSON.parse(JSON.parse(asyncRes.body).result.content[0].text);
+      assert.equal(asyncData.ok, true);
+      const ids = asyncData.results.map((r: { taskId: string }) => r.taskId);
+      assert.equal(ids.length, 2);
+
+      const waitRes = await httpPostRaw(
+        service.mcpEndpointUrl,
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 904,
+          method: 'tools/call',
+          params: {
+            name: 'wait_tasks',
+            arguments: { taskIds: ids, mode: 'all', timeoutMs: 5_000 },
+          },
+        }),
+        auth
+      );
+      const waitData = JSON.parse(JSON.parse(waitRes.body).result.content[0].text);
+      assert.equal(waitData.ok, true);
+      assert.equal(waitData.allSettled, true);
+      assert.equal(waitData.timedOut, false);
+      assert.equal(waitData.tasks.length, 2);
+      assert.equal(waitData.tasks.every((t: { status: string }) => t.status === 'completed'), true);
+      // performance mode calibrates default worker effort to 'high'
+      assert.deepEqual(seenEfforts.slice(-2), ['high', 'high']);
+
+      // 4. Compact orchestrator_capabilities includes orchestrationMode and trims payload cleanly
+      const capRes = await httpPostRaw(
+        service.mcpEndpointUrl,
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 905,
+          method: 'tools/call',
+          params: { name: 'orchestrator_capabilities', arguments: {} },
+        }),
+        auth
+      );
+      const capData = JSON.parse(JSON.parse(capRes.body).result.content[0].text);
+      assert.equal(capData.ok, true);
+      assert.equal(capData.orchestrationMode, 'performance');
+      assert.ok(capData.tools.includes('delegate_parallel'));
+      assert.ok(capData.tools.includes('wait_tasks'));
     } finally {
       await service.dispose();
     }

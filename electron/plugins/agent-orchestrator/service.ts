@@ -65,6 +65,12 @@ import {
 } from './watchdog';
 
 export const DEFAULT_WAIT_TIMEOUT_MS = 480_000;
+/**
+ * `agy` CLI enforces a hard 3m0s (180s) client-side deadline per MCP tool call.
+ * Cap synchronous wait calls for `agent-agy` callers at 150s so tasks promote cleanly
+ * to async (`promotedToAsync: true`) instead of hitting `context deadline exceeded`.
+ */
+export const AGY_SAFE_WAIT_TIMEOUT_MS = 150_000;
 const MAX_TASK_HISTORY = 200;
 const PARTIAL_PREVIEW_MAX_CHARS = 1_200;
 
@@ -305,45 +311,66 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: 
   }
 }
 
+export function formatOrchestratorToolName(tool: string, callerAdapterId?: AgentAdapterId): string {
+  if (callerAdapterId === 'agent-agy') {
+    return `mcp_${ORCHESTRATOR_MCP_SERVER_NAME}_${tool}`;
+  }
+  if (callerAdapterId === 'agent-claude') {
+    return `mcp__${ORCHESTRATOR_MCP_SERVER_NAME}__${tool}`;
+  }
+  return tool;
+}
+
 export function buildOrchestratorSystemPromptAppend(params: {
   depth: number;
   maxDepth: number;
   parentTaskId: string | null;
+  callerAdapterId?: AgentAdapterId;
   orchestrationMode?: OrchestrationMode;
   moonshotBoost?: boolean;
   recipePreset?: OrchestrationRecipeId;
 }): string {
   const mode = params.orchestrationMode ?? 'efficiency';
   const recipe = params.recipePreset ?? 'auto';
+  const tParallel = formatOrchestratorToolName('delegate_parallel', params.callerAdapterId);
+  const tDelegate = formatOrchestratorToolName('delegate_task', params.callerAdapterId);
+  const tWait = formatOrchestratorToolName('wait_tasks', params.callerAdapterId);
+  const tStatus = formatOrchestratorToolName('task_status', params.callerAdapterId);
+  const tCancel = formatOrchestratorToolName('task_cancel', params.callerAdapterId);
+  const tSend = formatOrchestratorToolName('send_message', params.callerAdapterId);
+  const tList = formatOrchestratorToolName('list_tasks', params.callerAdapterId);
+  const tCaps = formatOrchestratorToolName('orchestrator_capabilities', params.callerAdapterId);
+
   const lines = [
     `[agy-desk Multi-Model Orchestrator (${ORCHESTRATOR_MCP_SERVER_NAME})]`,
-    'Available MCP tools: orchestrator_capabilities, delegate_task, task_status, task_cancel, send_message, list_tasks.',
-    `- Use delegate_task(role="planner"|"coder"|"reviewer"|"researcher"|"fast"|"general", prompt=...) to delegate specialized or cross-model work (current depth: ${params.depth}/${params.maxDepth}).`,
-    '- Child permission mode is strictly capped at your current mode.',
+    `Available MCP tools (use these exact names): ${tParallel}, ${tDelegate}, ${tWait}, ${tStatus}, ${tCancel}, ${tSend}, ${tList}, ${tCaps}.`,
+    `- Use ${tParallel}(tasks=[...]) for 2+ independent subtasks in ONE call (runs workers truly concurrently; separate blocking ${tDelegate} calls serialize on the host CLI). Use ${tDelegate}(role=..., prompt=...) for a single delegation (current depth: ${params.depth}/${params.maxDepth}).`,
+    `- If any call returns promotedToAsync=true, continue waiting cleanly with ${tWait}(taskIds=[...]). Do NOT call ${tCaps} upfront unless a delegation fails or you need quota/cooldown diagnostics.`,
+    '- Keep delegated prompts concise and surgical (target files, exact API contract/acceptance criteria, no boilerplate). Child permission mode is strictly capped at your current mode.',
   ];
   if (params.parentTaskId) {
     lines.push(
-      `- You are executing delegated task "${params.parentTaskId}". Finish the requested work completely and report concise results clearly (or call send_message to report back early).`
+      `- You are executing delegated task "${params.parentTaskId}". Finish the requested work completely inside the target workspace (do NOT inspect unrelated sibling/parent folders) and report concise results clearly (or call ${tSend} to report back early).`
     );
   } else {
     if (mode === 'performance') {
       if (recipe === 'performance_opus') {
         lines.push(
-          '- Mode: PERFORMANCE (Opus x2). Split complex work into 2 independent parallel delegate_task calls (role="coder" + role="reviewer") without pinDirect=true or hardcoded targetAdapter/targetModel so automatic quota fallback stays active (Claude limit -> Astra x2).'
+          `- Mode: PERFORMANCE (Opus x2). Split complex work into 2 independent subtasks via ONE ${tParallel}(tasks=[{role:"coder",...}, {role:"reviewer",...}]) call without pinDirect=true or hardcoded targetAdapter/targetModel so automatic quota fallback stays active (Claude limit -> Astra x2).`
         );
       } else {
         lines.push(
-          '- Mode: PERFORMANCE (3-provider cross-check). Split complex work into complementary parallel delegate_task calls using role="coder" (Astra) + role="reviewer" (Opus) in the same turn, WITHOUT pinDirect=true or hardcoded targetAdapter/targetModel so quota exhaustion seamlessly auto-switches (Codex limit -> Opus x2; Claude limit -> Astra x2).'
+          `- Mode: PERFORMANCE (3-provider cross-check). Use ONE ${tParallel}(tasks=[{role:"coder",...}, {role:"reviewer",...}]) call when subtasks have non-overlapping file ownership (e.g. coder implements modules while reviewer writes edge-case tests/contract audit, or split modules + follow-up reviewer audit), WITHOUT pinDirect=true or hardcoded targetAdapter/targetModel so quota exhaustion seamlessly auto-switches (Codex limit -> Opus x2; Claude limit -> Astra x2).`
         );
       }
     } else {
       lines.push(
-        '- Mode: EFFICIENCY (fast parallel). When delegating independent subtasks, issue 2 parallel delegate_task calls in the same turn using role="coder" (routes to Astra x2, auto-falls back to Opus if Codex quota runs low) without pinDirect=true or hardcoded targetAdapter.'
+        `- Mode: EFFICIENCY (fast parallel). Split independent subtasks into ONE ${tParallel}(tasks=[{role:"coder",...}, {role:"coder",...}]) call (routes to Astra x2 concurrently, auto-falls back to Opus if Codex quota runs low) without pinDirect=true or hardcoded targetAdapter.`
       );
     }
     if (params.moonshotBoost) {
       lines.push(
-        '- Moonshot Boost (ON): For optimization, algorithmic, or hard-breakthrough tasks, first establish an objective numeric evaluation benchmark, then fan out 3 orthodox workers + 1 bold unorthodox Moonshot worker in parallel (role="coder", waitMode="async" when launching 3-4 workers). Inspect real eval numbers directly before steering (never use blind open-loop relays), and run 1 final role="reviewer" bug-audit pass on the best candidate.'
+        `- Moonshot Boost (ON): For optimization, algorithmic, or hard-breakthrough tasks, first establish an objective numeric evaluation benchmark, then fan out 3 orthodox workers + 1 bold unorthodox Moonshot worker in ONE ${tParallel} call (role="coder"). Inspect real eval numbers directly before steering (never use blind open-loop relays), and run 1 final role="reviewer" bug-audit pass on the best candidate.`
       );
     }
     lines.push(
@@ -698,6 +725,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         depth,
         maxDepth,
         parentTaskId,
+        callerAdapterId: params.adapterId,
         orchestrationMode: mode,
         moonshotBoost: Boolean(cfg.moonshotBoost),
         recipePreset: cfg.recipePreset ?? 'auto',
@@ -1047,6 +1075,17 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       resolveCompletion = resolve;
     });
 
+    const resolvedWorkerEffort =
+      selected.effort ??
+      (input.effort && input.effort !== 'default' ? input.effort : undefined) ??
+      (role === 'fast'
+        ? 'low'
+        : cfg.orchestrationMode === 'efficiency'
+          ? 'medium'
+          : cfg.orchestrationMode === 'performance'
+            ? 'high'
+            : 'default');
+
     const task: MutableTaskState = {
       taskId,
       clientRequestId: input.clientRequestId,
@@ -1068,7 +1107,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       targetEffort: input.effort,
       adapterId: selected.adapterId,
       model: selected.model,
-      effort: selected.effort ?? input.effort ?? 'default',
+      effort: resolvedWorkerEffort,
       mode: effectiveMode,
       waitMode,
       status: 'queued',
@@ -1129,6 +1168,153 @@ export class OrchestratorCoreService implements OrchestratorHostService {
 
     // 9. Return immediately for async mode, or wait up to timeoutMs (promoting to async on timeout without cancel).
     return this.buildDelegateResultForTask(task, waitMode, input.timeoutMs);
+  }
+
+  /**
+   * Dispatches multiple independent subtasks TRULY IN PARALLEL in a single MCP round-trip,
+   * preventing serial blocking on host CLIs (such as `agy`) that execute individual MCP calls sequentially.
+   */
+  async delegateParallel(
+    caller: McpCallerScope,
+    params: {
+      tasks: readonly DelegateTaskInput[];
+      waitMode?: 'wait' | 'async';
+      timeoutMs?: number;
+    }
+  ): Promise<{
+    ok: boolean;
+    waitMode: 'wait' | 'async';
+    total: number;
+    succeeded: number;
+    failed: number;
+    promotedToAsync: number;
+    results: DelegateTaskResult[];
+  }> {
+    const waitMode: 'wait' | 'async' = params.waitMode === 'async' ? 'async' : 'wait';
+    const timeoutMs = params.timeoutMs;
+    if (this.modelsCache.size === 0) {
+      await this.refreshAdapterModels();
+    }
+    const results = await Promise.all(
+      params.tasks.map((item) =>
+        this.delegateTask(caller, {
+          ...item,
+          waitMode,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        })
+      )
+    );
+    const succeeded = results.filter((r) => r.ok && !r.promotedToAsync).length;
+    const promotedToAsync = results.filter((r) => Boolean(r.promotedToAsync)).length;
+    const failed = results.filter((r) => !r.ok).length;
+    return {
+      ok: failed === 0,
+      waitMode,
+      total: results.length,
+      succeeded,
+      failed,
+      promotedToAsync,
+      results,
+    };
+  }
+
+  /**
+   * Blocks in a single MCP round-trip until all (or any) specified delegated taskIds settle,
+   * eliminating wasteful `task_status` polling loops.
+   */
+  async waitTasks(
+    caller: McpCallerScope,
+    params: {
+      taskIds: readonly string[];
+      mode?: 'all' | 'any';
+      timeoutMs?: number;
+    }
+  ): Promise<{
+    ok: boolean;
+    mode: 'all' | 'any';
+    timedOut: boolean;
+    allSettled: boolean;
+    tasks: Array<Record<string, unknown>>;
+    error?: string;
+  }> {
+    const mode: 'all' | 'any' = params.mode === 'any' ? 'any' : 'all';
+    const resolvedTasks: MutableTaskState[] = [];
+    for (const rawId of params.taskIds) {
+      const id = String(rawId ?? '').trim();
+      const task = this.tasks.get(id);
+      if (!task || !this.isTaskVisibleToCaller(caller, task)) {
+        return {
+          ok: false,
+          mode,
+          timedOut: false,
+          allSettled: false,
+          tasks: [],
+          error: `Task not found: ${id}`,
+        };
+      }
+      resolvedTasks.push(task);
+    }
+
+    const maxWaitForCaller =
+      caller.adapterId === 'agent-agy' ? AGY_SAFE_WAIT_TIMEOUT_MS : 900_000;
+    const rawTimeout =
+      typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs)
+        ? Math.max(100, Math.min(maxWaitForCaller, Math.floor(params.timeoutMs)))
+        : Math.min(maxWaitForCaller, DEFAULT_WAIT_TIMEOUT_MS);
+
+    const pending = resolvedTasks.filter((t) => !isTerminalStatus(t.status));
+    let timedOut = false;
+
+    if (pending.length > 0) {
+      const waitRace =
+        mode === 'any'
+          ? Promise.race(pending.map((t) => t.completionPromise)).then(() => 'settled' as const)
+          : Promise.all(pending.map((t) => t.completionPromise)).then(() => 'settled' as const);
+
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const outcome = await Promise.race([
+        waitRace,
+        new Promise<'timeout'>((resolve) => {
+          timer = setTimeout(() => resolve('timeout'), rawTimeout);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      timedOut = outcome === 'timeout';
+    }
+
+    for (const t of resolvedTasks) {
+      if (isTerminalStatus(t.status)) {
+        this.consumedWaitTasks.add(t.taskId);
+      }
+    }
+
+    const allSettled = resolvedTasks.every((t) => isTerminalStatus(t.status));
+    const snapshots = resolvedTasks.map((t) => ({
+      taskId: t.taskId,
+      title: t.title,
+      role: t.role,
+      adapterId: t.adapterId,
+      model: t.model,
+      status: t.status,
+      watchdogStage: t.watchdogStage,
+      toolCallCount: t.toolCallCount,
+      output: t.finalOutput,
+      partialOutput: t.partialOutputPreview,
+      error: t.error,
+      durationMs:
+        t.startedAtMs !== null
+          ? Math.max(0, (t.endedAtMs ?? this.now()) - t.startedAtMs)
+          : null,
+    }));
+
+    return {
+      ok: true,
+      mode,
+      timedOut,
+      allSettled,
+      tasks: snapshots,
+    };
   }
 
   async cancelTask(taskId: string, reason?: string): Promise<{ ok: boolean; error?: string }> {
@@ -1404,6 +1590,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         depth: task.depth,
         maxDepth: task.maxDepth,
         parentTaskId: task.taskId,
+        callerAdapterId: task.adapterId,
       });
     }
 
@@ -1805,7 +1992,12 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       };
     }
 
-    const effectiveTimeoutMs = Math.max(50, timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS);
+    const maxWaitForCaller =
+      task.parentAdapterId === 'agent-agy' ? AGY_SAFE_WAIT_TIMEOUT_MS : 900_000;
+    const effectiveTimeoutMs = Math.max(
+      50,
+      Math.min(maxWaitForCaller, timeoutMs ?? Math.min(maxWaitForCaller, DEFAULT_WAIT_TIMEOUT_MS))
+    );
     let timedOut = false;
 
     if (!isTerminalStatus(task.status)) {
@@ -2003,6 +2195,43 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         return { data: res, isError: !res.ok };
       }
 
+      case 'delegate_parallel': {
+        const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
+        const tasks: DelegateTaskInput[] = rawTasks
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            prompt: String(item.prompt ?? ''),
+            title: typeof item.title === 'string' ? item.title : undefined,
+            role: typeof item.role === 'string' ? (item.role as OrchestratorRole) : undefined,
+            targetAdapter:
+              typeof item.targetAdapter === 'string' ? (item.targetAdapter as AgentAdapterId) : undefined,
+            targetModel: typeof item.targetModel === 'string' ? item.targetModel : undefined,
+            effort: typeof item.effort === 'string' ? item.effort : undefined,
+            mode: typeof item.mode === 'string' ? (item.mode as ChatMode) : undefined,
+            pinDirect: Boolean(item.pinDirect),
+            clientRequestId:
+              typeof item.clientRequestId === 'string' ? item.clientRequestId : undefined,
+            cwd: typeof item.cwd === 'string' ? item.cwd : undefined,
+            addDirs: Array.isArray(item.addDirs)
+              ? item.addDirs.filter((v): v is string => typeof v === 'string')
+              : undefined,
+          }));
+        const waitMode: 'wait' | 'async' = args.waitMode === 'async' ? 'async' : 'wait';
+        const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined;
+        const res = await this.delegateParallel(scope, { tasks, waitMode, timeoutMs });
+        return { data: res, isError: !res.ok };
+      }
+
+      case 'wait_tasks': {
+        const taskIds = Array.isArray(args.taskIds)
+          ? args.taskIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          : [];
+        const mode: 'all' | 'any' = args.mode === 'any' ? 'any' : 'all';
+        const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined;
+        const res = await this.waitTasks(scope, { taskIds, mode, timeoutMs });
+        return { data: res, isError: !res.ok };
+      }
+
       case 'task_status': {
         const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : '';
         const task = this.tasks.get(taskId);
@@ -2090,7 +2319,16 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         return {
           data: {
             ok: true,
-            tasks: list.slice(0, clampedLimit).map((t) => this.toTaskRecord(t)),
+            tasks: list.slice(0, clampedLimit).map((t) => {
+              const rec = this.toTaskRecord(t);
+              return {
+                ...rec,
+                prompt: safeTruncateUtf16(rec.prompt, 300),
+                finalOutput: rec.finalOutput
+                  ? safeTruncateUtf16(rec.finalOutput, PARTIAL_PREVIEW_MAX_CHARS)
+                  : rec.finalOutput,
+              };
+            }),
           },
         };
       }
@@ -2099,19 +2337,58 @@ export class OrchestratorCoreService implements OrchestratorHostService {
 
   getCapabilitiesPayload(scope?: McpCallerScope): Record<string, unknown> {
     const status = this.getStatusSnapshot();
-    const adapters = this.opts.adapters.getAdapters().map((a) => ({
-      id: a.id,
-      displayName: a.displayName,
-      capabilities: a.capabilities,
-      models: (this.modelsCache.get(a.id) ?? []).map((m) => ({
-        value: m.value,
-        label: m.label,
-        isDefault: m.isDefault,
-      })),
-    }));
+    const roleRouting = this.router.getRoleSnapshots();
+    const routedModelsByAdapter = new Map<string, Set<string>>();
+    for (const snap of Object.values(roleRouting)) {
+      const candidates = [snap.primary, ...snap.fallbacks];
+      for (const c of candidates) {
+        let set = routedModelsByAdapter.get(c.adapterId);
+        if (!set) {
+          set = new Set<string>();
+          routedModelsByAdapter.set(c.adapterId, set);
+        }
+        set.add(c.model);
+      }
+    }
+    const adapters = this.opts.adapters.getAdapters().map((a) => {
+      const allModels = this.modelsCache.get(a.id) ?? [];
+      const prioritized = routedModelsByAdapter.get(a.id) ?? new Set<string>();
+      const compactModels: Array<{ value: string; isDefault?: boolean }> = [];
+      const seen = new Set<string>();
+      for (const m of allModels) {
+        if (m.isDefault || prioritized.has(m.value)) {
+          if (!seen.has(m.value)) {
+            seen.add(m.value);
+            compactModels.push(m.isDefault ? { value: m.value, isDefault: true } : { value: m.value });
+          }
+        }
+      }
+      for (const m of allModels) {
+        if (compactModels.length >= 6) break;
+        if (!seen.has(m.value)) {
+          seen.add(m.value);
+          compactModels.push({ value: m.value });
+        }
+      }
+      return {
+        id: a.id,
+        displayName: a.displayName,
+        modelCount: allModels.length,
+        models: compactModels,
+      };
+    });
+    const compactRoleRouting: Record<string, { primary: string; fallbacks: string[] }> = {};
+    for (const [role, snap] of Object.entries(roleRouting)) {
+      compactRoleRouting[role] = {
+        primary: `${snap.primary.adapterId}/${snap.primary.model}`,
+        fallbacks: snap.fallbacks.map((f) => `${f.adapterId}/${f.model}`),
+      };
+    }
     return {
       ok: true,
       server: ORCHESTRATOR_MCP_SERVER_NAME,
+      orchestrationMode: status.orchestrationMode,
+      recipePreset: status.recipePreset,
       tools: ORCHESTRATOR_MCP_TOOLS.map((t) => t.name),
       caller: scope
         ? {
@@ -2123,8 +2400,13 @@ export class OrchestratorCoreService implements OrchestratorHostService {
           }
         : undefined,
       adapters,
-      roleRouting: this.router.getRoleSnapshots(),
-      quotaStates: status.quotaStates,
+      roleRouting: compactRoleRouting,
+      quotaStates: status.quotaStates.map((q) => ({
+        adapterId: q.adapterId,
+        quotaScope: q.quotaScope,
+        state: q.state,
+        maxUsedPct: q.maxUsedPct,
+      })),
       cooldowns: status.cooldowns,
       slots: status.slots,
       brakeState: status.brakeState,
@@ -2295,6 +2577,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       watchdogStage: task.watchdogStage,
       ...(task.provenance ? { provenance: task.provenance } : {}),
       planOnlyContinuations: task.planOnlyContinuations,
+      toolCallCount: task.toolCallCount,
       createdAtMs: task.createdAtMs,
       startedAtMs: task.startedAtMs,
       endedAtMs: task.endedAtMs,

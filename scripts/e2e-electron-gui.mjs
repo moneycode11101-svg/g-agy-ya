@@ -530,7 +530,7 @@ async function main() {
     // Wait for drawer popover to open and position inside viewport
     const drawerInfo = await cdp.waitFor(
       `(() => {
-        const spans = Array.from(document.querySelectorAll('span'));
+        const spans = Array.from(document.querySelectorAll('.fixed span'));
         const titleSpan = spans.find(s => s.textContent?.trim() === '멀티모델 협업');
         if (!titleSpan) return null;
         const panel = titleSpan.closest('.fixed');
@@ -566,7 +566,7 @@ async function main() {
 
     const healthPanelText = await cdp.waitFor(
       `(() => {
-        const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 협업');
+        const titleSpan = Array.from(document.querySelectorAll('.fixed span')).find(s => s.textContent?.trim() === '멀티모델 협업');
         const panel = titleSpan?.closest('.fixed');
         if (!panel) return null;
         const txt = panel.innerText;
@@ -599,7 +599,7 @@ async function main() {
 
     const routingPanelText = await cdp.waitFor(
       `(() => {
-        const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 협업');
+        const titleSpan = Array.from(document.querySelectorAll('.fixed span')).find(s => s.textContent?.trim() === '멀티모델 협업');
         const panel = titleSpan?.closest('.fixed');
         if (!panel) return null;
         const txt = panel.innerText;
@@ -610,7 +610,7 @@ async function main() {
 
     // Click `재계산` button inside routing tab
     const recalcPt = await cdp.eval(`(() => {
-      const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 협업');
+      const titleSpan = Array.from(document.querySelectorAll('.fixed span')).find(s => s.textContent?.trim() === '멀티모델 협업');
       const panel = titleSpan?.closest('.fixed');
       const btn = Array.from(panel.querySelectorAll('button')).find(b => b.textContent?.includes('재계산'));
       if (!btn) return null;
@@ -858,7 +858,7 @@ async function main() {
     await cdp.clickPoint(chipRect2.x, chipRect2.y);
     const reopenedDrawerOk = await cdp.waitFor(
       `(() => {
-        const titleSpan = Array.from(document.querySelectorAll('span')).find(s => s.textContent?.trim() === '멀티모델 협업');
+        const titleSpan = Array.from(document.querySelectorAll('.fixed span')).find(s => s.textContent?.trim() === '멀티모델 협업');
         const panel = titleSpan?.closest('.fixed');
         return Boolean(panel && (panel.textContent || '').includes(':' + ${JSON.stringify(String(statusRestored?.mcpPort || ''))}));
       })()`,

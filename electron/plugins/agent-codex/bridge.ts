@@ -801,7 +801,16 @@ export class CodexPluginBridge {
 
   async sendPrompt(req: AgentSendPromptRequest): Promise<AgentSendPromptResult> {
     const cfg = this.getConfig();
-    const cwd = req.cwd && fs.existsSync(req.cwd) ? req.cwd : os.homedir();
+    const cwdExists = Boolean(req.cwd && fs.existsSync(req.cwd));
+    const cwd = cwdExists ? req.cwd : os.homedir();
+    if (req.cwd && !cwdExists) {
+      this.emit({
+        type: 'notice',
+        tabSessionId: req.tabSessionId,
+        level: 'warn',
+        text: `작업 폴더가 존재하지 않아 홈 폴더(${cwd})로 대체되었습니다: ${req.cwd}`,
+      });
+    }
     const effectiveModel = req.model && req.model !== 'default' ? req.model : cfg.defaultModel || 'default';
     const effectiveEffort = req.effort && req.effort !== 'default' ? req.effort : cfg.defaultEffort || 'xhigh';
     const effectiveMode: ChatMode = req.mode || cfg.localPermission || 'auto';

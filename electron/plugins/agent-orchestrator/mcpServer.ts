@@ -89,6 +89,85 @@ export const ORCHESTRATOR_MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: 'delegate_parallel',
+    description:
+      'Dispatch 2–8 independent subtasks TRULY IN PARALLEL in a single MCP round-trip (avoids host CLI serial MCP tool execution). Each item supports the same fields as delegate_task.',
+    inputSchema: {
+      type: 'object',
+      required: ['tasks'],
+      properties: {
+        tasks: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 8,
+          description: 'List of independent subtasks to execute concurrently.',
+          items: {
+            type: 'object',
+            required: ['prompt'],
+            properties: {
+              prompt: { type: 'string', description: 'Concise, surgical task prompt for this worker.' },
+              title: { type: 'string', description: 'Short display title.' },
+              role: {
+                type: 'string',
+                enum: ['planner', 'coder', 'reviewer', 'researcher', 'fast', 'general'],
+                description: 'Semantic role for quota-aware routing (omit targetAdapter/pinDirect to allow auto-fallback).',
+              },
+              targetAdapter: { type: 'string' },
+              targetModel: { type: 'string' },
+              effort: { type: 'string' },
+              mode: {
+                type: 'string',
+                enum: ['strict', 'plan', 'accept-edits', 'auto', 'turbo'],
+              },
+              pinDirect: { type: 'boolean' },
+              clientRequestId: { type: 'string' },
+              cwd: { type: 'string' },
+              addDirs: { type: 'array', items: { type: 'string' } },
+            },
+            additionalProperties: false,
+          },
+        },
+        waitMode: {
+          type: 'string',
+          enum: ['wait', 'async'],
+          description: 'Wait for all tasks concurrently (default "wait") or return immediately with taskIds.',
+        },
+        timeoutMs: {
+          type: 'number',
+          description: 'Max wait time in ms before promoting unfinished tasks to async (default 480000).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'wait_tasks',
+    description:
+      'Wait in a single blocking call until all (or any) specified async delegated taskIds finish (avoids polling loops).',
+    inputSchema: {
+      type: 'object',
+      required: ['taskIds'],
+      properties: {
+        taskIds: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string' },
+          description: 'Delegated task IDs returned by delegate_task or delegate_parallel.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['all', 'any'],
+          description: 'Wait until "all" tasks finish (default) or until "any" task finishes.',
+        },
+        timeoutMs: {
+          type: 'number',
+          description: 'Maximum wait time in ms (default 480000).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'task_status',
     description: 'Query current lifecycle status, watchdog stage, partial/final output, and error of a delegated task.',
     inputSchema: {
@@ -534,7 +613,8 @@ export class OrchestratorMcpServer {
         ? req.headers.accept.join(', ')
         : (req.headers.accept ?? '');
       const useSseStream =
-        toolName === 'delegate_task' && /\btext\/event-stream\b/i.test(acceptHeader);
+        (toolName === 'delegate_task' || toolName === 'delegate_parallel' || toolName === 'wait_tasks') &&
+        /\btext\/event-stream\b/i.test(acceptHeader);
 
       if (useSseStream) {
         res.writeHead(200, {

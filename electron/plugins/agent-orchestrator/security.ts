@@ -18,6 +18,8 @@ export const CHAT_MODE_RANK: Readonly<Record<ChatMode, number>> = Object.freeze(
 const KNOWN_MCP_TOOLS: ReadonlySet<string> = new Set<McpToolName>([
   'orchestrator_capabilities',
   'delegate_task',
+  'delegate_parallel',
+  'wait_tasks',
   'task_status',
   'task_cancel',
   'send_message',
@@ -25,6 +27,7 @@ const KNOWN_MCP_TOOLS: ReadonlySet<string> = new Set<McpToolName>([
 ]);
 
 const HARD_MAX_DELEGATION_DEPTH = 4;
+const HARD_MAX_PARALLEL_BATCH = 8;
 
 function isValidChatMode(value: unknown): value is ChatMode {
   return (
@@ -228,6 +231,110 @@ export function evaluateMcpToolGate(params: {
         allowed: false,
         code: 'self_recursion_denied',
         reason: '동일 세션에서 같은 프롬프트의 활성 위임이 이미 진행 중입니다 (자기 재귀 차단).',
+      };
+    }
+  }
+
+  if (toolName === 'delegate_parallel') {
+    const rawMaxDepth = Number.isFinite(scope.maxDepth) ? Math.trunc(scope.maxDepth) : 0;
+    const effectiveMaxDepth = Math.min(HARD_MAX_DELEGATION_DEPTH, Math.max(0, rawMaxDepth));
+    if (!Number.isFinite(scope.depth) || scope.depth < 0 || scope.depth >= effectiveMaxDepth) {
+      onAuditLog?.({
+        level: 'warn',
+        message: `MCP delegate_parallel denied: max depth exceeded (${scope.depth}/${effectiveMaxDepth})`,
+        data: {
+          tabSessionId: scope.tabSessionId,
+          depth: scope.depth,
+          maxDepth: effectiveMaxDepth,
+        },
+      });
+      return {
+        allowed: false,
+        code: 'max_depth_exceeded',
+        reason: `최대 중첩 위임 깊이(${effectiveMaxDepth})를 초과했습니다 (현재 depth=${scope.depth}).`,
+      };
+    }
+
+    const rawTasks = args.tasks;
+    if (!Array.isArray(rawTasks) || rawTasks.length === 0 || rawTasks.length > HARD_MAX_PARALLEL_BATCH) {
+      onAuditLog?.({
+        level: 'warn',
+        message: 'MCP delegate_parallel denied: tasks must be a non-empty array (1..8)',
+        data: { tabSessionId: scope.tabSessionId, count: Array.isArray(rawTasks) ? rawTasks.length : -1 },
+      });
+      return {
+        allowed: false,
+        code: 'invalid_arguments',
+        reason: `delegate_parallel의 tasks 배열은 1~${HARD_MAX_PARALLEL_BATCH}개 항목이어야 합니다.`,
+      };
+    }
+
+    const seenHashes = new Set<string>();
+    for (let i = 0; i < rawTasks.length; i += 1) {
+      const item = rawTasks[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return {
+          allowed: false,
+          code: 'invalid_arguments',
+          reason: `delegate_parallel tasks[${i}]는 객체여야 합니다.`,
+        };
+      }
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.prompt !== 'string' || !rec.prompt.trim()) {
+        return {
+          allowed: false,
+          code: 'invalid_arguments',
+          reason: `delegate_parallel tasks[${i}].prompt는 비어 있지 않은 문자열이어야 합니다.`,
+        };
+      }
+      if (rec.mode !== undefined) {
+        const modeRes = resolveDelegatedChatMode(scope.mode, rec.mode as ChatMode);
+        if (!modeRes.ok) {
+          onAuditLog?.({
+            level: 'warn',
+            message: `MCP delegate_parallel denied: ${modeRes.code}`,
+            data: {
+              tabSessionId: scope.tabSessionId,
+              parentMode: scope.mode,
+              requestedMode: rec.mode,
+              index: i,
+            },
+          });
+          return {
+            allowed: false,
+            code: 'forbidden_tool',
+            reason: `${modeRes.code}: ${modeRes.message}`,
+          };
+        }
+      }
+      const promptHash = hashDelegationPrompt(rec.prompt);
+      if (seenHashes.has(promptHash) || hasActiveDuplicateDelegation?.(scope.tabSessionId, promptHash)) {
+        onAuditLog?.({
+          level: 'warn',
+          message: 'MCP delegate_parallel denied: duplicate delegation prompt',
+          data: { tabSessionId: scope.tabSessionId, promptHash, index: i },
+        });
+        return {
+          allowed: false,
+          code: 'self_recursion_denied',
+          reason: `delegate_parallel tasks[${i}]에 중복/자기 재귀 프롬프트가 포함되어 있습니다.`,
+        };
+      }
+      seenHashes.add(promptHash);
+    }
+  }
+
+  if (toolName === 'wait_tasks') {
+    const rawIds = args.taskIds;
+    if (
+      !Array.isArray(rawIds) ||
+      rawIds.length === 0 ||
+      rawIds.some((id) => typeof id !== 'string' || !id.trim())
+    ) {
+      return {
+        allowed: false,
+        code: 'invalid_arguments',
+        reason: 'wait_tasks의 taskIds는 비어 있지 않은 문자열 배열이어야 합니다.',
       };
     }
   }

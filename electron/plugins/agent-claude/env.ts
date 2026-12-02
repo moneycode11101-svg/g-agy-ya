@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { buildAugmentedPath } from '../shared/shellPath';
 
 /**
  * Host Claude session environment variables stripped so child sessions never attach
@@ -316,18 +317,7 @@ export function buildClaudeSpawnEnv(opts: {
     delete env[key];
   }
 
-  const home = os.homedir();
-  const extraPaths = [
-    path.join(home, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/usr/bin',
-    '/bin',
-  ];
-  const existingPath = env.PATH || '';
-  env.PATH = [...extraPaths, ...existingPath.split(':').filter(Boolean)]
-    .filter((v, i, arr) => arr.indexOf(v) === i)
-    .join(':');
+  env.PATH = buildAugmentedPath(env.PATH || '');
 
   // Preserve macOS Keychain visibility by NEVER mutating HOME; only set CLAUDE_CONFIG_DIR when custom.
   const customDir = opts.configDir ? path.resolve(expandTilde(opts.configDir)) : '';

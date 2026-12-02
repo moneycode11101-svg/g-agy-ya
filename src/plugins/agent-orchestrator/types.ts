@@ -130,6 +130,8 @@ export type RouteFallbackVerdict = 'stay' | 'hop' | 'context_overflow';
 export type McpToolName =
   | 'orchestrator_capabilities'
   | 'delegate_task'
+  | 'delegate_parallel'
+  | 'wait_tasks'
   | 'task_status'
   | 'task_cancel'
   | 'send_message'
@@ -222,6 +224,7 @@ export interface OrchestratorTaskRecord {
   readonly watchdogStage: WatchdogStage;
   readonly provenance?: RouteProvenance;
   readonly planOnlyContinuations: number;
+  readonly toolCallCount?: number;
   readonly createdAtMs: number;
   readonly startedAtMs: number | null;
   readonly endedAtMs: number | null;

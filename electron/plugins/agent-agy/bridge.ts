@@ -674,6 +674,7 @@ export class AgyPluginBridge {
   private pendingPermissions = new Map<string, PendingPermission>();
   private oneShotRuns = new Map<string, OneShotRun>();
   private sessionWatchers = new Map<string, () => void>();
+  private lastMetricsSig = new Map<string, string>();
   private readonly getConfig: () => Readonly<AgyPluginConfig>;
   private readonly quota: AgyQuotaService;
   private readonly emit: (ev: AgyEvent) => void;
@@ -857,6 +858,22 @@ export class AgyPluginBridge {
     this.onModelsUpdated?.(items);
   }
 
+  private emitMetricsIfChanged(tabSessionId: string, metrics: SessionMetrics | null): void {
+    if (!metrics) return;
+    const sig = [
+      metrics.conversationId,
+      metrics.invocations,
+      metrics.currentContext,
+      metrics.sessionCumulative,
+      metrics.lastTurnOutput,
+      metrics.lastCallAt ?? 0,
+      metrics.quotaUpdatedAt ?? '',
+    ].join('|');
+    if (this.lastMetricsSig.get(tabSessionId) === sig) return;
+    this.lastMetricsSig.set(tabSessionId, sig);
+    this.emit({ type: 'metrics', tabSessionId, metrics });
+  }
+
   watchSession(tabSessionId: string, conversationId: string): SessionMetrics | null {
     this.unwatchSession(tabSessionId);
     const initial = analyzeSingleSession(conversationId, this.quota.getCachedSnapshot());
@@ -864,7 +881,7 @@ export class AgyPluginBridge {
       conversationId,
       () => this.quota.getCachedSnapshot(),
       (metrics) => {
-        this.emit({ type: 'metrics', tabSessionId, metrics });
+        this.emitMetricsIfChanged(tabSessionId, metrics);
       }
     );
     this.sessionWatchers.set(tabSessionId, stop);
@@ -877,6 +894,7 @@ export class AgyPluginBridge {
       prev();
       this.sessionWatchers.delete(tabSessionId);
     }
+    this.lastMetricsSig.delete(tabSessionId);
   }
 
   cancelTurn(tabSessionId: string): void {
@@ -1051,7 +1069,16 @@ export class AgyPluginBridge {
     const cfg = this.getConfig();
     const effectiveMode: ChatMode = req.mode || cfg.localPermission || 'auto';
     const daemonKey: DaemonKey = effectiveMode === 'strict' ? 'sandbox' : 'default';
-    const cwd = req.cwd && fs.existsSync(req.cwd) ? req.cwd : os.homedir();
+    const cwdExists = Boolean(req.cwd && fs.existsSync(req.cwd));
+    const cwd = cwdExists ? req.cwd : os.homedir();
+    if (req.cwd && !cwdExists) {
+      this.emit({
+        type: 'notice',
+        tabSessionId: req.tabSessionId,
+        level: 'warn',
+        text: `작업 폴더가 존재하지 않아 홈 폴더(${cwd})로 대체되었습니다: ${req.cwd}`,
+      });
+    }
     const addDirs = Array.isArray(req.addDirs)
       ? Array.from(new Set(req.addDirs.filter((d) => d && d !== cwd && fs.existsSync(d))))
       : [];
@@ -1523,9 +1550,7 @@ export class AgyPluginBridge {
       this.ensureWatcher(binding);
     }
     const metrics = analyzeSingleSession(binding.sessionId, this.quota.getCachedSnapshot());
-    if (metrics) {
-      this.emit({ type: 'metrics', tabSessionId: binding.tabSessionId, metrics });
-    }
+    this.emitMetricsIfChanged(binding.tabSessionId, metrics);
 
     this.emit({
       type: 'turn_state',
@@ -2189,9 +2214,7 @@ export class AgyPluginBridge {
 
         this.ensureWatcher(binding);
         const metrics = analyzeSingleSession(sessionId, this.quota.getCachedSnapshot());
-        if (metrics) {
-          this.emit({ type: 'metrics', tabSessionId, metrics });
-        }
+        this.emitMetricsIfChanged(tabSessionId, metrics);
 
         // Release post-settle hold as soon as all outliving tools settle.
         if (
@@ -2326,7 +2349,16 @@ export class AgyPluginBridge {
   private sendOneShotCommand(req: AgentSendPromptRequest): AgentSendPromptResult {
     this.killOneShot(req.tabSessionId);
     const agyBin = this.resolveBinary();
-    const cwd = req.cwd && fs.existsSync(req.cwd) ? req.cwd : os.homedir();
+    const cwdExists = Boolean(req.cwd && fs.existsSync(req.cwd));
+    const cwd = cwdExists ? req.cwd : os.homedir();
+    if (req.cwd && !cwdExists) {
+      this.emit({
+        type: 'notice',
+        tabSessionId: req.tabSessionId,
+        level: 'warn',
+        text: `작업 폴더가 존재하지 않아 홈 폴더(${cwd})로 대체되었습니다: ${req.cwd}`,
+      });
+    }
     const requestedConvId = req.externalSessionId || req.agyConversationId || null;
     const args = ['--output-format', 'stream-json'];
     if (requestedConvId) {

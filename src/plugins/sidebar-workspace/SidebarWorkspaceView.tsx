@@ -98,6 +98,15 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     }
   }, [ctx.rpc, ctx.services, sessionLimit]);
 
+  const [, setRelativeTimeTick] = useState(0);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setRelativeTimeTick((v) => (v + 1) % 10000);
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
   useEffect(() => {
     void refreshSessions();
     const unsubAgent = ctx.bus.subscribe<AgentEvent>(AGENT_BUS.EVENT, (env) => {

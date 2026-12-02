@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { stripAnsi } from '../../../src/shared/agentProtocol';
+import { buildAugmentedPath } from '../shared/shellPath';
 
 const MAX_INCOMING_LINE_BYTES = 128 * 1024 * 1024; // 128 MiB guard (t3code)
 const STDERR_RING_MAX_CHARS = 8192;
@@ -77,18 +78,7 @@ export function buildCodexSpawnEnv(opts: { codexHome?: string }): Record<string,
   env.CODEX_HOME = resolveCodexHome(opts.codexHome);
   env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE = 'agy-desk';
 
-  const home = os.homedir();
-  const extraPaths = [
-    path.join(home, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/usr/bin',
-    '/bin',
-  ];
-  const existingPath = env.PATH || '';
-  env.PATH = [...extraPaths, ...existingPath.split(':').filter(Boolean)]
-    .filter((v, i, arr) => arr.indexOf(v) === i)
-    .join(':');
+  env.PATH = buildAugmentedPath(env.PATH || '');
 
   return env;
 }
