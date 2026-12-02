@@ -32,7 +32,7 @@ function resolveLocalPath(raw: string): string | null {
   return path.resolve(expanded);
 }
 
-function readArtifactFile(rawPath: string): ArtifactFileSnapshot {
+async function readArtifactFile(rawPath: string): Promise<ArtifactFileSnapshot> {
   const resolved = resolveLocalPath(rawPath);
   if (!resolved) {
     return {
@@ -49,7 +49,7 @@ function readArtifactFile(rawPath: string): ArtifactFileSnapshot {
   const ext = path.extname(resolved).toLowerCase();
 
   try {
-    const stat = fs.statSync(resolved);
+    const stat = await fs.promises.stat(resolved);
     if (!stat.isFile()) {
       return {
         ok: false,
@@ -74,7 +74,7 @@ function readArtifactFile(rawPath: string): ArtifactFileSnapshot {
       };
     }
 
-    const buf = fs.readFileSync(resolved);
+    const buf = await fs.promises.readFile(resolved);
     const probeLen = Math.min(buf.length, 8192);
     let hasNullByte = false;
     for (let i = 0; i < probeLen; i++) {
@@ -124,6 +124,8 @@ function readArtifactFile(rawPath: string): ArtifactFileSnapshot {
 interface WatchEntry {
   watcher: fs.FSWatcher;
   timer: ReturnType<typeof setTimeout> | null;
+  lastMtimeMs: number;
+  lastSize: number;
 }
 
 const watchers = new Map<string, WatchEntry>();
@@ -143,7 +145,7 @@ function stopWatch(watchId: string): void {
 export const paneArtifactHost: HostPluginModule = {
   activate(ctx) {
     ctx.rpc.handle<{ filePath: string }, ArtifactFileSnapshot>('pane-artifact:read-file', async ({ filePath }) => {
-      return readArtifactFile(filePath);
+      return await readArtifactFile(filePath);
     });
 
     ctx.rpc.handle<{ watchId: string; filePath: string }, boolean>(
@@ -155,7 +157,22 @@ export const paneArtifactHost: HostPluginModule = {
         if (!resolved) return false;
         const dirPath = path.dirname(resolved);
         const targetBase = path.basename(resolved);
-        if (!fs.existsSync(dirPath)) return false;
+        try {
+          const dirStat = await fs.promises.stat(dirPath);
+          if (!dirStat.isDirectory()) return false;
+        } catch {
+          return false;
+        }
+
+        let initMtimeMs = -1;
+        let initSize = -1;
+        try {
+          const st = await fs.promises.stat(resolved);
+          initMtimeMs = st.mtimeMs;
+          initSize = st.size;
+        } catch {
+          // file may not exist yet
+        }
 
         try {
           const entry: WatchEntry = {
@@ -164,10 +181,27 @@ export const paneArtifactHost: HostPluginModule = {
               if (entry.timer) clearTimeout(entry.timer);
               entry.timer = setTimeout(() => {
                 entry.timer = null;
-                ctx.bus.publish('pane-artifact:changed', { watchId, filePath: resolved });
-              }, 160);
+                void fs.promises
+                  .stat(resolved)
+                  .then((st) => {
+                    // Guard against directory-level noise in artifact-heavy conversations (100s+ files)
+                    if (st.mtimeMs === entry.lastMtimeMs && st.size === entry.lastSize) return;
+                    entry.lastMtimeMs = st.mtimeMs;
+                    entry.lastSize = st.size;
+                    ctx.bus.publish('pane-artifact:changed', { watchId, filePath: resolved });
+                  })
+                  .catch(() => {
+                    if (entry.lastMtimeMs !== -1 || entry.lastSize !== -1) {
+                      entry.lastMtimeMs = -1;
+                      entry.lastSize = -1;
+                      ctx.bus.publish('pane-artifact:changed', { watchId, filePath: resolved });
+                    }
+                  });
+              }, 180);
             }),
             timer: null,
+            lastMtimeMs: initMtimeMs,
+            lastSize: initSize,
           };
           entry.watcher.on('error', () => stopWatch(watchId));
           watchers.set(watchId, entry);

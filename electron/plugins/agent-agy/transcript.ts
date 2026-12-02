@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { safeTruncateUtf16 } from '../../../src/shared/agentProtocol';
 import type {
   AccountQuotaSnapshot,
   ChatBlock,
@@ -253,7 +254,7 @@ function summarizeArgs(args?: Record<string, unknown>): string {
   const s = String(cand).replace(/\s+/g, ' ').trim();
   if (!s) return '';
   if (s.includes('/') && !s.includes(' ')) return path.basename(s);
-  return s.length > 56 ? s.slice(0, 56) + '…' : s;
+  return safeTruncateUtf16(s, 56);
 }
 
 function parseStepsFromArgs(args?: Record<string, unknown>): ChatStepItem[] | null {
@@ -277,6 +278,21 @@ function parseStepsFromArgs(args?: Record<string, unknown>): ChatStepItem[] | nu
   return out.length > 0 ? out : null;
 }
 
+interface CachedSessionMetrics {
+  readonly transcriptPath: string;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly timingsMtimeMs: number;
+  readonly metrics: SessionMetrics;
+}
+
+const MAX_METRICS_CACHE_ENTRIES = 64;
+const sessionMetricsCache = new Map<string, CachedSessionMetrics>();
+
+export function clearTranscriptMetricsCache(): void {
+  sessionMetricsCache.clear();
+}
+
 export function analyzeSingleSession(
   conversationId: string,
   quotaSnapshot?: AccountQuotaSnapshot
@@ -284,23 +300,51 @@ export function analyzeSingleSession(
   const transcriptPath = resolveTranscriptPath(conversationId);
   if (!transcriptPath) return null;
 
-  const steps = safeReadSteps(transcriptPath);
-  const timings = loadTimings(conversationId);
+  const quota = quotaSnapshot || { buckets: [], updatedAt: null };
+
   let fileMtimeMs = 0;
+  let fileSize = 0;
   try {
-    fileMtimeMs = fs.statSync(transcriptPath).mtimeMs;
+    const st = fs.statSync(transcriptPath);
+    fileMtimeMs = st.mtimeMs;
+    fileSize = st.size;
   } catch {
     fileMtimeMs = 0;
+    fileSize = 0;
   }
+
+  let timingsMtimeMs = 0;
+  try {
+    timingsMtimeMs = fs.statSync(STEP_TIMINGS_PATH).mtimeMs;
+  } catch {
+    timingsMtimeMs = 0;
+  }
+
+  const cached = sessionMetricsCache.get(conversationId);
+  if (
+    cached &&
+    cached.transcriptPath === transcriptPath &&
+    cached.size === fileSize &&
+    cached.mtimeMs === fileMtimeMs &&
+    cached.timingsMtimeMs === timingsMtimeMs
+  ) {
+    return {
+      ...cached.metrics,
+      quotaBuckets: quota.buckets,
+      quotaUpdatedAt: quota.updatedAt,
+    };
+  }
+
+  const steps = safeReadSteps(transcriptPath);
+  const timings = loadTimings(conversationId);
 
   const plannerIndices: number[] = [];
   for (let i = 0; i < steps.length; i++) {
     if (steps[i].type === 'PLANNER_RESPONSE') plannerIndices.push(i);
   }
 
-  const quota = quotaSnapshot || { buckets: [], updatedAt: null };
   if (plannerIndices.length === 0) {
-    return {
+    const emptyMetrics: SessionMetrics = {
       conversationId,
       model: 'unknown',
       invocations: 0,
@@ -322,6 +366,14 @@ export function analyzeSingleSession(
       quotaBuckets: quota.buckets,
       quotaUpdatedAt: quota.updatedAt,
     };
+    sessionMetricsCache.set(conversationId, {
+      transcriptPath,
+      size: fileSize,
+      mtimeMs: fileMtimeMs,
+      timingsMtimeMs,
+      metrics: emptyMetrics,
+    });
+    return emptyMetrics;
   }
 
   let totalInput = 0;
@@ -468,7 +520,7 @@ export function analyzeSingleSession(
     }))
     .sort((a, b) => b.deltaTokens - a.deltaTokens);
 
-  return {
+  const result: SessionMetrics = {
     conversationId,
     model: latestModel || 'unknown',
     invocations: plannerIndices.length,
@@ -490,6 +542,18 @@ export function analyzeSingleSession(
     quotaBuckets: quota.buckets,
     quotaUpdatedAt: quota.updatedAt,
   };
+  if (sessionMetricsCache.size >= MAX_METRICS_CACHE_ENTRIES) {
+    const oldestKey = sessionMetricsCache.keys().next().value;
+    if (oldestKey !== undefined) sessionMetricsCache.delete(oldestKey);
+  }
+  sessionMetricsCache.set(conversationId, {
+    transcriptPath,
+    size: fileSize,
+    mtimeMs: fileMtimeMs,
+    timingsMtimeMs,
+    metrics: result,
+  });
+  return result;
 }
 
 export function loadTranscriptMessages(conversationId: string): ChatMessage[] {
