@@ -1,12 +1,32 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { BarChart3, Check, ChevronLeft, ChevronRight, History, RefreshCw } from 'lucide-react';
-import { TIER_KO, type ModelFamilyGroup } from './modelCatalog';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  BarChart3,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  History,
+  Lock,
+  RefreshCw,
+  Sparkles,
+} from 'lucide-react';
+import type { QuotaBucket } from '../../shared/types';
+import { fmtAgo, fmtReset, quotaBucketTitle } from '../../utils/formatKo';
+import {
+  TIER_KO,
+  isLowRemainingQuota,
+  resolvePlanUpgradeInfo,
+  type ModelFamilyGroup,
+} from './modelCatalog';
 
 export interface ModelPickerPopoverProps {
   open: boolean;
   anchorRef: React.RefObject<HTMLElement | null>;
   onClose: () => void;
+  adapterId?: string;
+  planTier?: string | null;
   availableModelsCount: number;
   modelFamilies: ModelFamilyGroup[];
   currentModel: string;
@@ -15,6 +35,12 @@ export interface ModelPickerPopoverProps {
   onRefreshModels: () => void;
   onSelectModel: (modelValue: string, effort?: string) => void;
   onOpenUsage: () => void;
+  quotaBuckets?: readonly QuotaBucket[];
+  quotaTitle?: string;
+  quotaUpdatedAt?: string | null;
+  loadingQuota?: boolean;
+  onRefreshQuota?: () => void;
+  onUpgradePlan?: (url: string) => void;
 }
 
 const MAIN_WIDTH = 300;
@@ -39,6 +65,8 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   open,
   anchorRef,
   onClose,
+  adapterId = 'agent-agy',
+  planTier,
   availableModelsCount,
   modelFamilies,
   currentModel,
@@ -47,19 +75,48 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   onRefreshModels,
   onSelectModel,
   onOpenUsage,
+  quotaBuckets = [],
+  quotaTitle = '사용 한도',
+  quotaUpdatedAt,
+  loadingQuota = false,
+  onRefreshQuota,
+  onUpgradePlan,
 }) => {
-  const { latestFamilies, legacyFamilies } = useMemo(() => {
+  const planInfo = useMemo(
+    () => resolvePlanUpgradeInfo(adapterId, planTier),
+    [adapterId, planTier]
+  );
+
+  const { latestFamilies, upgradeFamilies, legacyFamilies } = useMemo(() => {
     const latest: ModelFamilyGroup[] = [];
+    const upgrade: ModelFamilyGroup[] = [];
     const legacy: ModelFamilyGroup[] = [];
     for (const fam of modelFamilies) {
-      if (fam.isLegacy) legacy.push(fam);
+      if (fam.requiresUpgrade) upgrade.push(fam);
+      else if (fam.isLegacy) legacy.push(fam);
       else latest.push(fam);
     }
-    if (latest.length === 0) {
-      return { latestFamilies: modelFamilies, legacyFamilies: [] as ModelFamilyGroup[] };
+    if (latest.length === 0 && upgrade.length === 0) {
+      return {
+        latestFamilies: modelFamilies,
+        upgradeFamilies: [] as ModelFamilyGroup[],
+        legacyFamilies: [] as ModelFamilyGroup[],
+      };
     }
-    return { latestFamilies: latest, legacyFamilies: legacy };
+    return { latestFamilies: latest, upgradeFamilies: upgrade, legacyFamilies: legacy };
   }, [modelFamilies]);
+
+  const lowQuotaInfo = useMemo(() => {
+    let minRemPct: number | null = null;
+    let lowCount = 0;
+    for (const b of quotaBuckets) {
+      if (b.remainingFraction == null || !Number.isFinite(b.remainingFraction)) continue;
+      const remPct = Math.min(100, Math.max(0, Math.round(b.remainingFraction * 100)));
+      if (minRemPct == null || remPct < minRemPct) minRemPct = remPct;
+      if (isLowRemainingQuota(b.remainingFraction)) lowCount += 1;
+    }
+    return { hasLow: lowCount > 0, lowCount, minRemPct };
+  }, [quotaBuckets]);
 
   const hasLegacySection = legacyFamilies.length > 0;
 
@@ -92,7 +149,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     [currentEffort]
   );
 
-  const [viewMode, setViewMode] = useState<'latest' | 'legacy'>('latest');
+  const [viewMode, setViewMode] = useState<'latest' | 'legacy' | 'usage'>('latest');
   const [slideDir, setSlideDir] = useState<'in' | 'back' | null>(null);
   const [activeFamilyId, setActiveFamilyId] = useState<string | null>(null);
   const [mainPos, setMainPos] = useState<MainPos | null>(null);
@@ -105,7 +162,14 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   const wasOpenRef = useRef(false);
 
   const isLegacyView = viewMode === 'legacy' && hasLegacySection;
+  const isUsageView = viewMode === 'usage';
   const visibleFamilies = isLegacyView ? legacyFamilies : latestFamilies;
+
+  const openUsageView = useCallback(() => {
+    setViewMode('usage');
+    setSlideDir('in');
+    setActiveFamilyId(null);
+  }, []);
 
   const openLegacyView = useCallback(() => {
     if (!hasLegacySection) return;
@@ -147,10 +211,10 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   }, [open, activeModelFamily, latestFamilies]);
 
   const expandedFamily = useMemo(() => {
-    if (!activeFamilyId) return null;
+    if (!activeFamilyId || isUsageView) return null;
     const fam = visibleFamilies.find((f) => f.id === activeFamilyId) || null;
     return fam && fam.variants.length > 1 ? fam : null;
-  }, [activeFamilyId, visibleFamilies]);
+  }, [activeFamilyId, isUsageView, visibleFamilies]);
 
   const computeMainPosition = useCallback(() => {
     const anchor = anchorRef.current;
@@ -161,12 +225,14 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     const width = Math.min(MAIN_WIDTH, vw - VIEWPORT_PAD * 2);
     const left = Math.max(VIEWPORT_PAD, Math.min(r.left, vw - width - VIEWPORT_PAD));
     const bottom = Math.max(VIEWPORT_PAD, vh - r.top + 8);
-    // Reserve space for header, optional '이전 모델' row, footer & borders inside the popover
-    const chromeHeight = hasLegacySection && !isLegacyView ? 148 : 104;
+    // Reserve space for header, optional '이전 모델' row, plan footer & borders inside the popover
+    const chromeHeight =
+      (hasLegacySection && !isLegacyView && !isUsageView ? 148 : 104) +
+      (planInfo.hasUpgrade && !isLegacyView && !isUsageView ? 42 : 0);
     const availableAbove = Math.max(180, r.top - 8 - VIEWPORT_PAD);
     const maxListHeight = Math.min(440, Math.max(150, availableAbove - chromeHeight));
     setMainPos({ left, bottom, maxListHeight });
-  }, [anchorRef, hasLegacySection, isLegacyView]);
+  }, [anchorRef, hasLegacySection, isLegacyView, isUsageView, planInfo.hasUpgrade]);
 
   const computeSubPosition = useCallback(() => {
     if (!open || !expandedFamily) {
@@ -265,7 +331,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
-      } else if (isLegacyView && (e.key === 'ArrowLeft' || e.key === 'Backspace')) {
+      } else if ((isLegacyView || isUsageView) && (e.key === 'ArrowLeft' || e.key === 'Backspace')) {
         e.preventDefault();
         backToLatestView();
       }
@@ -279,7 +345,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
       window.removeEventListener('mousedown', onMouseDown, true);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, anchorRef, onClose, isLegacyView, backToLatestView, computeMainPosition, computeSubPosition]);
+  }, [open, anchorRef, onClose, isLegacyView, isUsageView, backToLatestView, computeMainPosition, computeSubPosition]);
 
   if (!open || !mainPos) return null;
 
@@ -311,8 +377,157 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
           boxShadow: 'var(--shadow-popover)',
         }}
       >
-        <div key={isLegacyView ? 'legacy' : 'latest'} className={slideAnimClass}>
-          {isLegacyView ? (
+        <div key={isUsageView ? 'usage' : isLegacyView ? 'legacy' : 'latest'} className={slideAnimClass}>
+          {isUsageView ? (
+            <>
+              <div
+                className="px-1 py-1 mb-1.5 border-b flex items-center justify-between gap-2"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <button
+                  type="button"
+                  onClick={backToLatestView}
+                  className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg text-[12px] font-semibold cursor-pointer hover:bg-[var(--surface)] transition-colors"
+                  style={{ color: 'var(--fg)' }}
+                >
+                  <ChevronLeft size={13} />
+                  <span>사용량 보기</span>
+                </button>
+                <div className="flex items-center gap-1 pr-1">
+                  {onRefreshQuota && (
+                    <button
+                      type="button"
+                      onClick={onRefreshQuota}
+                      className="p-1 rounded-md hover:bg-[var(--surface)] cursor-pointer"
+                      style={{ color: 'var(--muted)' }}
+                      title="사용량 새로고침"
+                      aria-label="사용량 새로고침"
+                    >
+                      <RefreshCw size={11} className={loadingQuota ? 'animate-spin' : ''} />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="px-1.5 py-1 space-y-2.5 overflow-y-auto scroll-thin" style={{ maxHeight: mainPos.maxListHeight }}>
+                <div className="flex items-center justify-between px-1 text-[11px]" style={{ color: 'var(--muted)' }}>
+                  <span className="font-medium" style={{ color: 'var(--fg-soft)' }}>
+                    {quotaTitle}
+                  </span>
+                  <span>
+                    {quotaUpdatedAt ? fmtAgo(Date.parse(quotaUpdatedAt)) || '방금' : '실시간'}
+                  </span>
+                </div>
+
+                {quotaBuckets.length > 0 ? (
+                  <div className="space-y-2">
+                    {quotaBuckets.map((b) => {
+                      const remPct =
+                        b.remainingFraction != null && Number.isFinite(b.remainingFraction)
+                          ? Math.min(100, Math.max(0, Math.round(b.remainingFraction * 100)))
+                          : null;
+                      const low = isLowRemainingQuota(b.remainingFraction);
+                      const reset = fmtReset(b.resetInSeconds, b.resetTime);
+                      return (
+                        <div
+                          key={b.id}
+                          className="rounded-xl border px-2.5 py-2 space-y-1.5"
+                          style={{
+                            background: low
+                              ? 'color-mix(in srgb, var(--danger) 8%, var(--surface))'
+                              : 'var(--surface)',
+                            borderColor: low
+                              ? 'color-mix(in srgb, var(--danger) 36%, var(--border))'
+                              : 'var(--border)',
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                            <span className="font-medium truncate" style={{ color: 'var(--fg)' }}>
+                              {quotaBucketTitle(b)}
+                            </span>
+                            <span
+                              className="inline-flex items-center gap-1 shrink-0 font-semibold num"
+                              style={{ color: low ? 'var(--danger)' : 'var(--fg)' }}
+                            >
+                              {low && <AlertTriangle size={11} />}
+                              <span>{remPct != null ? `${remPct}% 남음` : '미측정'}</span>
+                            </span>
+                          </div>
+                          {remPct != null && (
+                            <div className="track h-[6px]">
+                              <div
+                                className="track-fill"
+                                style={{
+                                  width: remPct === 0 ? '0%' : `${remPct}%`,
+                                  minWidth: remPct > 0 ? '4px' : '0px',
+                                  background: low ? 'var(--danger)' : 'var(--accent)',
+                                }}
+                              />
+                            </div>
+                          )}
+                          <div className="flex items-center justify-between text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                            <span>
+                              {low ? '잔여 20% 이하 · 한도 주의' : '여유'}
+                            </span>
+                            <span className="num">{reset ? `${reset} 초기화` : '대기'}</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div
+                    className="rounded-xl border border-dashed px-3 py-4 text-center text-[11.5px]"
+                    style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
+                  >
+                    {loadingQuota ? '사용량 정보를 불러오는 중…' : '표시할 사용량 데이터가 아직 없습니다.'}
+                  </div>
+                )}
+
+                {lowQuotaInfo.hasLow && planInfo.hasUpgrade && planInfo.upgradeUrl && (
+                  <div
+                    className="rounded-xl border px-2.5 py-2 space-y-1.5"
+                    style={{
+                      background: 'color-mix(in srgb, var(--warn) 10%, var(--card))',
+                      borderColor: 'color-mix(in srgb, var(--warn) 38%, var(--border))',
+                    }}
+                  >
+                    <div className="text-[11.5px] font-semibold" style={{ color: 'var(--fg)' }}>
+                      쿼타가 20% 이하로 남았습니다
+                    </div>
+                    <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                      현재 플랜({planInfo.planLabel})에서 상위 플랜으로 업그레이드하면 더 높은 한도를 사용할 수 있습니다.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onUpgradePlan?.(planInfo.upgradeUrl!)}
+                      className="w-full mt-1 px-2.5 py-1.5 rounded-lg text-[11.5px] font-semibold cursor-pointer inline-flex items-center justify-center gap-1 hover:opacity-90"
+                      style={{ background: 'var(--accent)', color: '#fff' }}
+                    >
+                      <Sparkles size={11} />
+                      <span>{planInfo.upgradeLabel}</span>
+                      <ArrowUpRight size={11} />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="border-t mt-2 pt-1.5" style={{ borderColor: 'var(--border)' }}>
+                <button
+                  type="button"
+                  onClick={onOpenUsage}
+                  className="w-full text-left px-2.5 py-1.5 rounded-xl text-[12px] cursor-pointer hover:bg-[var(--surface)] flex items-center justify-between gap-2"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  <span className="inline-flex items-center gap-2 font-medium">
+                    <BarChart3 size={13} />
+                    <span>전체 토큰 밴드 보드 열기</span>
+                  </span>
+                  <ArrowUpRight size={13} />
+                </button>
+              </div>
+            </>
+          ) : isLegacyView ? (
             <div
               className="px-1 py-1 mb-1 border-b flex items-center justify-between gap-2"
               style={{ borderColor: 'var(--border)' }}
@@ -367,13 +582,14 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
             </div>
           )}
 
-          <div
-            ref={listRef}
-            onScroll={computeSubPosition}
-            className="space-y-0.5 overflow-y-auto scroll-thin"
-            style={{ maxHeight: mainPos.maxListHeight }}
-          >
-            {visibleFamilies.map((fam) => {
+          {!isUsageView && (
+            <div
+              ref={listRef}
+              onScroll={computeSubPosition}
+              className="space-y-0.5 overflow-y-auto scroll-thin"
+              style={{ maxHeight: mainPos.maxListHeight }}
+            >
+              {visibleFamilies.map((fam) => {
               const isSelectedFamily = activeModelFamily?.id === fam.id;
               const effectiveEffort = resolveEffectiveEffort(fam);
               const activeVariant = isSelectedFamily
@@ -483,10 +699,63 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                   )}
                 </div>
               );
-            })}
-          </div>
+              })}
 
-          {!isLegacyView && hasLegacySection && (
+              {/* 현재 플랜에 포함되지 않은 모델 업그레이드 안내 그룹 */}
+              {!isLegacyView && upgradeFamilies.length > 0 && (
+                <div className="pt-2 mt-1.5 border-t space-y-1" style={{ borderColor: 'var(--border)' }}>
+                  <div className="px-2.5 py-0.5 flex items-center justify-between gap-2 text-[10.5px]">
+                    <span className="inline-flex items-center gap-1 font-semibold" style={{ color: 'var(--muted)' }}>
+                      <Lock size={10} />
+                      <span>업그레이드 시 사용 가능</span>
+                    </span>
+                    {planInfo.hasUpgrade && planInfo.upgradeUrl && (
+                      <button
+                        type="button"
+                        onClick={() => onUpgradePlan?.(planInfo.upgradeUrl!)}
+                        className="font-semibold cursor-pointer hover:underline"
+                        style={{ color: 'var(--accent)' }}
+                      >
+                        {planInfo.upgradeLabel}
+                      </button>
+                    )}
+                  </div>
+                  {upgradeFamilies.map((fam) => (
+                    <button
+                      key={`upgrade:${fam.id}`}
+                      type="button"
+                      onMouseEnter={() => setActiveFamilyId(null)}
+                      onClick={() => {
+                        if (planInfo.hasUpgrade && planInfo.upgradeUrl) {
+                          onUpgradePlan?.(planInfo.upgradeUrl);
+                        }
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 rounded-xl text-[12px] cursor-pointer hover:bg-[var(--surface)] flex items-center justify-between gap-2 opacity-75"
+                      style={{ color: 'var(--fg-soft)' }}
+                      title={
+                        fam.requiredPlan
+                          ? `${fam.requiredPlan} 이상 플랜에서 사용 가능`
+                          : '플랜 업그레이드 시 사용 가능'
+                      }
+                    >
+                      <span className="truncate">{fam.name}</span>
+                      <span
+                        className="text-[10px] px-1.5 py-[1px] rounded-full shrink-0"
+                        style={{
+                          background: 'color-mix(in srgb, var(--accent) 12%, var(--surface))',
+                          color: 'var(--accent)',
+                        }}
+                      >
+                        {fam.requiredPlan || '업그레이드'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {!isUsageView && !isLegacyView && hasLegacySection && (
             <div className="border-t mt-1.5 pt-1.5" style={{ borderColor: 'var(--border)' }}>
               <button
                 type="button"
@@ -523,21 +792,57 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
             </div>
           )}
 
-          {!isLegacyView && (
-            <div className="border-t mt-1.5 pt-1.5" style={{ borderColor: 'var(--border)' }}>
+          {!isUsageView && !isLegacyView && (
+            <div className="border-t mt-1.5 pt-1.5 space-y-1" style={{ borderColor: 'var(--border)' }}>
               <button
                 type="button"
                 onMouseEnter={() => setActiveFamilyId(null)}
-                onClick={onOpenUsage}
+                onClick={openUsageView}
                 className="w-full text-left px-2.5 py-1.5 rounded-xl text-[12px] cursor-pointer hover:bg-[var(--surface)] flex items-center justify-between gap-2"
-                style={{ color: 'var(--fg-soft)' }}
+                style={{ color: lowQuotaInfo.hasLow ? 'var(--danger)' : 'var(--fg-soft)' }}
               >
                 <span className="inline-flex items-center gap-2">
-                  <BarChart3 size={13} style={{ color: 'var(--muted)' }} />
-                  <span>사용량 보기</span>
+                  <BarChart3
+                    size={13}
+                    style={{ color: lowQuotaInfo.hasLow ? 'var(--danger)' : 'var(--muted)' }}
+                  />
+                  <span style={{ fontWeight: lowQuotaInfo.hasLow ? 600 : 400 }}>사용량 보기</span>
                 </span>
-                <ChevronRight size={13} style={{ color: 'var(--muted)' }} />
+                <span className="inline-flex items-center gap-1.5 shrink-0">
+                  {lowQuotaInfo.hasLow && lowQuotaInfo.minRemPct != null && (
+                    <span
+                      className="text-[10px] px-1.5 py-[1px] rounded-full font-semibold num"
+                      style={{
+                        background: 'color-mix(in srgb, var(--danger) 14%, transparent)',
+                        color: 'var(--danger)',
+                      }}
+                    >
+                      남음 {lowQuotaInfo.minRemPct}%
+                    </span>
+                  )}
+                  <ChevronRight size={13} style={{ color: 'var(--muted)' }} />
+                </span>
               </button>
+
+              {planInfo.hasUpgrade && planInfo.planLabel && planInfo.upgradeUrl && (
+                <div
+                  className="px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-[11px]"
+                  style={{ background: 'var(--surface)' }}
+                >
+                  <span className="truncate" style={{ color: 'var(--muted)' }}>
+                    플랜 · <strong style={{ color: 'var(--fg)' }}>{planInfo.planLabel}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onUpgradePlan?.(planInfo.upgradeUrl!)}
+                    className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-lg text-[11px] font-semibold cursor-pointer hover:opacity-90 shrink-0"
+                    style={{ background: 'var(--accent)', color: '#fff' }}
+                  >
+                    <span>{planInfo.upgradeLabel}</span>
+                    <ArrowUpRight size={10} />
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

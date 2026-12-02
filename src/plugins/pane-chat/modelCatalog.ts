@@ -16,11 +16,87 @@ export interface ModelFamilyGroup {
   readonly description?: string;
   readonly isDefault?: boolean;
   readonly isLegacy?: boolean;
+  readonly requiresUpgrade?: boolean;
+  readonly requiredPlan?: string;
   readonly variants: ModelVariant[];
   readonly defaultVariantValue: string;
   readonly defaultVariantEffort?: string;
   readonly badge?: { readonly label: string; readonly tone: 'new' | 'warn' | 'muted' };
   readonly isEffortSubmenu?: boolean;
+}
+
+export interface PlanUpgradeInfo {
+  readonly planLabel: string | null;
+  readonly hasUpgrade: boolean;
+  readonly upgradeLabel: string;
+  readonly upgradeUrl: string | null;
+}
+
+export const LOW_QUOTA_REMAINING_PCT = 20;
+
+/**
+ * Returns true when a quota bucket has 20% or less remaining (v2.37.0 View Usage highlight rule).
+ */
+export function isLowRemainingQuota(
+  remainingFraction: number | null | undefined,
+  thresholdPct = LOW_QUOTA_REMAINING_PCT
+): boolean {
+  if (remainingFraction == null || !Number.isFinite(remainingFraction)) return false;
+  const remainingPct = Math.min(100, Math.max(0, Math.round(remainingFraction * 100)));
+  return remainingPct <= thresholdPct;
+}
+
+/**
+ * Resolves current plan display label and whether an upgrade prompt/button should appear.
+ * Strictly returns `hasUpgrade: false` on top-tier / enterprise / unknown plans.
+ */
+export function resolvePlanUpgradeInfo(
+  adapterId: string,
+  rawPlanTier?: string | null
+): PlanUpgradeInfo {
+  const cleaned = (rawPlanTier || '').trim();
+  if (!cleaned) {
+    return { planLabel: null, hasUpgrade: false, upgradeLabel: '업그레이드', upgradeUrl: null };
+  }
+  const lower = cleaned.toLowerCase();
+
+  // Top-tier or organization-managed plans never show an upgrade CTA
+  if (
+    /\b(ultra|max|enterprise|business|team|edu|workspace|org)\b/.test(lower)
+  ) {
+    return { planLabel: cleaned, hasUpgrade: false, upgradeLabel: '업그레이드', upgradeUrl: null };
+  }
+
+  const upgradeUrlByAdapter =
+    adapterId === 'agent-claude'
+      ? 'https://claude.ai/upgrade'
+      : adapterId === 'agent-codex'
+        ? 'https://chatgpt.com/#pricing'
+        : 'https://antigravity.google/pricing';
+
+  if (/\b(free|starter|basic|trial|hobby|individual)\b/.test(lower)) {
+    return {
+      planLabel: cleaned,
+      hasUpgrade: true,
+      upgradeLabel: '업그레이드',
+      upgradeUrl: upgradeUrlByAdapter,
+    };
+  }
+
+  if (/\b(pro|plus)\b/.test(lower)) {
+    // OpenAI ChatGPT Pro is already top consumer tier for Codex
+    if (adapterId === 'agent-codex' && /\bpro\b/.test(lower)) {
+      return { planLabel: cleaned, hasUpgrade: false, upgradeLabel: '업그레이드', upgradeUrl: null };
+    }
+    return {
+      planLabel: cleaned,
+      hasUpgrade: true,
+      upgradeLabel: adapterId === 'agent-agy' ? 'Ultra로 업그레이드' : '업그레이드',
+      upgradeUrl: upgradeUrlByAdapter,
+    };
+  }
+
+  return { planLabel: cleaned, hasUpgrade: false, upgradeLabel: '업그레이드', upgradeUrl: null };
 }
 
 export const TIER_KO: Record<string, string> = {
@@ -247,6 +323,8 @@ export function groupModelsIntoFamilies(models: readonly AgentModelOption[]): Mo
       description?: string;
       isDefault?: boolean;
       isLegacy?: boolean;
+      requiresUpgrade?: boolean;
+      requiredPlan?: string;
       defaultEffort?: string;
       badge?: { readonly label: string; readonly tone: 'new' | 'warn' | 'muted' };
       variants: ModelVariant[];
@@ -283,6 +361,8 @@ export function groupModelsIntoFamilies(models: readonly AgentModelOption[]): Mo
           description: opt.description,
           isDefault: opt.isDefault,
           isLegacy: opt.isLegacy,
+          requiresUpgrade: opt.requiresUpgrade,
+          requiredPlan: opt.requiredPlan,
           defaultEffort: opt.defaultEffort?.trim().toLowerCase() || undefined,
           badge: opt.badge,
           variants: effortItems,
@@ -302,6 +382,8 @@ export function groupModelsIntoFamilies(models: readonly AgentModelOption[]): Mo
         description: opt.description,
         isDefault: opt.isDefault,
         isLegacy: opt.isLegacy,
+        requiresUpgrade: opt.requiresUpgrade,
+        requiredPlan: opt.requiredPlan,
         badge: opt.badge ?? (isAgyCatalog ? AGY_FAMILY_BADGES[p.familyId] : undefined),
         variants: [],
         isEffortSubmenu: false,
@@ -311,6 +393,11 @@ export function groupModelsIntoFamilies(models: readonly AgentModelOption[]): Mo
     } else {
       if (opt.isDefault) bucket.isDefault = true;
       if (opt.isLegacy === false) bucket.isLegacy = false;
+      if (opt.requiresUpgrade === false) bucket.requiresUpgrade = false;
+      else if (opt.requiresUpgrade === true && bucket.requiresUpgrade !== false) {
+        bucket.requiresUpgrade = true;
+        bucket.requiredPlan = opt.requiredPlan || bucket.requiredPlan;
+      }
     }
     if (!bucket.variants.some((v) => v.value === opt.value)) {
       bucket.variants.push({
@@ -362,6 +449,8 @@ export function groupModelsIntoFamilies(models: readonly AgentModelOption[]): Mo
         description: bucket.description,
         isDefault: bucket.isDefault,
         isLegacy: bucket.isLegacy,
+        requiresUpgrade: bucket.requiresUpgrade,
+        requiredPlan: bucket.requiredPlan,
         variants: sorted,
         defaultVariantValue,
         defaultVariantEffort,

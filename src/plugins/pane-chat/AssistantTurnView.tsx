@@ -21,10 +21,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { getDeskKernelBridge } from '../../kernel/client';
+import type { AdminPolicySnapshot } from '../../shared/adminPolicy';
 import type { ChatBlock, ChatMessage, ChatStepItem, ToolCallItem } from '../../shared/types';
 import { fmtAgo } from '../../utils/formatKo';
 import { isRenderableLocalImagePath, renderSanitizedMarkdown } from './sanitizeMarkdown';
 import { MessageAttachmentGrid } from './AttachmentThumbnail';
+import { partitionAssistantTurnBlocks } from './turnPartition';
 import { InlineHtmlEmbed } from '../pane-artifact/InteractiveHtmlFrame';
 import { parseAgentEmbedSegments } from '../pane-artifact/interactiveHtml';
 import { isArtifactPreviewablePath, openLocalArtifactInPane, parseLineRange } from '../pane-artifact/openArtifact';
@@ -336,6 +338,8 @@ export interface AssistantTurnViewProps {
   transcriptView: 'normal' | 'thinking' | 'detailed';
   cwd?: string;
   groupId?: string;
+  adminPolicy?: AdminPolicySnapshot | null;
+  onOpenPluginCard?: (catalogId: string) => void;
 }
 
 export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
@@ -343,6 +347,8 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
   transcriptView,
   cwd,
   groupId,
+  adminPolicy,
+  onOpenPluginCard,
 }) => {
   const blocks = useMemo(() => normalizeMessageBlocks(message), [message]);
   const [workExpanded, setWorkExpanded] = useState(transcriptView !== 'normal');
@@ -360,39 +366,28 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
     return () => clearInterval(timer);
   }, [message.streaming]);
 
-  // Separate trailing final answer text from preceding work steps (just like vanilla Antigravity)
-  const { workBlocks, finalTextBlock } = useMemo(() => {
-    let lastTextIdx = -1;
-    for (let i = blocks.length - 1; i >= 0; i--) {
-      const b = blocks[i];
-      if (b.type === 'text' && b.text.trim()) {
-        lastTextIdx = i;
-        break;
-      }
-    }
-    const hasWorkAfterLastText =
-      lastTextIdx >= 0 && blocks.slice(lastTextIdx + 1).some((b) => b.type === 'tool' || b.type === 'thinking');
+  // Separate final answer text from work steps while keeping replies visible even when an MCP App appears at turn end
+  const { workBlocks, finalTextBlock, trailingBlocks } = useMemo(
+    () => partitionAssistantTurnBlocks(blocks, Boolean(message.streaming)),
+    [blocks, message.streaming]
+  );
 
-    if (lastTextIdx >= 0 && !hasWorkAfterLastText) {
-      return {
-        workBlocks: blocks.slice(0, lastTextIdx),
-        finalTextBlock: blocks[lastTextIdx] as Extract<ChatBlock, { type: 'text' }>,
-      };
-    }
-    return {
-      workBlocks: blocks,
-      finalTextBlock: null,
-    };
-  }, [blocks]);
+  const markdownOpts = useMemo(
+    () => ({
+      marketplaceDisabled: Boolean(adminPolicy?.marketplaceDisabled),
+      marketplaceDisabledReason: adminPolicy?.marketplaceDisabledReason ?? null,
+    }),
+    [adminPolicy?.marketplaceDisabled, adminPolicy?.marketplaceDisabledReason]
+  );
 
   const renderedFinalSegments = useMemo(() => {
     if (!finalTextBlock) return [];
     return parseAgentEmbedSegments(finalTextBlock.text, cwd).map((seg) =>
       seg.type === 'embed'
         ? seg
-        : { type: 'markdown' as const, html: renderSanitizedMarkdown(seg.text, cwd) }
+        : { type: 'markdown' as const, html: renderSanitizedMarkdown(seg.text, cwd, markdownOpts) }
     );
-  }, [finalTextBlock, cwd]);
+  }, [finalTextBlock, cwd, markdownOpts]);
 
   const renderMarkdownWithEmbeds = (
     text: string,
@@ -406,7 +401,7 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
           className={proseClassName}
           style={proseStyle}
           onClick={handleProseClick}
-          dangerouslySetInnerHTML={{ __html: renderSanitizedMarkdown(segs[0].text, cwd) }}
+          dangerouslySetInnerHTML={{ __html: renderSanitizedMarkdown(segs[0].text, cwd, markdownOpts) }}
         />
       );
     }
@@ -421,7 +416,7 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
               className={proseClassName}
               style={proseStyle}
               onClick={handleProseClick}
-              dangerouslySetInnerHTML={{ __html: renderSanitizedMarkdown(seg.text, cwd) }}
+              dangerouslySetInnerHTML={{ __html: renderSanitizedMarkdown(seg.text, cwd, markdownOpts) }}
             />
           )
         )}
@@ -432,6 +427,17 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
   const handleProseClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+
+    const pluginAction = target.closest('[data-plugin-card-action]') as HTMLElement | null;
+    if (pluginAction) {
+      e.preventDefault();
+      e.stopPropagation();
+      const catalogId = pluginAction.getAttribute('data-plugin-card-action');
+      if (catalogId && !adminPolicy?.marketplaceDisabled) {
+        onOpenPluginCard?.(catalogId);
+      }
+      return;
+    }
 
     const img = target.closest('img.md-chat-img') as HTMLImageElement | null;
     if (img) {
@@ -499,7 +505,7 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
       ? message.endedAt - message.createdAt
       : 0;
 
-  if (!message.streaming && workBlocks.length === 0 && !finalTextBlock) {
+  if (!message.streaming && workBlocks.length === 0 && !finalTextBlock && trailingBlocks.length === 0) {
     return null;
   }
 
@@ -561,7 +567,7 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
           <div
             className="md-prose text-[12.5px] leading-relaxed"
             onClick={handleProseClick}
-            dangerouslySetInnerHTML={{ __html: renderSanitizedMarkdown(block.text, cwd) }}
+            dangerouslySetInnerHTML={{ __html: renderSanitizedMarkdown(block.text, cwd, markdownOpts) }}
           />
         </div>
       );
@@ -653,6 +659,13 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
             )}
           </div>
         )
+      )}
+
+      {/* 3.5. 턴 끝 MCP App / 후행 도구·단계 블록 (응답을 작업 과정 안에 숨기지 않고 아래에 표시) */}
+      {trailingBlocks.length > 0 && (
+        <div className="space-y-1.5 pt-0.5">
+          {trailingBlocks.map((b, i) => renderBlockItem(b, i, Boolean(message.streaming)))}
+        </div>
       )}
 
       {lightbox && (

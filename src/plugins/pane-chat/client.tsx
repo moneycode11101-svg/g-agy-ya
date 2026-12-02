@@ -13,6 +13,7 @@ import {
 import {
   AGENT_BUS,
   agentRpc,
+  safeTruncateUtf16,
   type AgentLoadedSession,
   type AgentModelsBusPayload,
   type AgentQuotaBusPayload,
@@ -127,7 +128,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
             tab.title === '메인 채팅' ||
             tab.title.startsWith('새 채팅 ('))
         ) {
-          const shortTitle = prompt.length > 26 ? prompt.slice(0, 26) + '…' : prompt;
+          const shortTitle = safeTruncateUtf16(prompt, 26);
           useLayoutStore.getState().updateTabMeta(groupId, tabId, { title: shortTitle });
         }
       },
@@ -138,7 +139,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
           if (t) {
             const clean = title.trim();
             if (clean) {
-              const shortTitle = clean.length > 32 ? clean.slice(0, 32) + '…' : clean;
+              const shortTitle = safeTruncateUtf16(clean, 32);
               s.updateTabMeta(grp.id, t.id, { title: shortTitle });
             }
             break;
@@ -182,6 +183,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
       if (desc?.id) {
         void useChatSessionStore.getState().refreshAccountQuota(false, desc.id);
         void useChatSessionStore.getState().refreshModels(false, desc.id);
+        void useChatSessionStore.getState().refreshRuntimeInfo(desc.id);
       }
       return () => {
         syncAdapters();

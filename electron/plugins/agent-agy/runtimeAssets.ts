@@ -77,6 +77,54 @@ function parseFrontmatter(md: string): { name: string; description: string } {
   return { name, description };
 }
 
+function detectMissingAuthIssue(
+  meta: Record<string, unknown> | null | undefined
+): RuntimeContextAsset['authIssue'] | undefined {
+  if (!meta || typeof meta !== 'object') return undefined;
+  const authObj =
+    meta.auth && typeof meta.auth === 'object' && !Array.isArray(meta.auth)
+      ? (meta.auth as Record<string, unknown>)
+      : meta.oauth && typeof meta.oauth === 'object' && !Array.isArray(meta.oauth)
+        ? (meta.oauth as Record<string, unknown>)
+        : null;
+  const requiresAuth =
+    meta.requiresAuth === true ||
+    meta.requiresSignIn === true ||
+    meta.authRequired === true ||
+    authObj?.required === true ||
+    authObj?.needsSignIn === true ||
+    (authObj !== null && typeof authObj.type === 'string' && /oauth|signin|login/i.test(authObj.type));
+  if (!requiresAuth) return undefined;
+
+  const isSignedIn =
+    meta.signedIn === true ||
+    meta.authenticated === true ||
+    authObj?.signedIn === true ||
+    authObj?.authenticated === true;
+  if (isSignedIn) return undefined;
+
+  const authUrlCandidates = [
+    meta.authorizationUrl,
+    meta.authUrl,
+    meta.loginUrl,
+    authObj?.authorizationUrl,
+    authObj?.authUrl,
+    authObj?.loginUrl,
+    authObj?.url,
+  ];
+  const hasAuthLink = authUrlCandidates.some(
+    (v) => typeof v === 'string' && /^https?:\/\//i.test(v.trim())
+  );
+  if (!hasAuthLink) {
+    return {
+      required: true,
+      missingAuthLink: true,
+      notice: '로그인이 필요하지만 인증 링크를 불러오지 못했습니다. 다시 시도해 주세요.',
+    };
+  }
+  return { required: true, missingAuthLink: false };
+}
+
 function readConfigPluginStates(): Record<string, { enabled?: boolean }> {
   const cfg = safeReadJsonc(GEMINI_CONFIG_JSON);
   const plugins = cfg?.plugins;
@@ -384,6 +432,7 @@ export class AgyRuntimeAssetProvider implements RuntimeAssetProvider {
             }
           }
 
+          const bundleAuthIssue = detectMissingAuthIssue(manifestJson);
           // Sum child always-injected tokens for the parent bundle summary
           const children = assets.slice(beforeIdx);
           const bundleTokens = children.reduce((sum, c) => sum + c.promptTokens, 0);
@@ -408,6 +457,7 @@ export class AgyRuntimeAssetProvider implements RuntimeAssetProvider {
               '전역 ~/.gemini/config/config.json 변경 (다른 터미널 agy CLI · 앱에도 반영)',
               '활성 채팅 워커는 다음 턴에 재기동되며 프롬프트 캐시가 초기화될 수 있음',
             ],
+            ...(bundleAuthIssue ? { authIssue: bundleAuthIssue } : {}),
           });
         }
       } catch {
@@ -458,6 +508,7 @@ export class AgyRuntimeAssetProvider implements RuntimeAssetProvider {
           const obj = srvVal && typeof srvVal === 'object' ? (srvVal as Record<string, unknown>) : {};
           const enabled = obj.disabled !== true;
           const measured = measureMcpCacheTokens([srvName]);
+          const mcpAuthIssue = detectMissingAuthIssue(obj);
           assets.push({
             id: `mcp-global:${srvName}`,
             kind: 'mcp',
@@ -474,6 +525,7 @@ export class AgyRuntimeAssetProvider implements RuntimeAssetProvider {
             controlMode: 'global-only',
             controlReason: 'agy mcp enable/disable 명령으로 전역 전환합니다.',
             sideEffects: ['전역 mcp_config.json 변경'],
+            ...(mcpAuthIssue ? { authIssue: mcpAuthIssue } : {}),
           });
         }
       }

@@ -42,11 +42,24 @@ import {
   type DeskClientContext,
   type PaneComponentProps,
 } from '../../kernel/client';
+import type { AdminPolicySnapshot } from '../../shared/adminPolicy';
 import type { ChatMessage, ChatMode, SessionMetrics } from '../../shared/types';
-import { agentRpc, type AgentLoadedSession } from '../../shared/agentProtocol';
+import { agentRpc, preservePromptText, type AgentLoadedSession } from '../../shared/agentProtocol';
 import { fmtKo } from '../../utils/formatKo';
 import { AssistantTurnView, UserMessageBubble } from './AssistantTurnView';
 import { ComposerAttachmentStrip } from './AttachmentThumbnail';
+import {
+  SIDEBAR_CONVERSATION_MIME,
+  extractStandalonePastedUrl,
+  extractWebLinkFromDragData,
+  fallbackLinkTitle,
+  formatPromptWithMentions,
+  hasDraggedConversationPayload,
+  hasWebLinkDragPayload,
+  parseDraggedConversationJson,
+  type AttachedWebLink,
+  type MentionedConversation,
+} from './composerMentions';
 import { ModelPickerPopover } from './ModelPickerPopover';
 import { QuestionPromptCard } from './QuestionPromptCard';
 import {
@@ -63,6 +76,7 @@ import {
   resolveConcreteModelSelection,
   type SlashCommandItem,
 } from './modelCatalog';
+import { selectHudQuotaView } from '../hud-token-bar/quotaModel';
 
 interface MentionFileEntry {
   name: string;
@@ -107,6 +121,15 @@ function hasExternalFilePayload(dt: DataTransfer | null): boolean {
   if (types.includes('Files')) return true;
   if (dt.items && Array.from(dt.items).some((it) => it.kind === 'file')) return true;
   return false;
+}
+
+function detectChatDragKind(dt: DataTransfer | null): 'conversation' | 'file' | 'link' | null {
+  if (!dt) return null;
+  const types = Array.from(dt.types || []);
+  if (hasDraggedConversationPayload(types)) return 'conversation';
+  if (hasExternalFilePayload(dt)) return 'file';
+  if (hasWebLinkDragPayload(types)) return 'link';
+  return null;
 }
 
 function parseFileUriList(raw: string): string[] {
@@ -164,8 +187,14 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const availableModels = useChatSessionStore(
     (s) => s.availableModelsByAdapter[adapterId] ?? s.availableModels
   );
+  const accountQuotaByAdapter = useChatSessionStore((s) => s.accountQuotaByAdapter);
+  const legacyAgyQuota = useChatSessionStore((s) => s.accountQuota);
+  const runtimeInfoByAdapter = useChatSessionStore((s) => s.runtimeInfoByAdapter);
+  const loadingQuota = useChatSessionStore((s) => Boolean(s.loadingQuotaByAdapter[adapterId]));
   const availableCommands = useChatSessionStore((s) => s.availableCommands);
   const refreshModels = useChatSessionStore((s) => s.refreshModels);
+  const refreshAccountQuota = useChatSessionStore((s) => s.refreshAccountQuota);
+  const refreshRuntimeInfo = useChatSessionStore((s) => s.refreshRuntimeInfo);
   const sendPrompt = useChatSessionStore((s) => s.sendPrompt);
   const removeQueuedPrompt = useChatSessionStore((s) => s.removeQueuedPrompt);
   const updateQueuedPrompt = useChatSessionStore((s) => s.updateQueuedPrompt);
@@ -194,11 +223,14 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const [input, setInput] = useState(state.initialPrompt || '');
   const [authCode, setAuthCode] = useState('');
   const [attachedImages, setAttachedImages] = useState<string[]>([]);
+  const [attachedLinks, setAttachedLinks] = useState<AttachedWebLink[]>([]);
+  const [mentionedConversations, setMentionedConversations] = useState<MentionedConversation[]>([]);
+  const [adminPolicy, setAdminPolicy] = useState<AdminPolicySnapshot | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
-  const [isFileDragOver, setIsFileDragOver] = useState(false);
+  const [dragOverlayKind, setDragOverlayKind] = useState<'file' | 'link' | 'conversation' | null>(null);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
@@ -215,7 +247,44 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const dragDepthRef = useRef(0);
   const isComposingRef = useRef(false);
   const compositionDataRef = useRef('');
+  const compositionFlushResolverRef = useRef<((committedValue: string) => void) | null>(null);
   const postSubmitGuardUntilRef = useRef(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    void ctx.rpc
+      .invoke<AdminPolicySnapshot>('pane-chat:getAdminPolicy')
+      .then((pol) => {
+        if (!cancelled && pol) setAdminPolicy(pol);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [ctx.rpc]);
+
+  // Listen for sidebar context menu "현재 채팅에 멘션하기"
+  useEffect(() => {
+    const unsub = ctx.bus.subscribe<{
+      groupId?: string | null;
+      conversation?: MentionedConversation;
+    }>('chat:mention-conversation', (env) => {
+      const p = env.payload;
+      if (!p?.conversation?.conversationId) return;
+      if (p.groupId && p.groupId !== groupId) return;
+      const focusedGrp = useLayoutStore.getState().groups[groupId];
+      if (focusedGrp && focusedGrp.activeTabId !== tab.id) return;
+      setMentionedConversations((prev) =>
+        prev.some((c) => c.conversationId === p.conversation!.conversationId)
+          ? prev
+          : [...prev, p.conversation!]
+      );
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    });
+    return () => {
+      void unsub();
+    };
+  }, [ctx.bus, groupId, tab.id]);
 
   // Consume one-shot initialPrompt (e.g. from X-Ray "Ask Agent") so it does not repeat on reload
   useEffect(() => {
@@ -591,10 +660,53 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     updateState({ addDirs: next.length > 0 ? next : undefined });
   };
 
+  const attachWebLink = (url: string, hostname: string, immediateTitle?: string) => {
+    const cleanImmediate = immediateTitle?.trim();
+    const initialTitle = cleanImmediate || fallbackLinkTitle(url);
+    const needsResolve = !cleanImmediate;
+
+    setAttachedLinks((prev) => {
+      if (prev.some((l) => l.url === url)) return prev;
+      return [...prev, { url, title: initialTitle, hostname, loading: needsResolve }];
+    });
+
+    if (needsResolve) {
+      void ctx.rpc
+        .invoke<{ url: string; title: string | null }>('pane-chat:resolveLinkTitle', { url })
+        .then((res) => {
+          setAttachedLinks((prev) =>
+            prev.map((item) =>
+              item.url === url
+                ? {
+                    ...item,
+                    title: res?.title?.trim() || item.title,
+                    loading: false,
+                  }
+                : item
+            )
+          );
+        })
+        .catch(() => {
+          setAttachedLinks((prev) =>
+            prev.map((item) => (item.url === url ? { ...item, loading: false } : item))
+          );
+        });
+    }
+  };
+
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = Array.from(e.clipboardData?.items || []);
     const imageItems = items.filter((it) => it.kind === 'file' && it.type.startsWith('image/'));
-    if (imageItems.length === 0) return;
+    if (imageItems.length === 0) {
+      // Resolve standalone pasted URLs into titled link chips identically to dragged links
+      const plain = e.clipboardData?.getData('text/plain') || '';
+      const pastedUrl = extractStandalonePastedUrl(plain);
+      if (pastedUrl) {
+        e.preventDefault();
+        attachWebLink(pastedUrl.url, pastedUrl.hostname);
+      }
+      return;
+    }
 
     const hasPlainText = items.some((it) => it.kind === 'string' && it.type === 'text/plain');
     if (!hasPlainText) e.preventDefault();
@@ -638,9 +750,32 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const handleSubmit = async (e?: React.FormEvent, delivery?: ChatPromptDeliveryOption) => {
     e?.preventDefault();
     const ta = textareaRef.current;
-    const raw = ta?.value ?? input;
-    const text = raw.trim();
-    if (!text && attachedImages.length === 0) return;
+
+    // Flush active macOS dictation / multi-word IME composition BEFORE reading `ta.value`
+    // so pressing Send right after speaking quickly never cuts the last 1-2 dictated words.
+    const composingNow = isComposingRef.current;
+    const compData = compositionDataRef.current;
+    const isShortHangulSyllable =
+      compData.length <= 2 && /[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3]/.test(compData);
+
+    let raw = ta?.value ?? input;
+    if (composingNow && ta && !isShortHangulSyllable) {
+      raw = await new Promise<string>((resolve) => {
+        let settled = false;
+        const finish = (val: string) => {
+          if (settled) return;
+          settled = true;
+          compositionFlushResolverRef.current = null;
+          resolve(val);
+        };
+        compositionFlushResolverRef.current = finish;
+        ta.blur();
+        setTimeout(() => finish(textareaRef.current?.value ?? raw), 45);
+      });
+    }
+
+    const formattedText = formatPromptWithMentions(raw, attachedLinks, mentionedConversations);
+    if (!formattedText && attachedImages.length === 0) return;
 
     // Force macOS Korean IME to terminate any in-flight composition cleanly so no ghost syllable leaks back
     postSubmitGuardUntilRef.current = Date.now() + 80;
@@ -659,11 +794,16 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     } else {
       setInput('');
       if (ta) ta.value = '';
+      if (composingNow && ta) {
+        requestAnimationFrame(() => textareaRef.current?.focus());
+      }
     }
 
     const imgs = [...attachedImages];
     setAttachedImages([]);
-    await sendPrompt(groupId, tab.id, state, text, imgs, delivery);
+    setAttachedLinks([]);
+    setMentionedConversations([]);
+    await sendPrompt(groupId, tab.id, state, formattedText, imgs, delivery);
   };
 
   const handleMarkdownClick = (e: React.MouseEvent) => {
@@ -678,44 +818,88 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
 
   const handleDragEnter = (e: React.DragEvent) => {
     if (useLayoutStore.getState().draggedTab) return;
-    if (!hasExternalFilePayload(e.dataTransfer)) return;
+    const kind = detectChatDragKind(e.dataTransfer);
+    if (!kind) return;
     e.preventDefault();
     dragDepthRef.current += 1;
-    setIsFileDragOver(true);
+    setDragOverlayKind(kind);
   };
 
   const handleDragOver = (e: React.DragEvent) => {
     if (useLayoutStore.getState().draggedTab) return;
-    if (!hasExternalFilePayload(e.dataTransfer)) return;
+    const kind = detectChatDragKind(e.dataTransfer);
+    if (!kind) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
-    if (!isFileDragOver) setIsFileDragOver(true);
+    if (dragOverlayKind !== kind) setDragOverlayKind(kind);
   };
 
   const handleDragLeave = (e: React.DragEvent) => {
     if (useLayoutStore.getState().draggedTab) return;
-    if (!hasExternalFilePayload(e.dataTransfer)) return;
+    const kind = detectChatDragKind(e.dataTransfer);
+    if (!kind) return;
     const related = e.relatedTarget as Node | null;
     if (!related || !e.currentTarget.contains(related)) {
       dragDepthRef.current = 0;
-      setIsFileDragOver(false);
+      setDragOverlayKind(null);
       return;
     }
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
-      setIsFileDragOver(false);
+      setDragOverlayKind(null);
     }
   };
 
   const handleDrop = async (e: React.DragEvent) => {
     if (useLayoutStore.getState().draggedTab) return;
+
+    // 1) Sidebar conversation drag -> mention conversation in message box
+    const convJson = e.dataTransfer.getData(SIDEBAR_CONVERSATION_MIME) || '';
+    if (convJson) {
+      const conv = parseDraggedConversationJson(convJson);
+      if (conv) {
+        e.preventDefault();
+        e.stopPropagation();
+        dragDepthRef.current = 0;
+        setDragOverlayKind(null);
+        setMentionedConversations((prev) =>
+          prev.some((c) => c.conversationId === conv.conversationId) ? prev : [...prev, conv]
+        );
+        requestAnimationFrame(() => textareaRef.current?.focus());
+        return;
+      }
+    }
+
     const rawUriList = e.dataTransfer.getData('text/uri-list') || '';
     const hasFileUriFallback = parseFileUriList(rawUriList).length > 0 || /data:image\//i.test(rawUriList);
-    if (!hasExternalFilePayload(e.dataTransfer) && !hasFileUriFallback) return;
+    const hasFiles = hasExternalFilePayload(e.dataTransfer) || hasFileUriFallback;
+
+    // 2) Dragged web link -> show resolved page title just like pasted links
+    if (!hasFiles) {
+      const draggedLink = extractWebLinkFromDragData({
+        mozUrl: e.dataTransfer.getData('text/x-moz-url') || '',
+        html: e.dataTransfer.getData('text/html') || '',
+        uriList: rawUriList,
+        plain: e.dataTransfer.getData('text/plain') || '',
+      });
+      if (draggedLink) {
+        e.preventDefault();
+        e.stopPropagation();
+        dragDepthRef.current = 0;
+        setDragOverlayKind(null);
+        attachWebLink(draggedLink.url, draggedLink.hostname, draggedLink.title);
+        requestAnimationFrame(() => textareaRef.current?.focus());
+        return;
+      }
+      dragDepthRef.current = 0;
+      setDragOverlayKind(null);
+      return;
+    }
+
     e.preventDefault();
     e.stopPropagation();
     dragDepthRef.current = 0;
-    setIsFileDragOver(false);
+    setDragOverlayKind(null);
 
     const bridge = getDeskKernelBridge();
     const droppedFiles = Array.from(e.dataTransfer.files || []);
@@ -823,6 +1007,18 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     }
     return modelFamilies.find((f) => f.isDefault) || modelFamilies[0] || null;
   }, [modelFamilies, state.model]);
+
+  const hudQuotaView = useMemo(
+    () =>
+      selectHudQuotaView({
+        adapterId,
+        model: state.model,
+        accountQuotaByAdapter,
+        legacyAgyQuota,
+        metrics,
+      }),
+    [accountQuotaByAdapter, adapterId, legacyAgyQuota, metrics, state.model]
+  );
 
   const currentModelLabel = formatModelDisplayLabel(
     state.model,
@@ -960,7 +1156,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       onDrop={(e) => void handleDrop(e)}
       onContextMenu={handlePaneContextMenu}
     >
-      {isFileDragOver && (
+      {dragOverlayKind && (
         <div
           className="pointer-events-none absolute inset-2 z-40 rounded-2xl border-2 border-dashed flex items-center justify-center transition-all"
           style={{
@@ -977,8 +1173,22 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
               boxShadow: 'var(--shadow-popover)',
             }}
           >
-            <ImageIcon size={15} style={{ color: 'var(--accent)' }} />
-            <span>이미지 · 파일을 여기에 놓아 첨부</span>
+            {dragOverlayKind === 'conversation' ? (
+              <>
+                <MessageSquare size={15} style={{ color: 'var(--accent)' }} />
+                <span>대화를 여기에 놓아 멘션</span>
+              </>
+            ) : dragOverlayKind === 'link' ? (
+              <>
+                <Globe size={15} style={{ color: 'var(--accent)' }} />
+                <span>링크를 여기에 놓아 제목과 함께 추가</span>
+              </>
+            ) : (
+              <>
+                <ImageIcon size={15} style={{ color: 'var(--accent)' }} />
+                <span>이미지 · 파일을 여기에 놓아 첨부</span>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -1093,6 +1303,14 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   transcriptView={cfg.transcriptView || 'normal'}
                   cwd={state.cwd}
                   groupId={groupId}
+                  adminPolicy={adminPolicy}
+                  onOpenPluginCard={() => {
+                    if (ctx.panes.getType('plugin-studio')) {
+                      ctx.workspace.openTab('plugin-studio');
+                    } else {
+                      void ctx.commands.execute('settings:open', 'runtime-context-inspector');
+                    }
+                  }}
                 />
               )
             )
@@ -1365,6 +1583,46 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     </button>
                   </form>
                 </>
+              ) : (authPrompt.mode === 'code' && !authPrompt.url) ||
+                (!authPrompt.url && Array.isArray(authPrompt.methods) && authPrompt.methods.length === 0) ? (
+                <div className="space-y-2 pt-0.5">
+                  <div
+                    className="rounded-lg border px-2.5 py-2 text-[11.5px] flex items-start gap-2"
+                    style={{
+                      background: 'color-mix(in srgb, var(--warn) 8%, var(--surface))',
+                      borderColor: 'color-mix(in srgb, var(--warn) 34%, var(--border))',
+                      color: 'var(--fg-soft)',
+                    }}
+                  >
+                    <AlertTriangle size={13} className="shrink-0 mt-0.5" style={{ color: 'var(--warn)' }} />
+                    <span>
+                      로그인에 필요한 인증 링크를 불러오지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={authPrompt.loggingIn}
+                      onClick={() => void startCliLogin(sessionId)}
+                      className="px-3 py-1.5 rounded-lg text-[11.5px] font-medium cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-50"
+                      style={{ background: 'var(--accent)', color: '#fff' }}
+                    >
+                      {authPrompt.loggingIn ? '재시도 중…' : '다시 시도'}
+                    </button>
+                    {registeredPaneTypes['terminal'] && (
+                      <button
+                        type="button"
+                        onClick={() => splitGroup(groupId, 'h', 'terminal', { cwd: state.cwd })}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] cursor-pointer hover:bg-[var(--surface)]"
+                        style={{ color: 'var(--muted)' }}
+                        title="옆에 터미널을 열어 CLI로 직접 로그인"
+                      >
+                        <Terminal size={12} />
+                        <span>터미널 열기</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
               ) : (
                 <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                   {authPrompt.loggingIn ? (
@@ -1588,8 +1846,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
             className="relative rounded-[22px] border px-4 pt-3 pb-2.5 transition-all"
             style={{
               background: 'var(--card)',
-              borderColor: isFileDragOver ? 'var(--accent)' : 'var(--border-strong)',
-              boxShadow: isFileDragOver
+              borderColor: dragOverlayKind ? 'var(--accent)' : 'var(--border-strong)',
+              boxShadow: dragOverlayKind
                 ? '0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent), var(--shadow-composer)'
                 : 'var(--shadow-composer)',
             }}
@@ -1702,8 +1960,15 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
             <ComposerAttachmentStrip
               attachedFiles={attachedImages}
               addDirs={state.addDirs}
+              attachedLinks={attachedLinks}
+              mentionedConversations={mentionedConversations}
               onRemoveFile={(img) => setAttachedImages((prev) => prev.filter((x) => x !== img))}
               onRemoveAddDir={handleRemoveAddDir}
+              onRemoveLink={(url) => setAttachedLinks((prev) => prev.filter((x) => x.url !== url))}
+              onRemoveConversation={(convId) =>
+                setMentionedConversations((prev) => prev.filter((c) => c.conversationId !== convId))
+              }
+              onOpenLink={(url) => void openExternalSafe(url)}
             />
 
             <textarea
@@ -1721,12 +1986,19 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
               onCompositionEnd={(e) => {
                 isComposingRef.current = false;
                 compositionDataRef.current = '';
+                const committedVal = e.currentTarget.value;
+                if (compositionFlushResolverRef.current) {
+                  const resolver = compositionFlushResolverRef.current;
+                  compositionFlushResolverRef.current = null;
+                  resolver(committedVal);
+                  return;
+                }
                 if (Date.now() < postSubmitGuardUntilRef.current) {
                   setInput('');
                   if (textareaRef.current) textareaRef.current.value = '';
                   return;
                 }
-                setInput(e.currentTarget.value);
+                setInput(committedVal);
               }}
               onChange={(e) => {
                 if (Date.now() < postSubmitGuardUntilRef.current) {
@@ -1980,6 +2252,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                         const next = !prev;
                         if (next) {
                           void refreshModels(false, adapterId);
+                          void refreshAccountQuota(false, adapterId);
+                          void refreshRuntimeInfo(adapterId);
                         }
                         return next;
                       });
@@ -1998,6 +2272,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     open={modelMenuOpen}
                     anchorRef={modelBtnRef}
                     onClose={() => setModelMenuOpen(false)}
+                    adapterId={adapterId}
+                    planTier={runtimeInfoByAdapter[adapterId]?.planTier ?? null}
                     availableModelsCount={availableModels.filter((m) => m.value !== 'default').length}
                     modelFamilies={modelFamilies}
                     currentModel={state.model}
@@ -2005,6 +2281,15 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     refreshingModels={refreshingModels}
                     onRefreshModels={() => void handleRefreshModels()}
                     onSelectModel={requestSwitchModel}
+                    quotaBuckets={hudQuotaView.buckets}
+                    quotaTitle={hudQuotaView.title}
+                    quotaUpdatedAt={hudQuotaView.updatedAt}
+                    loadingQuota={loadingQuota}
+                    onRefreshQuota={() => void refreshAccountQuota(true, adapterId)}
+                    onUpgradePlan={(url) => {
+                      setModelMenuOpen(false);
+                      void openExternalSafe(url);
+                    }}
                     onOpenUsage={() => {
                       setModelMenuOpen(false);
                       if (ctx.panes.getType('token-band')) {
@@ -2098,9 +2383,17 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   )}
                 </div>
 
-                {isRunning && !input.trim() && attachedImages.length === 0 ? (
+                {isRunning &&
+                !preservePromptText(input) &&
+                attachedImages.length === 0 &&
+                attachedLinks.length === 0 &&
+                mentionedConversations.length === 0 ? (
                   <button
                     type="button"
+                    onMouseDown={(e) => {
+                      // Prevent stealing focus from active dictation/IME composition so pending spoken words stay intact
+                      e.preventDefault();
+                    }}
                     onClick={() => void cancelTurn(sessionId)}
                     className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-opacity hover:opacity-85"
                     style={{ background: 'var(--surface)' }}
@@ -2110,6 +2403,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     <span className="w-2.5 h-2.5 rounded-[2px]" style={{ background: '#ef4444' }} />
                   </button>
                 ) : (() => {
+                  const hasDraftContent = Boolean(
+                    preservePromptText(input) ||
+                      attachedImages.length > 0 ||
+                      attachedLinks.length > 0 ||
+                      mentionedConversations.length > 0
+                  );
                   const pendingMode = cfg.pendingMessageMode || 'auto';
                   const willSteerNow =
                     isRunning &&
@@ -2134,7 +2433,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   return (
                     <button
                       type="submit"
-                      disabled={(!input.trim() && attachedImages.length === 0) || !adapterAvailable}
+                      disabled={!hasDraftContent || !adapterAvailable}
                       className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-all disabled:opacity-35 hover:opacity-90"
                       style={{ background: 'var(--accent)', color: '#fff' }}
                       title={submitTitle}

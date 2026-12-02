@@ -15,7 +15,7 @@ const DonutRing: React.FC<{ pct: number }> = ({ pct }) => {
   const r = 11;
   const c = 2 * Math.PI * r;
   const offset = c * (1 - clamped / 100);
-  const strokeColor = clamped <= 15 ? 'var(--danger)' : clamped <= 40 ? 'var(--warn)' : '#4d8b31';
+  const strokeColor = clamped <= 20 ? 'var(--danger)' : clamped <= 40 ? 'var(--warn)' : '#4d8b31';
   return (
     <svg width="28" height="28" viewBox="0 0 28 28" className="-rotate-90">
       <circle cx="14" cy="14" r={r} fill="none" stroke="var(--border)" strokeWidth="3.2" />

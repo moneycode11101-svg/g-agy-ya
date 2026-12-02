@@ -1,3 +1,8 @@
+import {
+  isAlwaysAllowBlockedByPolicy,
+  type AdminPolicySnapshot,
+} from '../../../src/shared/adminPolicy';
+
 /**
  * Pure TypeScript safety helpers for `agent-claude`:
  * 1. `bypassApprovesAsk`: Ported from paseo `providers/claude/bypass-approval.ts`.
@@ -52,11 +57,19 @@ const POISONED_PREVIOUS_MESSAGE_ID_RE = /diagnostics\.previous_message_id.*start
  * without overriding a user/org `permissions.ask` rule or an interactive prompt.
  * Fail-closed: missing or unknown `decisionReasonType` returns `false`.
  */
-export function bypassApprovesAsk(toolName: string, opts: ClaudeCanUseToolOptions): boolean {
+export function bypassApprovesAsk(
+  toolName: string,
+  opts: ClaudeCanUseToolOptions,
+  adminPolicy?: AdminPolicySnapshot | null,
+  argsSummary?: string
+): boolean {
   if (!opts || QUESTION_TOOLS.has(toolName) || Boolean(opts.matchedAskRule)) {
     return false;
   }
-  if (opts.requiresUserInteraction === true) {
+  if (opts.requiresUserInteraction === true || opts.suppressAlwaysAllowRule === true) {
+    return false;
+  }
+  if (adminPolicy && isAlwaysAllowBlockedByPolicy(adminPolicy, toolName, argsSummary)) {
     return false;
   }
   const reasonCode = opts.decisionReasonCode;

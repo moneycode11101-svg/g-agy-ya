@@ -304,6 +304,11 @@ export interface RuntimeContextAsset {
   readonly controlReason?: string;
   readonly sideEffects?: readonly string[];
   readonly pendingNextSession?: boolean;
+  readonly authIssue?: {
+    readonly required: boolean;
+    readonly missingAuthLink?: boolean;
+    readonly notice?: string;
+  };
 }
 
 export interface RuntimeAssetsProjection {

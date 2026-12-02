@@ -187,7 +187,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
     const w = inferBucketWindow(b);
     const tickPct = unused ? null : computePaceTickPct(w, b.resetTime, b.resetInSeconds);
     const reset = unused ? '대기' : fmtReset(b.resetInSeconds, b.resetTime);
-    const nearLimit = used >= 85;
+    const nearLimit = rem <= 20;
     const overPace = tickPct != null && used > tickPct + 10;
     const barColor = nearLimit ? 'var(--danger)' : overPace ? 'var(--warn)' : accent;
     const lbl = bucketWindowLabel(b);

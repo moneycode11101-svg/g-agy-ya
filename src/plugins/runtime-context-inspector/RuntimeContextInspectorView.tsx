@@ -19,6 +19,7 @@ import {
   type RuntimeContextAsset,
 } from '../../kernel/client';
 import { fmtKo } from '../../utils/formatKo';
+import type { AdminPolicySnapshot } from '../../shared/adminPolicy';
 import { AGENT_BUS, agentRpc } from '../../shared/agentProtocol';
 import { AGY_BUS } from '../agent-agy/types';
 import type { RuntimeContextInspectorConfig } from './manifest';
@@ -118,6 +119,20 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
   const [query, setQuery] = useState('');
   const [busyAssetId, setBusyAssetId] = useState<string | null>(null);
   const [rescanning, setRescanning] = useState(false);
+  const [adminPolicy, setAdminPolicy] = useState<AdminPolicySnapshot | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void ctx.rpc
+      .invoke<AdminPolicySnapshot>('pane-chat:getAdminPolicy')
+      .then((pol) => {
+        if (!cancelled && pol) setAdminPolicy(pol);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [ctx.rpc]);
 
   useEffect(() => {
     if (adapterIdOverride) {
@@ -315,6 +330,29 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
           </button>
         </div>
       </div>
+
+      {/* 조직 관리자 Marketplace 비활성화 안내 */}
+      {adminPolicy?.marketplaceDisabled && (
+        <div
+          className="rounded-xl border px-3.5 py-2.5 flex items-start gap-2.5 text-[12px] leading-relaxed"
+          style={{
+            background: 'color-mix(in srgb, var(--warn) 9%, var(--card))',
+            borderColor: 'color-mix(in srgb, var(--warn) 35%, var(--border))',
+            color: 'var(--fg-soft)',
+          }}
+        >
+          <Lock size={14} style={{ color: 'var(--warn)' }} className="shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <div className="font-semibold" style={{ color: 'var(--fg)' }}>
+              조직 정책으로 Marketplace가 비활성화됨
+            </div>
+            <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--muted)' }}>
+              {adminPolicy.marketplaceDisabledReason ||
+                '조직 관리자가 Marketplace 사용을 제한해 홈 화면·채팅의 플러그인 추천 및 추가가 비활성화되었습니다.'}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 정직한 토큰 예산 요약 카드 */}
       <div
@@ -528,6 +566,33 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
                     <div className="text-[11.5px] line-clamp-2 leading-relaxed" style={{ color: 'var(--muted)' }}>
                       {asset.description}
                     </div>
+
+                    {asset.authIssue?.required && asset.authIssue.missingAuthLink && (
+                      <div
+                        className="mt-1.5 rounded-lg border px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                        style={{
+                          background: 'color-mix(in srgb, var(--warn) 8%, var(--surface))',
+                          borderColor: 'color-mix(in srgb, var(--warn) 32%, var(--border))',
+                          color: 'var(--fg-soft)',
+                        }}
+                      >
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <AlertTriangle size={11} style={{ color: 'var(--warn)' }} className="shrink-0" />
+                          <span className="truncate">
+                            {asset.authIssue.notice ||
+                              '로그인이 필요하지만 인증 링크를 불러오지 못했습니다.'}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void scanForCwd(focusedCwd)}
+                          className="px-2 py-0.5 rounded-md border text-[10.5px] font-medium cursor-pointer hover:bg-[var(--card)] shrink-0"
+                          style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--fg)' }}
+                        >
+                          다시 시도
+                        </button>
+                      </div>
+                    )}
 
                     <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono" style={{ color: 'var(--muted)' }}>
                       <span className="num" style={{ color: 'var(--fg-soft)' }}>

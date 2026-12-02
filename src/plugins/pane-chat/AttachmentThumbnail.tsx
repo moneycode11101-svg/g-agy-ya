@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { FolderPlus, Image as ImageIcon, Paperclip, X } from 'lucide-react';
+import { FolderPlus, Globe, Image as ImageIcon, Loader2, MessageSquare, Paperclip, X } from 'lucide-react';
 import { getDeskKernelBridge } from '../../kernel/client';
+import type { AttachedWebLink, MentionedConversation } from './composerMentions';
 
 const IMAGE_FILE_RE = /\.(png|jpe?g|webp|gif|bmp|svg|avif|heic|heif|tif|tiff|ico)$/i;
 
@@ -202,23 +203,41 @@ const ComposerImageCard: React.FC<{
 export interface ComposerAttachmentStripProps {
   attachedFiles: string[];
   addDirs?: string[];
+  attachedLinks?: AttachedWebLink[];
+  mentionedConversations?: MentionedConversation[];
   onRemoveFile: (filePath: string) => void;
   onRemoveAddDir: (dirPath: string) => void;
+  onRemoveLink?: (url: string) => void;
+  onRemoveConversation?: (conversationId: string) => void;
+  onOpenLink?: (url: string) => void;
 }
 
 export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = ({
   attachedFiles,
   addDirs,
+  attachedLinks,
+  mentionedConversations,
   onRemoveFile,
   onRemoveAddDir,
+  onRemoveLink,
+  onRemoveConversation,
+  onOpenLink,
 }) => {
   const [previewPath, setPreviewPath] = useState<string | null>(null);
 
   const imageFiles = attachedFiles.filter((p) => isImageFilePath(p));
   const otherFiles = attachedFiles.filter((p) => !isImageFilePath(p));
   const dirs = addDirs || [];
+  const links = attachedLinks || [];
+  const convs = mentionedConversations || [];
 
-  if (imageFiles.length === 0 && otherFiles.length === 0 && dirs.length === 0) {
+  if (
+    imageFiles.length === 0 &&
+    otherFiles.length === 0 &&
+    dirs.length === 0 &&
+    links.length === 0 &&
+    convs.length === 0
+  ) {
     return null;
   }
 
@@ -241,8 +260,74 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
           </div>
         )}
 
-        {(dirs.length > 0 || otherFiles.length > 0) && (
+        {(dirs.length > 0 || otherFiles.length > 0 || links.length > 0 || convs.length > 0) && (
           <div className="flex flex-wrap gap-1.5">
+            {convs.map((conv) => (
+              <span
+                key={`conv:${conv.conversationId}`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[11px] border"
+                style={{
+                  background: 'color-mix(in srgb, var(--accent) 10%, var(--surface))',
+                  borderColor: 'color-mix(in srgb, var(--accent) 28%, var(--border))',
+                  color: 'var(--fg)',
+                }}
+                title={`멘션된 대화 · ${conv.title} (${conv.conversationId})`}
+              >
+                <MessageSquare size={10} style={{ color: 'var(--accent)' }} className="shrink-0" />
+                <span className="max-w-[200px] truncate font-medium">@{conv.title}</span>
+                {onRemoveConversation && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveConversation(conv.conversationId)}
+                    className="cursor-pointer opacity-60 hover:opacity-100 ml-0.5"
+                    title="대화 멘션 제거"
+                  >
+                    ✕
+                  </button>
+                )}
+              </span>
+            ))}
+            {links.map((link) => (
+              <span
+                key={`link:${link.url}`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[11px] border"
+                style={{
+                  background: 'var(--surface)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--fg-soft)',
+                }}
+                title={`${link.title}\n${link.url}`}
+              >
+                {link.loading ? (
+                  <Loader2 size={10} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                ) : (
+                  <Globe size={10} style={{ color: 'var(--accent)' }} className="shrink-0" />
+                )}
+                <button
+                  type="button"
+                  onClick={() => onOpenLink?.(link.url)}
+                  className="max-w-[220px] truncate font-medium hover:underline cursor-pointer text-left"
+                  style={{ color: 'var(--fg)' }}
+                >
+                  {link.title}
+                </button>
+                {link.hostname && link.title !== link.hostname && (
+                  <span className="text-[10px] truncate max-w-[90px]" style={{ color: 'var(--muted)' }}>
+                    {link.hostname}
+                  </span>
+                )}
+                {onRemoveLink && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveLink(link.url)}
+                    className="cursor-pointer opacity-60 hover:opacity-100 ml-0.5"
+                    title="링크 첨부 제거"
+                  >
+                    ✕
+                  </button>
+                )}
+              </span>
+            ))}
             {dirs.map((dir) => (
               <span
                 key={`dir:${dir}`}

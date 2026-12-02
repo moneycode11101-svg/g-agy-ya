@@ -307,7 +307,7 @@ export function buildGlobalProviderSummaries(
       if (b.remainingFraction == null) continue;
       const used = bucketUsedPct(b);
       if (maxUsedPct == null || used > maxUsedPct) maxUsedPct = used;
-      if (used >= 85) hasDanger = true;
+      if (100 - used <= 20) hasDanger = true;
       const w = inferBucketWindow(b);
       const tick = b.remainingFraction >= 0.9999 ? null : computePaceTickPct(w, b.resetTime, b.resetInSeconds);
       if (used >= 70 || (tick != null && used > tick + 10)) hasWarning = true;

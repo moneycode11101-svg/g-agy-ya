@@ -35,6 +35,8 @@ export interface AgentModelOption {
   readonly description?: string;
   readonly isDefault?: boolean;
   readonly isLegacy?: boolean;
+  readonly requiresUpgrade?: boolean;
+  readonly requiredPlan?: string;
   readonly badge?: { readonly label: string; readonly tone: 'new' | 'warn' | 'muted' };
   readonly supportedEfforts?: readonly string[];
   readonly defaultEffort?: string;
@@ -221,18 +223,53 @@ export interface AgentModelsBusPayload {
 
 export type AgentBusEventPayload = AgentEvent;
 
+const GRAPHEME_SEGMENTER: Intl.Segmenter | null =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
 /**
- * Truncates text without splitting a UTF-16 surrogate pair.
- * Prevents broken JSON / Codex `turn/start` hang caused by trailing lone high surrogates.
+ * Trims only outer whitespace while strictly preserving Unicode format/joiner characters
+ * (ZWJ U+200D, ZWNJ U+200C, variation selectors U+FE0E/U+FE0F, combining marks, and bidi controls)
+ * required by compound emoji, Persian, Urdu, Hindi, and Malayalam prompts.
+ */
+export function preservePromptText(input: string): string {
+  if (!input) return '';
+  return input.replace(/^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$/g, '');
+}
+
+/**
+ * Truncates text without splitting a UTF-16 surrogate pair, ZWJ emoji sequence,
+ * or Indic/Persian/Malayalam grapheme cluster (ZWNJ/ZWJ/virama/combining marks).
+ * Prevents broken JSON / Codex `turn/start` hang and corrupted multilingual text.
  */
 export function safeTruncateUtf16(input: string, maxChars: number, suffix = '…'): string {
   if (!input || input.length <= maxChars) return input;
-  let end = Math.max(0, maxChars);
+  const limit = Math.max(0, maxChars);
+  if (limit === 0) return suffix;
+
+  if (GRAPHEME_SEGMENTER) {
+    let end = 0;
+    for (const seg of GRAPHEME_SEGMENTER.segment(input)) {
+      const segEnd = seg.index + seg.segment.length;
+      if (segEnd > limit) break;
+      end = segEnd;
+    }
+    if (end > 0) {
+      return input.slice(0, end) + suffix;
+    }
+  }
+
+  let end = limit;
   if (end > 0) {
     const lastCode = input.charCodeAt(end - 1);
     if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
       end -= 1;
     }
+  }
+  // Avoid cutting right after a ZWJ/ZWNJ joiner or before a trailing variation selector/combining mark
+  while (end > 0 && (input.charCodeAt(end - 1) === 0x200d || input.charCodeAt(end - 1) === 0x200c)) {
+    end -= 1;
   }
   return input.slice(0, end) + suffix;
 }

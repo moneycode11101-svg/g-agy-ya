@@ -27,6 +27,7 @@ import { FALLBACK_CLAUDE_MODELS, type ClaudePluginConfig } from '../../../src/pl
 import { ORCHESTRATOR_MCP_SERVER_NAME } from '../../../src/plugins/agent-orchestrator/types';
 import { TextDeltaCoalescer } from '../agent-core/textDeltaCoalescer';
 import { loadCachedAdapterModels, saveCachedAdapterModels } from '../shared/modelCache';
+import { isAlwaysAllowBlockedByPolicy, loadAdminPolicy } from '../shared/adminPolicy';
 import {
   bypassApprovesAsk,
   isPoisonedPreviousMessageIdError,
@@ -1167,9 +1168,24 @@ export class ClaudePluginBridge {
       };
     }
 
+    const primaryLabel =
+      (typeof toolInput.command === 'string' && toolInput.command.trim()) ||
+      callbackOptions.title ||
+      callbackOptions.description ||
+      cleanReason ||
+      summarizeToolInput(toolName, toolInput);
+
+    const adminPolicy = loadAdminPolicy();
+    const alwaysAllowBlocked =
+      Boolean(callbackOptions.suppressAlwaysAllowRule) ||
+      isAlwaysAllowBlockedByPolicy(adminPolicy, toolName, primaryLabel);
+
     // 3.5. bypassApprovesAsk (paseo): in bypassPermissions, auto-approve only Claude's own checks
-    // while preserving user/org `permissions.ask` rules, `requiresUserInteraction`, and unknown checks.
-    if (worker.currentPermissionMode === 'bypassPermissions' && bypassApprovesAsk(toolName, callbackOptions)) {
+    // while preserving user/org `permissions.ask` rules, `requiresUserInteraction`, and admin-blocked rules.
+    if (
+      worker.currentPermissionMode === 'bypassPermissions' &&
+      bypassApprovesAsk(toolName, callbackOptions, adminPolicy, primaryLabel)
+    ) {
       return {
         behavior: 'allow',
         updatedInput: toolInput,
@@ -1179,16 +1195,10 @@ export class ClaudePluginBridge {
 
     // 4. Interactive permission prompt card (reuses agy-desk PermissionPrompt UI)
     const requestId = `claude-perm-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`;
-    const primaryLabel =
-      (typeof toolInput.command === 'string' && toolInput.command.trim()) ||
-      callbackOptions.title ||
-      callbackOptions.description ||
-      cleanReason ||
-      summarizeToolInput(toolName, toolInput);
 
     const options: PermissionPrompt['options'] = [
       { optionId: 'accept', name: '허용', kind: 'allow_once' },
-      ...(callbackOptions.suppressAlwaysAllowRule
+      ...(alwaysAllowBlocked
         ? []
         : [{ optionId: 'acceptForSession', name: '이 세션에서 항상 허용', kind: 'allow_always' }]),
       { optionId: 'decline', name: '거절', kind: 'reject_once' },
@@ -1240,6 +1250,14 @@ export class ClaudePluginBridge {
     }
 
     if (chosen === 'acceptForSession') {
+      if (alwaysAllowBlocked) {
+        return {
+          behavior: 'allow',
+          updatedInput: toolInput,
+          toolUseID,
+          decisionClassification: 'user_temporary',
+        };
+      }
       const updatedPermissions =
         Array.isArray(callbackOptions.suggestions) && callbackOptions.suggestions.length > 0
           ? callbackOptions.suggestions.map((s) => ({ ...s, destination: 'session' }))

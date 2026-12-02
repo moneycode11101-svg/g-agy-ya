@@ -28,6 +28,7 @@ import {
 import { FALLBACK_CODEX_MODELS, type CodexPluginConfig } from '../../../src/plugins/agent-codex/types';
 import { ORCHESTRATOR_MCP_SERVER_NAME } from '../../../src/plugins/agent-orchestrator/types';
 import { TextDeltaCoalescer } from '../agent-core/textDeltaCoalescer';
+import { isAlwaysAllowBlockedByPolicy, loadAdminPolicy } from '../shared/adminPolicy';
 import type { CodexQuotaService } from './quota';
 import {
   buildCodexSpawnEnv,
@@ -1761,30 +1762,6 @@ export class CodexPluginBridge {
         method === 'execCommandApproval' ||
         method === 'applyPatchApproval')
     ) {
-      // Auto-accept in turbo mode (unless network allowlist approval)
-      if (state.mode === 'turbo' && !params.networkApprovalContext) {
-        if (method === 'item/permissions/requestApproval') {
-          return { permissions: params.permissions || {}, scope: 'session' };
-        }
-        if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
-          return { decision: 'approved_for_session' };
-        }
-        return { decision: 'accept' };
-      }
-
-      // Check session-level allowance maintained by adapter (Codex's acceptForSession is per-command only)
-      const allowKey = method.includes('command') || method.includes('Command') ? 'command' : 'file';
-      if (state.sessionAllowance.has(allowKey)) {
-        if (method === 'item/permissions/requestApproval') {
-          return { permissions: params.permissions || {}, scope: 'session' };
-        }
-        if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
-          return { decision: 'approved_for_session' };
-        }
-        return { decision: 'acceptForSession' };
-      }
-
-      const requestId = `codex-perm-${String(reqId)}`;
       let toolName = 'Codex';
       let summary = '';
       let rawInput: string | undefined;
@@ -1811,6 +1788,38 @@ export class CodexPluginBridge {
         rawInput = safeTruncateUtf16(JSON.stringify(params.permissions || {}, null, 2), 1200);
       }
 
+      const allowKey = method.includes('command') || method.includes('Command') ? 'command' : 'file';
+      const adminPolicy = loadAdminPolicy();
+      const alwaysAllowBlocked = isAlwaysAllowBlockedByPolicy(adminPolicy, toolName, summary);
+      if (alwaysAllowBlocked) {
+        // Purge any cached session allowance so admin-blocked rules can never be restored mid-turn.
+        state.sessionAllowance.delete(allowKey);
+      }
+
+      // Auto-accept in turbo mode (unless network allowlist approval or admin-blocked rule)
+      if (state.mode === 'turbo' && !params.networkApprovalContext && !alwaysAllowBlocked) {
+        if (method === 'item/permissions/requestApproval') {
+          return { permissions: params.permissions || {}, scope: 'turn' };
+        }
+        if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+          return { decision: 'approved' };
+        }
+        return { decision: 'accept' };
+      }
+
+      // Check session-level allowance maintained by adapter (only when not blocked by admin policy)
+      if (!alwaysAllowBlocked && state.sessionAllowance.has(allowKey)) {
+        if (method === 'item/permissions/requestApproval') {
+          return { permissions: params.permissions || {}, scope: 'session' };
+        }
+        if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+          return { decision: 'approved_for_session' };
+        }
+        return { decision: 'acceptForSession' };
+      }
+
+      const requestId = `codex-perm-${String(reqId)}`;
+
       const prompt: PermissionPrompt = {
         requestId,
         toolName,
@@ -1819,7 +1828,9 @@ export class CodexPluginBridge {
         rawInput,
         options: [
           { optionId: 'accept', name: '허용', kind: 'allow_once' },
-          { optionId: 'acceptForSession', name: '이 세션에서 항상 허용', kind: 'allow_always' },
+          ...(alwaysAllowBlocked
+            ? []
+            : [{ optionId: 'acceptForSession', name: '이 세션에서 항상 허용', kind: 'allow_always' }]),
           { optionId: 'decline', name: '거절', kind: 'reject_once' },
           { optionId: 'cancel', name: '거절 후 중단', kind: 'reject_always' },
         ],
@@ -1832,7 +1843,7 @@ export class CodexPluginBridge {
         request: prompt,
       });
 
-      const decision = await this.awaitWithAbort<string>(
+      const rawDecision = await this.awaitWithAbort<string>(
         (resolve) => this.pendingPermissions.set(requestId, { resolve }),
         () => {
           this.pendingPermissions.delete(requestId);
@@ -1842,7 +1853,8 @@ export class CodexPluginBridge {
       );
       this.emit({ type: 'permission_cleared', adapterId: ADAPTER_ID, tabSessionId: state.tabSessionId, requestId });
 
-      if (decision === 'acceptForSession') {
+      const decision = alwaysAllowBlocked && rawDecision === 'acceptForSession' ? 'accept' : rawDecision;
+      if (decision === 'acceptForSession' && !alwaysAllowBlocked) {
         state.sessionAllowance.add(allowKey);
       }
 

@@ -11,6 +11,8 @@ import { HUD_TOKEN_BAR_MANIFEST } from '../../src/plugins/hud-token-bar/manifest
 import { PANE_CHAT_MANIFEST } from '../../src/plugins/pane-chat/manifest';
 import { RUNTIME_CONTEXT_INSPECTOR_MANIFEST } from '../../src/plugins/runtime-context-inspector/manifest';
 import { SIDEBAR_WORKSPACE_MANIFEST } from '../../src/plugins/sidebar-workspace/manifest';
+import type { AdminPolicySnapshot } from '../../src/shared/adminPolicy';
+import { loadAdminPolicy } from './shared/adminPolicy';
 import { agentAgyHostPlugin } from './agent-agy/host';
 import { agentClaudeHostPlugin } from './agent-claude/host';
 import { agentCodexHostPlugin } from './agent-codex/host';
@@ -93,7 +95,112 @@ function listWorkspaceFilesForMention(cwd: string, query = '', limit = 30): Ment
   return filtered.slice(0, limit);
 }
 
-/** Minimal host half for `pane-chat` (directory/file picker, @ mention file search, clipboard image paste & external links) */
+const linkTitleCache = new Map<string, string>();
+const MAX_LINK_TITLE_CACHE = 128;
+const MAX_LINK_HTML_BYTES = 128 * 1024;
+const LINK_TITLE_TIMEOUT_MS = 3_500;
+
+function decodeBasicHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ');
+}
+
+function extractTitleFromHtml(html: string): string | null {
+  const ogMatch =
+    html.match(/<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i) ||
+    html.match(/<meta\b[^>]*content=["']([^"']+)["'][^>]*property=["']og:title["']/i);
+  const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const raw = titleMatch?.[1] || ogMatch?.[1] || '';
+  const cleaned = decodeBasicHtmlEntities(raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+  return cleaned ? cleaned.slice(0, 140) : null;
+}
+
+async function resolveRemoteLinkTitle(rawUrl: string): Promise<{ url: string; title: string | null }> {
+  const trimmed = String(rawUrl || '').trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { url: trimmed, title: null };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { url: trimmed, title: null };
+  }
+  const normalized = parsed.href;
+  if (linkTitleCache.has(normalized)) {
+    return { url: normalized, title: linkTitleCache.get(normalized) ?? null };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LINK_TITLE_TIMEOUT_MS);
+  try {
+    const res = await fetch(normalized, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X) AntigravityDesk/1.0',
+        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1',
+      },
+    });
+    if (!res.ok) return { url: normalized, title: null };
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct && !ct.includes('text/html') && !ct.includes('application/xhtml+xml')) {
+      return { url: normalized, title: null };
+    }
+    const reader = res.body?.getReader();
+    let html = '';
+    if (reader) {
+      const decoder = new TextDecoder('utf-8');
+      let total = 0;
+      while (total < MAX_LINK_HTML_BYTES) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        total += value.byteLength;
+        html += decoder.decode(value, { stream: true });
+        if (/<\/head>/i.test(html) || /<\/title>/i.test(html)) {
+          break;
+        }
+      }
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore cancel error
+      }
+    } else {
+      html = (await res.text()).slice(0, MAX_LINK_HTML_BYTES);
+    }
+
+    const title = extractTitleFromHtml(html);
+    if (title) {
+      if (linkTitleCache.size >= MAX_LINK_TITLE_CACHE) {
+        const oldest = linkTitleCache.keys().next().value;
+        if (oldest !== undefined) linkTitleCache.delete(oldest);
+      }
+      linkTitleCache.set(normalized, title);
+    }
+    return { url: normalized, title };
+  } catch {
+    return { url: normalized, title: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Minimal host half for `pane-chat` (directory/file picker, @ mention file search, clipboard image paste, link title, policy & external links) */
 const paneChatHostPlugin: HostPluginModule = {
   activate(ctx: DeskHostContext) {
     ctx.rpc.handle<void, string | null>('pane-chat:pickDirectory', () => ctx.host.pickDirectory());
@@ -237,6 +344,14 @@ const paneChatHostPlugin: HostPluginModule = {
         await ctx.host.openExternal(payload.url);
       }
     });
+    ctx.rpc.handle<{ url?: string }, { url: string; title: string | null }>(
+      'pane-chat:resolveLinkTitle',
+      async (payload) => {
+        if (!payload?.url) return { url: '', title: null };
+        return await resolveRemoteLinkTitle(payload.url);
+      }
+    );
+    ctx.rpc.handle<void, AdminPolicySnapshot>('pane-chat:getAdminPolicy', () => loadAdminPolicy());
   },
 };
 

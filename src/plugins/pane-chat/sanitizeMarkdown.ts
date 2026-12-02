@@ -229,7 +229,66 @@ function sanitizeImageSrc(raw: string, baseCwd?: string): { src: string; localPa
   return null;
 }
 
-function sanitizeNode(node: Node, doc: Document, baseCwd?: string): Node | null {
+export interface MarkdownSanitizeOptions {
+  readonly marketplaceDisabled?: boolean;
+  readonly marketplaceDisabledReason?: string | null;
+}
+
+const SAFE_CATALOG_ID_RE = /^[a-zA-Z0-9._/@:-]{1,120}$/;
+
+function buildPluginCardNode(
+  catalogIdRaw: string,
+  doc: Document,
+  opts?: MarkdownSanitizeOptions
+): HTMLElement | null {
+  const catalogId = catalogIdRaw.trim();
+  if (!catalogId || !SAFE_CATALOG_ID_RE.test(catalogId)) return null;
+  const disabled = Boolean(opts?.marketplaceDisabled);
+  const reason =
+    opts?.marketplaceDisabledReason?.trim() ||
+    '조직 관리자가 Marketplace를 비활성화하여 이 플러그인을 추가할 수 없습니다.';
+
+  const card = doc.createElement('div');
+  card.setAttribute('class', 'md-plugin-card');
+  card.setAttribute('data-plugin-card', catalogId);
+  card.setAttribute('data-marketplace-disabled', disabled ? 'true' : 'false');
+
+  const header = doc.createElement('div');
+  header.setAttribute('class', 'md-plugin-card-header');
+  const title = doc.createElement('strong');
+  title.textContent = catalogId;
+  header.appendChild(title);
+
+  const badge = doc.createElement('span');
+  badge.setAttribute('class', 'md-plugin-card-badge');
+  badge.textContent = disabled ? 'Marketplace 비활성화됨' : '플러그인 제안';
+  header.appendChild(badge);
+  card.appendChild(header);
+
+  const body = doc.createElement('div');
+  body.setAttribute('class', 'md-plugin-card-body');
+  if (disabled) {
+    body.textContent = reason;
+    card.appendChild(body);
+  } else {
+    body.textContent = 'Plugin Studio 또는 Antigravity Marketplace에서 이 플러그인을 추가할 수 있습니다.';
+    card.appendChild(body);
+    const action = doc.createElement('a');
+    action.setAttribute('href', '#plugin-card');
+    action.setAttribute('data-plugin-card-action', catalogId);
+    action.setAttribute('class', 'md-plugin-card-action');
+    action.textContent = '플러그인 보기';
+    card.appendChild(action);
+  }
+  return card;
+}
+
+function sanitizeNode(
+  node: Node,
+  doc: Document,
+  baseCwd?: string,
+  opts?: MarkdownSanitizeOptions
+): Node | null {
   if (node.nodeType === Node.TEXT_NODE) {
     return doc.createTextNode(node.textContent || '');
   }
@@ -239,6 +298,10 @@ function sanitizeNode(node: Node, doc: Document, baseCwd?: string): Node | null 
 
   const el = node as HTMLElement;
   const tag = el.tagName.toLowerCase();
+
+  if (tag === 'plugin-card') {
+    return buildPluginCardNode(el.getAttribute('catalog-id') || '', doc, opts);
+  }
 
   if (DROP_SUBTREE_TAGS.has(tag)) {
     return null;
@@ -311,7 +374,7 @@ function sanitizeNode(node: Node, doc: Document, baseCwd?: string): Node | null 
   }
 
   for (const child of Array.from(el.childNodes)) {
-    const sanitizedChild = sanitizeNode(child, doc, baseCwd);
+    const sanitizedChild = sanitizeNode(child, doc, baseCwd, opts);
     if (sanitizedChild) clean.appendChild(sanitizedChild);
   }
   return clean;
@@ -320,9 +383,13 @@ function sanitizeNode(node: Node, doc: Document, baseCwd?: string): Node | null 
 /**
  * DOM-whitelist Markdown renderer (immune to `<img/onerror>`, `<svg onload>`, `javascript:` bypasses).
  * Supports safe raster images (`https://`, `data:image/*`, `file://`, `/abs/path`, workspace-relative)
- * via Electron's `desk-app://local-media` image-only protocol handler.
+ * via Electron's `desk-app://local-media` image-only protocol handler, and policy-aware `<plugin-card>`.
  */
-export function renderSanitizedMarkdown(markdown: string, baseCwd?: string): string {
+export function renderSanitizedMarkdown(
+  markdown: string,
+  baseCwd?: string,
+  opts?: MarkdownSanitizeOptions
+): string {
   if (!markdown) return '';
   const rawHtml = marked.parse(markdown) as string;
   if (typeof DOMParser === 'undefined') {
@@ -335,7 +402,7 @@ export function renderSanitizedMarkdown(markdown: string, baseCwd?: string): str
   const container = outDoc.createElement('div');
 
   for (const child of Array.from(parsed.body.childNodes)) {
-    const safeChild = sanitizeNode(child, outDoc, baseCwd);
+    const safeChild = sanitizeNode(child, outDoc, baseCwd, opts);
     if (safeChild) container.appendChild(safeChild);
   }
 

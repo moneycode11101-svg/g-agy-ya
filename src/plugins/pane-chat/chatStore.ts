@@ -1,8 +1,10 @@
 import { create } from 'zustand';
 import {
   agentRpc,
+  preservePromptText,
   type AgentDeliveryMode,
   type AgentModelOption,
+  type AgentRuntimeInfo,
   type AgentSendPromptResult,
   type ClientAgentAdapterDescriptor,
 } from '../../shared/agentProtocol';
@@ -132,6 +134,7 @@ export interface ChatSessionStoreState {
   /** Legacy mirror of `availableModelsByAdapter['agent-agy']` */
   availableModels: AgentModelOption[];
   availableModelsByAdapter: Record<string, AgentModelOption[]>;
+  runtimeInfoByAdapter: Record<string, AgentRuntimeInfo>;
   availableCommands: Array<{ name: string; description: string }>;
   callbacks: ChatRuntimeBridgeCallbacks | null;
 
@@ -143,6 +146,7 @@ export interface ChatSessionStoreState {
   refreshAccountQuota: (force?: boolean, adapterId?: string) => Promise<void>;
   refreshAllAccountQuotas: (force?: boolean) => Promise<void>;
   refreshModels: (force?: boolean, adapterId?: string) => Promise<void>;
+  refreshRuntimeInfo: (adapterId?: string) => Promise<void>;
 
   hydrateSession: (tabSessionId: string, messages: ChatMessage[], metrics?: SessionMetrics | null) => void;
   setSessionMetrics: (tabSessionId: string, metrics: SessionMetrics) => void;
@@ -210,6 +214,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
   availableAdapters: [],
   availableModels: FALLBACK_AGY_MODELS,
   availableModelsByAdapter: { ...DEFAULT_FALLBACK_MODELS_BY_ADAPTER },
+  runtimeInfoByAdapter: {},
   availableCommands: [],
   callbacks: null,
 
@@ -320,6 +325,21 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     }
   },
 
+  refreshRuntimeInfo: async (adapterId = 'agent-agy') => {
+    const cbs = get().callbacks;
+    if (!cbs) return;
+    try {
+      const info = await cbs.invokeRpc<AgentRuntimeInfo>(agentRpc(adapterId, 'runtime.info'));
+      if (info && typeof info === 'object') {
+        set((prev) => ({
+          runtimeInfoByAdapter: { ...prev.runtimeInfoByAdapter, [adapterId]: info },
+        }));
+      }
+    } catch {
+      // ignore if adapter unavailable
+    }
+  },
+
   hydrateSession: (tabSessionId, messages, metrics) => {
     set((prev) => ({
       messagesBySession: prev.messagesBySession[tabSessionId]?.length
@@ -338,7 +358,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
   },
 
   sendPrompt: async (groupId, tabId, state, prompt, images, delivery, expectedTurnId) => {
-    const trimmed = prompt.trim();
+    const trimmed = preservePromptText(prompt);
     const hasImages = Array.isArray(images) && images.length > 0;
     if (!trimmed && !hasImages) return;
     const cbs = get().callbacks;

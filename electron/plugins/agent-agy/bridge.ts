@@ -11,12 +11,19 @@ import type {
   PermissionOption,
   SessionMetrics,
 } from '../../../src/shared/types';
-import type {
-  AgentModelOption,
-  AgentSendPromptRequest,
-  AgentSendPromptResult,
-  McpServerInjection,
+import {
+  preservePromptText,
+  safeTruncateUtf16,
+  type AgentModelOption,
+  type AgentSendPromptRequest,
+  type AgentSendPromptResult,
+  type McpServerInjection,
 } from '../../../src/shared/agentProtocol';
+import {
+  isAlwaysAllowBlockedByPolicy,
+  loadAdminPolicy,
+  type AdminPolicySnapshot,
+} from '../shared/adminPolicy';
 import {
   FALLBACK_AGY_MODELS,
   type AgyModelOption,
@@ -208,6 +215,25 @@ export function isInternalOrchestratorMcpCall(
   return false;
 }
 
+export function isAlwaysAllowOption(opt: PermissionOption): boolean {
+  const k = (opt.kind || '').toLowerCase();
+  const id = (opt.optionId || '').toLowerCase();
+  const name = (opt.name || '').toLowerCase();
+  return k === 'allow_always' || k.includes('always') || id.includes('always') || name.includes('always');
+}
+
+/**
+ * Removes `Always allow` options when organization administrator policy blocks them
+ * so a blocked rule can never be selected or restored mid-turn.
+ */
+export function filterBlockedPermissionOptions(
+  options: readonly PermissionOption[],
+  alwaysAllowBlocked: boolean
+): PermissionOption[] {
+  if (!alwaysAllowBlocked) return [...options];
+  return options.filter((opt) => !isAlwaysAllowOption(opt));
+}
+
 export interface AgyPermissionDecision {
   readonly action: 'auto_approve' | 'ask_user' | 'cancel';
   readonly optionId?: string;
@@ -220,6 +246,8 @@ export function decideAgyPermission(params: {
   options: readonly PermissionOption[];
   toolCallId?: string;
   orchestratorServerName?: string;
+  adminPolicy?: AdminPolicySnapshot | null;
+  argsSummary?: string;
 }): AgyPermissionDecision {
   const toolCallId = String(
     params.toolCallId || params.toolCall.toolCallId || params.toolCall.id || ''
@@ -232,6 +260,14 @@ export function decideAgyPermission(params: {
 
   if (!params.mode) {
     return { action: 'cancel', reason: 'no_binding' };
+  }
+
+  const toolName = String(params.toolCall.name || params.toolCall.title || '');
+  if (
+    params.adminPolicy &&
+    isAlwaysAllowBlockedByPolicy(params.adminPolicy, toolName, params.argsSummary)
+  ) {
+    return { action: 'ask_user', reason: 'admin_policy_always_allow_blocked' };
   }
 
   if (params.mode === 'turbo') {
@@ -643,6 +679,8 @@ interface PendingPermission {
   daemon: AcpDaemon;
   tabSessionId: string;
   sessionId: string;
+  options: PermissionOption[];
+  alwaysAllowBlocked: boolean;
 }
 
 interface OneShotRun {
@@ -1035,9 +1073,18 @@ export class AgyPluginBridge {
     if (!pending || pending.tabSessionId !== tabSessionId) return false;
     this.pendingPermissions.delete(requestId);
 
+    let effectiveOptionId = optionId;
+    if (effectiveOptionId && pending.alwaysAllowBlocked) {
+      const matched = pending.options.find((o) => o.optionId === effectiveOptionId);
+      if (matched && isAlwaysAllowOption(matched)) {
+        // Downgrade any blocked `Always allow` response to `allow_once` or cancel
+        effectiveOptionId = selectAllowOnceOption(pending.options)?.optionId ?? null;
+      }
+    }
+
     if (!pending.daemon.closed) {
-      const result = optionId
-        ? { outcome: { outcome: 'selected', optionId } }
+      const result = effectiveOptionId
+        ? { outcome: { outcome: 'selected', optionId: effectiveOptionId } }
         : { outcome: { outcome: 'cancelled' } };
       this.sendJsonRpcResponse(pending.daemon, pending.rpcId, result);
     }
@@ -1048,7 +1095,7 @@ export class AgyPluginBridge {
   async sendPrompt(req: AgentSendPromptRequest): Promise<AgentSendPromptResult> {
     this.killOneShot(req.tabSessionId);
 
-    const trimmed = req.prompt.trim();
+    const trimmed = preservePromptText(req.prompt);
     const hasAttachments = Array.isArray(req.images) && req.images.length > 0;
     if (!trimmed && !hasAttachments) return { ok: false, error: '빈 메시지입니다.' };
 
@@ -1984,13 +2031,24 @@ export class AgyPluginBridge {
         ? (params.toolCall as Record<string, unknown>)
         : {};
     const toolCallId = String(tc.toolCallId || tc.id || params.toolCallId || '');
+    const toolName = String(tc.name || 'tool');
+    const title = String(tc.title || toolName);
+    const rawInputObj = tc.rawInput ?? tc.args;
+    const argsSummary = summarizeToolArgs(toolName, title, rawInputObj);
 
-    // Workaround ③: `allow_once` only, `interaction_*` always asks user, internal MCP auto-allowed.
+    const adminPolicy = loadAdminPolicy();
+    const alwaysAllowBlocked = isAlwaysAllowBlockedByPolicy(adminPolicy, toolName, argsSummary);
+    const visibleOptions = filterBlockedPermissionOptions(options, alwaysAllowBlocked);
+
+    // Workaround ③: `allow_once` only, `interaction_*` always asks user, internal MCP auto-allowed,
+    // and admin-blocked Always allow rules never auto-approve or appear in prompts.
     const decision = decideAgyPermission({
       mode: binding ? binding.mode : null,
       toolCall: tc,
-      options,
+      options: visibleOptions,
       toolCallId,
+      adminPolicy,
+      argsSummary,
     });
 
     if (decision.action === 'auto_approve' && decision.optionId) {
@@ -2007,14 +2065,10 @@ export class AgyPluginBridge {
 
     this.flushDeltasForTab(binding.tabSessionId);
 
-    const toolName = String(tc.name || 'tool');
-    const title = String(tc.title || toolName);
-    const rawInputObj = tc.rawInput ?? tc.args;
-    const argsSummary = summarizeToolArgs(toolName, title, rawInputObj);
     let rawInput: string | undefined;
     if (rawInputObj && typeof rawInputObj === 'object') {
       try {
-        rawInput = JSON.stringify(rawInputObj, null, 2).slice(0, 1200);
+        rawInput = safeTruncateUtf16(JSON.stringify(rawInputObj, null, 2), 1200);
       } catch {
         rawInput = undefined;
       }
@@ -2027,6 +2081,8 @@ export class AgyPluginBridge {
       daemon,
       tabSessionId: binding.tabSessionId,
       sessionId,
+      options,
+      alwaysAllowBlocked,
     });
 
     this.emit({
@@ -2038,7 +2094,7 @@ export class AgyPluginBridge {
         title,
         argsSummary,
         rawInput,
-        options,
+        options: visibleOptions,
       },
     });
   }

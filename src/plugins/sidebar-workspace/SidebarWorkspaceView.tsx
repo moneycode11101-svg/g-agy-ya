@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AtSign,
   Columns2,
   Copy,
   Folder,
@@ -26,6 +27,7 @@ import type { AgentEvent, SessionSummary } from '../../shared/types';
 import { fmtAgo } from '../../utils/formatKo';
 import { AGY_BUS } from '../agent-agy/types';
 import type { ChatTabState } from '../pane-chat/chatStore';
+import { SIDEBAR_CONVERSATION_MIME, type MentionedConversation } from '../pane-chat/composerMentions';
 import type { SidebarWorkspaceConfig } from './manifest';
 
 function adapterBadgeMeta(adapterId?: string): { label: string; color: string } {
@@ -206,9 +208,22 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     const activeAdapter = activeChatState?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
     const isSelected = activeConvId === sess.conversationId && activeAdapter === sessAdapter;
     const badge = adapterBadgeMeta(sessAdapter);
+    const mentionPayload: MentionedConversation = {
+      conversationId: sess.conversationId,
+      title: sess.title,
+      adapterId: sessAdapter,
+      projectLabel: sess.projectLabel || undefined,
+      cwd: sess.cwd || undefined,
+    };
     return (
       <div
         key={`${sessAdapter}:${sess.conversationId}`}
+        draggable
+        onDragStart={(e) => {
+          e.dataTransfer.effectAllowed = 'copy';
+          e.dataTransfer.setData(SIDEBAR_CONVERSATION_MIME, JSON.stringify(mentionPayload));
+          e.dataTransfer.setData('text/plain', `@[대화: ${sess.title}](conversation://${sess.conversationId})`);
+        }}
         onClick={() => openSession(sess, false)}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -232,6 +247,17 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
               onSelect: () => openSession(sess, 'v'),
             },
             { type: 'separator' },
+            {
+              type: 'item',
+              label: '현재 채팅에 멘션하기',
+              icon: <AtSign size={13} />,
+              onSelect: () => {
+                ctx.bus.publish('chat:mention-conversation', {
+                  groupId: focusedGroupId,
+                  conversation: mentionPayload,
+                });
+              },
+            },
             {
               type: 'item',
               label: '대화 제목 복사',
@@ -258,7 +284,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
           background: isSelected ? 'var(--surface-active)' : undefined,
           color: isSelected ? 'var(--fg)' : 'var(--fg-soft)',
         }}
-        title={`[${badge.label}] ${sess.title}`}
+        title={`[${badge.label}] ${sess.title} · 채팅 입력창으로 드래그해 멘션`}
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <span
