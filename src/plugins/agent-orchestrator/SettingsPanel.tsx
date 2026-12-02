@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ArrowUpRight,
   Award,
   CheckCircle2,
   ChevronDown,
@@ -44,6 +45,7 @@ export interface OrchestratorSettingsPanelProps {
   readonly onRefreshStatus: () => void;
   readonly onClearCooldown: () => void;
   readonly onResetBrake: () => void;
+  readonly onOpenStandalonePage?: () => void;
 }
 
 const CLI_DISPLAY_ORDER: readonly {
@@ -78,6 +80,7 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
   onRefreshStatus,
   onClearCooldown,
   onResetBrake,
+  onOpenStandalonePage,
 }) => {
   const [benchTab, setBenchTab] = useState<'14way' | 'moonshot'>('14way');
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -122,6 +125,36 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
 
   return (
     <div className="space-y-5">
+      {/* 0. 단독 페이지 바로가기 배너 */}
+      {onOpenStandalonePage && (
+        <div
+          className="rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap"
+          style={{
+            background: 'color-mix(in srgb, var(--accent) 6%, var(--card))',
+            borderColor: 'color-mix(in srgb, var(--accent) 28%, var(--border))',
+          }}
+        >
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-semibold" style={{ color: 'var(--fg)' }}>
+              멀티모델 협업 단독 페이지에서 넓게 보기
+            </div>
+            <div className="text-[11px] mt-0.5" style={{ color: 'var(--muted)' }}>
+              14-Way 순위표·2D 파레토 맵·실시간 위임 워커·역할별 라우팅 프리뷰를 전체 화면으로 제어합니다 (⌘⇧O).
+            </div>
+          </div>
+          <button
+            type="button"
+            data-orchestrator-open-standalone="true"
+            onClick={onOpenStandalonePage}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[11.5px] font-semibold cursor-pointer transition-opacity hover:opacity-90 shrink-0"
+            style={{ background: 'var(--accent)', color: '#fff' }}
+          >
+            <span>단독 페이지 열기</span>
+            <ArrowUpRight size={13} />
+          </button>
+        </div>
+      )}
+
       {/* 1. 핵심 기본 설정 (3개 항목 + 문샷 보조 토글) */}
       <div className="space-y-2.5">
         <SchemaSettingsForm

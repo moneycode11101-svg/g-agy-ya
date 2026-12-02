@@ -237,6 +237,20 @@ export const AGENT_ORCHESTRATOR_MANIFEST: PluginManifest = {
   capabilities: ['process:spawn', 'net:fetch'],
   configSchema: [...CORE_ORCHESTRATOR_SCHEMA, ...ADVANCED_ORCHESTRATOR_SCHEMA],
   contributes: {
-    slots: ['titlebar.actions', 'pane.widget', 'settings.section'],
+    slots: ['titlebar.actions', 'sidebar.section', 'pane.type', 'pane.widget', 'settings.section'],
+    paneTypes: [
+      {
+        type: 'orchestrator',
+        label: '멀티모델 협업',
+        icon: 'network',
+      },
+    ],
+    commands: [
+      {
+        id: 'agent-orchestrator:open-page',
+        title: '멀티모델 협업 단독 페이지 열기',
+        defaultShortcut: 'Mod+Shift+O',
+      },
+    ],
   },
 };

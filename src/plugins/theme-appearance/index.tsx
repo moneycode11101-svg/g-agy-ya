@@ -455,6 +455,14 @@ export const themeAppearanceClient: ClientPluginModule = {
       },
     });
 
+    ctx.commands.register({
+      id: 'settings:close',
+      title: '설정 닫기',
+      run: () => {
+        useDynamicSettingsModalStore.getState().closeModal();
+      },
+    });
+
     // Dynamic SettingsModal overlay
     ctx.slots.register('overlay.layer', {
       id: 'settings-modal',

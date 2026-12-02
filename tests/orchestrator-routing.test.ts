@@ -12,9 +12,14 @@ import {
   type RouterAdapterAvailability,
 } from '../electron/plugins/agent-orchestrator/quotaRouter';
 import {
+  OFFICIAL_14WAY_ROWS,
   VERIFIED_RECIPES,
+  computeParetoFrontierIds,
+  filterOfficial14WayRows,
   resolveEffectiveRecipe,
+  sortOfficial14WayRows,
 } from '../src/plugins/agent-orchestrator/benchmarks';
+import { AGENT_ORCHESTRATOR_MANIFEST } from '../src/plugins/agent-orchestrator/manifest';
 import {
   evaluateAllQuotaScopes,
   evaluateQuotaScope,
@@ -1078,6 +1083,39 @@ describe('quotaRouter: snapshots, 6-stage resolution, __direct__, exactServedRun
     });
     assert.equal(degraded.id, 'claude_astra');
     assert.ok(degraded.warning);
+  });
+
+  it('computes Carbon-free Pareto frontier, sorts/filters 14-Way rows, and declares standalone pane manifest', () => {
+    // Pareto frontier (fast & high-consensus) excludes Carbon (arm10)
+    const frontier = computeParetoFrontierIds(OFFICIAL_14WAY_ROWS);
+    assert.deepEqual(frontier, ['arm13', 'arm7', 'arm9']);
+    assert.equal(frontier.includes('arm10'), false);
+
+    // Filter modes
+    assert.equal(filterOfficial14WayRows(OFFICIAL_14WAY_ROWS, 'all').length, OFFICIAL_14WAY_ROWS.length);
+    assert.equal(filterOfficial14WayRows(OFFICIAL_14WAY_ROWS, 'recipes').length, 4);
+    assert.equal(filterOfficial14WayRows(OFFICIAL_14WAY_ROWS, 'solo').length, 3);
+
+    // Sort modes
+    assert.equal(sortOfficial14WayRows(OFFICIAL_14WAY_ROWS, 'speed')[0]?.id, 'arm13');
+    assert.equal(sortOfficial14WayRows(OFFICIAL_14WAY_ROWS, 'tokens')[0]?.id, 'arm4');
+    assert.equal(sortOfficial14WayRows(OFFICIAL_14WAY_ROWS, 'gemini')[0]?.id, 'arm2');
+    assert.equal(sortOfficial14WayRows(OFFICIAL_14WAY_ROWS, 'claude')[0]?.id, 'arm9');
+    assert.equal(sortOfficial14WayRows(OFFICIAL_14WAY_ROWS, 'consensus')[0]?.rank, 1);
+
+    // Standalone pane manifest declarations
+    assert.ok(AGENT_ORCHESTRATOR_MANIFEST.contributes?.slots?.includes('pane.type'));
+    assert.ok(AGENT_ORCHESTRATOR_MANIFEST.contributes?.slots?.includes('sidebar.section'));
+    assert.equal(
+      AGENT_ORCHESTRATOR_MANIFEST.contributes?.paneTypes?.some((p) => p.type === 'orchestrator'),
+      true
+    );
+    assert.equal(
+      AGENT_ORCHESTRATOR_MANIFEST.contributes?.commands?.some(
+        (c) => c.id === 'agent-orchestrator:open-page' && c.defaultShortcut === 'Mod+Shift+O'
+      ),
+      true
+    );
   });
 });
 

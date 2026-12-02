@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   Activity,
   AlertTriangle,
+  Maximize2,
   Network,
   RefreshCw,
   RotateCcw,
@@ -15,13 +16,16 @@ import {
 import { create } from 'zustand';
 import {
   PANE_WIDGET_ANCHORS,
+  useLayoutStore,
   type ClientPluginModule,
   type DeskClientContext,
+  type PaneComponentProps,
   type PaneTabRecord,
 } from '../../kernel/client';
 import { fmtAgo, shortModelLabel } from '../../utils/formatKo';
 import { ORCHESTRATION_MODE_META } from './benchmarks';
 import { AGENT_ORCHESTRATOR_MANIFEST } from './manifest';
+import { OrchestratorPane } from './OrchestratorPane';
 import { OrchestratorSettingsPanel } from './SettingsPanel';
 import {
   ORCHESTRATOR_BUS,
@@ -145,6 +149,7 @@ interface OrchestratorUiStoreState {
   routingPreviews: Partial<Record<OrchestratorRole, RouteResolutionDecision>>;
   loading: boolean;
   loadingRouting: boolean;
+  connectionState: 'connecting' | 'connected' | 'reconnecting';
   cancellingTaskIds: Record<string, boolean>;
   clearingCooldownKey: string | null;
   resettingBrake: boolean;
@@ -157,6 +162,7 @@ interface OrchestratorUiStoreState {
   setRoutingPreviews: (next: Partial<Record<OrchestratorRole, RouteResolutionDecision>>) => void;
   setLoading: (v: boolean) => void;
   setLoadingRouting: (v: boolean) => void;
+  setConnectionState: (s: 'connecting' | 'connected' | 'reconnecting') => void;
   setCancellingTask: (taskId: string, v: boolean) => void;
   setClearingCooldownKey: (key: string | null) => void;
   setResettingBrake: (v: boolean) => void;
@@ -171,12 +177,13 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
   routingPreviews: {},
   loading: false,
   loadingRouting: false,
+  connectionState: 'connecting',
   cancellingTaskIds: {},
   clearingCooldownKey: null,
   resettingBrake: false,
   lastError: null,
 
-  setSnapshot: (snapshot) => set({ snapshot, lastError: null }),
+  setSnapshot: (snapshot) => set({ snapshot, lastError: null, connectionState: 'connected' }),
   setCliCheck: (cliCheck) => set({ cliCheck }),
   setCheckingCli: (checkingCli) => set({ checkingCli }),
 
@@ -184,15 +191,27 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
     set((prev) => {
       if (!prev.snapshot) return prev;
       const existingIdx = prev.snapshot.tasks.findIndex((t) => t.taskId === task.taskId);
+      const prevTask = existingIdx >= 0 ? prev.snapshot.tasks[existingIdx] : null;
       const nextTasks =
         existingIdx >= 0
           ? prev.snapshot.tasks.map((t, idx) => (idx === existingIdx ? task : t))
           : [task, ...prev.snapshot.tasks].slice(0, 50);
-      const activeTaskCount = nextTasks.filter(
-        (t) => t.status === 'running' || t.status === 'awaiting_user'
-      ).length;
-      const queuedTaskCount = nextTasks.filter((t) => t.status === 'queued').length;
+
+      // Compute delta-accurate counts so large swarms (100+ members) never drift when truncated to 50 rows
+      const isRunningOrWaiting = (st?: OrchestratorTaskStatus) => st === 'running' || st === 'awaiting_user';
+      const activeDelta =
+        (isRunningOrWaiting(task.status) ? 1 : 0) - (isRunningOrWaiting(prevTask?.status) ? 1 : 0);
+      const queuedDelta =
+        (task.status === 'queued' ? 1 : 0) - (prevTask?.status === 'queued' ? 1 : 0);
+
+      const minVisibleActive = nextTasks.filter((t) => isRunningOrWaiting(t.status)).length;
+      const minVisibleQueued = nextTasks.filter((t) => t.status === 'queued').length;
+      const activeTaskCount = Math.max(minVisibleActive, prev.snapshot.activeTaskCount + activeDelta);
+      const queuedTaskCount = Math.max(minVisibleQueued, prev.snapshot.queuedTaskCount + queuedDelta);
+
       return {
+        connectionState: 'connected',
+        lastError: null,
         snapshot: {
           ...prev.snapshot,
           tasks: nextTasks,
@@ -206,6 +225,7 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
   setRoutingPreviews: (routingPreviews) => set({ routingPreviews }),
   setLoading: (loading) => set({ loading }),
   setLoadingRouting: (loadingRouting) => set({ loadingRouting }),
+  setConnectionState: (connectionState) => set({ connectionState }),
   setCancellingTask: (taskId, v) =>
     set((prev) => {
       const next = { ...prev.cancellingTaskIds };
@@ -224,12 +244,30 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
       routingPreviews: {},
       loading: false,
       loadingRouting: false,
+      connectionState: 'connecting',
       cancellingTaskIds: {},
       clearingCooldownKey: null,
       resettingBrake: false,
       lastError: null,
     }),
 }));
+
+/** Opens or focuses the singleton Multi-Model Orchestrator standalone pane (`paneType: 'orchestrator'`). */
+export function openOrchestratorPane(opts?: { splitIfMissing?: boolean }): void {
+  const layout = useLayoutStore.getState();
+  for (const [groupId, group] of Object.entries(layout.groups)) {
+    const found = group.tabs.find((t) => t.paneType === 'orchestrator');
+    if (found) {
+      layout.setActiveTab(groupId, found.id);
+      return;
+    }
+  }
+  if (opts?.splitIfMissing) {
+    layout.openTab('orchestrator', undefined, { split: 'h', side: 'after' });
+  } else {
+    layout.openTab('orchestrator');
+  }
+}
 
 interface OrchestratorActions {
   refreshStatus: () => Promise<void>;
@@ -238,6 +276,7 @@ interface OrchestratorActions {
   clearCooldown: (adapterId?: string, quotaScope?: QuotaScopeKey) => Promise<void>;
   resetBrake: () => Promise<void>;
   openSettings: () => void;
+  openStandalonePage: (opts?: { splitIfMissing?: boolean }) => void;
 }
 
 const OrchestratorPopoverPanel: React.FC<{
@@ -255,6 +294,7 @@ const OrchestratorPopoverPanel: React.FC<{
   const cancellingTaskIds = useOrchestratorUiStore((s) => s.cancellingTaskIds);
   const clearingCooldownKey = useOrchestratorUiStore((s) => s.clearingCooldownKey);
   const resettingBrake = useOrchestratorUiStore((s) => s.resettingBrake);
+  const connectionState = useOrchestratorUiStore((s) => s.connectionState);
   const lastError = useOrchestratorUiStore((s) => s.lastError);
   const cfg = ctx.config.useConfig();
 
@@ -423,6 +463,18 @@ const OrchestratorPopoverPanel: React.FC<{
             type="button"
             onClick={() => {
               onClose();
+              actions.openStandalonePage({ splitIfMissing: false });
+            }}
+            className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
+            style={{ color: 'var(--muted)' }}
+            title="단독 페이지로 열기 (⌘⇧O)"
+          >
+            <Maximize2 size={12} />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
               actions.openSettings();
             }}
             className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
@@ -510,16 +562,28 @@ const OrchestratorPopoverPanel: React.FC<{
 
       {/* 본문 스크롤 */}
       <div className="flex-1 min-h-0 overflow-y-auto scroll-thin p-3 space-y-2.5">
-        {lastError && !snapshot && (
+        {(lastError || connectionState === 'reconnecting') && (
           <div
-            className="rounded-xl border px-3 py-2 text-[11.5px]"
+            className="rounded-xl border px-3 py-2 text-[11.5px] flex items-center justify-between gap-2"
             style={{
-              background: 'var(--surface)',
-              borderColor: 'var(--border)',
-              color: 'var(--muted)',
+              background: 'color-mix(in srgb, var(--warn) 8%, var(--surface))',
+              borderColor: 'color-mix(in srgb, var(--warn) 35%, var(--border))',
+              color: 'var(--fg-soft)',
             }}
           >
-            호스트 오케스트레이터 응답 대기 중 ({lastError})
+            <span className="truncate">
+              {lastError
+                ? `호스트 오케스트레이터 재연결 중 (${lastError})`
+                : '호스트 오케스트레이터에 다시 연결하는 중…'}
+            </span>
+            <button
+              type="button"
+              onClick={() => void actions.refreshStatus()}
+              className="px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--card)] shrink-0"
+              style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--fg)' }}
+            >
+              다시 연결
+            </button>
           </div>
         )}
 
@@ -938,18 +1002,56 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
   activate(ctx: DeskClientContext<OrchestratorPluginConfig>) {
     const store = useOrchestratorUiStore;
 
-    const refreshStatus = async () => {
-      store.getState().setLoading(true);
-      try {
-        const snap = await ctx.rpc.invoke<OrchestratorStatusSnapshot>(ORCHESTRATOR_RPC.STATUS_GET);
-        if (isStatusSnapshot(snap)) {
-          store.getState().setSnapshot(snap);
-        }
-      } catch (err) {
-        store.getState().setLastError(err instanceof Error ? err.message : String(err));
-      } finally {
-        store.getState().setLoading(false);
+    let disposed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
+    let inFlightRefresh: Promise<void> | null = null;
+
+    const clearReconnectTimer = () => {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed || reconnectTimer) return;
+      const delayMs = Math.min(15_000, 1_000 * Math.pow(2, Math.min(4, reconnectAttempt)));
+      reconnectAttempt += 1;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!disposed) {
+          void refreshStatus();
+        }
+      }, delayMs);
+    };
+
+    const refreshStatus = async () => {
+      if (inFlightRefresh) return inFlightRefresh;
+      const run = (async () => {
+        store.getState().setLoading(true);
+        try {
+          const snap = await ctx.rpc.invoke<OrchestratorStatusSnapshot>(ORCHESTRATOR_RPC.STATUS_GET);
+          if (disposed) return;
+          if (isStatusSnapshot(snap)) {
+            reconnectAttempt = 0;
+            clearReconnectTimer();
+            store.getState().setSnapshot(snap);
+          }
+        } catch (err) {
+          if (disposed) return;
+          store.getState().setConnectionState('reconnecting');
+          store.getState().setLastError(err instanceof Error ? err.message : String(err));
+          scheduleReconnect();
+        } finally {
+          if (!disposed) {
+            store.getState().setLoading(false);
+          }
+          inFlightRefresh = null;
+        }
+      })();
+      inFlightRefresh = run;
+      return run;
     };
 
     const refreshRoutingPreviews = async () => {
@@ -1062,6 +1164,35 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       openSettings: () => {
         void ctx.commands.execute('settings:open', 'agent-orchestrator-settings');
       },
+      openStandalonePage: (opts) => {
+        openOrchestratorPane(opts);
+      },
+    };
+
+    const handlePatchConfig = (patch: Partial<OrchestratorPluginConfig>) => {
+      void ctx.config.set(patch);
+    };
+    const handleCheckCli = () => {
+      void checkCliConnections();
+    };
+    const handleRefreshStatus = () => {
+      void refreshStatus();
+    };
+    const handleRefreshRouting = () => {
+      void refreshRoutingPreviews();
+    };
+    const handleCancelTask = (taskId: string) => {
+      void cancelTask(taskId);
+    };
+    const handleClearCooldown = (adapterId?: string, quotaScope?: QuotaScopeKey) => {
+      void clearCooldown(adapterId, quotaScope);
+    };
+    const handleResetBrake = () => {
+      void resetBrake();
+    };
+    const handleOpenStandaloneFromSettings = () => {
+      void ctx.commands.execute('settings:close').catch(() => {});
+      openOrchestratorPane({ splitIfMissing: false });
     };
 
     // Initial snapshot load & real-time bus subscriptions (cleaned up automatically via ctx.scope)
@@ -1069,6 +1200,8 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
     ctx.bus.subscribe<OrchestratorStatusSnapshot>(ORCHESTRATOR_BUS.STATE_UPDATED, (env) => {
       if (isStatusSnapshot(env.payload)) {
+        reconnectAttempt = 0;
+        clearReconnectTimer();
         store.getState().setSnapshot(env.payload);
       }
     });
@@ -1076,11 +1209,15 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
     ctx.bus.subscribe<unknown>(ORCHESTRATOR_BUS.TASK_UPDATED, (env) => {
       const p = env.payload;
       if (isStatusSnapshot(p)) {
+        reconnectAttempt = 0;
+        clearReconnectTimer();
         store.getState().setSnapshot(p);
         return;
       }
       const task = extractTaskRecord(p);
       if (task) {
+        reconnectAttempt = 0;
+        clearReconnectTimer();
         if (store.getState().snapshot) {
           store.getState().upsertTask(task);
         } else {
@@ -1104,6 +1241,8 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
     });
 
     ctx.scope.onDispose(() => {
+      disposed = true;
+      clearReconnectTimer();
       store.getState().reset();
     }, 'agent-orchestrator:ui-store-reset');
 
@@ -1385,7 +1524,144 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       );
     };
 
-    // 3. 설정 섹션 (`settings.section` — 핵심 3설정 + CLI 연결 확인 + 우승 레시피 + 14-Way 벤치 + 접이식 고급 설정)
+    // 3. 단독 페이지 (`paneType: 'orchestrator'` — 전체 화면 멀티모델 협업 제어·14-Way 벤치·파레토 맵·실시간 모니터)
+    const BoundOrchestratorPane: React.FC<PaneComponentProps> = () => {
+      const cfg = ctx.config.useConfig();
+      const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+      const cliCheck = useOrchestratorUiStore((s) => s.cliCheck);
+      const checkingCli = useOrchestratorUiStore((s) => s.checkingCli);
+      const routingPreviews = useOrchestratorUiStore((s) => s.routingPreviews);
+      const loading = useOrchestratorUiStore((s) => s.loading);
+      const loadingRouting = useOrchestratorUiStore((s) => s.loadingRouting);
+      const connectionState = useOrchestratorUiStore((s) => s.connectionState);
+      const lastError = useOrchestratorUiStore((s) => s.lastError);
+      const cancellingTaskIds = useOrchestratorUiStore((s) => s.cancellingTaskIds);
+      const clearingCooldownKey = useOrchestratorUiStore((s) => s.clearingCooldownKey);
+      const resettingBrake = useOrchestratorUiStore((s) => s.resettingBrake);
+
+      return (
+        <OrchestratorPane
+          ctx={ctx}
+          cfg={cfg}
+          snapshot={snapshot}
+          cliCheck={cliCheck}
+          checkingCli={checkingCli}
+          routingPreviews={routingPreviews}
+          loading={loading}
+          loadingRouting={loadingRouting}
+          connectionState={connectionState}
+          lastError={lastError}
+          cancellingTaskIds={cancellingTaskIds}
+          clearingCooldownKey={clearingCooldownKey}
+          resettingBrake={resettingBrake}
+          onPatchConfig={handlePatchConfig}
+          onCheckCli={handleCheckCli}
+          onRefreshStatus={handleRefreshStatus}
+          onRefreshRouting={handleRefreshRouting}
+          onCancelTask={handleCancelTask}
+          onClearCooldown={handleClearCooldown}
+          onResetBrake={handleResetBrake}
+        />
+      );
+    };
+
+    // 4. 사이드바 상단 1급 엔트리 (`플러그인 스튜디오` · `토큰 밴드` 바로 아래)
+    const SidebarOrchestratorEntryButton: React.FC = () => {
+      const groups = useLayoutStore((s) => s.groups);
+      const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
+      const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+      const cfg = ctx.config.useConfig();
+
+      const focusedGroup = groups[focusedGroupId];
+      const activeTab = focusedGroup?.tabs.find((t) => t.id === focusedGroup.activeTabId);
+      const isFocused = activeTab?.paneType === 'orchestrator';
+
+      const mode: OrchestrationMode =
+        cfg.orchestrationMode === 'solo' ||
+        cfg.orchestrationMode === 'efficiency' ||
+        cfg.orchestrationMode === 'performance'
+          ? cfg.orchestrationMode
+          : 'efficiency';
+      const isEnabled = cfg.enabled !== false && (snapshot ? snapshot.enabled : true);
+      const moonshotBoost = Boolean(cfg.moonshotBoost) && mode !== 'solo' && isEnabled;
+      const active = snapshot?.activeTaskCount ?? 0;
+      const queued = snapshot?.queuedTaskCount ?? 0;
+      const cooldownCount = snapshot?.cooldowns.length ?? 0;
+      const brakeOpen = snapshot != null && snapshot.brakeState !== 'closed';
+      const busy = active > 0 || queued > 0;
+
+      return (
+        <button
+          type="button"
+          data-orchestrator-sidebar-entry="true"
+          onClick={() => openOrchestratorPane({ splitIfMissing: false })}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[13px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+          style={{
+            background: isFocused ? 'var(--surface-active)' : undefined,
+            color: isFocused ? 'var(--fg)' : 'var(--fg-soft)',
+            fontWeight: isFocused ? 600 : 500,
+          }}
+          title="멀티모델 협업 단독 페이지 열기 (⌘⇧O)"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Network
+              size={14}
+              style={{
+                color: brakeOpen
+                  ? 'var(--danger)'
+                  : cooldownCount > 0
+                    ? 'var(--warn)'
+                    : 'var(--accent)',
+              }}
+              className="shrink-0"
+            />
+            <div className="truncate">멀티모델 협업</div>
+          </div>
+          <span className="flex items-center gap-1 shrink-0">
+            {brakeOpen ? (
+              <span className="text-[10.5px] font-semibold" style={{ color: 'var(--danger)' }}>
+                브레이크
+              </span>
+            ) : cooldownCount > 0 ? (
+              <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--warn)' }}>
+                쿨다운 {cooldownCount}
+              </span>
+            ) : busy ? (
+              <>
+                <span
+                  className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
+                  style={{ background: 'var(--accent)' }}
+                />
+                <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--accent)' }}>
+                  워커 {active + queued}
+                </span>
+              </>
+            ) : (
+              <>
+                <span
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{
+                    background:
+                      !isEnabled || mode === 'solo'
+                        ? 'var(--border-strong)'
+                        : snapshot?.mcpListening
+                          ? 'var(--ok)'
+                          : 'var(--border-strong)',
+                    opacity: isEnabled ? 0.9 : 0.45,
+                  }}
+                />
+                <span className="text-[10.5px] font-medium" style={{ color: 'var(--muted)' }}>
+                  {isEnabled ? ORCHESTRATION_MODE_META[mode].label : '꺼짐'}
+                </span>
+                {moonshotBoost && <Sparkles size={10} style={{ color: 'var(--warn)' }} className="shrink-0" />}
+              </>
+            )}
+          </span>
+        </button>
+      );
+    };
+
+    // 5. 설정 섹션 (`settings.section` — 핵심 3설정 + CLI 연결 확인 + 우승 레시피 + 14-Way 벤치 + 접이식 고급 설정)
     const OrchestratorSettingsSection: React.FC = () => {
       const cfg = ctx.config.useConfig();
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
@@ -1408,14 +1684,71 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           loading={loading}
           resettingBrake={resettingBrake}
           clearingCooldownKey={clearingCooldownKey}
-          onPatchConfig={(patch) => void ctx.config.set(patch)}
-          onCheckCli={() => void checkCliConnections()}
-          onRefreshStatus={() => void refreshStatus()}
-          onClearCooldown={() => void clearCooldown()}
-          onResetBrake={() => void resetBrake()}
+          onPatchConfig={handlePatchConfig}
+          onCheckCli={handleCheckCli}
+          onRefreshStatus={handleRefreshStatus}
+          onClearCooldown={() => handleClearCooldown()}
+          onResetBrake={handleResetBrake}
+          onOpenStandalonePage={handleOpenStandaloneFromSettings}
         />
       );
     };
+
+    ctx.panes.registerType({
+      type: 'orchestrator',
+      label: '멀티모델 협업',
+      description: '단독·효율·성능 협업 모드, 검증 레시피, 14-Way 벤치마크 및 실시간 워커 제어',
+      icon: Network,
+      accentColor: '#8b5cf6',
+      shortcut: '⌘⇧O',
+      keepAlive: 'never',
+      showInLauncher: true,
+      showInOmnibox: true,
+      order: 46,
+      createDefaultState: () => ({
+        title: '멀티모델 협업',
+        state: {},
+      }),
+      matchOmnibox: (q: string) => {
+        const lower = q.trim().toLowerCase();
+        if (
+          lower === 'orchestrator' ||
+          lower === 'orch' ||
+          lower === 'multi' ||
+          lower === 'bench' ||
+          lower === '14way' ||
+          lower === '협업' ||
+          lower === '멀티모델' ||
+          lower === '오케스트레이터' ||
+          lower === '벤치' ||
+          lower === '벤치마크' ||
+          lower === '문샷'
+        ) {
+          return { score: 95, label: '멀티모델 협업 단독 페이지 열기', init: {} };
+        }
+        return null;
+      },
+      Component: BoundOrchestratorPane,
+    });
+
+    ctx.slots.register('sidebar.section', {
+      id: 'orchestrator-nav',
+      zone: 'top',
+      order: 3,
+      Component: SidebarOrchestratorEntryButton,
+    });
+
+    ctx.commands.register({
+      id: 'agent-orchestrator:open-page',
+      title: '멀티모델 협업 단독 페이지 열기',
+      shortcut: 'Mod+Shift+O',
+      run: (payload?: unknown) => {
+        const opts = (payload && typeof payload === 'object' ? payload : undefined) as
+          | { splitIfMissing?: boolean }
+          | undefined;
+        openOrchestratorPane({ splitIfMissing: opts?.splitIfMissing ?? false });
+      },
+    });
 
     ctx.slots.register('titlebar.actions', {
       id: 'orchestrator-titlebar-chip',

@@ -286,6 +286,66 @@ export const ORCHESTRATION_MODE_META: Readonly<
   },
 });
 
+export type BenchSortKey = 'consensus' | 'gemini' | 'claude' | 'speed' | 'tokens';
+export type BenchFilterKey = 'all' | 'recipes' | 'solo';
+
+export function filterOfficial14WayRows(
+  rows: readonly OfficialBenchRow[],
+  filter: BenchFilterKey
+): OfficialBenchRow[] {
+  if (filter === 'recipes') {
+    return rows.filter((r) => Boolean(r.recipeId));
+  }
+  if (filter === 'solo') {
+    return rows.filter((r) => r.scopeTag === '단독' || r.scopeTag === '단일사');
+  }
+  return [...rows];
+}
+
+export function sortOfficial14WayRows(
+  rows: readonly OfficialBenchRow[],
+  sortBy: BenchSortKey
+): OfficialBenchRow[] {
+  const copy = [...rows];
+  copy.sort((a, b) => {
+    if (sortBy === 'gemini') {
+      return b.geminiScore - a.geminiScore || a.elapsedSec - b.elapsedSec;
+    }
+    if (sortBy === 'claude') {
+      return b.claudeScore - a.claudeScore || a.elapsedSec - b.elapsedSec;
+    }
+    if (sortBy === 'speed') {
+      return a.elapsedSec - b.elapsedSec || b.consensusScore - a.consensusScore;
+    }
+    if (sortBy === 'tokens') {
+      return a.netTokensK - b.netTokensK || b.consensusScore - a.consensusScore;
+    }
+    return a.rank - b.rank || b.consensusScore - a.consensusScore || a.elapsedSec - b.elapsedSec;
+  });
+  return copy;
+}
+
+/**
+ * 품질(consensusScore 최대화) × 속도(elapsedSec 최소화) 기준 비지배(Pareto-optimal) 조합 ID를
+ * 소요 시간 오름차순으로 반환합니다. 카본(자동 제외)은 실전 추천 프론티어 계산에서 제외합니다.
+ */
+export function computeParetoFrontierIds(rows: readonly OfficialBenchRow[]): string[] {
+  const eligible = rows
+    .filter((r) => !r.excludedFromAuto)
+    .slice()
+    .sort((a, b) => a.elapsedSec - b.elapsedSec || b.consensusScore - a.consensusScore);
+
+  const frontier: OfficialBenchRow[] = [];
+  let bestScore = -Infinity;
+  for (const row of eligible) {
+    if (row.consensusScore > bestScore) {
+      frontier.push(row);
+      bestScore = row.consensusScore;
+    }
+  }
+  return frontier.map((r) => r.id);
+}
+
 /**
  * 사용자의 현재 협업 모드, 레시피 선택, 설치된 CLI 조합으로 실제 적용될 카본 제외 레시피를 결정합니다.
  */

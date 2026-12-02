@@ -72,6 +72,9 @@ export const DEFAULT_WAIT_TIMEOUT_MS = 480_000;
  */
 export const AGY_SAFE_WAIT_TIMEOUT_MS = 150_000;
 const MAX_TASK_HISTORY = 200;
+const MAX_SNAPSHOT_TASKS = 50;
+const SNAPSHOT_COALESCE_MS = 120;
+const SNAPSHOT_PROMPT_MAX_CHARS = 300;
 const PARTIAL_PREVIEW_MAX_CHARS = 1_200;
 
 export const DEFAULT_ORCHESTRATOR_CONFIG: Readonly<OrchestratorPluginConfig> = Object.freeze({
@@ -405,6 +408,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
   private readonly consumedWaitTasks = new Set<string>();
   private readonly deferredInboxBatches = new Map<string, string[]>();
   private readonly deferredInboxLock = new KeyedLock();
+  private lastSnapshotEmitMs = 0;
+  private snapshotEmitTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly recipientDoneSeq = new Map<string, number>();
   private disposed = false;
 
@@ -586,6 +591,10 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       }
     }
 
+    if (this.snapshotEmitTimer) {
+      clearTimeout(this.snapshotEmitTimer);
+      this.snapshotEmitTimer = null;
+    }
     this.watchdog.dispose();
     this.inbox.dispose();
     this.yieldQueue.clear();
@@ -835,13 +844,30 @@ export class OrchestratorCoreService implements OrchestratorHostService {
 
   getStatusSnapshot(): OrchestratorStatusSnapshot {
     const cfg = this.getEffectiveConfig();
-    const taskList = [...this.tasks.values()].map((t) => this.toTaskRecord(t));
+    const allTasks = [...this.tasks.values()];
     let activeTaskCount = 0;
     let queuedTaskCount = 0;
-    for (const t of taskList) {
-      if (t.status === 'running' || t.status === 'awaiting_user') activeTaskCount += 1;
-      else if (t.status === 'queued') queuedTaskCount += 1;
+    const activeEntries: MutableTaskState[] = [];
+    const terminalEntries: MutableTaskState[] = [];
+    for (const t of allTasks) {
+      if (t.status === 'running' || t.status === 'awaiting_user') {
+        activeTaskCount += 1;
+        activeEntries.push(t);
+      } else if (t.status === 'queued') {
+        queuedTaskCount += 1;
+        activeEntries.push(t);
+      } else {
+        terminalEntries.push(t);
+      }
     }
+    // Keep status snapshots bounded for long-running swarms with hundreds of members
+    // so Electron IPC never chokes or leaves the panel stuck on Reconnecting.
+    const remainingSlots = Math.max(0, MAX_SNAPSHOT_TASKS - activeEntries.length);
+    const boundedTasks = [
+      ...activeEntries.slice(-MAX_SNAPSHOT_TASKS),
+      ...(remainingSlots > 0 ? terminalEntries.slice(-remainingSlots) : []),
+    ];
+    const taskList = boundedTasks.map((t) => this.toSnapshotTaskRecord(t));
     const registeredAdapters = this.opts.adapters.getAdapters();
     const adapterIds: AgentAdapterId[] = [
       'agent-agy',
@@ -2590,16 +2616,44 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     };
   }
 
-  private emitTaskUpdated(task: MutableTaskState): void {
+  private toSnapshotTaskRecord(task: MutableTaskState): OrchestratorTaskRecord {
     const rec = this.toTaskRecord(task);
+    return {
+      ...rec,
+      prompt: safeTruncateUtf16(rec.prompt, SNAPSHOT_PROMPT_MAX_CHARS),
+      finalOutput: rec.finalOutput
+        ? safeTruncateUtf16(rec.finalOutput, PARTIAL_PREVIEW_MAX_CHARS)
+        : rec.finalOutput,
+    };
+  }
+
+  private emitTaskUpdated(task: MutableTaskState): void {
+    const rec = this.toSnapshotTaskRecord(task);
     this.opts.onTaskUpdated?.(rec);
     this.emitStateSnapshot();
   }
 
   private emitStateSnapshot(): void {
-    if (this.opts.onStateChanged) {
+    if (!this.opts.onStateChanged || this.disposed) return;
+    const now = this.now();
+    const elapsed = now - this.lastSnapshotEmitMs;
+    if (elapsed >= SNAPSHOT_COALESCE_MS) {
+      if (this.snapshotEmitTimer) {
+        clearTimeout(this.snapshotEmitTimer);
+        this.snapshotEmitTimer = null;
+      }
+      this.lastSnapshotEmitMs = now;
       this.opts.onStateChanged(this.getStatusSnapshot());
+      return;
     }
+    if (this.snapshotEmitTimer) return;
+    this.snapshotEmitTimer = setTimeout(() => {
+      this.snapshotEmitTimer = null;
+      if (this.disposed || !this.opts.onStateChanged) return;
+      this.lastSnapshotEmitMs = this.now();
+      this.opts.onStateChanged(this.getStatusSnapshot());
+    }, Math.max(10, SNAPSHOT_COALESCE_MS - elapsed));
+    this.snapshotEmitTimer.unref?.();
   }
 
   private pruneOldTasks(): void {

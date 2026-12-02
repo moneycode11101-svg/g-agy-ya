@@ -426,6 +426,8 @@ async function main() {
   const screenshotPaths = {
     mainDrawer: path.join(SCREENSHOT_DIR, 'e2e-main-orchestrator-drawer.png'),
     settingsScorecard: path.join(SCREENSHOT_DIR, 'e2e-settings-scorecard.png'),
+    standalonePage: path.join(SCREENSHOT_DIR, 'e2e-orchestrator-standalone.png'),
+    standalonePareto: path.join(SCREENSHOT_DIR, 'e2e-orchestrator-pareto.png'),
     pluginStudio: path.join(SCREENSHOT_DIR, 'e2e-plugin-studio.png'),
   };
 
@@ -702,6 +704,97 @@ async function main() {
     );
     await sleep(200);
 
+    // Open Standalone Orchestrator Page via Sidebar 1st-class entry button
+    const sidebarOrchPt = await cdp.eval(`(() => {
+      const btn = document.querySelector('aside button[data-orchestrator-sidebar-entry="true"]');
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return r.width > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+    })()`);
+    if (!sidebarOrchPt) throw new Error('Could not find sidebar 멀티모델 협업 button');
+    await cdp.clickPoint(sidebarOrchPt.x, sidebarOrchPt.y);
+
+    await cdp.waitFor(
+      `(() => {
+        const page = document.querySelector('[data-orchestrator-page="true"]');
+        if (!page) return false;
+        const txt = page.textContent || '';
+        return txt.includes('협업 모드 & 안전 제어') && txt.includes('검증된 우승 레시피') && txt.includes('14-Way 듀얼 심판') && txt.includes('역할별 실시간 라우팅 프리뷰');
+      })()`,
+      { timeoutMs: 6_000, label: 'orchestrator standalone page open' }
+    );
+    await sleep(300);
+    await cdp.screenshot(screenshotPaths.standalonePage);
+    console.log(`[E2E] Saved screenshot standalone -> ${screenshotPaths.standalonePage}`);
+
+    // Test 14-Way sort (`속도순`) & 2D Pareto Map tab inside standalone page
+    const speedSortPt = await cdp.eval(`(() => {
+      const page = document.querySelector('[data-orchestrator-page="true"]');
+      const btn = Array.from(page?.querySelectorAll('button') || []).find(b => b.textContent?.trim() === '속도순');
+      if (!btn) return null;
+      btn.scrollIntoView({ block: 'center' });
+      const r = btn.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    let standaloneSpeedSortOk = false;
+    if (speedSortPt) {
+      await cdp.clickPoint(speedSortPt.x, speedSortPt.y);
+      await sleep(200);
+      standaloneSpeedSortOk = await cdp.eval(`(() => {
+        const list = document.querySelector('[data-orchestrator-bench-list="true"]');
+        const txt = list?.textContent || '';
+        const idxFast = txt.indexOf('페이블 → 6.2 아스트라 × 2');
+        const idxOpus = txt.indexOf('네온 → 오푸스 × 2');
+        return idxFast > 0 && idxOpus > 0 && idxFast < idxOpus;
+      })()`);
+    }
+
+    const paretoTabPt = await cdp.eval(`(() => {
+      const page = document.querySelector('[data-orchestrator-page="true"]');
+      const btn = Array.from(page?.querySelectorAll('button') || []).find(b => b.textContent?.trim() === '2D 파레토 맵');
+      if (!btn) return null;
+      btn.scrollIntoView({ block: 'center' });
+      const r = btn.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    let standaloneParetoOk = false;
+    if (paretoTabPt) {
+      await cdp.clickPoint(paretoTabPt.x, paretoTabPt.y);
+      await sleep(250);
+      standaloneParetoOk = await cdp.eval(`(() => {
+        const page = document.querySelector('[data-orchestrator-page="true"]');
+        const svg = page?.querySelector('svg[aria-label*="2D 파레토 맵"]');
+        return Boolean(svg && svg.querySelector('polyline') && svg.querySelectorAll('circle').length >= 9);
+      })()`);
+      await cdp.screenshot(screenshotPaths.standalonePareto);
+      console.log(`[E2E] Saved screenshot pareto -> ${screenshotPaths.standalonePareto}`);
+    }
+
+    // Expand standalone page's Advanced Settings & check horizontal overflow
+    const paneAdvPt = await cdp.eval(`(() => {
+      const btn = document.querySelector('button[data-orchestrator-pane-advanced-toggle="true"]');
+      if (!btn) return null;
+      btn.scrollIntoView({ block: 'center' });
+      const r = btn.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    let standaloneAdvMcpOk = false;
+    if (paneAdvPt) {
+      await cdp.clickPoint(paneAdvPt.x, paneAdvPt.y);
+      await sleep(220);
+      standaloneAdvMcpOk = await cdp.eval(`(() => {
+        const page = document.querySelector('[data-orchestrator-page="true"]');
+        return Boolean(page && (page.textContent || '').includes('127.0.0.1:' + ${JSON.stringify(String(statusBefore.mcpPort || ''))}));
+      })()`);
+    }
+    const standaloneOverflowX = await cdp.eval(`document.documentElement.scrollWidth > window.innerWidth`);
+    const standalonePageOk =
+      standaloneSpeedSortOk && standaloneParetoOk && standaloneAdvMcpOk && !standaloneOverflowX;
+
+    // Close standalone tab (`⌘W`) before Plugin Studio hot-toggle test
+    await cdp.pressKey({ key: 'w', code: 'KeyW', windowsVirtualKeyCode: 87, modifiers: 4 });
+    await sleep(250);
+
     const orchOk =
       drawerHasPort &&
       drawerInViewport &&
@@ -716,12 +809,13 @@ async function main() {
       rpcChecks?.brakeRes?.snapshot?.brakeState === 'closed' &&
       rpcChecks?.cdRes?.ok === true &&
       rpcChecks?.tasksCount >= 0 &&
-      settingsShowsMcp;
+      settingsShowsMcp &&
+      standalonePageOk;
 
     record(
-      '검증 2: 오케스트레이터 UI & RPC 실동작',
+      '검증 2: 오케스트레이터 UI & 단독 페이지 & RPC 실동작',
       orchOk,
-      `mcpPort=:${statusBefore.mcpPort}, slots=${statusBefore.slots.map((s) => `${s.adapterId}:${s.active}/${s.limit}`).join(',')}, quotaStates=${statusBefore.quotaStates.length}, rolesOk=${allRolePreviewsOk}, cliCheckOk=${cliCheckOk}, advCollapsed=${advancedCollapsedInitially}, drawerInViewport=${drawerInViewport}, titlebarOverlaps=${titlebarOverlap.length}, brakeResetOk=${rpcChecks?.brakeRes?.ok}, settingsMcp=${settingsShowsMcp}`
+      `mcpPort=:${statusBefore.mcpPort}, slots=${statusBefore.slots.map((s) => `${s.adapterId}:${s.active}/${s.limit}`).join(',')}, quotaStates=${statusBefore.quotaStates.length}, rolesOk=${allRolePreviewsOk}, cliCheckOk=${cliCheckOk}, advCollapsed=${advancedCollapsedInitially}, drawerInViewport=${drawerInViewport}, titlebarOverlaps=${titlebarOverlap.length}, brakeResetOk=${rpcChecks?.brakeRes?.ok}, settingsMcp=${settingsShowsMcp}, standaloneOk=${standalonePageOk}(speedSort=${standaloneSpeedSortOk},pareto=${standaloneParetoOk},advMcp=${standaloneAdvMcpOk},overflowX=${standaloneOverflowX})`
     );
 
     // =========================================================================
@@ -794,6 +888,7 @@ async function main() {
 
     const afterOffState = await cdp.eval(`(async () => {
       const chipCount = document.querySelectorAll('header button[data-orchestrator-chip="true"]').length;
+      const sidebarEntryCount = document.querySelectorAll('aside button[data-orchestrator-sidebar-entry="true"]').length;
       const drawerCount = document.querySelectorAll('[data-orchestrator-drawer="true"]').length;
       const badgeCount = document.querySelectorAll('[data-orchestrator-composer="true"]').length;
       const snap = await window.deskKernel.introspection.getSnapshot();
@@ -804,7 +899,7 @@ async function main() {
       } catch {
         rpcRejectedWhileOff = true;
       }
-      return { chipCount, drawerCount, badgeCount, lifecycle, rpcRejectedWhileOff };
+      return { chipCount, sidebarEntryCount, drawerCount, badgeCount, lifecycle, rpcRejectedWhileOff };
     })()`);
 
     // Toggle `agent-orchestrator` back ON
@@ -870,6 +965,7 @@ async function main() {
     const studioOk =
       orchCardFound?.ariaChecked === 'true' &&
       afterOffState.chipCount === 0 &&
+      afterOffState.sidebarEntryCount === 0 &&
       afterOffState.drawerCount === 0 &&
       afterOffState.badgeCount === 0 &&
       afterOffState.lifecycle === 'disabled' &&
