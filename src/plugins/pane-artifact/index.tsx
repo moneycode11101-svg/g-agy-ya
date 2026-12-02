@@ -8,6 +8,7 @@ import {
   Eye,
   FileText,
   FolderOpen,
+  Layout,
   RotateCw,
   Rows2,
   Trash2,
@@ -22,6 +23,8 @@ import {
 } from '../../kernel/client';
 import { InlineImageLightbox } from '../pane-chat/AssistantTurnView';
 import { isRenderableLocalImagePath, renderSanitizedMarkdown } from '../pane-chat/sanitizeMarkdown';
+import { InlineHtmlEmbed, InteractiveHtmlFrame } from './InteractiveHtmlFrame';
+import { isHtmlArtifactPath, parseAgentEmbedSegments } from './interactiveHtml';
 import { paneArtifactManifest } from './manifest';
 import { isArtifactPreviewablePath, openLocalArtifactInPane, parseLineRange } from './openArtifact';
 
@@ -43,6 +46,7 @@ interface ArtifactFileSnapshot {
   size?: number;
   mtimeMs?: number;
   isMarkdown?: boolean;
+  isHtml?: boolean;
   isBinary?: boolean;
   tooLarge?: boolean;
   error?: string;
@@ -75,11 +79,14 @@ function createArtifactComponent(ctx: DeskClientContext): React.FC<PaneComponent
     const [snap, setSnap] = useState<ArtifactFileSnapshot | null>(null);
     const [loading, setLoading] = useState(false);
     const [copied, setCopied] = useState(false);
+    const [htmlReloadKey, setHtmlReloadKey] = useState(0);
     const [lightbox, setLightbox] = useState<{ src: string; alt?: string; localPath?: string } | null>(null);
     const sourceContainerRef = useRef<HTMLDivElement | null>(null);
 
     const isMarkdown = Boolean(snap?.isMarkdown);
-    const effectiveMode: 'preview' | 'source' = isMarkdown && !lineStart ? savedMode : isMarkdown ? savedMode : 'source';
+    const isHtml = Boolean(snap?.isHtml || (snap?.ok && isHtmlArtifactPath(snap.filePath || filePath)));
+    const hasPreview = isMarkdown || isHtml;
+    const effectiveMode: 'preview' | 'source' = hasPreview ? savedMode : 'source';
 
     const loadFile = useCallback(async (target: string) => {
       if (!target) {
@@ -126,10 +133,10 @@ function createArtifactComponent(ctx: DeskClientContext): React.FC<PaneComponent
 
     // Switch to source view automatically when explicitly navigating to a `#L10-L20` line range
     useEffect(() => {
-      if (lineStart != null && focusToken > 0 && isMarkdown && savedMode === 'preview') {
+      if (lineStart != null && focusToken > 0 && hasPreview && savedMode === 'preview') {
         updateState({ viewMode: 'source' });
       }
-    }, [focusToken, isMarkdown, lineStart, savedMode, updateState]);
+    }, [focusToken, hasPreview, lineStart, savedMode, updateState]);
 
     // Scroll highlighted line range into view
     useEffect(() => {
@@ -140,9 +147,14 @@ function createArtifactComponent(ctx: DeskClientContext): React.FC<PaneComponent
       }
     }, [effectiveMode, focusToken, lineStart, snap?.ok, snap?.content]);
 
-    const renderedHtml = useMemo(() => {
-      if (!snap?.ok || !snap.isMarkdown || !snap.content) return '';
-      return renderSanitizedMarkdown(snap.content, snap.dirPath || undefined);
+    const renderedMarkdownSegments = useMemo(() => {
+      if (!snap?.ok || !snap.isMarkdown || !snap.content) return [];
+      const baseDir = snap.dirPath || undefined;
+      return parseAgentEmbedSegments(snap.content, baseDir).map((seg) =>
+        seg.type === 'embed'
+          ? seg
+          : { type: 'markdown' as const, html: renderSanitizedMarkdown(seg.text, baseDir) }
+      );
     }, [snap?.content, snap?.dirPath, snap?.isMarkdown, snap?.ok]);
 
     const sourceLines = useMemo(() => {
@@ -227,12 +239,27 @@ function createArtifactComponent(ctx: DeskClientContext): React.FC<PaneComponent
     const handleContextMenu = (e: React.MouseEvent) => {
       e.preventDefault();
       ctx.ui.showContextMenu(e.clientX, e.clientY, [
-        { type: 'item', label: '새로고침', icon: <RotateCw size={13} />, onSelect: () => void loadFile(filePath) },
-        ...(isMarkdown
+        {
+          type: 'item',
+          label: '새로고침',
+          icon: <RotateCw size={13} />,
+          onSelect: () => {
+            setHtmlReloadKey((k) => k + 1);
+            void loadFile(filePath);
+          },
+        },
+        ...(hasPreview
           ? [
               {
                 type: 'item' as const,
-                label: effectiveMode === 'preview' ? '원본 마크다운 보기' : '미리보기로 전환',
+                label:
+                  effectiveMode === 'preview'
+                    ? isHtml
+                      ? '원본 HTML 보기'
+                      : '원본 마크다운 보기'
+                    : isHtml
+                      ? '인터랙티브 미리보기로 전환'
+                      : '미리보기로 전환',
                 icon: effectiveMode === 'preview' ? <Code2 size={13} /> : <Eye size={13} />,
                 onSelect: () => updateState({ viewMode: effectiveMode === 'preview' ? 'source' : 'preview' }),
               },
@@ -260,7 +287,9 @@ function createArtifactComponent(ctx: DeskClientContext): React.FC<PaneComponent
           style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
         >
           <div className="flex items-center gap-2 min-w-0 flex-1">
-            {isMarkdown ? (
+            {isHtml ? (
+              <Layout size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+            ) : isMarkdown ? (
               <FileText size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
             ) : (
               <Code2 size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
@@ -285,7 +314,7 @@ function createArtifactComponent(ctx: DeskClientContext): React.FC<PaneComponent
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            {isMarkdown && snap?.ok && (
+            {hasPreview && snap?.ok && (
               <div
                 className="flex items-center p-0.5 rounded-md border mr-1"
                 style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
@@ -333,7 +362,10 @@ function createArtifactComponent(ctx: DeskClientContext): React.FC<PaneComponent
 
             <button
               type="button"
-              onClick={() => void loadFile(filePath)}
+              onClick={() => {
+                setHtmlReloadKey((k) => k + 1);
+                void loadFile(filePath);
+              }}
               className="p-1 rounded cursor-pointer hover:bg-[var(--surface-active)] transition-colors"
               style={{ color: 'var(--muted)' }}
               title="새로고침 (파일 변경 시 자동 갱신됨)"
@@ -403,14 +435,28 @@ function createArtifactComponent(ctx: DeskClientContext): React.FC<PaneComponent
           <div className="flex-1 flex items-center justify-center text-xs" style={{ color: 'var(--muted)' }}>
             불러오는 중…
           </div>
+        ) : effectiveMode === 'preview' && isHtml && typeof snap.content === 'string' ? (
+          <InteractiveHtmlFrame
+            html={snap.content}
+            mode="standalone"
+            title={fileName}
+            reloadKey={htmlReloadKey}
+          />
         ) : effectiveMode === 'preview' && snap.isMarkdown ? (
           <div className="flex-1 min-h-0 overflow-y-auto scroll-thin">
-            <div className="max-w-[780px] mx-auto px-6 py-5">
-              <div
-                className="md-prose text-[14px] leading-relaxed"
-                onClick={handleProseClick}
-                dangerouslySetInnerHTML={{ __html: renderedHtml }}
-              />
+            <div className="max-w-[780px] mx-auto px-6 py-5 space-y-2">
+              {renderedMarkdownSegments.map((seg, idx) =>
+                seg.type === 'embed' ? (
+                  <InlineHtmlEmbed key={`md-embed-${idx}-${seg.filePath}`} filePath={seg.filePath} groupId={groupId} />
+                ) : (
+                  <div
+                    key={`md-prose-${idx}`}
+                    className="md-prose text-[14px] leading-relaxed"
+                    onClick={handleProseClick}
+                    dangerouslySetInnerHTML={{ __html: seg.html }}
+                  />
+                )
+              )}
             </div>
           </div>
         ) : (

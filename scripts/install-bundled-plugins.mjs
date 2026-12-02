@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const BUNDLED_ROOT = path.join(REPO_ROOT, 'bundled-plugins');
-const PLUGIN_IDS = ['korean-pack', 'token-band'];
+const PLUGIN_IDS = ['korean-pack', 'token-band', 'generative-ui'];
 const EXECUTABLE_REL_PATHS = ['bin/run-node.sh', 'cli/statusline.sh'];
 
 const force = process.argv.includes('--force');

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const BUNDLED_AGY_PLUGIN_IDS = ['korean-pack', 'token-band'] as const;
+export const BUNDLED_AGY_PLUGIN_IDS = ['korean-pack', 'token-band', 'generative-ui'] as const;
 
 interface SeedMarkerDocument {
   schemaVersion: 1;

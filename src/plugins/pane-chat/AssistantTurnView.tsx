@@ -25,6 +25,8 @@ import type { ChatBlock, ChatMessage, ChatStepItem, ToolCallItem } from '../../s
 import { fmtAgo } from '../../utils/formatKo';
 import { isRenderableLocalImagePath, renderSanitizedMarkdown } from './sanitizeMarkdown';
 import { MessageAttachmentGrid } from './AttachmentThumbnail';
+import { InlineHtmlEmbed } from '../pane-artifact/InteractiveHtmlFrame';
+import { parseAgentEmbedSegments } from '../pane-artifact/interactiveHtml';
 import { isArtifactPreviewablePath, openLocalArtifactInPane, parseLineRange } from '../pane-artifact/openArtifact';
 
 function formatElapsedKo(ms: number): string {
@@ -383,10 +385,49 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
     };
   }, [blocks]);
 
-  const finalHtml = useMemo(
-    () => (finalTextBlock ? renderSanitizedMarkdown(finalTextBlock.text, cwd) : ''),
-    [finalTextBlock, cwd]
-  );
+  const renderedFinalSegments = useMemo(() => {
+    if (!finalTextBlock) return [];
+    return parseAgentEmbedSegments(finalTextBlock.text, cwd).map((seg) =>
+      seg.type === 'embed'
+        ? seg
+        : { type: 'markdown' as const, html: renderSanitizedMarkdown(seg.text, cwd) }
+    );
+  }, [finalTextBlock, cwd]);
+
+  const renderMarkdownWithEmbeds = (
+    text: string,
+    proseClassName: string,
+    proseStyle?: React.CSSProperties
+  ) => {
+    const segs = parseAgentEmbedSegments(text, cwd);
+    if (segs.length === 1 && segs[0].type === 'markdown') {
+      return (
+        <div
+          className={proseClassName}
+          style={proseStyle}
+          onClick={handleProseClick}
+          dangerouslySetInnerHTML={{ __html: renderSanitizedMarkdown(segs[0].text, cwd) }}
+        />
+      );
+    }
+    return (
+      <div className="space-y-1.5 min-w-0">
+        {segs.map((seg, segIdx) =>
+          seg.type === 'embed' ? (
+            <InlineHtmlEmbed key={`embed-${segIdx}-${seg.filePath}`} filePath={seg.filePath} groupId={groupId} />
+          ) : (
+            <div
+              key={`md-${segIdx}`}
+              className={proseClassName}
+              style={proseStyle}
+              onClick={handleProseClick}
+              dangerouslySetInnerHTML={{ __html: renderSanitizedMarkdown(seg.text, cwd) }}
+            />
+          )
+        )}
+      </div>
+    );
+  };
 
   const handleProseClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
@@ -527,13 +568,11 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
     }
     // Intermediate progress text between tool steps (styled quieter than final response, just like vanilla Antigravity)
     return (
-      <div
-        key={block.id || idx}
-        className="md-prose text-[13px] leading-relaxed opacity-85"
-        style={{ color: 'var(--fg-soft)' }}
-        onClick={handleProseClick}
-        dangerouslySetInnerHTML={{ __html: renderSanitizedMarkdown(block.text, cwd) }}
-      />
+      <React.Fragment key={block.id || idx}>
+        {renderMarkdownWithEmbeds(block.text, 'md-prose text-[13px] leading-relaxed opacity-85', {
+          color: 'var(--fg-soft)',
+        })}
+      </React.Fragment>
     );
   };
 
@@ -586,13 +625,34 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
         )
       )}
 
-      {/* 3. 최종 응답 마크다운 */}
+      {/* 3. 최종 응답 마크다운 + 인라인 인터랙티브 `<agent-embed>` 위젯 */}
       {finalTextBlock && (
-        <div
-          className="md-prose break-words"
-          onClick={handleProseClick}
-          dangerouslySetInnerHTML={{ __html: finalHtml }}
-        />
+        renderedFinalSegments.length === 1 && renderedFinalSegments[0].type === 'markdown' ? (
+          <div
+            className="md-prose break-words"
+            onClick={handleProseClick}
+            dangerouslySetInnerHTML={{ __html: renderedFinalSegments[0].html }}
+          />
+        ) : (
+          <div className="space-y-1.5 min-w-0">
+            {renderedFinalSegments.map((seg, segIdx) =>
+              seg.type === 'embed' ? (
+                <InlineHtmlEmbed
+                  key={`final-embed-${segIdx}-${seg.filePath}`}
+                  filePath={seg.filePath}
+                  groupId={groupId}
+                />
+              ) : (
+                <div
+                  key={`final-md-${segIdx}`}
+                  className="md-prose break-words"
+                  onClick={handleProseClick}
+                  dangerouslySetInnerHTML={{ __html: seg.html }}
+                />
+              )
+            )}
+          </div>
+        )
       )}
 
       {lightbox && (

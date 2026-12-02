@@ -1,0 +1,10 @@
+{
+  "name": "generative-ui",
+  "displayName": "Generative UI (인터랙티브 HTML 아티팩트)",
+  "version": "1.0.0",
+  "description": "채팅창 인라인(<agent-embed>) 및 우측 아티팩트 패인에서 직접 조작 가능한 인터랙티브 HTML 목업·위젯·다이어그램을 렌더링합니다.",
+  "suggestedPrompts": [
+    "이 화면 설계를 인터랙티브 UI 목업으로 먼저 만들어줘",
+    "상태 전환 흐름을 직접 눌러볼 수 있는 위젯으로 그려줘"
+  ]
+}

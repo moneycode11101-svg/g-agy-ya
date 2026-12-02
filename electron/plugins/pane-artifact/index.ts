@@ -6,6 +6,7 @@ import { paneArtifactManifest } from '../../../src/plugins/pane-artifact/manifes
 
 const MAX_ARTIFACT_READ_BYTES = 2 * 1024 * 1024; // 2 MB text preview cap
 const MARKDOWN_EXT_RE = /\.(md|mdx|markdown)$/i;
+const HTML_EXT_RE = /\.html?$/i;
 
 export interface ArtifactFileSnapshot {
   ok: boolean;
@@ -17,6 +18,7 @@ export interface ArtifactFileSnapshot {
   size?: number;
   mtimeMs?: number;
   isMarkdown?: boolean;
+  isHtml?: boolean;
   isBinary?: boolean;
   tooLarge?: boolean;
   error?: string;
@@ -105,6 +107,7 @@ function readArtifactFile(rawPath: string): ArtifactFileSnapshot {
       size: stat.size,
       mtimeMs: stat.mtimeMs,
       isMarkdown: MARKDOWN_EXT_RE.test(resolved),
+      isHtml: HTML_EXT_RE.test(resolved),
     };
   } catch (err) {
     return {
