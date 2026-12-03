@@ -886,7 +886,7 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
               협업 모드 & 안전 제어
             </h2>
             <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
-              채팅창 하단 스위치와 실시간 동기화됩니다
+              새 채팅 기본값 · 각 채팅창 하단에서 세션별로 독립 설정할 수 있습니다
             </span>
           </div>
 

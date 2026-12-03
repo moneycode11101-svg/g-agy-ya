@@ -29,6 +29,7 @@ import {
   type RouteResolutionDecision,
   type RouteResolutionRequest,
   type SessionInjectionResult,
+  type SessionOrchestrationOverride,
   type WatchdogStage,
 } from '../../../src/plugins/agent-orchestrator/types';
 import { resolveEffectiveRecipe } from '../../../src/plugins/agent-orchestrator/benchmarks';
@@ -139,6 +140,8 @@ interface SessionContextInfo {
   readonly mode: ChatMode;
   readonly model?: string;
   readonly effort?: string;
+  readonly orchestrationMode?: OrchestrationMode;
+  readonly moonshotBoost?: boolean;
 }
 
 interface MutableTaskState {
@@ -151,6 +154,8 @@ interface MutableTaskState {
   readonly parentSessionId: string;
   readonly parentAdapterId: AgentAdapterId;
   readonly parentMode: ChatMode;
+  readonly orchestrationMode: OrchestrationMode;
+  readonly moonshotBoost: boolean;
   readonly childSessionId: string;
   readonly cwd: string;
   readonly addDirs?: readonly string[];
@@ -405,6 +410,10 @@ export class OrchestratorCoreService implements OrchestratorHostService {
   private readonly taskByClientRequestId = new Map<string, string>();
   private readonly sessionScopes = new Map<string, { scope: McpCallerScope; signature: string }>();
   private readonly sessionContext = new Map<string, SessionContextInfo>();
+  private readonly sessionOverrides = new Map<
+    string,
+    { orchestrationMode?: OrchestrationMode; moonshotBoost?: boolean }
+  >();
   private readonly consumedWaitTasks = new Set<string>();
   private readonly deferredInboxBatches = new Map<string, string[]>();
   private readonly deferredInboxLock = new KeyedLock();
@@ -600,6 +609,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     this.yieldQueue.clear();
     this.cooldowns.dispose();
     this.sessionScopes.clear();
+    this.sessionOverrides.clear();
     this.deferredInboxBatches.clear();
     this.recipientDoneSeq.clear();
     await this.mcpServer.stop();
@@ -674,34 +684,159 @@ export class OrchestratorCoreService implements OrchestratorHostService {
   // OrchestratorHostService Implementation
   // ==========================================================================
 
+  private resolveSessionOrchestration(
+    tabSessionId: string,
+    opts?: {
+      explicitMode?: OrchestrationMode;
+      explicitMoonshot?: boolean;
+      scopeMode?: OrchestrationMode;
+      scopeMoonshot?: boolean;
+    }
+  ): SessionOrchestrationOverride {
+    const cfg = this.getEffectiveConfig();
+    const override = this.sessionOverrides.get(tabSessionId);
+    const ctxInfo = this.sessionContext.get(tabSessionId);
+    const orchestrationMode = normalizeOrchestrationMode(
+      opts?.explicitMode ??
+        override?.orchestrationMode ??
+        opts?.scopeMode ??
+        ctxInfo?.orchestrationMode ??
+        cfg.orchestrationMode
+    );
+    const moonshotBoost =
+      typeof opts?.explicitMoonshot === 'boolean'
+        ? opts.explicitMoonshot
+        : typeof override?.moonshotBoost === 'boolean'
+          ? override.moonshotBoost
+          : typeof opts?.scopeMoonshot === 'boolean'
+            ? opts.scopeMoonshot
+            : typeof ctxInfo?.moonshotBoost === 'boolean'
+              ? ctxInfo.moonshotBoost
+              : Boolean(cfg.moonshotBoost);
+    return { orchestrationMode, moonshotBoost };
+  }
+
+  setSessionMode(
+    tabSessionId: string,
+    opts: { orchestrationMode?: OrchestrationMode; moonshotBoost?: boolean }
+  ): SessionOrchestrationOverride {
+    const sid = (tabSessionId || '').trim();
+    if (!sid) {
+      const cfg = this.getEffectiveConfig();
+      return {
+        orchestrationMode: cfg.orchestrationMode ?? 'efficiency',
+        moonshotBoost: Boolean(cfg.moonshotBoost),
+      };
+    }
+
+    const prev = this.sessionOverrides.get(sid) ?? {};
+    const nextOverride = {
+      orchestrationMode:
+        opts.orchestrationMode !== undefined
+          ? normalizeOrchestrationMode(opts.orchestrationMode)
+          : prev.orchestrationMode,
+      moonshotBoost:
+        typeof opts.moonshotBoost === 'boolean' ? opts.moonshotBoost : prev.moonshotBoost,
+    };
+    this.sessionOverrides.set(sid, nextOverride);
+
+    const resolved = this.resolveSessionOrchestration(sid);
+
+    const prevCtx = this.sessionContext.get(sid);
+    if (prevCtx) {
+      this.sessionContext.set(sid, {
+        ...prevCtx,
+        orchestrationMode: resolved.orchestrationMode,
+        moonshotBoost: resolved.moonshotBoost,
+      });
+    }
+
+    // If a root session switches to solo, immediately revoke its previously issued MCP scope token.
+    if (resolved.orchestrationMode === 'solo') {
+      const existing = this.sessionScopes.get(sid);
+      if (existing && existing.scope.depth === 0) {
+        this.mcpServer.revokeScope(existing.scope.token);
+        this.sessionScopes.delete(sid);
+      }
+    }
+
+    this.emitStateSnapshot();
+    return resolved;
+  }
+
+  clearSessionMode(tabSessionId: string): void {
+    const sid = (tabSessionId || '').trim();
+    if (!sid) return;
+    const hadOverride = this.sessionOverrides.delete(sid);
+    this.sessionContext.delete(sid);
+    const existing = this.sessionScopes.get(sid);
+    if (existing) {
+      this.mcpServer.revokeScope(existing.scope.token);
+      this.sessionScopes.delete(sid);
+    }
+    if (hadOverride) {
+      this.emitStateSnapshot();
+    }
+  }
+
   prepareSessionInjection(params: {
     tabSessionId: string;
     adapterId: AgentAdapterId;
     cwd: string;
     mode: ChatMode;
+    orchestrationMode?: OrchestrationMode;
+    moonshotBoost?: boolean;
     delegatedFrom?: AgentDelegationMetadata;
   }): SessionInjectionResult | null {
     const cfg = this.getEffectiveConfig();
     const depth = params.delegatedFrom?.depth ?? 0;
-    const mode = cfg.orchestrationMode ?? 'efficiency';
+
+    if (params.orchestrationMode !== undefined || typeof params.moonshotBoost === 'boolean') {
+      const prev = this.sessionOverrides.get(params.tabSessionId) ?? {};
+      this.sessionOverrides.set(params.tabSessionId, {
+        orchestrationMode:
+          params.orchestrationMode !== undefined
+            ? normalizeOrchestrationMode(params.orchestrationMode)
+            : prev.orchestrationMode,
+        moonshotBoost:
+          typeof params.moonshotBoost === 'boolean' ? params.moonshotBoost : prev.moonshotBoost,
+      });
+    }
+
+    const resolved = this.resolveSessionOrchestration(params.tabSessionId, {
+      explicitMode: params.orchestrationMode,
+      explicitMoonshot: params.moonshotBoost,
+    });
+    const mode = resolved.orchestrationMode;
+    const moonshotBoost = resolved.moonshotBoost;
+
+    this.sessionContext.set(params.tabSessionId, {
+      adapterId: params.adapterId,
+      cwd: params.cwd,
+      mode: params.mode,
+      orchestrationMode: mode,
+      moonshotBoost,
+    });
+
     if (
       !cfg.enabled ||
       !cfg.enableMcpInjection ||
       !this.mcpServer.isListening ||
       (depth === 0 && mode === 'solo')
     ) {
+      if (depth === 0) {
+        const existing = this.sessionScopes.get(params.tabSessionId);
+        if (existing) {
+          this.mcpServer.revokeScope(existing.scope.token);
+          this.sessionScopes.delete(params.tabSessionId);
+        }
+      }
       return null;
     }
 
-    this.sessionContext.set(params.tabSessionId, {
-      adapterId: params.adapterId,
-      cwd: params.cwd,
-      mode: params.mode,
-    });
-
     const maxDepth = Math.min(4, params.delegatedFrom?.maxDepth ?? cfg.maxDelegationDepth);
     const parentTaskId = params.delegatedFrom?.taskId ?? null;
-    const signature = `${params.adapterId}|${params.cwd}|${params.mode}|${depth}|${maxDepth}|${parentTaskId ?? ''}`;
+    const signature = `${params.adapterId}|${params.cwd}|${params.mode}|${depth}|${maxDepth}|${parentTaskId ?? ''}|${mode}|${moonshotBoost ? 1 : 0}`;
 
     const existing = this.sessionScopes.get(params.tabSessionId);
     let scope: McpCallerScope;
@@ -716,6 +851,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         adapterId: params.adapterId,
         cwd: params.cwd,
         mode: params.mode,
+        orchestrationMode: mode,
+        moonshotBoost,
         depth,
         maxDepth,
         parentTaskId,
@@ -728,6 +865,9 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       nodeExecPath: this.opts.nodeExecPath,
     });
 
+    const effectiveRecipePreset: OrchestrationRecipeId =
+      mode === (cfg.orchestrationMode ?? 'efficiency') ? (cfg.recipePreset ?? 'auto') : 'auto';
+
     return {
       mcpServer,
       systemPromptAppend: buildOrchestratorSystemPromptAppend({
@@ -736,8 +876,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         parentTaskId,
         callerAdapterId: params.adapterId,
         orchestrationMode: mode,
-        moonshotBoost: Boolean(cfg.moonshotBoost),
-        recipePreset: cfg.recipePreset ?? 'auto',
+        moonshotBoost,
+        recipePreset: effectiveRecipePreset,
       }),
     };
   }
@@ -882,6 +1022,11 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       .map((a) => a.id);
     const brakeInfo = this.brake.getState();
 
+    const sessionModes: Record<string, SessionOrchestrationOverride> = {};
+    for (const sid of this.sessionOverrides.keys()) {
+      sessionModes[sid] = this.resolveSessionOrchestration(sid);
+    }
+
     return {
       enabled: cfg.enabled,
       mcpListening: this.mcpServer.isListening,
@@ -889,6 +1034,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       orchestrationMode: cfg.orchestrationMode ?? 'efficiency',
       moonshotBoost: Boolean(cfg.moonshotBoost),
       recipePreset: cfg.recipePreset ?? 'auto',
+      sessionModes,
       installedAdapters,
       activeTaskCount,
       queuedTaskCount,
@@ -928,6 +1074,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       pinDirect: req?.pinDirect,
       callerAdapterId: req?.callerAdapterId,
       reservePolicy: req?.reservePolicy ?? cfg.usageReservePolicy,
+      orchestrationMode: req?.orchestrationMode,
     });
   }
 
@@ -950,10 +1097,13 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     },
     input: DelegateTaskInput
   ): Promise<DelegateTaskResult> {
+    const prevCtx = this.sessionContext.get(caller.tabSessionId);
     this.sessionContext.set(caller.tabSessionId, {
       adapterId: caller.adapterId,
       cwd: caller.cwd,
       mode: caller.mode,
+      ...(prevCtx?.orchestrationMode ? { orchestrationMode: prevCtx.orchestrationMode } : {}),
+      ...(typeof prevCtx?.moonshotBoost === 'boolean' ? { moonshotBoost: prevCtx.moonshotBoost } : {}),
     });
     const cfg = this.getEffectiveConfig();
     const syntheticScope: McpCallerScope = {
@@ -1035,6 +1185,11 @@ export class OrchestratorCoreService implements OrchestratorHostService {
 
     // 5. QuotaRouter 6-step resolution.
     const role: OrchestratorRole = input.role ?? 'general';
+    const callerOrch = this.resolveSessionOrchestration(caller.tabSessionId, {
+      scopeMode: caller.orchestrationMode,
+      scopeMoonshot: caller.moonshotBoost,
+    });
+    const effectiveOrchMode = callerOrch.orchestrationMode;
     const routeDecision = this.router.resolve({
       role,
       targetAdapter: input.targetAdapter,
@@ -1043,6 +1198,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       pinDirect: input.pinDirect,
       callerAdapterId: caller.adapterId,
       reservePolicy: cfg.usageReservePolicy,
+      orchestrationMode: effectiveOrchMode,
     });
 
     this.opts.onRouteDecided?.({ ...routeDecision, role });
@@ -1106,9 +1262,9 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       (input.effort && input.effort !== 'default' ? input.effort : undefined) ??
       (role === 'fast'
         ? 'low'
-        : cfg.orchestrationMode === 'efficiency'
+        : effectiveOrchMode === 'efficiency'
           ? 'medium'
-          : cfg.orchestrationMode === 'performance'
+          : effectiveOrchMode === 'performance'
             ? 'high'
             : 'default');
 
@@ -1122,6 +1278,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       parentSessionId: caller.tabSessionId,
       parentAdapterId: caller.adapterId,
       parentMode: caller.mode,
+      orchestrationMode: effectiveOrchMode,
+      moonshotBoost: callerOrch.moonshotBoost,
       childSessionId,
       cwd,
       addDirs: input.addDirs ? [...input.addDirs] : undefined,
@@ -1593,6 +1751,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
           adapterId: task.adapterId,
           cwd: task.cwd,
           mode: task.mode,
+          orchestrationMode: task.orchestrationMode,
+          moonshotBoost: task.moonshotBoost,
           depth: task.depth,
           maxDepth: task.maxDepth,
           parentTaskId: task.taskId,
@@ -1826,6 +1986,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         role: task.role,
         callerAdapterId: task.parentAdapterId,
         reservePolicy: cfg.usageReservePolicy,
+        orchestrationMode: task.orchestrationMode,
       });
       if (
         nextRoute.ok &&
@@ -2410,10 +2571,17 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         fallbacks: snap.fallbacks.map((f) => `${f.adapterId}/${f.model}`),
       };
     }
+    const resolvedScopeOrch = scope
+      ? this.resolveSessionOrchestration(scope.tabSessionId, {
+          scopeMode: scope.orchestrationMode,
+          scopeMoonshot: scope.moonshotBoost,
+        })
+      : null;
     return {
       ok: true,
       server: ORCHESTRATOR_MCP_SERVER_NAME,
-      orchestrationMode: status.orchestrationMode,
+      orchestrationMode: resolvedScopeOrch?.orchestrationMode ?? status.orchestrationMode,
+      moonshotBoost: resolvedScopeOrch?.moonshotBoost ?? status.moonshotBoost,
       recipePreset: status.recipePreset,
       tools: ORCHESTRATOR_MCP_TOOLS.map((t) => t.name),
       caller: scope
@@ -2474,6 +2642,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       }
 
       const doneSeqBefore = this.recipientDoneSeq.get(recipientId) ?? 0;
+      const recipientOrch = this.resolveSessionOrchestration(recipientId);
       try {
         // Always deliver completion/inbox reports as `follow_up` so an active turn is NEVER interrupted.
         const res = await adapter.sendPrompt({
@@ -2484,6 +2653,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
           model: ctx.model ?? 'default',
           effort: ctx.effort ?? 'default',
           mode: ctx.mode,
+          orchestrationMode: recipientOrch.orchestrationMode,
+          moonshotBoost: recipientOrch.moonshotBoost,
           deliveryMode: 'follow_up',
         });
         if (res && !res.ok && res.steerRefused) {
@@ -2527,6 +2698,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
 
       const combined = queued.join('\n\n');
       const doneSeqBefore = this.recipientDoneSeq.get(recipientId) ?? 0;
+      const recipientOrch = this.resolveSessionOrchestration(recipientId);
       try {
         const res = await adapter.sendPrompt({
           tabSessionId: recipientId,
@@ -2536,6 +2708,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
           model: ctx.model ?? 'default',
           effort: ctx.effort ?? 'default',
           mode: ctx.mode,
+          orchestrationMode: recipientOrch.orchestrationMode,
+          moonshotBoost: recipientOrch.moonshotBoost,
           deliveryMode: 'follow_up',
         });
         if (res && !res.ok && res.steerRefused) {

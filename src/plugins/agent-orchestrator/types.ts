@@ -3,7 +3,9 @@ import type {
   AgentDelegationMetadata,
   McpServerInjection,
 } from '../../shared/agentProtocol';
-import type { AgentErrorClass, ChatMode } from '../../shared/types';
+import type { AgentErrorClass, ChatMode, OrchestrationMode } from '../../shared/types';
+
+export type { OrchestrationMode };
 
 export const ORCHESTRATOR_PLUGIN_ID = 'agent-orchestrator' as const;
 export const ORCHESTRATOR_SERVICE_TOKEN = 'agent-orchestrator' as const;
@@ -18,6 +20,8 @@ export const ORCHESTRATOR_RPC = {
   COOLDOWNS_CLEAR: 'agent-orchestrator:cooldowns.clear',
   BRAKE_RESET: 'agent-orchestrator:brake.reset',
   CLI_CHECK: 'agent-orchestrator:cli.check',
+  SESSION_MODE_SET: 'agent-orchestrator:session.setMode',
+  SESSION_MODE_CLEAR: 'agent-orchestrator:session.clearMode',
 } as const;
 
 export const ORCHESTRATOR_BUS = {
@@ -33,7 +37,10 @@ export const ORCHESTRATOR_BUS = {
 
 export type OrchestratorRole = 'planner' | 'coder' | 'reviewer' | 'researcher' | 'fast' | 'general';
 
-export type OrchestrationMode = 'solo' | 'efficiency' | 'performance';
+export interface SessionOrchestrationOverride {
+  readonly orchestrationMode: OrchestrationMode;
+  readonly moonshotBoost: boolean;
+}
 
 export type OrchestrationRecipeId =
   | 'auto'
@@ -102,6 +109,7 @@ export interface RouteResolutionRequest {
   readonly pinDirect?: boolean;
   readonly callerAdapterId?: AgentAdapterId;
   readonly reservePolicy?: UsageReservePolicy;
+  readonly orchestrationMode?: OrchestrationMode;
 }
 
 export interface RouteResolutionDecision {
@@ -143,6 +151,8 @@ export interface McpCallerScope {
   readonly adapterId: AgentAdapterId;
   readonly cwd: string;
   readonly mode: ChatMode;
+  readonly orchestrationMode?: OrchestrationMode;
+  readonly moonshotBoost?: boolean;
   readonly depth: number;
   readonly maxDepth: number;
   readonly parentTaskId: string | null;
@@ -300,6 +310,7 @@ export interface OrchestratorStatusSnapshot {
   readonly orchestrationMode?: OrchestrationMode;
   readonly moonshotBoost?: boolean;
   readonly recipePreset?: OrchestrationRecipeId;
+  readonly sessionModes?: Readonly<Record<string, SessionOrchestrationOverride>>;
   readonly installedAdapters?: readonly AgentAdapterId[];
   readonly activeTaskCount: number;
   readonly queuedTaskCount: number;
@@ -327,8 +338,15 @@ export interface OrchestratorHostService {
     adapterId: AgentAdapterId;
     cwd: string;
     mode: ChatMode;
+    orchestrationMode?: OrchestrationMode;
+    moonshotBoost?: boolean;
     delegatedFrom?: AgentDelegationMetadata;
   }): SessionInjectionResult | null;
+  setSessionMode(
+    tabSessionId: string,
+    opts: { orchestrationMode?: OrchestrationMode; moonshotBoost?: boolean }
+  ): SessionOrchestrationOverride;
+  clearSessionMode(tabSessionId: string): void;
   getStatusSnapshot(): OrchestratorStatusSnapshot;
   delegateFromHost(
     caller: {

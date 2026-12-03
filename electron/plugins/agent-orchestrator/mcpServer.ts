@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { AgentAdapterId, McpServerInjection } from '../../../src/shared/agentProtocol';
-import type { ChatMode } from '../../../src/shared/types';
+import type { ChatMode, OrchestrationMode } from '../../../src/shared/types';
 import {
   ORCHESTRATOR_MCP_SERVER_NAME,
   type McpCallerScope,
@@ -231,6 +231,8 @@ export interface IssueScopeInput {
   readonly adapterId: AgentAdapterId;
   readonly cwd: string;
   readonly mode: ChatMode;
+  readonly orchestrationMode?: OrchestrationMode;
+  readonly moonshotBoost?: boolean;
   readonly depth?: number;
   readonly maxDepth?: number;
   readonly parentTaskId?: string | null;
@@ -391,6 +393,8 @@ export class OrchestratorMcpServer {
       adapterId: input.adapterId,
       cwd: input.cwd,
       mode: input.mode,
+      ...(input.orchestrationMode ? { orchestrationMode: input.orchestrationMode } : {}),
+      ...(typeof input.moonshotBoost === 'boolean' ? { moonshotBoost: input.moonshotBoost } : {}),
       depth: Math.max(0, Math.floor(input.depth ?? 0)),
       maxDepth: Math.max(1, Math.min(4, Math.floor(input.maxDepth ?? 3))),
       parentTaskId: input.parentTaskId ?? null,

@@ -2158,4 +2158,212 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       await service.dispose();
     }
   });
+
+  it('isolates orchestrationMode and moonshotBoost per tabSessionId without mutating global config or sibling sessions', async () => {
+    const seenEffortsByPrompt = new Map<string, string>();
+    let serviceRef: OrchestratorCoreService | null = null;
+
+    const { registry, codex } = makeHealthyRegistry((ev) => serviceRef?.onAgentEvent(ev));
+    codex.setHandler(async (req) => {
+      seenEffortsByPrompt.set(req.prompt, req.effort || '');
+      setTimeout(() => {
+        serviceRef?.onAgentEvent({
+          type: 'tool_use',
+          tabSessionId: req.tabSessionId,
+          tool: { id: `t-${req.tabSessionId}`, name: 'Edit', status: 'running' },
+        });
+        serviceRef?.onAgentEvent({
+          type: 'text_delta',
+          tabSessionId: req.tabSessionId,
+          delta: `OK:${req.prompt}`,
+        });
+        serviceRef?.onAgentEvent({
+          type: 'done',
+          tabSessionId: req.tabSessionId,
+          exitCode: 0,
+        });
+      }, 40);
+      return { ok: true };
+    });
+
+    // Global default stays `efficiency` with moonshot OFF throughout the entire test
+    const cfg: OrchestratorPluginConfig = {
+      ...DEFAULT_ORCHESTRATOR_CONFIG,
+      orchestrationMode: 'efficiency',
+      moonshotBoost: false,
+    };
+    const service = new OrchestratorCoreService({
+      adapters: registry,
+      getConfig: () => cfg,
+      stdioBridgePath: resolveBuiltStdioBridgePath(),
+    });
+    serviceRef = service;
+    await service.start();
+
+    try {
+      // 1. Session A overrides to `solo`, Session B stays `efficiency`, Session C overrides to `performance + moonshot`
+      const soloInj = service.prepareSessionInjection({
+        tabSessionId: 'sess-solo',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'solo',
+        moonshotBoost: false,
+      });
+      const effInj = service.prepareSessionInjection({
+        tabSessionId: 'sess-eff',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'efficiency',
+        moonshotBoost: false,
+      });
+      const perfInj = service.prepareSessionInjection({
+        tabSessionId: 'sess-perf',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'performance',
+        moonshotBoost: true,
+      });
+
+      assert.equal(soloInj, null, 'solo session must receive zero MCP injection even when global mode is efficiency');
+      assert.ok(effInj);
+      assert.match(effInj.systemPromptAppend ?? '', /Mode: EFFICIENCY/);
+      assert.equal((effInj.systemPromptAppend ?? '').includes('Moonshot Boost'), false);
+      assert.ok(perfInj);
+      assert.match(perfInj.systemPromptAppend ?? '', /Mode: PERFORMANCE/);
+      assert.match(perfInj.systemPromptAppend ?? '', /Moonshot Boost \(ON\)/);
+
+      // Snapshot keeps global default untouched while tracking per-session overrides
+      const snap = service.getStatusSnapshot();
+      assert.equal(snap.orchestrationMode, 'efficiency');
+      assert.equal(snap.moonshotBoost, false);
+      assert.equal(snap.sessionModes?.['sess-solo']?.orchestrationMode, 'solo');
+      assert.equal(snap.sessionModes?.['sess-eff']?.orchestrationMode, 'efficiency');
+      assert.equal(snap.sessionModes?.['sess-perf']?.orchestrationMode, 'performance');
+      assert.equal(snap.sessionModes?.['sess-perf']?.moonshotBoost, true);
+
+      // 2. Concurrent delegations from Session B (`efficiency`) and Session C (`performance`) calibrate effort independently
+      const effAuth = { Authorization: effInj.mcpServer.http!.headers!.Authorization! };
+      const perfAuth = { Authorization: perfInj.mcpServer.http!.headers!.Authorization! };
+
+      const [effRes, perfRes, effCapRes, perfCapRes] = await Promise.all([
+        httpPostRaw(
+          service.mcpEndpointUrl,
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1001,
+            method: 'tools/call',
+            params: {
+              name: 'delegate_task',
+              arguments: { role: 'coder', prompt: 'from-eff-session', waitMode: 'wait' },
+            },
+          }),
+          effAuth
+        ),
+        httpPostRaw(
+          service.mcpEndpointUrl,
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1002,
+            method: 'tools/call',
+            params: {
+              name: 'delegate_task',
+              arguments: { role: 'coder', prompt: 'from-perf-session', waitMode: 'wait' },
+            },
+          }),
+          perfAuth
+        ),
+        httpPostRaw(
+          service.mcpEndpointUrl,
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1003,
+            method: 'tools/call',
+            params: { name: 'orchestrator_capabilities', arguments: {} },
+          }),
+          effAuth
+        ),
+        httpPostRaw(
+          service.mcpEndpointUrl,
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1004,
+            method: 'tools/call',
+            params: { name: 'orchestrator_capabilities', arguments: {} },
+          }),
+          perfAuth
+        ),
+      ]);
+
+      assert.equal(effRes.status, 200);
+      assert.equal(perfRes.status, 200);
+      assert.equal(seenEffortsByPrompt.get('from-eff-session'), 'medium');
+      assert.equal(seenEffortsByPrompt.get('from-perf-session'), 'high');
+
+      const effCap = JSON.parse(JSON.parse(effCapRes.body).result.content[0].text);
+      const perfCap = JSON.parse(JSON.parse(perfCapRes.body).result.content[0].text);
+      assert.equal(effCap.orchestrationMode, 'efficiency');
+      assert.equal(effCap.moonshotBoost, false);
+      assert.equal(perfCap.orchestrationMode, 'performance');
+      assert.equal(perfCap.moonshotBoost, true);
+
+      // 3. Switching ONLY Session B to `solo` revokes Session B's MCP token while Session C remains fully active
+      service.setSessionMode('sess-eff', { orchestrationMode: 'solo' });
+      const revokedEffPing = await httpPostRaw(
+        service.mcpEndpointUrl,
+        JSON.stringify({ jsonrpc: '2.0', id: 1005, method: 'ping' }),
+        effAuth
+      );
+      assert.equal(revokedEffPing.status, 401, 'revoked solo session token must fail with 401');
+
+      const stillAlivePerfPing = await httpPostRaw(
+        service.mcpEndpointUrl,
+        JSON.stringify({ jsonrpc: '2.0', id: 1006, method: 'ping' }),
+        perfAuth
+      );
+      assert.equal(stillAlivePerfPing.status, 200, 'sibling session token must remain unaffected');
+
+      // 4. Clearing session mode removes its override cleanly
+      service.clearSessionMode('sess-solo');
+      assert.equal(service.getStatusSnapshot().sessionModes?.['sess-solo'], undefined);
+
+      // 5. Global `performance_opus` recipe must NOT hijack an `efficiency`-overridden session's coder route
+      const opusCfg: OrchestratorPluginConfig = {
+        ...DEFAULT_ORCHESTRATOR_CONFIG,
+        orchestrationMode: 'performance',
+        recipePreset: 'performance_opus',
+      };
+      const opusService = new OrchestratorCoreService({
+        adapters: registry,
+        getConfig: () => opusCfg,
+        stdioBridgePath: resolveBuiltStdioBridgePath(),
+      });
+      await opusService.start();
+      try {
+        const effRoute = opusService.previewRoute({ role: 'coder', orchestrationMode: 'efficiency' });
+        const perfRoute = opusService.previewRoute({ role: 'coder', orchestrationMode: 'performance' });
+        assert.equal(effRoute.ok, true);
+        assert.equal(effRoute.selected?.adapterId, 'agent-codex');
+        assert.equal(perfRoute.ok, true);
+        assert.equal(perfRoute.selected?.adapterId, 'agent-claude');
+
+        const effPrompt = opusService.prepareSessionInjection({
+          tabSessionId: 'sess-eff-in-opus-global',
+          adapterId: 'agent-agy',
+          cwd: '/tmp/ws',
+          mode: 'auto',
+          orchestrationMode: 'efficiency',
+        });
+        assert.ok(effPrompt);
+        assert.match(effPrompt.systemPromptAppend ?? '', /Mode: EFFICIENCY/);
+        assert.equal((effPrompt.systemPromptAppend ?? '').includes('Opus x2'), false);
+      } finally {
+        await opusService.dispose();
+      }
+    } finally {
+      await service.dispose();
+    }
+  });
 });

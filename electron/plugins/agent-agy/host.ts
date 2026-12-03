@@ -105,6 +105,8 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
               adapterId: 'agent-agy',
               cwd: req.cwd,
               mode: effectiveMode,
+              orchestrationMode: req.orchestrationMode,
+              moonshotBoost: req.moonshotBoost,
               delegatedFrom: req.delegatedFrom,
             });
             if (injection) {

@@ -3,6 +3,7 @@ import type {
   AgentEvent,
   ChatMessage,
   ChatMode,
+  OrchestrationMode,
   SessionMetrics,
   SessionSummary,
 } from './types';
@@ -102,6 +103,10 @@ export interface AgentSendPromptRequest {
   model: string;
   effort: string;
   mode: ChatMode;
+  /** Per-session multi-model orchestration mode override (`solo` | `efficiency` | `performance`). */
+  orchestrationMode?: OrchestrationMode;
+  /** Per-session Moonshot boost override. */
+  moonshotBoost?: boolean;
   images?: string[];
   /** 15-cell delivery matrix mode (`auto` | `steer` | `follow_up`). */
   deliveryMode?: AgentDeliveryMode;

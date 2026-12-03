@@ -15,6 +15,7 @@ import {
   ORCHESTRATOR_RPC,
   ORCHESTRATOR_SERVICE_TOKEN,
   type DelegateTaskInput,
+  type OrchestrationMode,
   type OrchestratorCliCheckResult,
   type OrchestratorHostService,
   type OrchestratorPluginConfig,
@@ -24,6 +25,7 @@ import {
   type QuotaScopeKey,
   type RouteResolutionDecision,
   type RouteResolutionRequest,
+  type SessionOrchestrationOverride,
 } from '../../../src/plugins/agent-orchestrator/types';
 import { OrchestratorCoreService, type AdapterRegistryLike } from './service';
 
@@ -172,6 +174,8 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
 
     const hostService: OrchestratorHostService = {
       prepareSessionInjection: (params) => service.prepareSessionInjection(params),
+      setSessionMode: (tabSessionId, opts) => service.setSessionMode(tabSessionId, opts),
+      clearSessionMode: (tabSessionId) => service.clearSessionMode(tabSessionId),
       getStatusSnapshot: () => service.getStatusSnapshot(),
       delegateFromHost: (caller, input) => service.delegateFromHost(caller, input),
       cancelTask: (taskId, reason) => service.cancelTask(taskId, reason),
@@ -242,6 +246,27 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
 
     ctx.rpc.handle<void, OrchestratorCliCheckResult>(ORCHESTRATOR_RPC.CLI_CHECK, () =>
       service.checkCliConnections()
+    );
+
+    ctx.rpc.handle<
+      { tabSessionId?: string; orchestrationMode?: OrchestrationMode; moonshotBoost?: boolean } | undefined,
+      { ok: true; session: SessionOrchestrationOverride; snapshot: OrchestratorStatusSnapshot }
+    >(ORCHESTRATOR_RPC.SESSION_MODE_SET, (payload) => {
+      const session = service.setSessionMode(String(payload?.tabSessionId ?? ''), {
+        orchestrationMode: payload?.orchestrationMode,
+        moonshotBoost: payload?.moonshotBoost,
+      });
+      return { ok: true, session, snapshot: service.getStatusSnapshot() };
+    });
+
+    ctx.rpc.handle<{ tabSessionId?: string } | undefined, { ok: true }>(
+      ORCHESTRATOR_RPC.SESSION_MODE_CLEAR,
+      (payload) => {
+        if (payload?.tabSessionId) {
+          service.clearSessionMode(String(payload.tabSessionId));
+        }
+        return { ok: true };
+      }
     );
 
     ctx.scope.onDispose(async () => {

@@ -1062,11 +1062,18 @@ async function main() {
       }
     }
 
-    // Verify new chat composer 3-mode switch (`단독 | 효율 | 성능` + `문샷`)
+    // Verify new chat composer 3-mode switch (`단독 | 효율 | 성능` + `문샷`) is scoped PER SESSION
     let composerModeSwitchOk = false;
     if (emptyChatReady) {
+      const initialSnap = await cdp.eval(`window.deskKernel.rpc.invoke('agent-orchestrator:status.get')`);
+      const initialGlobalMode = initialSnap?.orchestrationMode || 'efficiency';
+      const activeSessionId = await cdp.eval(`(() => {
+        const el = document.querySelector('[data-orchestrator-composer="true"]');
+        return el?.getAttribute('data-orchestrator-session-id') || '';
+      })()`);
       const modesToTest = ['performance', 'solo', 'efficiency'];
       const observedModes = [];
+      let globalUntouchedOk = true;
       let moonshotToggledOk = false;
       for (const m of modesToTest) {
         const pt = await cdp.eval(`(() => {
@@ -1079,7 +1086,11 @@ async function main() {
         await cdp.clickPoint(pt.x, pt.y);
         await sleep(220);
         const snap = await cdp.eval(`window.deskKernel.rpc.invoke('agent-orchestrator:status.get')`);
-        observedModes.push(snap?.orchestrationMode);
+        const sessionEntry = activeSessionId ? snap?.sessionModes?.[activeSessionId] : null;
+        observedModes.push(sessionEntry?.orchestrationMode);
+        if (snap?.orchestrationMode !== initialGlobalMode) {
+          globalUntouchedOk = false;
+        }
         if (m === 'performance') {
           const msPt = await cdp.eval(`(() => {
             const btn = document.querySelector('[data-orchestrator-composer="true"] button[data-orchestrator-moonshot="true"]');
@@ -1094,12 +1105,18 @@ async function main() {
             await cdp.clickPoint(msPt.x, msPt.y);
             await sleep(180);
             const sOff = await cdp.eval(`window.deskKernel.rpc.invoke('agent-orchestrator:status.get')`);
-            moonshotToggledOk = sOn?.moonshotBoost === true && sOff?.moonshotBoost === false;
+            moonshotToggledOk =
+              sOn?.sessionModes?.[activeSessionId]?.moonshotBoost === true &&
+              sOff?.sessionModes?.[activeSessionId]?.moonshotBoost === false &&
+              sOn?.moonshotBoost === false;
           }
         }
       }
       composerModeSwitchOk =
-        observedModes.join(',') === 'performance,solo,efficiency' && moonshotToggledOk;
+        Boolean(activeSessionId) &&
+        globalUntouchedOk &&
+        observedModes.join(',') === 'performance,solo,efficiency' &&
+        moonshotToggledOk;
     }
 
     // Open Settings Modal (`⌘,` or sidebar `설정` button)

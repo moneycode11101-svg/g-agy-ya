@@ -19,7 +19,9 @@ import {
   type AgentQuotaBusPayload,
   type ClientAgentAdapterDescriptor,
 } from '../../shared/agentProtocol';
-import type { AgentEvent, ChatMode, SessionSummary } from '../../shared/types';
+import type { AgentEvent, ChatMode, OrchestrationMode, SessionSummary } from '../../shared/types';
+import { loadSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
+import { ORCHESTRATOR_PLUGIN_ID, ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
 import { ChatPaneView } from './ChatPaneView';
 import { useChatSessionStore, type ChatTabState } from './chatStore';
 import { PANE_CHAT_MANIFEST, type PaneChatConfig } from './manifest';
@@ -44,6 +46,26 @@ function getAdapterDefaults(adapterId: string): {
     defaultModel?: string;
     defaultEffort?: string;
     localPermission?: ChatMode;
+  };
+}
+
+function getOrchestratorDefaults(): {
+  orchestrationMode: OrchestrationMode;
+  moonshotBoost: boolean;
+} {
+  const cfg = (usePluginConfigStore.getState().configsByPlugin[ORCHESTRATOR_PLUGIN_ID] || {}) as {
+    orchestrationMode?: unknown;
+    moonshotBoost?: unknown;
+  };
+  const orchestrationMode: OrchestrationMode =
+    cfg.orchestrationMode === 'solo' ||
+    cfg.orchestrationMode === 'efficiency' ||
+    cfg.orchestrationMode === 'performance'
+      ? cfg.orchestrationMode
+      : 'efficiency';
+  return {
+    orchestrationMode,
+    moonshotBoost: Boolean(cfg.moonshotBoost),
   };
 }
 
@@ -85,6 +107,20 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
   const model = resolved.model;
   const effort = resolved.effort;
 
+  const orchDefaults = getOrchestratorDefaults();
+  const savedOrchPref = externalSessionId ? loadSessionOrchestrationPref(externalSessionId) : null;
+  const rawOrchMode = raw.orchestrationMode;
+  const orchestrationMode: OrchestrationMode =
+    rawOrchMode === 'solo' || rawOrchMode === 'efficiency' || rawOrchMode === 'performance'
+      ? rawOrchMode
+      : savedOrchPref?.orchestrationMode ?? orchDefaults.orchestrationMode;
+  const moonshotBoost: boolean =
+    typeof raw.moonshotBoost === 'boolean'
+      ? raw.moonshotBoost
+      : typeof savedOrchPref?.moonshotBoost === 'boolean'
+        ? savedOrchPref.moonshotBoost
+        : orchDefaults.moonshotBoost;
+
   return {
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : uid('sess'),
     adapterId,
@@ -96,6 +132,8 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
     model,
     effort,
     mode,
+    orchestrationMode,
+    moonshotBoost,
     source: raw.source === 'cli' || raw.source === 'app' || raw.source === 'new' ? raw.source : 'new',
     initialPrompt,
   };
@@ -272,6 +310,8 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
             model: s.model,
             effort: s.effort,
             mode: s.mode,
+            orchestrationMode: s.orchestrationMode,
+            moonshotBoost: s.moonshotBoost,
             adapterId: s.adapterId,
           },
           ctx
@@ -310,6 +350,11 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
           await ctx.rpc.invoke(agentRpc(adapterId, 'prompt.cancel'), { tabSessionId: sid });
         } catch {
           // ignore if adapter disabled
+        }
+        try {
+          await ctx.rpc.invoke(ORCHESTRATOR_RPC.SESSION_MODE_CLEAR, { tabSessionId: sid });
+        } catch {
+          // ignore if orchestrator disabled
         }
         useChatSessionStore.getState().cleanupSession(sid);
       },

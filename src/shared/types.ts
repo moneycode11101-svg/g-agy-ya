@@ -10,6 +10,8 @@ export type SplitDirection = 'left' | 'right' | 'up' | 'down';
 
 export type ChatMode = 'turbo' | 'accept-edits' | 'plan' | 'strict' | 'auto';
 
+export type OrchestrationMode = 'solo' | 'efficiency' | 'performance';
+
 interface BasePaneTab {
   id: string;
   title: string;
@@ -31,6 +33,8 @@ export interface ChatPaneTab extends BasePaneTab {
   model: string;
   effort: string;
   mode: ChatMode;
+  orchestrationMode?: OrchestrationMode;
+  moonshotBoost?: boolean;
   source?: 'cli' | 'app' | 'new';
 }
 

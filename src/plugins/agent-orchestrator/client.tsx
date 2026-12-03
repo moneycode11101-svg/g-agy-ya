@@ -23,6 +23,7 @@ import {
   type PaneTabRecord,
 } from '../../kernel/client';
 import { fmtAgo, shortModelLabel } from '../../utils/formatKo';
+import { saveSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
 import { ORCHESTRATION_MODE_META } from './benchmarks';
 import { AGENT_ORCHESTRATOR_MANIFEST } from './manifest';
 import { OrchestratorPane } from './OrchestratorPane';
@@ -1249,17 +1250,40 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
     // 1. 상단 타이틀바 상태 칩 (`titlebar.actions` 우측 — 토큰 밴드 옆 경량 칩)
     const OrchestratorTitlebarChip: React.FC = () => {
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+      const groups = useLayoutStore((s) => s.groups);
+      const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
       const cfg = ctx.config.useConfig();
       const [open, setOpen] = useState(false);
       const btnRef = useRef<HTMLButtonElement | null>(null);
 
-      const mode: OrchestrationMode =
+      const globalMode: OrchestrationMode =
         cfg.orchestrationMode === 'solo' ||
         cfg.orchestrationMode === 'efficiency' ||
         cfg.orchestrationMode === 'performance'
           ? cfg.orchestrationMode
           : 'efficiency';
-      const moonshotBoost = Boolean(cfg.moonshotBoost) && mode !== 'solo';
+
+      const focusedGroup = groups[focusedGroupId];
+      const focusedTab = focusedGroup?.tabs.find((t) => t.id === focusedGroup.activeTabId);
+      const focusedChatState =
+        focusedTab?.paneType === 'chat'
+          ? ((focusedTab.state || {}) as {
+              orchestrationMode?: OrchestrationMode;
+              moonshotBoost?: boolean;
+            })
+          : null;
+
+      const mode: OrchestrationMode =
+        focusedChatState?.orchestrationMode === 'solo' ||
+        focusedChatState?.orchestrationMode === 'efficiency' ||
+        focusedChatState?.orchestrationMode === 'performance'
+          ? focusedChatState.orchestrationMode
+          : globalMode;
+      const rawMoonshot =
+        focusedChatState && typeof focusedChatState.moonshotBoost === 'boolean'
+          ? focusedChatState.moonshotBoost
+          : Boolean(cfg.moonshotBoost);
+      const moonshotBoost = rawMoonshot && mode !== 'solo';
       const active = snapshot?.activeTaskCount ?? 0;
       const queued = snapshot?.queuedTaskCount ?? 0;
       const cooldownCount = snapshot?.cooldowns.length ?? 0;
@@ -1301,7 +1325,9 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
                   ? `멀티모델 협업 — 쿨다운 ${cooldownCount}건 (클릭해 상세 보기)`
                   : busy
                     ? `멀티모델 협업 — 워커 ${active}개 실행 중${queued > 0 ? ` · ${queued}개 대기` : ''}`
-                    : `멀티모델 협업 · ${ORCHESTRATION_MODE_META[mode].label} 모드${moonshotBoost ? ' (+문샷)' : ''} (${isEnabled && snapshot?.mcpListening ? '활성' : '대기'})`
+                    : focusedChatState
+                      ? `현재 세션 협업 모드: ${ORCHESTRATION_MODE_META[mode].label}${moonshotBoost ? ' (+문샷)' : ''} · 새 채팅 기본: ${ORCHESTRATION_MODE_META[globalMode].label} (${isEnabled && snapshot?.mcpListening ? '활성' : '대기'})`
+                      : `멀티모델 협업 기본값 · ${ORCHESTRATION_MODE_META[mode].label} 모드${moonshotBoost ? ' (+문샷)' : ''} (${isEnabled && snapshot?.mcpListening ? '활성' : '대기'})`
             }
           >
             <Network size={13} className="shrink-0" />
@@ -1356,8 +1382,11 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       );
     };
 
-    // 2. 채팅 컴포저 3모드 스위치 (`단독 | 효율 | 성능` + `문샷` + 상태 팝오버)
-    const ComposerOrchestratorBadge: React.FC<{ groupId: string; tab: PaneTabRecord }> = () => {
+    // 2. 채팅 컴포저 3모드 스위치 (`단독 | 효율 | 성능` + `문샷` + 상태 팝오버) — 세션별 독립 적용
+    const ComposerOrchestratorBadge: React.FC<{ groupId: string; tab: PaneTabRecord }> = ({
+      groupId,
+      tab,
+    }) => {
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
       const cfg = ctx.config.useConfig();
       const [open, setOpen] = useState(false);
@@ -1365,30 +1394,95 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
       if (cfg.enabled === false) return null;
 
-      const mode: OrchestrationMode =
+      const tabState = (tab.state || {}) as {
+        sessionId?: string;
+        externalSessionId?: string | null;
+        agyConversationId?: string | null;
+        orchestrationMode?: OrchestrationMode;
+        moonshotBoost?: boolean;
+      };
+      const tabSessionId = typeof tabState.sessionId === 'string' ? tabState.sessionId : '';
+
+      const globalMode: OrchestrationMode =
         cfg.orchestrationMode === 'solo' ||
         cfg.orchestrationMode === 'efficiency' ||
         cfg.orchestrationMode === 'performance'
           ? cfg.orchestrationMode
           : 'efficiency';
-      const moonshotBoost = Boolean(cfg.moonshotBoost) && mode !== 'solo';
-      const active = snapshot?.activeTaskCount ?? 0;
-      const queued = snapshot?.queuedTaskCount ?? 0;
-      const cooldownCount = snapshot?.cooldowns.length ?? 0;
-      const brakeOpen = snapshot != null && snapshot.brakeState !== 'closed';
+      const mode: OrchestrationMode =
+        tabState.orchestrationMode === 'solo' ||
+        tabState.orchestrationMode === 'efficiency' ||
+        tabState.orchestrationMode === 'performance'
+          ? tabState.orchestrationMode
+          : globalMode;
+      const rawMoonshot =
+        typeof tabState.moonshotBoost === 'boolean'
+          ? tabState.moonshotBoost
+          : Boolean(cfg.moonshotBoost);
+      const moonshotBoost = rawMoonshot && mode !== 'solo';
+
+      // Count delegated workers belonging to THIS chat session so solo tabs never show another tab's workers
+      const sessionTasks = tabSessionId
+        ? (snapshot?.tasks ?? []).filter((t) => t.parentSessionId === tabSessionId)
+        : [];
+      const active = sessionTasks.filter(
+        (t) => t.status === 'running' || t.status === 'awaiting_user'
+      ).length;
+      const queued = sessionTasks.filter((t) => t.status === 'queued').length;
+      const cooldownCount = mode !== 'solo' ? (snapshot?.cooldowns.length ?? 0) : 0;
+      const brakeOpen = mode !== 'solo' && snapshot != null && snapshot.brakeState !== 'closed';
       const busy = active > 0 || queued > 0;
 
       const handleSelectMode = (nextMode: OrchestrationMode) => {
-        void ctx.config.set({ orchestrationMode: nextMode, recipePreset: 'auto' });
+        useLayoutStore.getState().updateTabState(groupId, tab.id, {
+          orchestrationMode: nextMode,
+        });
+        if (tabSessionId) {
+          void ctx.rpc
+            .invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+              tabSessionId,
+              orchestrationMode: nextMode,
+              moonshotBoost: rawMoonshot,
+            })
+            .catch(() => {});
+        }
+        const convId = tabState.externalSessionId || tabState.agyConversationId;
+        if (convId) {
+          saveSessionOrchestrationPref(convId, {
+            orchestrationMode: nextMode,
+            moonshotBoost: rawMoonshot,
+          });
+        }
       };
 
       const handleToggleMoonshot = () => {
-        void ctx.config.set({ moonshotBoost: !cfg.moonshotBoost });
+        const nextMoonshot = !rawMoonshot;
+        useLayoutStore.getState().updateTabState(groupId, tab.id, {
+          moonshotBoost: nextMoonshot,
+        });
+        if (tabSessionId) {
+          void ctx.rpc
+            .invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+              tabSessionId,
+              orchestrationMode: mode,
+              moonshotBoost: nextMoonshot,
+            })
+            .catch(() => {});
+        }
+        const convId = tabState.externalSessionId || tabState.agyConversationId;
+        if (convId) {
+          saveSessionOrchestrationPref(convId, {
+            orchestrationMode: mode,
+            moonshotBoost: nextMoonshot,
+          });
+        }
       };
 
       return (
         <div
           data-orchestrator-composer="true"
+          data-orchestrator-session-id={tabSessionId || undefined}
+          data-orchestrator-active-mode={mode}
           className="inline-flex items-center gap-1 shrink-0"
           onClick={(e) => e.stopPropagation()}
         >

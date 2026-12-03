@@ -242,7 +242,12 @@ function orderedPresetForRole(
 
   // 2. Recipe-aware promotion when user kept default role adapters:
   // `performance_opus` (`네온 → 오푸스 × 2`) routes both coder & reviewer to Opus primary (Astra fallback).
-  if (config.recipePreset === 'performance_opus' && role === 'coder') {
+  // Only apply when the effective orchestration mode is performance (never override an efficiency session).
+  if (
+    config.recipePreset === 'performance_opus' &&
+    (config.orchestrationMode ?? 'efficiency') === 'performance' &&
+    role === 'coder'
+  ) {
     const matching = base.find((r) => r.adapterId === 'agent-claude');
     const rest = base.filter((r) => r.adapterId !== 'agent-claude');
     if (matching) return [matching, ...rest];
@@ -354,7 +359,14 @@ export class QuotaRouter {
   }
 
   resolve(req: RouteResolutionRequest): RouteResolutionDecision {
-    const config = this.getConfig();
+    const baseConfig = this.getConfig();
+    const config: Readonly<OrchestratorPluginConfig> = req.orchestrationMode
+      ? {
+          ...baseConfig,
+          orchestrationMode: req.orchestrationMode,
+          ...(req.orchestrationMode !== baseConfig.orchestrationMode ? { recipePreset: 'auto' } : {}),
+        }
+      : baseConfig;
     const adapters = this.getAdapters();
     const adapterMap = new Map<string, RouterAdapterAvailability>();
     for (const a of adapters) {

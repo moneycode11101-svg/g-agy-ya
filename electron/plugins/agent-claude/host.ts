@@ -88,6 +88,8 @@ export const agentClaudeHostPlugin: HostPluginModule<ClaudePluginConfig> = {
             adapterId: 'agent-claude',
             cwd: req.cwd,
             mode: effectiveMode,
+            orchestrationMode: req.orchestrationMode,
+            moonshotBoost: req.moonshotBoost,
             delegatedFrom: req.delegatedFrom,
           });
           if (injection) {

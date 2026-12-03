@@ -26,7 +26,8 @@ export const CORE_ORCHESTRATOR_SCHEMA: readonly ConfigFieldSchema[] = [
   {
     key: 'orchestrationMode',
     label: '기본 협업 모드',
-    description: '단독은 현재 모델만 실행, 효율은 네온→아스트라×2(속도·토큰 1등), 성능은 3사 교차검증(합의 1등)으로 동작합니다.',
+    description:
+      '새 채팅 세션에 적용되는 기본값입니다(각 채팅창 하단에서 세션별로 개별 변경 가능). 단독은 현재 모델만 실행, 효율은 네온→아스트라×2(속도·토큰 1등), 성능은 3사 교차검증(합의 1등)으로 동작합니다.',
     group: '기본 협업 설정',
     type: 'enum',
     widget: 'segmented',

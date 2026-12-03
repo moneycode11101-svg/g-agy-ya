@@ -15,10 +15,12 @@ import type {
   ChatBlock,
   ChatMessage,
   ChatMode,
+  OrchestrationMode,
   PermissionPrompt,
   QuestionPrompt,
   SessionMetrics,
 } from '../../shared/types';
+import { saveSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
 import { FALLBACK_AGY_MODELS } from '../agent-agy/types';
 import { FALLBACK_CLAUDE_MODELS } from '../agent-claude/types';
 import { FALLBACK_CODEX_MODELS } from '../agent-codex/types';
@@ -99,6 +101,8 @@ export interface ChatTabState extends Record<string, unknown> {
   model: string;
   effort: string;
   mode: ChatMode;
+  orchestrationMode?: OrchestrationMode;
+  moonshotBoost?: boolean;
   source?: 'cli' | 'app' | 'new';
   initialPrompt?: string;
 }
@@ -365,6 +369,12 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     if (!cbs) return;
 
     const sid = state.sessionId;
+    const latestState = cbs.findTabBySessionId(sid)?.state;
+    const effectiveOrchestrationMode = latestState?.orchestrationMode ?? state.orchestrationMode;
+    const effectiveMoonshotBoost =
+      typeof latestState?.moonshotBoost === 'boolean'
+        ? latestState.moonshotBoost
+        : state.moonshotBoost;
     const adapterId = state.adapterId || 'agent-agy';
 
     const enqueue = () => {
@@ -465,6 +475,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             model: state.model,
             effort: state.effort,
             mode: state.mode,
+            ...(effectiveOrchestrationMode ? { orchestrationMode: effectiveOrchestrationMode } : {}),
+            ...(typeof effectiveMoonshotBoost === 'boolean' ? { moonshotBoost: effectiveMoonshotBoost } : {}),
             images,
             deliveryMode: 'steer' as AgentDeliveryMode,
             expectedTurnId: decision.expectedTurnId ?? activeTurnId,
@@ -607,6 +619,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           model: state.model,
           effort: state.effort,
           mode: state.mode,
+          ...(effectiveOrchestrationMode ? { orchestrationMode: effectiveOrchestrationMode } : {}),
+          ...(typeof effectiveMoonshotBoost === 'boolean' ? { moonshotBoost: effectiveMoonshotBoost } : {}),
           images,
           deliveryMode: 'follow_up' as AgentDeliveryMode,
         }
@@ -1016,6 +1030,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     const sid = ev.tabSessionId;
 
     if (ev.type === 'session_init') {
+      const currentTab = cbs?.findTabBySessionId(sid);
       cbs?.updateTabStateBySession(sid, {
         ...(ev.adapterId ? { adapterId: ev.adapterId } : {}),
         externalSessionId: ev.agyConversationId,
@@ -1023,6 +1038,16 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         ...(ev.model ? { model: ev.model } : {}),
         source: 'cli',
       });
+      if (
+        ev.agyConversationId &&
+        currentTab?.state &&
+        (currentTab.state.orchestrationMode || typeof currentTab.state.moonshotBoost === 'boolean')
+      ) {
+        saveSessionOrchestrationPref(ev.agyConversationId, {
+          orchestrationMode: currentTab.state.orchestrationMode,
+          moonshotBoost: currentTab.state.moonshotBoost,
+        });
+      }
       return;
     }
 

@@ -74,6 +74,8 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
             adapterId: 'agent-codex',
             cwd: req.cwd,
             mode: effectiveMode,
+            orchestrationMode: req.orchestrationMode,
+            moonshotBoost: req.moonshotBoost,
             delegatedFrom: req.delegatedFrom,
           });
           if (injection) {
