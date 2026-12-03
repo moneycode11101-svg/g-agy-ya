@@ -280,6 +280,32 @@ function applyDragShieldDom(active: boolean): void {
   }
 }
 
+export function resolveTabInitWithInheritedCwd(
+  init: Record<string, unknown> | undefined,
+  inheritedCwd: string | undefined
+): Record<string, unknown> | undefined {
+  if (!init) {
+    return inheritedCwd ? { cwd: inheritedCwd } : undefined;
+  }
+  const hasExplicitCwd = typeof init.cwd === 'string' && init.cwd.trim().length > 0;
+  const optOut =
+    init.inheritCwd === false ||
+    'cwd' in init ||
+    (typeof init.projectLabel === 'string' && init.projectLabel.trim().length > 0) ||
+    (typeof init.externalSessionId === 'string' && init.externalSessionId.trim().length > 0) ||
+    (typeof init.agyConversationId === 'string' && init.agyConversationId.trim().length > 0);
+
+  let cleaned = init;
+  if ('inheritCwd' in init) {
+    const { inheritCwd: _drop, ...rest } = init;
+    cleaned = rest;
+  }
+  if (hasExplicitCwd || optOut || !inheritedCwd) {
+    return cleaned;
+  }
+  return { ...cleaned, cwd: inheritedCwd };
+}
+
 export interface LayoutStoreState {
   bootPhase: 'booting' | 'hydrated';
   layout: LayoutNode;
@@ -505,7 +531,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       const sourceGroup = s.groups[groupId];
       const activeTab = sourceGroup?.tabs.find((t) => t.id === sourceGroup.activeTabId);
       const inheritedCwd = typeof activeTab?.state?.cwd === 'string' ? activeTab.state.cwd : undefined;
-      const mergedInit = inheritedCwd && !init?.cwd ? { ...init, cwd: inheritedCwd } : init;
+      const mergedInit = resolveTabInitWithInheritedCwd(init, inheritedCwd);
 
       const newTab = createTabFromRegistry(targetType, mergedInit) || createFallbackTab();
       const newGroupId = uid('grp');
@@ -528,7 +554,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       if (!grp) return null;
       const activeTab = grp.tabs.find((t) => t.id === grp.activeTabId);
       const inheritedCwd = typeof activeTab?.state?.cwd === 'string' ? activeTab.state.cwd : undefined;
-      const mergedInit = inheritedCwd && !init?.cwd ? { ...init, cwd: inheritedCwd } : init;
+      const mergedInit = resolveTabInitWithInheritedCwd(init, inheritedCwd);
 
       const newTab = createTabFromRegistry(paneType, mergedInit);
       if (!newTab) return null;
@@ -555,7 +581,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       const target = grp.tabs.find((t) => t.id === tabId);
       if (!target) return;
       const inheritedCwd = typeof target.state?.cwd === 'string' ? target.state.cwd : undefined;
-      const mergedInit = inheritedCwd && !init?.cwd ? { ...init, cwd: inheritedCwd } : init;
+      const mergedInit = resolveTabInitWithInheritedCwd(init, inheritedCwd);
       const created = createTabFromRegistry(paneType, mergedInit);
       if (!created) return;
 

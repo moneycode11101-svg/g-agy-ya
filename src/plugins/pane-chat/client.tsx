@@ -268,6 +268,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
           {
             cwd: s.cwd,
             addDirs: s.addDirs,
+            projectLabel: s.projectLabel,
             model: s.model,
             effort: s.effort,
             mode: s.mode,
@@ -389,6 +390,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
           adapterId,
           externalSessionId: summary.conversationId,
           agyConversationId: summary.conversationId,
+          inheritCwd: false,
           ...(summary.cwd ? { cwd: summary.cwd } : {}),
           projectLabel: summary.projectLabel || undefined,
           ...(summary.model && summary.model !== 'default' ? { model: summary.model } : {}),

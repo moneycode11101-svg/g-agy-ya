@@ -1,20 +1,27 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AtSign,
+  ChevronDown,
+  ChevronRight,
   Columns2,
   Copy,
   Folder,
   FolderOpen,
   FolderPlus,
+  ListFilter,
   MessageSquare,
+  Pencil,
   Plus,
   RefreshCw,
   Rows2,
+  Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   BUILTIN_PLUGIN_IDS,
   useLayoutStore,
+  usePluginConfigStore,
   type DeskClientContext,
   type SplitDir,
 } from '../../kernel/client';
@@ -29,6 +36,13 @@ import { AGY_BUS } from '../agent-agy/types';
 import type { ChatTabState } from '../pane-chat/chatStore';
 import { SIDEBAR_CONVERSATION_MIME, type MentionedConversation } from '../pane-chat/composerMentions';
 import type { SidebarWorkspaceConfig } from './manifest';
+import type { ProjectModalRequest } from './ProjectEditorModal';
+import {
+  SIDEBAR_WORKSPACE_BUS,
+  SIDEBAR_WORKSPACE_RPC,
+  type WorkspaceProjectMutationResult,
+  type WorkspaceProjectRecord,
+} from './types';
 
 function adapterBadgeMeta(adapterId?: string): { label: string; color: string } {
   if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_CLAUDE) {
@@ -38,6 +52,26 @@ function adapterBadgeMeta(adapterId?: string): { label: string; color: string } 
     return { label: 'Codex', color: '#10b981' };
   }
   return { label: 'agy', color: 'var(--accent)' };
+}
+
+function normalizePathKey(p: string): string {
+  const cleaned = p.trim().replace(/[\\/]+$/, '').normalize('NFC');
+  return cleaned.toLowerCase();
+}
+
+function folderBasename(dir: string): string {
+  const cleaned = dir.trim().replace(/[\\/]+$/, '');
+  return (cleaned.split(/[\\/]/).filter(Boolean).pop() || cleaned).normalize('NFC');
+}
+
+interface MergedProjectGroup {
+  key: string;
+  label: string;
+  projectRecord?: WorkspaceProjectRecord;
+  pinnedFolderPath?: string;
+  folders: string[];
+  resolvedCwd?: string;
+  items: SessionSummary[];
 }
 
 export interface SidebarWorkspaceViewProps {
@@ -56,7 +90,28 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
 
   const [recentSessions, setRecentSessions] = useState<SessionSummary[]>([]);
+  const [sharedProjects, setSharedProjects] = useState<WorkspaceProjectRecord[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [filterQuery, setFilterQuery] = useState('');
+  const [collapsedKeys, setCollapsedKeys] = useState<Record<string, boolean>>({});
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+
+  const projectMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
+
+  const refreshProjects = useCallback(async () => {
+    try {
+      const list = await ctx.rpc.invoke<WorkspaceProjectRecord[]>(
+        SIDEBAR_WORKSPACE_RPC.LIST_PROJECTS
+      );
+      if (Array.isArray(list)) {
+        setSharedProjects(list);
+      }
+    } catch {
+      // ignore if host handler unavailable
+    }
+  }, [ctx.rpc]);
 
   const refreshSessions = useCallback(async () => {
     setLoadingSessions(true);
@@ -100,6 +155,10 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     }
   }, [ctx.rpc, ctx.services, sessionLimit]);
 
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refreshProjects(), refreshSessions()]);
+  }, [refreshProjects, refreshSessions]);
+
   const [, setRelativeTimeTick] = useState(0);
 
   useEffect(() => {
@@ -110,7 +169,18 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   }, []);
 
   useEffect(() => {
-    void refreshSessions();
+    void refreshAll();
+    const unsubProjects = ctx.bus.subscribe<WorkspaceProjectRecord[]>(
+      SIDEBAR_WORKSPACE_BUS.PROJECTS_UPDATED,
+      (env) => {
+        if (Array.isArray(env.payload)) {
+          setSharedProjects(env.payload);
+        } else {
+          void refreshProjects();
+        }
+        void refreshSessions();
+      }
+    );
     const unsubAgent = ctx.bus.subscribe<AgentEvent>(AGENT_BUS.EVENT, (env) => {
       if (env.payload?.type === 'done') {
         void refreshSessions();
@@ -131,11 +201,39 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
       }
     );
     return () => {
+      void unsubProjects();
       void unsubAgent();
       void unsubAgy();
       unsubServices();
     };
-  }, [ctx.bus, ctx.services, refreshSessions]);
+  }, [ctx.bus, ctx.services, refreshAll, refreshProjects, refreshSessions]);
+
+  useEffect(() => {
+    if (!projectMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        projectMenuWrapRef.current &&
+        !projectMenuWrapRef.current.contains(e.target as Node)
+      ) {
+        setProjectMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setProjectMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [projectMenuOpen]);
+
+  useEffect(() => {
+    if (filterOpen) {
+      filterInputRef.current?.focus();
+    }
+  }, [filterOpen]);
 
   const focusedGroup = groups[focusedGroupId];
   const activeTab = focusedGroup?.tabs.find((t) => t.id === focusedGroup.activeTabId);
@@ -143,60 +241,211 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   const activeConvId = activeChatState?.externalSessionId ?? activeChatState?.agyConversationId ?? null;
 
   const { projectGroups, standaloneSessions } = useMemo(() => {
-    const byProject = new Map<
-      string,
-      { label: string; pinnedFolderPath?: string; resolvedCwd?: string; items: SessionSummary[] }
-    >();
+    const byKey = new Map<string, MergedProjectGroup>();
+    const byProjectId = new Map<string, MergedProjectGroup>();
+    const byFolderKey = new Map<string, MergedProjectGroup>();
+    const byLabelKey = new Map<string, MergedProjectGroup>();
     const standalone: SessionSummary[] = [];
 
-    for (const dir of projectFolders) {
-      const label = (dir.split('/').filter(Boolean).pop() || dir).normalize('NFC');
-      if (!byProject.has(label)) {
-        byProject.set(label, { label, pinnedFolderPath: dir, resolvedCwd: dir, items: [] });
+    const registerEntry = (entry: MergedProjectGroup) => {
+      byKey.set(entry.key, entry);
+      if (entry.projectRecord?.id) {
+        byProjectId.set(entry.projectRecord.id, entry);
       }
+      for (const f of entry.folders) {
+        const fKey = normalizePathKey(f);
+        if (fKey && !byFolderKey.has(fKey)) {
+          byFolderKey.set(fKey, entry);
+        }
+      }
+      const lKey = entry.label.normalize('NFC').toLowerCase();
+      if (lKey && !byLabelKey.has(lKey)) {
+        byLabelKey.set(lKey, entry);
+      }
+    };
+
+    // 1) Shared Antigravity projects (~/.gemini/config/projects/*.json)
+    for (const proj of sharedProjects) {
+      const label = proj.name.normalize('NFC');
+      const folders = Array.isArray(proj.folders) ? proj.folders : [];
+      registerEntry({
+        key: `proj:${proj.id}`,
+        label,
+        projectRecord: proj,
+        folders,
+        resolvedCwd: folders[0],
+        items: [],
+      });
     }
 
+    // 2) Legacy pinned projectFolders from plugin config (deduplicated against shared projects)
+    for (const dir of projectFolders) {
+      const fKey = normalizePathKey(dir);
+      const existingByPath = byFolderKey.get(fKey);
+      if (existingByPath) {
+        if (!existingByPath.pinnedFolderPath) existingByPath.pinnedFolderPath = dir;
+        continue;
+      }
+      const label = folderBasename(dir);
+      const existingByLabel = byLabelKey.get(label.toLowerCase());
+      if (existingByLabel) {
+        if (!existingByLabel.pinnedFolderPath) existingByLabel.pinnedFolderPath = dir;
+        if (!existingByLabel.resolvedCwd) existingByLabel.resolvedCwd = dir;
+        continue;
+      }
+      registerEntry({
+        key: `pin:${fKey || label}`,
+        label,
+        pinnedFolderPath: dir,
+        folders: [dir],
+        resolvedCwd: dir,
+        items: [],
+      });
+    }
+
+    // 3) Attach recent sessions to matching projects (ID -> folder path -> label)
     for (const s of recentSessions) {
+      const inferredCwd =
+        (s.cwd && s.cwd.startsWith('/') ? s.cwd : undefined) ||
+        (s.projectId && s.projectId.startsWith('/') ? s.projectId : undefined);
       const projectLabel = s.projectLabel ? s.projectLabel.normalize('NFC') : '';
-      if (projectLabel) {
-        const inferredCwd =
-          (s.cwd && s.cwd.startsWith('/') ? s.cwd : undefined) ||
-          (s.projectId && s.projectId.startsWith('/') ? s.projectId : undefined);
-        const entry = byProject.get(projectLabel) || {
-          label: projectLabel,
-          resolvedCwd: inferredCwd,
-          items: [],
-        };
-        if (!entry.resolvedCwd && inferredCwd) {
-          entry.resolvedCwd = inferredCwd;
+
+      let target: MergedProjectGroup | undefined;
+      if (s.projectId && byProjectId.has(s.projectId)) {
+        target = byProjectId.get(s.projectId);
+      }
+      if (!target && inferredCwd) {
+        target = byFolderKey.get(normalizePathKey(inferredCwd));
+      }
+      if (!target && projectLabel) {
+        target = byLabelKey.get(projectLabel.toLowerCase());
+      }
+
+      if (target) {
+        if (!target.resolvedCwd && inferredCwd) {
+          target.resolvedCwd = inferredCwd;
         }
-        entry.items.push(s);
-        byProject.set(projectLabel, entry);
+        target.items.push(s);
+      } else if (projectLabel) {
+        const isDefaultCliProject = s.projectId === 'default-cli-project';
+        const entry: MergedProjectGroup = {
+          key: `label:${projectLabel.toLowerCase()}`,
+          label: projectLabel,
+          folders: !isDefaultCliProject && inferredCwd ? [inferredCwd] : [],
+          resolvedCwd: inferredCwd,
+          items: [s],
+        };
+        registerEntry(entry);
       } else {
         standalone.push(s);
       }
     }
 
-    return {
-      projectGroups: Array.from(byProject.values()),
-      standaloneSessions: standalone,
-    };
-  }, [recentSessions, projectFolders]);
+    const q = filterQuery.trim().normalize('NFC').toLowerCase();
+    const allGroups = Array.from(byKey.values());
+    if (!q) {
+      return { projectGroups: allGroups, standaloneSessions: standalone };
+    }
 
-  const handleAddProjectFolder = async () => {
+    const filteredGroups: MergedProjectGroup[] = [];
+    for (const g of allGroups) {
+      const nameMatches =
+        g.label.toLowerCase().includes(q) ||
+        g.folders.some((f) => f.normalize('NFC').toLowerCase().includes(q));
+      if (nameMatches) {
+        filteredGroups.push(g);
+      } else {
+        const matchingItems = g.items.filter((s) => s.title.normalize('NFC').toLowerCase().includes(q));
+        if (matchingItems.length > 0) {
+          filteredGroups.push({ ...g, items: matchingItems });
+        }
+      }
+    }
+    const filteredStandalone = standalone.filter((s) =>
+      s.title.normalize('NFC').toLowerCase().includes(q)
+    );
+    return { projectGroups: filteredGroups, standaloneSessions: filteredStandalone };
+  }, [recentSessions, sharedProjects, projectFolders, filterQuery]);
+
+  const openProjectModal = (req: ProjectModalRequest) => {
+    setProjectMenuOpen(false);
+    ctx.bus.publish(SIDEBAR_WORKSPACE_BUS.OPEN_NEW_PROJECT_MODAL, req);
+  };
+
+  const handleQuickAddExistingFolder = async () => {
+    setProjectMenuOpen(false);
     try {
-      const dir = await ctx.rpc.invoke<string | null>('sidebar-workspace:pickDirectory');
-      if (dir && !projectFolders.includes(dir)) {
-        await ctx.config.set({ projectFolders: [...projectFolders, dir] });
-        ctx.ui.toast(`프로젝트 폴더 추가됨: ${(dir.split('/').pop() || dir).normalize('NFC')}`, 'info');
+      const picked = await ctx.rpc.invoke<string[]>(SIDEBAR_WORKSPACE_RPC.PICK_DIRECTORIES, {
+        multi: true,
+        title: '프로젝트 폴더 선택',
+      });
+      if (!Array.isArray(picked) || picked.length === 0) return;
+
+      const defaultName = folderBasename(picked[0]);
+      const res = await ctx.rpc.invoke<WorkspaceProjectMutationResult>(
+        SIDEBAR_WORKSPACE_RPC.CREATE_PROJECT,
+        {
+          name: defaultName,
+          folders: picked,
+        }
+      );
+      if (res?.ok && res.project) {
+        ctx.ui.toast(`새 프로젝트 생성됨: ${res.project.name}`, 'info');
+        const primary = res.project.folders[0];
+        if (primary) {
+          const extras = res.project.folders.slice(1);
+          ctx.workspace.openTab('chat', {
+            cwd: primary,
+            inheritCwd: false,
+            ...(extras.length > 0 ? { addDirs: extras } : {}),
+            projectLabel: res.project.name,
+          });
+        }
+        void refreshAll();
+      } else {
+        // Fallback to modal prefilled (e.g. duplicate project name) so user can rename cleanly
+        openProjectModal({
+          mode: 'create',
+          initialName: defaultName,
+          initialFolders: picked,
+          initialFolderMode: 'existing',
+        });
       }
     } catch {
-      // ignore
+      // ignore cancel
     }
   };
 
-  const handleRemoveProjectFolder = async (dir: string) => {
+  const handleRemovePinnedFolder = async (dir: string) => {
     await ctx.config.set({ projectFolders: projectFolders.filter((x) => x !== dir) });
+  };
+
+  const handleDeleteProject = async (proj: WorkspaceProjectRecord, pinnedFolderPath?: string) => {
+    const ok = window.confirm(
+      `'${proj.name}' 프로젝트를 목록에서 삭제할까요?\n\n디스크의 실제 폴더와 파일은 삭제되지 않으며 프로젝트 등록 정보만 제거됩니다.`
+    );
+    if (!ok) return;
+    try {
+      const res = await ctx.rpc.invoke<{ ok: boolean; error?: string }>(
+        SIDEBAR_WORKSPACE_RPC.DELETE_PROJECT,
+        { id: proj.id }
+      );
+      if (!res?.ok) {
+        ctx.ui.toast(res?.error || '프로젝트 삭제에 실패했습니다.', 'error');
+        return;
+      }
+      if (pinnedFolderPath) {
+        await handleRemovePinnedFolder(pinnedFolderPath);
+      }
+      ctx.ui.toast(`프로젝트 삭제됨: ${proj.name}`, 'info');
+      void refreshAll();
+    } catch {
+      ctx.ui.toast('프로젝트 삭제에 실패했습니다.', 'error');
+    }
+  };
+
+  const toggleProjectCollapsed = (key: string) => {
+    setCollapsedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
   const openSession = (summary: SessionSummary, split: boolean | SplitDir = false) => {
@@ -275,7 +524,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
               type: 'item',
               label: '대화 목록 새로고침',
               icon: <RefreshCw size={13} />,
-              onSelect: () => void refreshSessions(),
+              onSelect: () => void refreshAll(),
             },
           ]);
         }}
@@ -336,7 +585,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         </button>
       </div>
 
-      {/* 프로젝트 폴더 섹션 (기존 설정 6번 탭에서 사이드바로 승격!) */}
+      {/* 프로젝트 섹션 */}
       <div>
         <div
           className="px-2 pt-1 pb-1 flex items-center justify-between text-[11.5px]"
@@ -346,44 +595,160 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
           <div className="flex items-center gap-0.5">
             <button
               type="button"
-              onClick={() => void handleAddProjectFolder()}
-              className="p-1 rounded hover:bg-[var(--surface-active)] cursor-pointer"
-              title="프로젝트 폴더 추가"
+              onClick={() => {
+                setFilterOpen((v) => {
+                  if (v) setFilterQuery('');
+                  return !v;
+                });
+              }}
+              className="p-1 rounded hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+              style={{
+                background: filterOpen || filterQuery ? 'var(--surface-active)' : undefined,
+                color: filterOpen || filterQuery ? 'var(--fg)' : undefined,
+              }}
+              title="프로젝트·대화 필터"
+              aria-label="프로젝트·대화 필터"
             >
-              <FolderPlus size={12} />
+              <ListFilter size={12} />
             </button>
+
+            <div ref={projectMenuWrapRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setProjectMenuOpen((v) => !v)}
+                className="p-1 rounded hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+                style={{
+                  background: projectMenuOpen ? 'var(--surface-active)' : undefined,
+                  color: projectMenuOpen ? 'var(--fg)' : undefined,
+                }}
+                title="새 프로젝트 (⌘⇧N)"
+                aria-label="새 프로젝트"
+              >
+                <FolderPlus size={12} />
+              </button>
+
+              {projectMenuOpen && (
+                <div
+                  className="absolute right-0 top-full mt-1 z-[110] min-w-[184px] rounded-xl border p-1 text-[12.5px] select-none"
+                  style={{
+                    background: 'var(--card)',
+                    borderColor: 'var(--border-strong)',
+                    boxShadow: 'var(--shadow-popover)',
+                    color: 'var(--fg)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => openProjectModal({ mode: 'create' })}
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--surface)]"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <FolderPlus size={13} style={{ color: 'var(--fg-soft)' }} className="shrink-0" />
+                      <span className="truncate font-medium">새 프로젝트</span>
+                    </span>
+                    <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--muted)' }}>
+                      ⌘⇧N
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleQuickAddExistingFolder()}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--surface)]"
+                  >
+                    <FolderOpen size={13} style={{ color: 'var(--muted)' }} className="shrink-0" />
+                    <span className="truncate">기존 폴더 열기...</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
-              onClick={() => void refreshSessions()}
+              onClick={() => void refreshAll()}
               className="p-1 rounded hover:bg-[var(--surface-active)] cursor-pointer"
               title="새로고침"
+              aria-label="새로고침"
             >
               <RefreshCw size={11} className={loadingSessions ? 'animate-spin' : ''} />
             </button>
           </div>
         </div>
 
+        {/* 인라인 필터 입력창 */}
+        {filterOpen && (
+          <div className="px-1.5 pb-1.5">
+            <div
+              className="flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[12px]"
+              style={{ background: 'var(--card)', borderColor: 'var(--border-strong)' }}
+            >
+              <Search size={12} style={{ color: 'var(--muted)' }} className="shrink-0" />
+              <input
+                ref={filterInputRef}
+                type="text"
+                value={filterQuery}
+                onChange={(e) => setFilterQuery(e.target.value)}
+                placeholder="프로젝트·대화 검색..."
+                className="flex-1 min-w-0 bg-transparent outline-none text-[12px]"
+                style={{ color: 'var(--fg)' }}
+              />
+              {filterQuery && (
+                <button
+                  type="button"
+                  onClick={() => setFilterQuery('')}
+                  className="p-0.5 rounded hover:bg-[var(--surface)] cursor-pointer"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {projectGroups.length === 0 ? (
           <button
             type="button"
-            onClick={() => void handleAddProjectFolder()}
+            onClick={() => openProjectModal({ mode: 'create' })}
             className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[12px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
             style={{ color: 'var(--muted)' }}
           >
             <FolderPlus size={13} />
-            <span>프로젝트 폴더 추가...</span>
+            <span>{filterQuery ? '일치하는 프로젝트 없음' : '새 프로젝트 만들기...'}</span>
           </button>
         ) : (
           <div className="space-y-1">
             {projectGroups.map((pg) => {
-              const targetCwd = pg.resolvedCwd;
+              const targetCwd = pg.resolvedCwd || pg.folders[0];
+              const extraDirs = pg.folders.length > 1 ? pg.folders.slice(1) : [];
+              const isCollapsed = Boolean(collapsedKeys[pg.key]) && !filterQuery.trim();
               const openNewChatInProject = (split?: SplitDir) => {
-                const init = targetCwd ? { cwd: targetCwd } : undefined;
+                const paneChatCfg = usePluginConfigStore.getState().configsByPlugin[
+                  BUILTIN_PLUGIN_IDS.PANE_CHAT
+                ] as { defaultCwd?: string } | undefined;
+                const defaultFallbackCwd =
+                  (typeof paneChatCfg?.defaultCwd === 'string' && paneChatCfg.defaultCwd.trim()) ||
+                  window.deskKernel?.env.homeDir ||
+                  '/';
+                const effectiveCwd = targetCwd || defaultFallbackCwd;
+                const init: Record<string, unknown> = {
+                  cwd: effectiveCwd,
+                  inheritCwd: false,
+                  ...(extraDirs.length > 0 ? { addDirs: extraDirs } : {}),
+                  projectLabel: pg.label,
+                };
                 ctx.workspace.openTab('chat', init, split ? { split } : undefined);
               };
+
               return (
-                <div key={pg.label} className="space-y-0.5">
+                <div key={pg.key} className="space-y-0.5">
                   <div
+                    onClick={() => {
+                      if (pg.items.length > 0) {
+                        toggleProjectCollapsed(pg.key);
+                      } else {
+                        openNewChatInProject();
+                      }
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       ctx.ui.showContextMenu(e.clientX, e.clientY, [
@@ -399,6 +764,36 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                           icon: <Columns2 size={13} />,
                           onSelect: () => openNewChatInProject('h'),
                         },
+                        { type: 'separator' },
+                        ...(pg.projectRecord
+                          ? [
+                              {
+                                type: 'item' as const,
+                                label: '프로젝트 편집...',
+                                icon: <Pencil size={13} />,
+                                onSelect: () =>
+                                  openProjectModal({
+                                    mode: 'edit',
+                                    project: pg.projectRecord,
+                                  }),
+                              },
+                            ]
+                          : targetCwd
+                            ? [
+                                {
+                                  type: 'item' as const,
+                                  label: '공용 프로젝트로 저장...',
+                                  icon: <FolderPlus size={13} />,
+                                  onSelect: () =>
+                                    openProjectModal({
+                                      mode: 'create',
+                                      initialName: pg.label,
+                                      initialFolders: [targetCwd],
+                                      initialFolderMode: 'existing',
+                                    }),
+                                },
+                              ]
+                            : []),
                         ...(targetCwd
                           ? [
                               {
@@ -406,40 +801,95 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                                 label: 'Finder에서 열기',
                                 icon: <FolderOpen size={13} />,
                                 onSelect: () =>
-                                  void ctx.rpc.invoke('sidebar-workspace:showInFolder', { targetPath: targetCwd }),
+                                  void ctx.rpc.invoke(SIDEBAR_WORKSPACE_RPC.SHOW_IN_FOLDER, {
+                                    targetPath: targetCwd,
+                                  }),
                               },
                             ]
                           : []),
-                        ...(pg.pinnedFolderPath
+                        ...(pg.projectRecord
                           ? [
                               { type: 'separator' as const },
                               {
                                 type: 'item' as const,
-                                label: '프로젝트 목록에서 제거',
+                                label: '프로젝트 삭제',
                                 icon: <Trash2 size={13} />,
                                 danger: true,
-                                onSelect: () => void handleRemoveProjectFolder(pg.pinnedFolderPath!),
+                                onSelect: () =>
+                                  void handleDeleteProject(pg.projectRecord!, pg.pinnedFolderPath),
                               },
                             ]
-                          : []),
+                          : pg.pinnedFolderPath
+                            ? [
+                                { type: 'separator' as const },
+                                {
+                                  type: 'item' as const,
+                                  label: '프로젝트 목록에서 제거',
+                                  icon: <Trash2 size={13} />,
+                                  danger: true,
+                                  onSelect: () => void handleRemovePinnedFolder(pg.pinnedFolderPath!),
+                                },
+                              ]
+                            : []),
                       ]);
                     }}
-                    className="group flex items-center justify-between gap-1 px-2.5 py-1 text-[12.5px] font-medium rounded-lg hover:bg-[var(--surface-active)]"
+                    className="group flex items-center justify-between gap-1 px-2 py-1 text-[12.5px] font-medium rounded-lg cursor-pointer hover:bg-[var(--surface-active)]"
                     style={{ color: 'var(--fg-soft)' }}
                   >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <Folder size={13} style={{ color: 'var(--muted)' }} className="shrink-0" />
-                      <span className="truncate" title={(targetCwd || pg.label).normalize('NFC')}>
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      {pg.items.length > 0 ? (
+                        <span className="shrink-0 opacity-65" style={{ color: 'var(--muted)' }}>
+                          {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                        </span>
+                      ) : (
+                        <Folder size={13} style={{ color: 'var(--muted)' }} className="shrink-0" />
+                      )}
+                      <span
+                        className="truncate"
+                        title={(
+                          pg.folders.length > 1
+                            ? `${pg.label} (${pg.folders.length}개 폴더)\n${pg.folders.join('\n')}`
+                            : targetCwd || pg.label
+                        ).normalize('NFC')}
+                      >
                         {pg.label}
                       </span>
+                      {pg.folders.length > 1 && (
+                        <span
+                          className="text-[10px] px-1 rounded num shrink-0"
+                          style={{ background: 'var(--surface)', color: 'var(--muted)' }}
+                        >
+                          {pg.folders.length}
+                        </span>
+                      )}
                     </span>
+
                     <div className="flex items-center gap-0.5 shrink-0">
-                      {pg.pinnedFolderPath && (
+                      {isCollapsed && pg.items.length > 0 && (
+                        <span className="text-[10.5px] num mr-0.5 group-hover:hidden" style={{ color: 'var(--muted)' }}>
+                          {pg.items.length}
+                        </span>
+                      )}
+                      {pg.projectRecord && (
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            void handleRemoveProjectFolder(pg.pinnedFolderPath!);
+                            openProjectModal({ mode: 'edit', project: pg.projectRecord });
+                          }}
+                          className="p-0.5 rounded opacity-0 group-hover:opacity-100 hover:bg-[var(--card)] cursor-pointer transition-opacity"
+                          style={{ color: 'var(--muted)' }}
+                          title="프로젝트 편집"
+                        >
+                          <Pencil size={11} />
+                        </button>
+                      )}
+                      {!pg.projectRecord && pg.pinnedFolderPath && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleRemovePinnedFolder(pg.pinnedFolderPath!);
                           }}
                           className="p-0.5 rounded opacity-0 group-hover:opacity-100 hover:bg-[var(--card)] cursor-pointer transition-opacity"
                           style={{ color: 'var(--muted)' }}
@@ -463,7 +913,9 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                       </button>
                     </div>
                   </div>
-                  {pg.items.length > 0 && <div className="pl-1 space-y-0.5">{pg.items.map(renderSessionRow)}</div>}
+                  {!isCollapsed && pg.items.length > 0 && (
+                    <div className="pl-2 space-y-0.5">{pg.items.map(renderSessionRow)}</div>
+                  )}
                 </div>
               );
             })}

@@ -858,7 +858,9 @@ export class HostPluginManager {
         pickDirectory: async () => {
           const win = this.deps.getMainWindow();
           if (!win) return null;
-          const res = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
+          const res = await dialog.showOpenDialog(win, {
+            properties: ['openDirectory', 'createDirectory'],
+          });
           return res.canceled || res.filePaths.length === 0 ? null : res.filePaths[0];
         },
         openExternal: async (url: string) => {

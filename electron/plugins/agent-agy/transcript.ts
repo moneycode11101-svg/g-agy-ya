@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { safeTruncateUtf16 } from '../../../src/shared/agentProtocol';
+import { listAntigravityProjects, normalizePathComparisonKey } from '../shared/projectStore';
 import type {
   AccountQuotaSnapshot,
   ChatBlock,
@@ -709,6 +710,17 @@ function readTailMetrics(transcriptPath: string): { currentContext: number; mode
 
 export function listRecentSessions(limit = 40): SessionSummary[] {
   const byId = new Map<string, SessionSummary>();
+  const sharedProjects = listAntigravityProjects();
+  const projectById = new Map(sharedProjects.map((p) => [p.id, p]));
+  const projectByFolder = new Map<string, (typeof sharedProjects)[number]>();
+  for (const p of sharedProjects) {
+    for (const folder of p.folders) {
+      const key = normalizePathComparisonKey(folder);
+      if (key && !projectByFolder.has(key)) {
+        projectByFolder.set(key, p);
+      }
+    }
+  }
 
   if (fs.existsSync(APP_DB_PATH)) {
     try {
@@ -737,11 +749,18 @@ export function listRecentSessions(limit = 40): SessionSummary[] {
           }>)
         : [];
 
-      const hasCustomProject = rows.some((r) => {
+      const hasUnresolvedCustomProject = rows.some((r) => {
         const pid = (r.project_id || '').trim();
-        return pid !== '' && pid !== 'outside-of-project' && pid !== 'default-cli-project';
+        return (
+          pid !== '' &&
+          pid !== 'outside-of-project' &&
+          pid !== 'default-cli-project' &&
+          !projectById.has(pid)
+        );
       });
-      const ftsProjectNames = hasCustomProject ? loadFtsProjectNames() : new Map<string, string>();
+      const ftsProjectNames = hasUnresolvedCustomProject
+        ? loadFtsProjectNames()
+        : new Map<string, string>();
       const cwdByProjectId = new Map<string, string>();
       for (const r of rows) {
         const pid = (r.project_id || '').trim();
@@ -757,13 +776,16 @@ export function listRecentSessions(limit = 40): SessionSummary[] {
         const tPath = resolveTranscriptPath(r.conversation_id);
         const tail = tPath ? readTailMetrics(tPath) : { currentContext: 0, model: '' };
         const pid = (r.project_id || '').trim();
+        const sharedProj = pid ? projectById.get(pid) : undefined;
         const extractedCwd =
           pid && pid !== 'default-cli-project' && pid !== 'outside-of-project'
-            ? extractPrimaryWorkspacePath(r.workspace_uris) || cwdByProjectId.get(pid)
+            ? extractPrimaryWorkspacePath(r.workspace_uris) ||
+              sharedProj?.folders[0] ||
+              cwdByProjectId.get(pid)
             : extractPrimaryWorkspacePath(r.workspace_uris);
         const projectLabel = formatProjectLabel(pid, {
           cwd: extractedCwd,
-          projectName: ftsProjectNames.get(pid),
+          projectName: sharedProj?.name || ftsProjectNames.get(pid),
         });
         byId.set(r.conversation_id, {
           conversationId: r.conversation_id,
@@ -803,12 +825,22 @@ export function listRecentSessions(limit = 40): SessionSummary[] {
               fileMtime = 0;
             }
           }
-          const projectLabel = o.cwd ? path.basename(o.cwd).normalize('NFC') : '제제이야';
+          const matchedProj = o.cwd ? projectByFolder.get(normalizePathComparisonKey(o.cwd)) : undefined;
+          const isHomeDir = Boolean(
+            o.cwd && normalizePathComparisonKey(o.cwd) === normalizePathComparisonKey(HOME)
+          );
+          const projectLabel = matchedProj
+            ? matchedProj.name
+            : isHomeDir
+              ? 'CLI Project'
+              : o.cwd
+                ? path.basename(o.cwd).normalize('NFC')
+                : '제제이야';
           byId.set(o.conversationId, {
             conversationId: o.conversationId,
             source: 'cli',
             title: (o.title || o.conversationId.slice(0, 8)).normalize('NFC'),
-            projectId: o.cwd || 'agy-desk',
+            projectId: matchedProj?.id || (isHomeDir ? 'default-cli-project' : o.cwd || 'agy-desk'),
             projectLabel,
             cwd: o.cwd || undefined,
             updatedAt: Math.max(o.updatedAt || 0, fileMtime) || Date.now(),

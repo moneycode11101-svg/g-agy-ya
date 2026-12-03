@@ -308,13 +308,18 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       if (p.tabId && p.tabId !== tab.id) return;
       if (!p.tabId && p.groupId && p.groupId !== groupId) return;
       setInput(p.prompt);
-      if (p.cwd) updateState({ cwd: p.cwd });
+      if (p.cwd) {
+        updateState({
+          cwd: p.cwd,
+          ...(p.cwd !== state.cwd ? { projectLabel: undefined } : {}),
+        });
+      }
       requestAnimationFrame(() => textareaRef.current?.focus());
     });
     return () => {
       void unsub();
     };
-  }, [ctx.bus, groupId, tab.id, updateState]);
+  }, [ctx.bus, groupId, state.cwd, tab.id, updateState]);
 
   const activeStreamingMessage = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -624,7 +629,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     setPlusMenuOpen(false);
     try {
       const dir = await ctx.rpc.invoke<string | null>('pane-chat:pickDirectory');
-      if (dir) updateState({ cwd: dir });
+      if (dir) updateState({ cwd: dir, projectLabel: undefined });
     } catch {
       // ignore
     }
@@ -1042,6 +1047,18 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     : '';
   const currentModeLabel = MODE_OPTIONS.find((m) => m.value === state.mode)?.label || '터보';
   const totalGroups = Object.keys(groups).length;
+  const homeDirNormalized = (window.deskKernel?.env.homeDir || '').replace(/[\\/]+$/, '');
+  const cwdNormalized = (state.cwd || '').replace(/[\\/]+$/, '');
+  const cwdBaseName = cwdNormalized.split(/[\\/]/).filter(Boolean).pop() || '/';
+  const isHomeCwd = Boolean(homeDirNormalized && cwdNormalized === homeDirNormalized);
+  const workspaceChipLabel =
+    state.projectLabel && (isHomeCwd || state.projectLabel === 'CLI Project')
+      ? state.projectLabel
+      : cwdBaseName;
+  const workspaceChipTitle =
+    state.projectLabel && state.projectLabel !== cwdBaseName
+      ? `${state.projectLabel} · ${state.cwd}`
+      : state.cwd;
 
   const handlePaneContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -1119,7 +1136,11 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
         label: '이 창에 새 채팅 탭 추가',
         icon: <MessageSquare size={13} />,
         shortcut: '⌘N',
-        onSelect: () => addTabToGroup(groupId, 'chat', { cwd: state.cwd }),
+        onSelect: () =>
+          addTabToGroup(groupId, 'chat', {
+            cwd: state.cwd,
+            ...(state.projectLabel ? { projectLabel: state.projectLabel } : {}),
+          }),
       },
       {
         type: 'item',
@@ -2197,8 +2218,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                           <FolderOpen size={14} style={{ color: 'var(--muted)' }} />
                           <span>작업 폴더 변경</span>
                         </span>
-                        <span className="text-[11px] font-mono truncate max-w-[70px]" style={{ color: 'var(--accent)' }}>
-                          {state.cwd.split('/').pop() || '/'}
+                        <span className="text-[11px] font-mono truncate max-w-[90px]" style={{ color: 'var(--accent)' }}>
+                          {workspaceChipLabel}
                         </span>
                       </button>
                     </div>
@@ -2305,12 +2326,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                 <button
                   type="button"
                   onClick={() => void handlePickCwd()}
-                  className="hidden @[430px]:inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-[var(--surface)] cursor-pointer text-[11.5px] font-mono truncate max-w-[130px] shrink-0"
+                  className="hidden @[430px]:inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-[var(--surface)] cursor-pointer text-[11.5px] font-mono truncate max-w-[140px] shrink-0"
                   style={{ color: 'var(--muted)' }}
-                  title={state.cwd}
+                  title={workspaceChipTitle}
                 >
                   <FolderOpen size={12} />
-                  <span className="truncate">{state.cwd.split('/').pop() || '/'}</span>
+                  <span className="truncate">{workspaceChipLabel}</span>
                 </button>
 
                 {/* 동적 플러그인 슬롯: chat:composer-badge (멀티모델 협업 3모드 스위치, 런타임 자산 배지 등) */}

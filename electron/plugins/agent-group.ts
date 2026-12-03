@@ -11,8 +11,24 @@ import { HUD_TOKEN_BAR_MANIFEST } from '../../src/plugins/hud-token-bar/manifest
 import { PANE_CHAT_MANIFEST } from '../../src/plugins/pane-chat/manifest';
 import { RUNTIME_CONTEXT_INSPECTOR_MANIFEST } from '../../src/plugins/runtime-context-inspector/manifest';
 import { SIDEBAR_WORKSPACE_MANIFEST } from '../../src/plugins/sidebar-workspace/manifest';
+import {
+  SIDEBAR_WORKSPACE_BUS,
+  SIDEBAR_WORKSPACE_RPC,
+  type CreateWorkspaceProjectInput,
+  type UpdateWorkspaceProjectInput,
+  type WorkspaceProjectMutationResult,
+  type WorkspaceProjectRecord,
+} from '../../src/plugins/sidebar-workspace/types';
 import type { AdminPolicySnapshot } from '../../src/shared/adminPolicy';
 import { loadAdminPolicy } from './shared/adminPolicy';
+import {
+  createAntigravityProject,
+  deleteAntigravityProject,
+  listAntigravityProjects,
+  resolveDefaultProjectsParent,
+  updateAntigravityProject,
+  watchAntigravityProjects,
+} from './shared/projectStore';
 import { agentAgyHostPlugin } from './agent-agy/host';
 import { agentClaudeHostPlugin } from './agent-claude/host';
 import { agentCodexHostPlugin } from './agent-codex/host';
@@ -355,15 +371,93 @@ const paneChatHostPlugin: HostPluginModule = {
   },
 };
 
-/** Minimal host half for `sidebar-workspace` (project folder picker & Finder reveal, independent of agent-agy) */
+/** Host half for `sidebar-workspace` (shared Antigravity project store, folder pickers & Finder reveal) */
 const sidebarWorkspaceHostPlugin: HostPluginModule = {
   activate(ctx: DeskHostContext) {
-    ctx.rpc.handle<void, string | null>('sidebar-workspace:pickDirectory', () => ctx.host.pickDirectory());
-    ctx.rpc.handle<{ targetPath?: string }, void>('sidebar-workspace:showInFolder', (payload) => {
+    ctx.rpc.handle<void, string | null>(SIDEBAR_WORKSPACE_RPC.PICK_DIRECTORY, () => ctx.host.pickDirectory());
+    ctx.rpc.handle<{ multi?: boolean; title?: string } | undefined, string[]>(
+      SIDEBAR_WORKSPACE_RPC.PICK_DIRECTORIES,
+      async (payload) => {
+        const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0] || null;
+        const props: Array<'openDirectory' | 'createDirectory' | 'multiSelections'> = [
+          'openDirectory',
+          'createDirectory',
+        ];
+        if (payload?.multi !== false) props.push('multiSelections');
+        const opts = {
+          title: payload?.title || '프로젝트 폴더 선택',
+          properties: props,
+        };
+        const res = win
+          ? await dialog.showOpenDialog(win, opts)
+          : await dialog.showOpenDialog(opts);
+        return res.canceled ? [] : res.filePaths;
+      }
+    );
+    ctx.rpc.handle<{ targetPath?: string }, void>(SIDEBAR_WORKSPACE_RPC.SHOW_IN_FOLDER, (payload) => {
       if (payload?.targetPath) {
         ctx.host.showInFolder(payload.targetPath);
       }
     });
+    ctx.rpc.handle<void, string>(SIDEBAR_WORKSPACE_RPC.GET_DEFAULT_PARENT, () =>
+      resolveDefaultProjectsParent()
+    );
+    ctx.rpc.handle<void, WorkspaceProjectRecord[]>(SIDEBAR_WORKSPACE_RPC.LIST_PROJECTS, () =>
+      listAntigravityProjects()
+    );
+    ctx.rpc.handle<CreateWorkspaceProjectInput, WorkspaceProjectMutationResult>(
+      SIDEBAR_WORKSPACE_RPC.CREATE_PROJECT,
+      (payload) => {
+        try {
+          const project = createAntigravityProject(payload || {});
+          ctx.bus.publish(SIDEBAR_WORKSPACE_BUS.PROJECTS_UPDATED, listAntigravityProjects());
+          return { ok: true, project };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : '프로젝트를 만들지 못했습니다.',
+          };
+        }
+      }
+    );
+    ctx.rpc.handle<UpdateWorkspaceProjectInput, WorkspaceProjectMutationResult>(
+      SIDEBAR_WORKSPACE_RPC.UPDATE_PROJECT,
+      (payload) => {
+        try {
+          const project = updateAntigravityProject(payload);
+          ctx.bus.publish(SIDEBAR_WORKSPACE_BUS.PROJECTS_UPDATED, listAntigravityProjects());
+          return { ok: true, project };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : '프로젝트를 수정하지 못했습니다.',
+          };
+        }
+      }
+    );
+    ctx.rpc.handle<{ id?: string }, { ok: boolean; error?: string }>(
+      SIDEBAR_WORKSPACE_RPC.DELETE_PROJECT,
+      (payload) => {
+        try {
+          if (!payload?.id) return { ok: false, error: '프로젝트 ID가 필요합니다.' };
+          deleteAntigravityProject(payload.id);
+          ctx.bus.publish(SIDEBAR_WORKSPACE_BUS.PROJECTS_UPDATED, listAntigravityProjects());
+          return { ok: true };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : '프로젝트를 삭제하지 못했습니다.',
+          };
+        }
+      }
+    );
+
+    ctx.scope.onDispose(
+      watchAntigravityProjects((projects) => {
+        ctx.bus.publish(SIDEBAR_WORKSPACE_BUS.PROJECTS_UPDATED, projects);
+      }),
+      'sidebar-workspace:watch-projects'
+    );
   },
 };
 

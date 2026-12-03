@@ -10,7 +10,7 @@ export const SIDEBAR_WORKSPACE_MANIFEST: PluginManifest = {
   name: '사이드바 세션 · 프로젝트 탐색기',
   version: '1.0.0',
   apiVersion: `^${KERNEL_API_VERSION}`,
-  description: '좌측 사이드바의 + 새 대화, 프로젝트 폴더 그룹(인라인 추가/제거), 최근 대화 목록 제공',
+  description: '좌측 사이드바의 + 새 대화, Antigravity 공용 프로젝트 생성/편집/탐색 및 최근 대화 목록 제공',
   layer: 'app',
   category: 'system-ux',
   icon: 'folder-kanban',
@@ -54,6 +54,13 @@ export const SIDEBAR_WORKSPACE_MANIFEST: PluginManifest = {
     },
   ],
   contributes: {
-    slots: ['sidebar.section', 'settings.section'],
+    slots: ['sidebar.section', 'overlay.layer', 'settings.section'],
+    commands: [
+      {
+        id: 'sidebar-workspace:new-project',
+        title: '새 프로젝트 만들기',
+        defaultShortcut: 'Mod+Shift+N',
+      },
+    ],
   },
 };
