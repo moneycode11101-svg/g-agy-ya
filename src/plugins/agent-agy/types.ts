@@ -13,6 +13,10 @@ export interface AgyPluginConfig extends Record<string, unknown> {
   defaultMode: ChatMode;
   localPermission: 'turbo' | 'auto' | 'accept-edits' | 'plan' | 'strict';
   allowedCommands: string[];
+  /** Enable automatic `/compact` when Gemini 1M context reaches `autoCompactThresholdK` (default true). */
+  autoCompactEnabled?: boolean;
+  /** Auto-compact threshold in thousands of tokens (K) for Gemini 1M sessions (default 400 = 400K). */
+  autoCompactThresholdK?: number;
 }
 
 export type AgyModelOption = AgentModelOption;
@@ -56,6 +60,7 @@ export const AGY_RPC = {
   SESSIONS_LOAD: 'agent-agy:sessions.load',
   SESSIONS_WATCH: 'agent-agy:sessions.watch',
   SESSIONS_UNWATCH: 'agent-agy:sessions.unwatch',
+  SESSIONS_CLOSE: 'agent-agy:sessions.close',
   PROMPT_SEND: 'agent-agy:prompt.send',
   PROMPT_CANCEL: 'agent-agy:prompt.cancel',
   AUTH_SUBMIT: 'agent-agy:auth.submitCode',

@@ -199,6 +199,88 @@ export function inferContextWindow(modelName: string): number {
   return 1_048_576;
 }
 
+export interface TranscriptCheckpointInfo {
+  readonly checkpointCount: number;
+  readonly plannerCount: number;
+  readonly compactedAfterLastPlanner: boolean;
+  readonly lastCheckpointOutputTokens: number;
+  readonly estimatedPostCheckpointContext: number;
+  readonly lastPlannerContext: number;
+  readonly firstPlannerContext: number;
+  readonly lastModel: string;
+}
+
+/**
+ * Estimates effective context tokens immediately after an Antigravity `CHECKPOINT` step
+ * (before the next `PLANNER_RESPONSE` is logged). Empirically calibrated from real Gemini
+ * checkpoint logs: next turn prompt ≈ session base system/tool prompt (~16-20K) + summary output.
+ */
+export function estimatePostCheckpointContext(
+  firstPlannerCtx: number,
+  checkpointOutputTokens: number,
+  preCheckpointCtx = 0
+): number {
+  const baseSystemOverhead =
+    firstPlannerCtx > 0 ? Math.min(Math.max(Math.round(firstPlannerCtx), 8_000), 25_000) : 18_000;
+  const summaryTokens = Math.max(0, Math.round(checkpointOutputTokens));
+  const estimated = baseSystemOverhead + summaryTokens;
+  if (preCheckpointCtx > 0) {
+    return Math.min(Math.round(preCheckpointCtx), estimated);
+  }
+  return estimated;
+}
+
+export function inspectTranscriptStepsCompactionState(steps: readonly RawStep[]): TranscriptCheckpointInfo {
+  let checkpointCount = 0;
+  let plannerCount = 0;
+  let lastCheckpointIdx = -1;
+  let lastCheckpointOut = 0;
+  let lastPlannerIdx = -1;
+  let firstPlannerCtx = 0;
+  let lastPlannerCtx = 0;
+  let lastModel = '';
+
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    if (s.type === 'PLANNER_RESPONSE') {
+      plannerCount += 1;
+      const ctx = Number(s.input_tokens || 0) + Number(s.cache_read_tokens || 0);
+      if (firstPlannerCtx === 0 && ctx > 0) firstPlannerCtx = ctx;
+      lastPlannerIdx = i;
+      lastPlannerCtx = ctx;
+      if (s.model) lastModel = s.model;
+    } else if (s.type === 'CHECKPOINT') {
+      checkpointCount += 1;
+      lastCheckpointIdx = i;
+      lastCheckpointOut = Number(s.output_tokens || 0);
+    }
+  }
+
+  const compactedAfterLastPlanner = lastCheckpointIdx > lastPlannerIdx && lastCheckpointIdx >= 0;
+  const estimatedPostCheckpointContext = compactedAfterLastPlanner
+    ? estimatePostCheckpointContext(firstPlannerCtx, lastCheckpointOut, lastPlannerCtx)
+    : lastPlannerCtx;
+
+  return {
+    checkpointCount,
+    plannerCount,
+    compactedAfterLastPlanner,
+    lastCheckpointOutputTokens: lastCheckpointOut,
+    estimatedPostCheckpointContext,
+    lastPlannerContext: lastPlannerCtx,
+    firstPlannerContext: firstPlannerCtx,
+    lastModel,
+  };
+}
+
+export function inspectTranscriptCompactionState(conversationId: string): TranscriptCheckpointInfo | null {
+  const transcriptPath = resolveTranscriptPath(conversationId);
+  if (!transcriptPath) return null;
+  const steps = safeReadSteps(transcriptPath);
+  if (steps.length === 0) return null;
+  return inspectTranscriptStepsCompactionState(steps);
+}
+
 export function resolveTranscriptPath(conversationId: string): string | null {
   if (!conversationId) return null;
   for (const { root } of BRAIN_ROOTS) {
@@ -340,8 +422,10 @@ export function analyzeSingleSession(
   const timings = loadTimings(conversationId);
 
   const plannerIndices: number[] = [];
+  const checkpointIndices: number[] = [];
   for (let i = 0; i < steps.length; i++) {
     if (steps[i].type === 'PLANNER_RESPONSE') plannerIndices.push(i);
+    else if (steps[i].type === 'CHECKPOINT') checkpointIndices.push(i);
   }
 
   if (plannerIndices.length === 0) {
@@ -406,6 +490,7 @@ export function analyzeSingleSession(
   let lastTurnTimedSec = 0;
   let latestTps: number | null = null;
 
+  let firstPlannerCtx = 0;
   for (let p = 0; p < plannerIndices.length; p++) {
     const idx = plannerIndices[p];
     const s = steps[idx];
@@ -413,9 +498,12 @@ export function analyzeSingleSession(
     const cr = Number(s.cache_read_tokens || 0);
     const out = Number(s.output_tokens || 0);
     const ctx = inp + cr;
+    if (firstPlannerCtx === 0 && ctx > 0) firstPlannerCtx = ctx;
     const hitPct = ctx > 0 ? Number(((cr / ctx) * 100).toFixed(1)) : 0;
-    const compacted = p > 0 && prevCtx > 5000 && ctx < prevCtx * 0.72;
-    const cacheMiss = p > 0 && ctx > 5000 && hitPct < 20;
+    const hadCheckpointBetween =
+      p > 0 && checkpointIndices.some((ci) => ci > plannerIndices[p - 1] && ci < idx);
+    const compacted = hadCheckpointBetween || (p > 0 && prevCtx > 5000 && ctx < prevCtx * 0.72);
+    const cacheMiss = !compacted && p > 0 && ctx > 5000 && hitPct < 20;
 
     if (s.model) latestModel = s.model;
     totalInput += inp;
@@ -502,6 +590,30 @@ export function analyzeSingleSession(
       cacheMiss,
     });
     prevCtx = ctx;
+  }
+
+  // If a CHECKPOINT occurred after the latest PLANNER_RESPONSE (e.g. right after `/compact`),
+  // reflect the freshly compacted context size immediately instead of showing stale pre-compact tokens.
+  const lastPlannerIdx = plannerIndices[plannerIndices.length - 1] ?? -1;
+  const lastCheckpointIdx = checkpointIndices[checkpointIndices.length - 1] ?? -1;
+  if (lastCheckpointIdx > lastPlannerIdx) {
+    const ckpt = steps[lastCheckpointIdx];
+    const ckptOut = Number(ckpt.output_tokens || 0);
+    const ckptTs = ckpt.created_at ? Date.parse(ckpt.created_at) : NaN;
+    if (!Number.isNaN(ckptTs)) latestCallAt = ckptTs;
+    const postCtx = estimatePostCheckpointContext(firstPlannerCtx, ckptOut, latestCtx);
+    latestCtx = postCtx;
+    latestInput = postCtx;
+    latestCacheRead = 0;
+    turns.push({
+      invocation: plannerIndices.length + 1,
+      contextAtCall: postCtx,
+      cacheHitPct: 0,
+      outputTokens: ckptOut,
+      tokPerSec: null,
+      compacted: true,
+      cacheMiss: false,
+    });
   }
 
   const contextWindow = inferContextWindow(latestModel);
@@ -593,6 +705,17 @@ export function loadTranscriptMessages(conversationId: string): ChatMessage[] {
         }
       }
       if (!text && images.length === 0) continue;
+      if (images.length === 0 && /^\/compact(?:\s|$)/i.test(text)) {
+        // Hide silent `/compact` invocations that led directly into a `CHECKPOINT` boundary
+        let nextNonSystemType: string | null = null;
+        for (let k = i + 1; k < steps.length; k++) {
+          const nt = steps[k].type;
+          if (nt === 'SYSTEM_MESSAGE') continue;
+          nextNonSystemType = nt || null;
+          break;
+        }
+        if (nextNonSystemType === 'CHECKPOINT') continue;
+      }
       messages.push({
         id: `u-${s.step_index ?? i}`,
         role: 'user',
@@ -684,23 +807,38 @@ function readTailMetrics(transcriptPath: string): { currentContext: number; mode
   try {
     const fd = fs.openSync(transcriptPath, 'r');
     const st = fs.fstatSync(fd);
-    const tailLen = Math.min(st.size, 32768);
+    const tailLen = Math.min(st.size, 131072);
     const tailBuf = Buffer.alloc(tailLen);
     fs.readSync(fd, tailBuf, 0, tailLen, Math.max(0, st.size - tailLen));
     fs.closeSync(fd);
+    let trailingCheckpointOut: number | null = null;
     for (const line of tailBuf.toString('utf8').split('\n').reverse()) {
       if (!line.trim()) continue;
       try {
         const obj = JSON.parse(line) as RawStep;
+        if (obj.type === 'CHECKPOINT' && trailingCheckpointOut === null) {
+          trailingCheckpointOut = Number(obj.output_tokens || 0);
+          continue;
+        }
         if (obj.type === 'PLANNER_RESPONSE') {
+          const plannerCtx = Number(obj.input_tokens || 0) + Number(obj.cache_read_tokens || 0);
           return {
-            currentContext: Number(obj.input_tokens || 0) + Number(obj.cache_read_tokens || 0),
+            currentContext:
+              trailingCheckpointOut !== null
+                ? estimatePostCheckpointContext(0, trailingCheckpointOut, plannerCtx)
+                : plannerCtx,
             model: obj.model || '',
           };
         }
       } catch {
         // ignore partial line
       }
+    }
+    if (trailingCheckpointOut !== null) {
+      return {
+        currentContext: estimatePostCheckpointContext(0, trailingCheckpointOut, 0),
+        model: '',
+      };
     }
   } catch {
     // ignore

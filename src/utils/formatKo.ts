@@ -68,12 +68,14 @@ export function computePaceTickPct(
 
 export function quotaBucketTitle(b: QuotaBucket): string {
   const idLower = b.id.toLowerCase();
-  const grp =
-    b.group === 'codex' || idLower.includes('codex')
+  const grp = b.accountLabel
+    ? b.accountLabel
+    : b.group === 'codex' || idLower.includes('codex')
       ? 'Codex'
       : b.group === 'gemini' || idLower.includes('gemini')
         ? 'Gemini'
         : 'Claude·GPT';
+  if (idLower.includes('credit')) return `${grp} 크레딧`;
   if (b.window === '5h' || idLower.includes('5h')) return `${grp} 5시간 한도`;
   if (b.window === 'weekly' || idLower.includes('week')) return `${grp} 주간 한도`;
   if (b.window === 'monthly' || idLower.includes('month')) return `${grp} 월간 한도`;

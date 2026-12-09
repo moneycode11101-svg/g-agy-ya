@@ -11,7 +11,8 @@ import {
 } from '../../kernel/client';
 import { useChatSessionStore } from '../pane-chat/chatStore';
 import { HUD_TOKEN_BAR_MANIFEST, type HudTokenBarConfig } from './manifest';
-import { buildGlobalProviderSummaries, openGlobalTokenBandPane } from './quotaModel';
+import { ProviderIcon } from './ProviderIcon';
+import { bucketUsedPct, buildGlobalProviderSummaries, openGlobalTokenBandPane } from './quotaModel';
 import { TokenBandPane } from './TokenBandPane';
 import { TokenBarWidget } from './TokenBarWidget';
 
@@ -39,8 +40,14 @@ const SidebarTokenBandEntryButton: React.FC = () => {
     return best;
   }, [providers]);
 
-  const anyDanger = providers.some((p) => p.hasDanger);
-  const anyWarning = providers.some((p) => p.hasWarning);
+  const anyExhausted = providers.some((p) => {
+    const isMulti = p.pools.length > 1 && p.pools.every((pool) => Boolean(pool.accountId));
+    if (isMulti) {
+      const measured = p.pools.filter((pool) => pool.buckets.length > 0);
+      return measured.length > 0 && measured.every((pool) => pool.buckets.some((b) => bucketUsedPct(b) >= 95));
+    }
+    return p.allBuckets.some((b) => bucketUsedPct(b) >= 95);
+  });
 
   return (
     <button
@@ -55,27 +62,37 @@ const SidebarTokenBandEntryButton: React.FC = () => {
       title="전역 토큰 밴드 보드 열기 (⌘⇧U)"
     >
       <span className="flex items-center gap-2 min-w-0">
-        <Gauge size={14} style={{ color: anyDanger ? 'var(--danger)' : anyWarning ? 'var(--warn)' : 'var(--accent)' }} className="shrink-0" />
+        <Gauge size={14} style={{ color: anyExhausted ? 'var(--danger)' : 'var(--fg-soft)' }} className="shrink-0" />
         <span className="truncate">토큰 밴드</span>
       </span>
       <span className="flex items-center gap-1 shrink-0">
-        <span className="flex items-center gap-0.5">
-          {providers.map((p) => (
-            <span
-              key={p.adapterId}
-              className="w-1.5 h-1.5 rounded-full"
-              style={{
-                background: p.hasDanger ? 'var(--danger)' : p.allBuckets.length > 0 ? p.meta.accent : 'var(--border-strong)',
-                opacity: p.allBuckets.length > 0 ? 1 : 0.45,
-              }}
-              title={`${p.meta.shortName}: ${p.maxUsedPct != null ? `최대 ${p.maxUsedPct}% 사용` : '미조회'}`}
-            />
-          ))}
+        <span className="flex items-center gap-1">
+          {providers.map((p) => {
+            const isMulti = p.pools.length > 1 && p.pools.every((pool) => Boolean(pool.accountId));
+            const exhausted = isMulti
+              ? p.pools.some((pool) => pool.buckets.length > 0) &&
+                p.pools
+                  .filter((pool) => pool.buckets.length > 0)
+                  .every((pool) => pool.buckets.some((b) => bucketUsedPct(b) >= 95))
+              : p.allBuckets.some((b) => bucketUsedPct(b) >= 95);
+            return (
+              <ProviderIcon
+                key={p.adapterId}
+                adapterId={p.adapterId}
+                size={10}
+                style={{
+                  color: exhausted ? 'var(--danger)' : 'var(--fg-soft)',
+                  opacity: p.allBuckets.length > 0 ? (exhausted ? 1 : 0.72) : 0.3,
+                }}
+                title={`${p.meta.shortName}: ${p.maxUsedPct != null ? `최대 ${p.maxUsedPct}% 사용` : '미조회'}`}
+              />
+            );
+          })}
         </span>
         {highestPct != null && (
           <span
             className="num text-[10.5px] font-semibold ml-0.5"
-            style={{ color: anyDanger ? 'var(--danger)' : anyWarning ? 'var(--warn)' : 'var(--muted)' }}
+            style={{ color: anyExhausted ? 'var(--danger)' : 'var(--muted)' }}
           >
             {highestPct}%
           </span>
@@ -95,22 +112,28 @@ const TitlebarTokenBandButton: React.FC = () => {
     [availableAdapters, accountQuotaByAdapter, legacyAgyQuota]
   );
 
-  const anyDanger = providers.some((p) => p.hasDanger);
-  const anyWarning = providers.some((p) => p.hasWarning);
+  const anyExhausted = providers.some((p) => {
+    const isMulti = p.pools.length > 1 && p.pools.every((pool) => Boolean(pool.accountId));
+    if (isMulti) {
+      const measured = p.pools.filter((pool) => pool.buckets.length > 0);
+      return measured.length > 0 && measured.every((pool) => pool.buckets.some((b) => bucketUsedPct(b) >= 95));
+    }
+    return p.allBuckets.some((b) => bucketUsedPct(b) >= 95);
+  });
 
   return (
     <button
       type="button"
       onClick={() => openGlobalTokenBandPane({ splitIfMissing: true })}
       className="relative p-1.5 rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface)] app-no-drag"
-      style={{ color: anyDanger ? 'var(--danger)' : anyWarning ? 'var(--warn)' : 'var(--muted)' }}
+      style={{ color: anyExhausted ? 'var(--danger)' : 'var(--muted)' }}
       title="전역 토큰 밴드 통합 보드 열기 (⌘⇧U)"
     >
       <Gauge size={15} />
-      {(anyDanger || anyWarning) && (
+      {anyExhausted && (
         <span
           className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"
-          style={{ background: anyDanger ? 'var(--danger)' : 'var(--warn)' }}
+          style={{ background: 'var(--danger)' }}
         />
       )}
     </button>

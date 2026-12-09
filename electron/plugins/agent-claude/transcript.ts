@@ -8,7 +8,7 @@ import type {
   SessionSummary,
   ToolCallItem,
 } from '../../../src/shared/types';
-import { safeTruncateUtf16 } from '../../../src/shared/agentProtocol';
+import { safeTruncateUtf16, stripInjectedSystemMessages } from '../../../src/shared/agentProtocol';
 import { resolveClaudeConfigDir } from './env';
 
 interface ClaudeSessionEntry {
@@ -88,7 +88,9 @@ function readHeadAndTailSummary(filePath: string): {
         }
         if (obj.type === 'user' && !obj.isMeta && !title) {
           const msg = obj.message as Record<string, unknown> | undefined;
-          const txt = extractTextFromContent(msg?.content).replace(/\s+/g, ' ').trim();
+          const txt = stripInjectedSystemMessages(extractTextFromContent(msg?.content))
+            .replace(/\s+/g, ' ')
+            .trim();
           if (txt && !txt.startsWith('<local-command') && !txt.startsWith('<command-name>')) {
             title = safeTruncateUtf16(txt, 48);
           }
@@ -305,7 +307,7 @@ export function loadClaudeTranscript(
         if (!hasNonToolText) continue;
       }
 
-      const txt = extractTextFromContent(content).trim();
+      const txt = stripInjectedSystemMessages(extractTextFromContent(content));
       if (!txt || txt.startsWith('<local-command-stdout>')) continue;
       messages.push({
         id: String(obj.uuid || `u-${messages.length}`),

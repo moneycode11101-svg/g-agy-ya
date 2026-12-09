@@ -20,6 +20,7 @@ export const ORCHESTRATOR_RPC = {
   COOLDOWNS_CLEAR: 'agent-orchestrator:cooldowns.clear',
   BRAKE_RESET: 'agent-orchestrator:brake.reset',
   CLI_CHECK: 'agent-orchestrator:cli.check',
+  QUOTA_HEARTBEAT_RUN: 'agent-orchestrator:quota.heartbeat',
   SESSION_MODE_SET: 'agent-orchestrator:session.setMode',
   SESSION_MODE_CLEAR: 'agent-orchestrator:session.clearMode',
 } as const;
@@ -66,6 +67,63 @@ export interface QuotaScopeEvaluation {
   readonly hasDanger: boolean;
   readonly resetAtMs: number | null;
   readonly updatedAt: string | null;
+  /** Remaining % of the 5-hour rolling window (0..100), if reported. */
+  readonly fiveHourRemainingPct?: number | null;
+  readonly fiveHourResetAtMs?: number | null;
+  /** Remaining % of the primary weekly window (0..100), excluding model-scoped sub-buckets. */
+  readonly weeklyRemainingPct?: number | null;
+  readonly weeklyResetAtMs?: number | null;
+  /** Elapsed weekly % minus used weekly % (+35%p = expiring surplus, -25%p = burning ahead of pace). */
+  readonly weeklyPaceDeltaPct?: number | null;
+  /** Remaining daily budget ratio vs uniform 1/7/day pace (>1.0 surplus, <1.0 scarce). */
+  readonly weeklyAbundanceRatio?: number | null;
+  /** Composite 0..100 abundance / inverse-opportunity-cost score (higher = cheaper to burn right now). */
+  readonly abundanceScore?: number | null;
+}
+
+export interface QuotaHeartbeatStatus {
+  readonly enabled: boolean;
+  readonly intervalMs: number;
+  readonly lastRunAtMs: number | null;
+  readonly nextRunAtMs: number | null;
+  readonly lastDurationMs: number | null;
+  readonly running: boolean;
+  readonly lastError?: string | null;
+}
+
+export interface ProviderAbundanceSummary {
+  readonly adapterId: AgentAdapterId;
+  readonly quotaScope: QuotaScopeKey;
+  readonly installed: boolean;
+  readonly inCooldown: boolean;
+  readonly state: QuotaHealthState;
+  readonly abundanceScore: number | null;
+  readonly fiveHourRemainingPct: number | null;
+  readonly weeklyRemainingPct: number | null;
+  readonly weeklyPaceDeltaPct: number | null;
+  readonly weeklyAbundanceRatio: number | null;
+  readonly maxUsedPct: number | null;
+  readonly updatedAt: string | null;
+}
+
+export interface QuotaOptimalPlan {
+  readonly mode: OrchestrationMode;
+  readonly activeRecipeId: Exclude<OrchestrationRecipeId, 'auto'> | 'solo' | 'single_cli';
+  readonly recipeTitle: string;
+  readonly leadLabel: string;
+  readonly workersLabel: string;
+  readonly fallbackChain: string;
+  readonly dynamicApplied: boolean;
+  readonly reason: string;
+  readonly coderOrder: readonly AgentAdapterId[];
+  readonly reviewerOrder: readonly AgentAdapterId[];
+  readonly parallelCoderMix?: readonly [AgentAdapterId, AgentAdapterId];
+  readonly leadRecommendation?: {
+    readonly adapterId: AgentAdapterId;
+    readonly reason: string;
+  } | null;
+  readonly providers: readonly ProviderAbundanceSummary[];
+  readonly computedAtMs: number;
 }
 
 export interface CooldownRecord {
@@ -95,6 +153,7 @@ export type RouteProvenance =
   | 'direct_pin'
   | 'explicit_target'
   | 'user_role_override'
+  | 'quota_optimized'
   | 'role_primary'
   | 'quota_fallback'
   | 'cooldown_fallback'
@@ -103,6 +162,8 @@ export type RouteProvenance =
 export interface RouteResolutionRequest {
   readonly role?: OrchestratorRole;
   readonly targetAdapter?: AgentAdapterId;
+  /** Soft routing preference used for dynamic parallel pair-balancing (never overrides explicit targetAdapter/pinDirect). */
+  readonly preferredAdapter?: AgentAdapterId;
   readonly targetModel?: string;
   readonly targetEffort?: string;
   /** Explicit `__direct__` pinning: never fall back to another adapter or model. */
@@ -317,6 +378,9 @@ export interface OrchestratorStatusSnapshot {
   readonly tasks: readonly OrchestratorTaskRecord[];
   readonly slots: readonly ProviderSlotSnapshot[];
   readonly quotaStates: readonly QuotaScopeEvaluation[];
+  readonly quotaHeartbeat?: QuotaHeartbeatStatus;
+  readonly optimalPlan?: QuotaOptimalPlan;
+  readonly optimalPlansByMode?: Readonly<Partial<Record<OrchestrationMode, QuotaOptimalPlan>>>;
   readonly cooldowns: readonly CooldownRecord[];
   readonly brakeState: RunBrakeState;
   readonly brakeReason: string | null;
@@ -326,6 +390,8 @@ export interface OrchestratorStatusSnapshot {
 export interface SessionInjectionResult {
   readonly mcpServer: McpServerInjection;
   readonly systemPromptAppend?: string;
+  /** Optional one-shot turn-level mode activation/change directive (emitted once per mode change). */
+  readonly turnDirective?: string;
 }
 
 /**
@@ -341,7 +407,9 @@ export interface OrchestratorHostService {
     orchestrationMode?: OrchestrationMode;
     moonshotBoost?: boolean;
     delegatedFrom?: AgentDelegationMetadata;
+    skipTurnDirective?: boolean;
   }): SessionInjectionResult | null;
+  consumePendingTurnDirective?(tabSessionId: string): string | null;
   setSessionMode(
     tabSessionId: string,
     opts: { orchestrationMode?: OrchestrationMode; moonshotBoost?: boolean }
@@ -369,6 +437,8 @@ export interface OrchestratorPluginConfig extends Record<string, unknown> {
   orchestrationMode?: OrchestrationMode;
   moonshotBoost?: boolean;
   recipePreset?: OrchestrationRecipeId;
+  quotaAutoOptimize?: boolean;
+  quotaHeartbeatIntervalMin?: number;
   enableMcpInjection: boolean;
   usageReservePolicy: UsageReservePolicy;
   warningThresholdPct: number;

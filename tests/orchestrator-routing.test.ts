@@ -25,6 +25,7 @@ import {
   evaluateQuotaScope,
   inferQuotaScope,
 } from '../electron/plugins/agent-orchestrator/quotaSnapshot';
+import { computeQuotaOptimalPlan } from '../electron/plugins/agent-orchestrator/quotaOptimizer';
 import {
   CHAT_MODE_RANK,
   evaluateMcpToolGate,
@@ -1442,5 +1443,381 @@ describe('security: resolveDelegatedChatMode & evaluateMcpToolGate', () => {
       hasActiveDuplicateDelegation: (sid, hash) => activeSet.has(`${sid}::${hash}`),
     });
     assert.deepEqual(ok, { allowed: true });
+  });
+});
+
+// ============================================================================
+// 6. quotaOptimizer.ts & Dynamic Cost-Efficiency Routing
+// ============================================================================
+
+describe('quotaOptimizer: 3-provider abundance scoring, dynamic cost-efficiency combos, hysteresis & fast model resolution', () => {
+  it('computes accurate weekly expiring surplus, 5h gate, and selects Opus x2 when Opus overflows', () => {
+    // Reproduce real-world state:
+    // - Claude: 5h 94% remaining, weekly 55% remaining with 30h left (~3.0x expiring surplus!), Fable 78%
+    // - Codex: 5h 19% remaining (81% used), weekly 87% remaining with 6.8d left
+    // - AGY Gemini: 5h 76.5% remaining, weekly 40.6% remaining with 4.7d left (over-burning!)
+    const nowMs = Date.parse('2026-12-03T12:48:00Z');
+    const quotaMap = new Map<string, AccountQuotaSnapshot>([
+      [
+        'agent-claude',
+        makeQuotaSnap('agent-claude', [
+          {
+            id: 'claude-5h',
+            group: 'claude',
+            window: '5h',
+            remainingFraction: 0.94,
+            resetInSeconds: 6120,
+            resetTime: '2026-12-03T14:30:00Z',
+          },
+          {
+            id: 'claude-weekly',
+            group: 'claude',
+            window: 'weekly',
+            remainingFraction: 0.55,
+            resetInSeconds: 108_720,
+            resetTime: '2026-12-04T19:00:00Z',
+          },
+          {
+            id: 'claude-weekly-fable',
+            group: 'claude',
+            window: 'weekly',
+            remainingFraction: 0.78,
+            resetInSeconds: 108_720,
+            resetTime: '2026-12-04T19:00:00Z',
+          },
+        ]),
+      ],
+      [
+        'agent-codex',
+        makeQuotaSnap('agent-codex', [
+          {
+            id: 'codex-5h',
+            group: 'codex',
+            window: '5h',
+            remainingFraction: 0.19,
+            resetInSeconds: 1680,
+            resetTime: '2026-12-03T13:16:00Z',
+          },
+          {
+            id: 'codex-weekly',
+            group: 'codex',
+            window: 'weekly',
+            remainingFraction: 0.87,
+            resetInSeconds: 588_480,
+            resetTime: '2026-12-10T08:16:00Z',
+          },
+        ]),
+      ],
+      [
+        'agent-agy',
+        makeQuotaSnap('agent-agy', [
+          {
+            id: 'gemini-5h',
+            group: 'gemini',
+            window: '5h',
+            remainingFraction: 0.765,
+            resetInSeconds: 6420,
+            resetTime: '2026-12-03T14:35:00Z',
+          },
+          {
+            id: 'gemini-weekly',
+            group: 'gemini',
+            window: 'weekly',
+            remainingFraction: 0.406,
+            resetInSeconds: 409_020,
+            resetTime: '2026-12-08T06:25:00Z',
+          },
+        ]),
+      ],
+    ]);
+
+    const claudeEval = evaluateQuotaScope({
+      adapterId: 'agent-claude',
+      quotaScope: 'claude',
+      snapshot: quotaMap.get('agent-claude'),
+      nowMs,
+    });
+    assert.equal(claudeEval.weeklyRemainingPct, 55, 'primary claude-weekly must win over claude-weekly-fable');
+    assert.equal(claudeEval.fiveHourRemainingPct, 94);
+    assert.ok((claudeEval.weeklyAbundanceRatio ?? 0) >= 2.8, `expected ~3x surplus ratio, got ${claudeEval.weeklyAbundanceRatio}`);
+    assert.ok((claudeEval.abundanceScore ?? 0) >= 88, `expected high abundanceScore, got ${claudeEval.abundanceScore}`);
+
+    const plan = computeQuotaOptimalPlan({
+      mode: 'efficiency',
+      recipePreset: 'auto',
+      installedAdapters: ['agent-agy', 'agent-claude', 'agent-codex'],
+      quotaSnapshots: quotaMap,
+      nowMs,
+    });
+    assert.equal(plan.activeRecipeId, 'performance_opus');
+    assert.equal(plan.dynamicApplied, true);
+    assert.equal(plan.coderOrder[0], 'agent-claude');
+    assert.equal(plan.leadRecommendation?.adapterId, 'agent-claude');
+
+    // Even AFTER Codex 5h resets to 100%, expiring Opus surplus still wins proactively (`quota_optimized`)!
+    quotaMap.set(
+      'agent-codex',
+      makeQuotaSnap('agent-codex', [
+        {
+          id: 'codex-5h',
+          group: 'codex',
+          window: '5h',
+          remainingFraction: 0.96,
+          resetInSeconds: 17_000,
+          resetTime: '2026-12-03T17:30:00Z',
+        },
+        {
+          id: 'codex-weekly',
+          group: 'codex',
+          window: 'weekly',
+          remainingFraction: 0.87,
+          resetInSeconds: 588_480,
+          resetTime: '2026-12-10T08:16:00Z',
+        },
+      ])
+    );
+
+    const cooldowns = new QuotaCooldownStore({ now: () => nowMs });
+    const router = new QuotaRouter({
+      getConfig: () => makeDefaultConfig({ orchestrationMode: 'efficiency', recipePreset: 'auto', quotaAutoOptimize: true }),
+      cooldowns,
+      getAdapters: () => makeFullAdapters(),
+      getQuotaSnapshots: () => quotaMap,
+      now: () => nowMs,
+    });
+
+    const coderDecision = router.resolve({ role: 'coder', orchestrationMode: 'efficiency' });
+    assert.equal(coderDecision.ok, true);
+    assert.equal(coderDecision.selected?.adapterId, 'agent-claude');
+    assert.equal(coderDecision.selected?.model, 'opus');
+    assert.equal(coderDecision.provenance, 'quota_optimized');
+
+    // Respects manual recipe pin (`efficiency_astra`) without overriding
+    const pinnedPlan = computeQuotaOptimalPlan({
+      mode: 'efficiency',
+      recipePreset: 'efficiency_astra',
+      installedAdapters: ['agent-agy', 'agent-claude', 'agent-codex'],
+      quotaSnapshots: quotaMap,
+      nowMs,
+    });
+    assert.equal(pinnedPlan.activeRecipeId, 'efficiency_astra');
+    assert.equal(pinnedPlan.dynamicApplied, false);
+
+    cooldowns.dispose();
+  });
+
+  it('keeps Pareto baseline when balanced, selects 3-way mix on moderate Opus surplus, and applies hysteresis', () => {
+    const nowMs = Date.parse('2026-12-03T12:00:00Z');
+    const weekEnd = new Date(nowMs + 6.5 * 86_400_000).toISOString();
+
+    // 1. Fresh balanced 3-provider quotas -> efficiency stays efficiency_astra, performance stays performance_3way
+    const balancedMap = new Map<string, AccountQuotaSnapshot>([
+      [
+        'agent-claude',
+        makeQuotaSnap('agent-claude', [
+          { id: 'claude-5h', group: 'claude', window: '5h', remainingFraction: 0.95, resetInSeconds: 16_000, resetTime: null },
+          { id: 'claude-weekly', group: 'claude', window: 'weekly', remainingFraction: 0.92, resetInSeconds: null, resetTime: weekEnd },
+        ]),
+      ],
+      [
+        'agent-codex',
+        makeQuotaSnap('agent-codex', [
+          { id: 'codex-5h', group: 'codex', window: '5h', remainingFraction: 0.95, resetInSeconds: 16_000, resetTime: null },
+          { id: 'codex-weekly', group: 'codex', window: 'weekly', remainingFraction: 0.92, resetInSeconds: null, resetTime: weekEnd },
+        ]),
+      ],
+      [
+        'agent-agy',
+        makeQuotaSnap('agent-agy', [
+          { id: 'gemini-5h', group: 'gemini', window: '5h', remainingFraction: 0.95, resetInSeconds: 16_000, resetTime: null },
+          { id: 'gemini-weekly', group: 'gemini', window: 'weekly', remainingFraction: 0.92, resetInSeconds: null, resetTime: weekEnd },
+        ]),
+      ],
+    ]);
+
+    const effBalanced = computeQuotaOptimalPlan({
+      mode: 'efficiency',
+      installedAdapters: ['agent-agy', 'agent-claude', 'agent-codex'],
+      quotaSnapshots: balancedMap,
+      nowMs,
+    });
+    assert.equal(effBalanced.activeRecipeId, 'efficiency_astra');
+    assert.equal(effBalanced.dynamicApplied, false);
+
+    const perfBalanced = computeQuotaOptimalPlan({
+      mode: 'performance',
+      installedAdapters: ['agent-agy', 'agent-claude', 'agent-codex'],
+      quotaSnapshots: balancedMap,
+      nowMs,
+    });
+    assert.equal(perfBalanced.activeRecipeId, 'performance_3way');
+
+    // 2. Moderate Opus surplus (+14 abundance ahead of healthy Codex) -> efficiency promotes to 3-way (Opus + Astra)
+    const moderateMap = new Map<string, AccountQuotaSnapshot>([
+      [
+        'agent-claude',
+        makeQuotaSnap('agent-claude', [
+          { id: 'claude-5h', group: 'claude', window: '5h', remainingFraction: 0.95, resetInSeconds: 16_000, resetTime: null },
+          {
+            id: 'claude-weekly',
+            group: 'claude',
+            window: 'weekly',
+            remainingFraction: 0.65,
+            resetInSeconds: null,
+            resetTime: new Date(nowMs + 3.0 * 86_400_000).toISOString(), // ratio ~1.52
+          },
+        ]),
+      ],
+      [
+        'agent-codex',
+        makeQuotaSnap('agent-codex', [
+          { id: 'codex-5h', group: 'codex', window: '5h', remainingFraction: 0.95, resetInSeconds: 16_000, resetTime: null },
+          { id: 'codex-weekly', group: 'codex', window: 'weekly', remainingFraction: 0.90, resetInSeconds: null, resetTime: weekEnd },
+        ]),
+      ],
+    ]);
+
+    const effModerate = computeQuotaOptimalPlan({
+      mode: 'efficiency',
+      installedAdapters: ['agent-agy', 'agent-claude', 'agent-codex'],
+      quotaSnapshots: moderateMap,
+      nowMs,
+    });
+    assert.equal(effModerate.activeRecipeId, 'performance_3way');
+    assert.equal(effModerate.dynamicApplied, true);
+    assert.deepEqual(effModerate.parallelCoderMix, ['agent-claude', 'agent-codex']);
+
+    // 3. Anti-flapping hysteresis holds previous healthy efficiency_astra when difference is tiny
+    const held = computeQuotaOptimalPlan({
+      mode: 'efficiency',
+      installedAdapters: ['agent-agy', 'agent-claude', 'agent-codex'],
+      quotaSnapshots: moderateMap,
+      previousRecipeId: 'efficiency_astra',
+      nowMs,
+    });
+    assert.equal(held.activeRecipeId, 'efficiency_astra');
+  });
+
+  it('resolves role="fast" on live Gemini 4 catalog to gemini-4-hydrogen-low instead of falling back to gemini-4-neon-high', () => {
+    const cfg = makeDefaultConfig();
+    const liveGemini4Adapters: RouterAdapterAvailability[] = [
+      {
+        adapterId: 'agent-agy',
+        installed: true,
+        models: [
+          { value: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+          { value: 'gemini-4-hydrogen-low', label: 'Gemini 4 Hydrogen (Low)' },
+          { value: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)' },
+        ],
+      },
+    ];
+    const snaps = buildRoleRoutingSnapshots(cfg, liveGemini4Adapters);
+    assert.equal(snaps.fast.primary.adapterId, 'agent-agy');
+    assert.equal(snaps.fast.primary.model, 'gemini-4-hydrogen-low');
+  });
+
+  it('evaluates multi-account Codex snapshots by selecting the healthiest available account and marking depleted only when all accounts are exhausted', () => {
+    const nowMs = Date.parse('2026-12-06T12:00:00Z');
+    const reset5h = new Date(nowMs + 2 * 3600_000).toISOString();
+    const resetWeek = new Date(nowMs + 4 * 86_400_000).toISOString();
+
+    // Account 1 depleted (5h 100% used), Account 2 healthy (5h 20% used, weekly 38% used)
+    const mixedSnap = makeQuotaSnap('agent-codex', [
+      {
+        id: 'codex-acct1-5h',
+        group: 'codex',
+        window: '5h',
+        accountId: 'acct1',
+        remainingFraction: 0,
+        resetInSeconds: 7200,
+        resetTime: reset5h,
+      },
+      {
+        id: 'codex-acct1-weekly',
+        group: 'codex',
+        window: 'weekly',
+        accountId: 'acct1',
+        remainingFraction: 0.64,
+        resetInSeconds: 345_600,
+        resetTime: resetWeek,
+      },
+      {
+        id: 'codex-acct2-5h',
+        group: 'codex',
+        window: '5h',
+        accountId: 'acct2',
+        remainingFraction: 0.8,
+        resetInSeconds: 7200,
+        resetTime: reset5h,
+      },
+      {
+        id: 'codex-acct2-weekly',
+        group: 'codex',
+        window: 'weekly',
+        accountId: 'acct2',
+        remainingFraction: 0.62,
+        resetInSeconds: 345_600,
+        resetTime: resetWeek,
+      },
+    ]);
+
+    const mixedEval = evaluateQuotaScope({
+      adapterId: 'agent-codex',
+      quotaScope: 'codex',
+      snapshot: mixedSnap,
+      nowMs,
+    });
+    assert.equal(mixedEval.state, 'healthy');
+    assert.equal(mixedEval.fiveHourRemainingPct, 80);
+    assert.equal(mixedEval.weeklyRemainingPct, 62);
+
+    // Both accounts depleted (5h 100% used on acct1 & acct2) -> depleted
+    const bothDepletedSnap = makeQuotaSnap('agent-codex', [
+      {
+        id: 'codex-acct1-5h',
+        group: 'codex',
+        window: '5h',
+        accountId: 'acct1',
+        remainingFraction: 0,
+        resetInSeconds: 7200,
+        resetTime: reset5h,
+      },
+      {
+        id: 'codex-acct1-weekly',
+        group: 'codex',
+        window: 'weekly',
+        accountId: 'acct1',
+        remainingFraction: 0.64,
+        resetInSeconds: 345_600,
+        resetTime: resetWeek,
+      },
+      {
+        id: 'codex-acct2-5h',
+        group: 'codex',
+        window: '5h',
+        accountId: 'acct2',
+        remainingFraction: 0,
+        resetInSeconds: 7200,
+        resetTime: reset5h,
+      },
+      {
+        id: 'codex-acct2-weekly',
+        group: 'codex',
+        window: 'weekly',
+        accountId: 'acct2',
+        remainingFraction: 0.62,
+        resetInSeconds: 345_600,
+        resetTime: resetWeek,
+      },
+    ]);
+
+    const depletedEval = evaluateQuotaScope({
+      adapterId: 'agent-codex',
+      quotaScope: 'codex',
+      snapshot: bothDepletedSnap,
+      nowMs,
+    });
+    assert.equal(depletedEval.state, 'depleted');
+    assert.equal(depletedEval.fiveHourRemainingPct, 0);
   });
 });

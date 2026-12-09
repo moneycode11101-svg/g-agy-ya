@@ -114,12 +114,20 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
     rawOrchMode === 'solo' || rawOrchMode === 'efficiency' || rawOrchMode === 'performance'
       ? rawOrchMode
       : savedOrchPref?.orchestrationMode ?? orchDefaults.orchestrationMode;
+  const orchestrationModePinned =
+    typeof raw.orchestrationModePinned === 'boolean'
+      ? raw.orchestrationModePinned
+      : Boolean(savedOrchPref?.orchestrationMode);
   const moonshotBoost: boolean =
     typeof raw.moonshotBoost === 'boolean'
       ? raw.moonshotBoost
       : typeof savedOrchPref?.moonshotBoost === 'boolean'
         ? savedOrchPref.moonshotBoost
         : orchDefaults.moonshotBoost;
+  const moonshotBoostPinned =
+    typeof raw.moonshotBoostPinned === 'boolean'
+      ? raw.moonshotBoostPinned
+      : typeof savedOrchPref?.moonshotBoost === 'boolean';
 
   return {
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : uid('sess'),
@@ -133,7 +141,9 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
     effort,
     mode,
     orchestrationMode,
+    ...(orchestrationModePinned ? { orchestrationModePinned: true } : {}),
     moonshotBoost,
+    ...(moonshotBoostPinned ? { moonshotBoostPinned: true } : {}),
     source: raw.source === 'cli' || raw.source === 'app' || raw.source === 'new' ? raw.source : 'new',
     initialPrompt,
   };
@@ -311,7 +321,9 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
             effort: s.effort,
             mode: s.mode,
             orchestrationMode: s.orchestrationMode,
+            orchestrationModePinned: s.orchestrationModePinned,
             moonshotBoost: s.moonshotBoost,
+            moonshotBoostPinned: s.moonshotBoostPinned,
             adapterId: s.adapterId,
           },
           ctx
@@ -347,7 +359,9 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         const adapterId = tab.state?.adapterId || 'agent-agy';
         try {
           await ctx.rpc.invoke(agentRpc(adapterId, 'sessions.unwatch'), { tabSessionId: sid });
-          await ctx.rpc.invoke(agentRpc(adapterId, 'prompt.cancel'), { tabSessionId: sid });
+          await ctx.rpc.invoke(agentRpc(adapterId, 'sessions.close'), { tabSessionId: sid }).catch(async () => {
+            await ctx.rpc.invoke(agentRpc(adapterId, 'prompt.cancel'), { tabSessionId: sid });
+          });
         } catch {
           // ignore if adapter disabled
         }

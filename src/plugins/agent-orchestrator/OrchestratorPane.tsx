@@ -64,6 +64,7 @@ export interface OrchestratorPaneProps {
   readonly snapshot: OrchestratorStatusSnapshot | null;
   readonly cliCheck: OrchestratorCliCheckResult | null;
   readonly checkingCli: boolean;
+  readonly runningHeartbeat?: boolean;
   readonly routingPreviews: Partial<Record<OrchestratorRole, RouteResolutionDecision>>;
   readonly loading: boolean;
   readonly loadingRouting: boolean;
@@ -73,7 +74,10 @@ export interface OrchestratorPaneProps {
   readonly clearingCooldownKey: string | null;
   readonly resettingBrake: boolean;
   readonly onPatchConfig: (patch: Partial<OrchestratorPluginConfig>) => void;
+  readonly divergentChatCount?: number;
+  readonly onApplyModeToAllChats?: () => void;
   readonly onCheckCli: () => void;
+  readonly onRunQuotaHeartbeat?: () => void;
   readonly onRefreshStatus: () => void;
   readonly onRefreshRouting: () => void;
   readonly onCancelTask: (taskId: string) => void;
@@ -110,9 +114,9 @@ const MODE_CARDS: readonly {
   {
     id: 'efficiency',
     title: '효율',
-    badge: '기본 추천 · 파레토 왕',
-    summary: '네온 지휘 → 6.2 아스트라 × 2 병렬 · 한도 85% 시 오푸스 자동 우회',
-    metricLine: '89.50점 · 352초 · 순 123k',
+    badge: '기본 추천 · 가성비 자동',
+    summary: '단순 질문은 바로 응답 · 복합 작업은 20분 하트비트 3사 쿼타 기준 최적 가성비 조합 자동 배치',
+    metricLine: '89.50~90.25점 · 파레토 + 잉여 자동 소진',
   },
   {
     id: 'performance',
@@ -168,6 +172,7 @@ const PROVENANCE_LABELS: Partial<Record<RouteProvenance, string>> = {
   direct_pin: '직접 고정',
   explicit_target: '명시 지정',
   user_role_override: '역할 설정',
+  quota_optimized: '가성비 자동',
   role_primary: '역할 기본',
   quota_fallback: '쿼타 폴백',
   cooldown_fallback: '쿨다운 폴백',
@@ -536,6 +541,7 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
   snapshot,
   cliCheck,
   checkingCli,
+  runningHeartbeat = false,
   routingPreviews,
   loading,
   loadingRouting,
@@ -545,7 +551,10 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
   clearingCooldownKey,
   resettingBrake,
   onPatchConfig,
+  divergentChatCount = 0,
+  onApplyModeToAllChats,
   onCheckCli,
+  onRunQuotaHeartbeat,
   onRefreshStatus,
   onRefreshRouting,
   onCancelTask,
@@ -566,19 +575,22 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
     return () => window.clearInterval(id);
   }, [onRefreshStatus, onRefreshRouting]);
 
-  // Refresh live role routing preview whenever mode/preset/role adapter overrides change
+  // Refresh live role routing preview whenever mode/preset/role overrides or heartbeat optimal plan change
   useEffect(() => {
     onRefreshRouting();
   }, [
     cfg.enabled,
     cfg.orchestrationMode,
     cfg.recipePreset,
+    cfg.quotaAutoOptimize,
     cfg.usageReservePolicy,
     cfg.plannerAdapter,
     cfg.coderAdapter,
     cfg.reviewerAdapter,
     cfg.researcherAdapter,
     cfg.fastAdapter,
+    snapshot?.optimalPlan?.activeRecipeId,
+    snapshot?.quotaHeartbeat?.lastRunAtMs,
     onRefreshRouting,
   ]);
 
@@ -614,6 +626,23 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
         installedAdapters: installedIds,
       }),
     [mode, recipePreset, installedIds]
+  );
+
+  const liveOptimalPlan =
+    mode !== 'solo' && recipePreset === 'auto'
+      ? (snapshot?.optimalPlansByMode?.[mode] ??
+        (snapshot?.optimalPlan?.mode === mode ? snapshot.optimalPlan : null))
+      : null;
+
+  const effectiveRecipeId = liveOptimalPlan?.activeRecipeId ?? resolved.id;
+  const effectiveRecipeTitle = liveOptimalPlan?.recipeTitle ?? resolved.title;
+  const effectiveLeadLabel = liveOptimalPlan?.leadLabel ?? resolved.leadLabel;
+  const effectiveWorkersLabel = liveOptimalPlan?.workersLabel ?? resolved.workersLabel;
+  const effectiveFallbackChain = liveOptimalPlan?.fallbackChain ?? resolved.fallbackChain;
+  const quotaHeartbeat = snapshot?.quotaHeartbeat;
+  const providerAbundanceById = useMemo(
+    () => new Map((liveOptimalPlan?.providers ?? snapshot?.optimalPlan?.providers ?? []).map((p) => [p.adapterId, p])),
+    [liveOptimalPlan?.providers, snapshot?.optimalPlan?.providers]
   );
 
   const cliStatusById = useMemo(
@@ -881,13 +910,31 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
 
         {/* Section 1: 협업 모드 · 한도 우회 · 문샷 별동대 */}
         <section className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <h2 className="text-[12px] font-semibold tracking-wide uppercase" style={{ color: 'var(--muted)' }}>
               협업 모드 & 안전 제어
             </h2>
-            <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
-              새 채팅 기본값 · 각 채팅창 하단에서 세션별로 독립 설정할 수 있습니다
-            </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                새 채팅 기본값 · 미고정 채팅 탭에 즉시 반영
+              </span>
+              {divergentChatCount > 0 && onApplyModeToAllChats && (
+                <button
+                  type="button"
+                  data-orchestrator-apply-all="true"
+                  onClick={onApplyModeToAllChats}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)]"
+                  style={{
+                    background: 'color-mix(in srgb, var(--accent) 10%, var(--card))',
+                    borderColor: 'color-mix(in srgb, var(--accent) 35%, var(--border))',
+                    color: 'var(--accent)',
+                  }}
+                  title="개별 설정된 열린 채팅 탭까지 현재 전역 모드로 일괄 동기화합니다"
+                >
+                  열린 채팅 {divergentChatCount}개에도 적용
+                </button>
+              )}
+            </div>
           </div>
 
           {/* 3-Mode Hero Cards */}
@@ -1042,16 +1089,49 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
 
         {/* Section 2: 3사 CLI 연결 · 동시성 슬롯 · 현재 적용 조합 */}
         <section className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <h2 className="text-[12px] font-semibold tracking-wide uppercase flex items-center gap-1.5" style={{ color: 'var(--muted)' }}>
               <Cpu size={13} />
-              <span>3사 CLI 연결 · 동시성 슬롯 · 현재 자동 매칭</span>
+              <span>3사 CLI 연결 · 20분 쿼타 하트비트 · 현재 자동 매칭</span>
             </h2>
-            {cliCheck && (
-              <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                마지막 점검: {(cliCheck.durationMs / 1000).toFixed(1)}초 소요 · 토큰 소모 없음
-              </span>
-            )}
+            <div className="flex items-center gap-2 flex-wrap">
+              {quotaHeartbeat && (
+                <span className="text-[11px] num" style={{ color: 'var(--muted)' }}>
+                  {quotaHeartbeat.enabled
+                    ? `하트비트 ${Math.round(quotaHeartbeat.intervalMs / 60_000)}분 주기`
+                    : '하트비트 꺼짐'}
+                  {quotaHeartbeat.lastRunAtMs
+                    ? ` · ${fmtAgo(quotaHeartbeat.lastRunAtMs) || '방금'} 측정`
+                    : ''}
+                  {quotaHeartbeat.enabled && quotaHeartbeat.nextRunAtMs
+                    ? ` · 다음 ${formatRemainingMs(quotaHeartbeat.nextRunAtMs)}`
+                    : ''}
+                </span>
+              )}
+              {onRunQuotaHeartbeat && (
+                <button
+                  type="button"
+                  data-orchestrator-heartbeat-run="true"
+                  disabled={runningHeartbeat || Boolean(quotaHeartbeat?.running)}
+                  onClick={onRunQuotaHeartbeat}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] disabled:opacity-60"
+                  style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--fg)' }}
+                  title="LLM 토큰을 쓰지 않고 3사 잔여 쿼타를 측정해 최적 가성비 조합을 즉시 갱신합니다"
+                >
+                  <Activity
+                    size={11}
+                    className={runningHeartbeat || quotaHeartbeat?.running ? 'animate-pulse' : ''}
+                    style={{ color: 'var(--accent)' }}
+                  />
+                  <span>{runningHeartbeat || quotaHeartbeat?.running ? '측정 중...' : '3사 쿼타 측정'}</span>
+                </button>
+              )}
+              {cliCheck && (
+                <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                  CLI 점검 {(cliCheck.durationMs / 1000).toFixed(1)}초
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 @[760px]:grid-cols-3 gap-3.5">
@@ -1059,10 +1139,19 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
               const probe = cliStatusById.get(item.id);
               const isInstalled = probe ? probe.installed : installedSet.has(item.id);
               const slot = slotById.get(item.id);
-              const quotaRow = snapshot?.quotaStates.find((q) => q.adapterId === item.id);
+              const quotaRow = snapshot?.quotaStates.find(
+                (q) =>
+                  q.adapterId === item.id &&
+                  (item.id !== 'agent-agy' || q.quotaScope === 'gemini')
+              );
+              const abundanceRow = providerAbundanceById.get(item.id);
               const qState: QuotaHealthState = probe?.quotaState ?? quotaRow?.state ?? 'unknown';
               const maxPct = probe?.maxUsedPct ?? quotaRow?.maxUsedPct ?? null;
               const qMeta = QUOTA_BADGE_META[qState] || QUOTA_BADGE_META.unknown;
+              const fiveHourRem = abundanceRow?.fiveHourRemainingPct ?? quotaRow?.fiveHourRemainingPct ?? null;
+              const weeklyRem = abundanceRow?.weeklyRemainingPct ?? quotaRow?.weeklyRemainingPct ?? null;
+              const abundanceRatio = abundanceRow?.weeklyAbundanceRatio ?? quotaRow?.weeklyAbundanceRatio ?? null;
+              const abundanceScore = abundanceRow?.abundanceScore ?? quotaRow?.abundanceScore ?? null;
               const slotActive = slot?.active ?? 0;
               const slotLimit = slot?.limit ?? (item.id === 'agent-codex' ? 4 : item.id === 'agent-agy' ? 3 : 2);
               const slotQueued = slot?.queued ?? 0;
@@ -1115,6 +1204,41 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
                         )}
                       </div>
                     </div>
+
+                    {isInstalled && (fiveHourRem != null || weeklyRem != null) && (
+                      <div className="flex items-center justify-between gap-1.5 text-[10.5px] flex-wrap">
+                        <span className="num" style={{ color: 'var(--fg-soft)' }}>
+                          {fiveHourRem != null ? `5h 잔여 ${fiveHourRem}%` : ''}
+                          {fiveHourRem != null && weeklyRem != null ? ' · ' : ''}
+                          {weeklyRem != null ? `주간 잔여 ${weeklyRem}%` : ''}
+                        </span>
+                        {abundanceRatio != null && abundanceRatio >= 1.5 ? (
+                          <span
+                            className="px-1.5 py-[1px] rounded font-semibold num"
+                            style={{
+                              background: 'color-mix(in srgb, var(--ok) 14%, var(--surface))',
+                              color: 'var(--ok)',
+                            }}
+                          >
+                            {abundanceRatio.toFixed(1)}× 잉여
+                          </span>
+                        ) : abundanceRatio != null && abundanceRatio < 0.75 ? (
+                          <span
+                            className="px-1.5 py-[1px] rounded font-semibold num"
+                            style={{
+                              background: 'color-mix(in srgb, var(--warn) 14%, var(--surface))',
+                              color: 'var(--warn)',
+                            }}
+                          >
+                            과소비 ({abundanceRatio.toFixed(1)}×)
+                          </span>
+                        ) : abundanceScore != null ? (
+                          <span className="num" style={{ color: 'var(--muted)' }}>
+                            여유도 {abundanceScore}
+                          </span>
+                        ) : null}
+                      </div>
+                    )}
 
                     {/* Concurrency Semaphore Bar */}
                     <div className="space-y-1">
@@ -1177,21 +1301,33 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
           {/* Current Effective Matched Recipe Banner */}
           <div
             className="rounded-2xl border px-4 py-3 space-y-1.5"
-            style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+            style={{
+              background: liveOptimalPlan?.dynamicApplied
+                ? 'color-mix(in srgb, var(--accent) 5%, var(--surface))'
+                : 'var(--surface)',
+              borderColor: liveOptimalPlan?.dynamicApplied
+                ? 'color-mix(in srgb, var(--accent) 30%, var(--border))'
+                : 'var(--border)',
+            }}
           >
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2 min-w-0 flex-wrap">
                 <span
                   className="text-[11px] font-semibold px-2 py-0.5 rounded-md"
-                  style={{ background: 'var(--card)', color: 'var(--accent)' }}
+                  style={{
+                    background: liveOptimalPlan?.dynamicApplied
+                      ? 'color-mix(in srgb, var(--accent) 16%, var(--card))'
+                      : 'var(--card)',
+                    color: 'var(--accent)',
+                  }}
                 >
-                  현재 적용 조합
+                  {liveOptimalPlan?.dynamicApplied ? '가성비 자동 조합' : '현재 적용 조합'}
                 </span>
                 <span className="text-[13px] font-bold" style={{ color: 'var(--fg)' }}>
-                  {resolved.title}
+                  {effectiveRecipeTitle}
                 </span>
                 <span className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
-                  ({resolved.leadLabel} → {resolved.workersLabel})
+                  ({effectiveLeadLabel} → {effectiveWorkersLabel})
                 </span>
               </div>
               <span
@@ -1201,10 +1337,38 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
                 카본 자동 제외
               </span>
             </div>
+            {liveOptimalPlan?.reason && (
+              <div className="text-[11.5px] leading-relaxed font-medium" style={{ color: 'var(--fg)' }}>
+                {liveOptimalPlan.reason}
+              </div>
+            )}
             <div className="text-[11.5px] leading-relaxed" style={{ color: 'var(--fg-soft)' }}>
               <span style={{ color: 'var(--muted)' }}>자동 우회 체인: </span>
-              <span>{resolved.fallbackChain}</span>
+              <span>{effectiveFallbackChain}</span>
             </div>
+            {liveOptimalPlan?.leadRecommendation && (
+              <div
+                className="pt-1 flex items-center justify-between gap-2 flex-wrap text-[11px]"
+                style={{ color: 'var(--warn)' }}
+              >
+                <span>{liveOptimalPlan.leadRecommendation.reason}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    ctx.workspace.openTab('chat', {
+                      adapterId: liveOptimalPlan.leadRecommendation!.adapterId,
+                    })
+                  }
+                  className="px-2 py-0.5 rounded-md font-semibold cursor-pointer hover:opacity-90 shrink-0"
+                  style={{
+                    background: 'color-mix(in srgb, var(--warn) 16%, var(--card))',
+                    color: 'var(--warn)',
+                  }}
+                >
+                  {adapterDisplay(liveOptimalPlan.leadRecommendation.adapterId).label}로 새 채팅
+                </button>
+              </div>
+            )}
             {resolved.warning && (
               <div className="text-[11.5px]" style={{ color: 'var(--warn)' }}>
                 {resolved.warning}
@@ -1238,7 +1402,7 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
               const isActive =
                 isEnabled &&
                 mode !== 'solo' &&
-                (recipePreset === card.id || (recipePreset === 'auto' && resolved.id === card.id));
+                (recipePreset === card.id || (recipePreset === 'auto' && effectiveRecipeId === card.id));
 
               return (
                 <button
@@ -1418,7 +1582,7 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
                     const pct = Math.max(8, Math.min(100, Math.round(((row.consensusScore - 76) / 16) * 100)));
                     const isTop3 = row.rank <= 3;
                     const isRowActive = Boolean(
-                      isEnabled && mode !== 'solo' && row.recipeId && resolved.id === row.recipeId
+                      isEnabled && mode !== 'solo' && row.recipeId && effectiveRecipeId === row.recipeId
                     );
                     const delta = row.claudeScore - row.geminiScore;
                     const deltaStr = `${delta >= 0 ? '+' : ''}${delta.toFixed(1)}`;
@@ -1532,7 +1696,7 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
               <div className="p-4">
                 <ParetoScatterChart
                   rows={OFFICIAL_14WAY_ROWS}
-                  activeRecipeId={isEnabled && mode !== 'solo' ? resolved.id : ''}
+                  activeRecipeId={isEnabled && mode !== 'solo' ? effectiveRecipeId : ''}
                   onApplyRecipe={applyRecipeCard}
                 />
               </div>
@@ -1769,7 +1933,8 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
                               </>
                             )}
                             {provLabel &&
-                              (t.provenance === 'quota_fallback' ||
+                              (t.provenance === 'quota_optimized' ||
+                                t.provenance === 'quota_fallback' ||
                                 t.provenance === 'cooldown_fallback' ||
                                 t.provenance === 'direct_pin') && (
                                 <>
@@ -1778,10 +1943,17 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
                                     className="px-1.5 py-[1px] rounded text-[10px]"
                                     style={{
                                       background:
-                                        t.provenance === 'direct_pin'
-                                          ? 'var(--surface-active)'
-                                          : 'color-mix(in srgb, var(--warn) 14%, var(--surface))',
-                                      color: t.provenance === 'direct_pin' ? 'var(--fg-soft)' : 'var(--warn)',
+                                        t.provenance === 'quota_optimized'
+                                          ? 'color-mix(in srgb, var(--accent) 14%, var(--surface))'
+                                          : t.provenance === 'direct_pin'
+                                            ? 'var(--surface-active)'
+                                            : 'color-mix(in srgb, var(--warn) 14%, var(--surface))',
+                                      color:
+                                        t.provenance === 'quota_optimized'
+                                          ? 'var(--accent)'
+                                          : t.provenance === 'direct_pin'
+                                            ? 'var(--fg-soft)'
+                                            : 'var(--warn)',
                                     }}
                                   >
                                     {provLabel}
@@ -1881,11 +2053,17 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
                             <span
                               className="text-[10px] px-1.5 py-0.5 rounded-md shrink-0"
                               style={{
-                                background: 'var(--surface)',
+                                background:
+                                  dec?.provenance === 'quota_optimized'
+                                    ? 'color-mix(in srgb, var(--accent) 14%, var(--surface))'
+                                    : 'var(--surface)',
                                 color:
-                                  dec?.provenance === 'quota_fallback' || dec?.provenance === 'cooldown_fallback'
-                                    ? 'var(--warn)'
-                                    : 'var(--muted)',
+                                  dec?.provenance === 'quota_optimized'
+                                    ? 'var(--accent)'
+                                    : dec?.provenance === 'quota_fallback' ||
+                                        dec?.provenance === 'cooldown_fallback'
+                                      ? 'var(--warn)'
+                                      : 'var(--muted)',
                               }}
                             >
                               {prov}

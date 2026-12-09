@@ -17,7 +17,15 @@ import {
   isCodexUsageLimitError,
 } from '../electron/plugins/agent-codex/usageLimitTracker.ts';
 import type { AgentEvent } from '../src/shared/types.ts';
-import type { AgentSendPromptRequest, McpServerInjection } from '../src/shared/agentProtocol.ts';
+import {
+  applyOrchestratorTurnDirective,
+  type AgentSendPromptRequest,
+  type McpServerInjection,
+} from '../src/shared/agentProtocol.ts';
+import {
+  listRecentClaudeSessions,
+  loadClaudeTranscript,
+} from '../electron/plugins/agent-claude/transcript.ts';
 
 // Allow direct `node --test tests/agent-claude-codex.test.ts` execution on Node 24 by
 // resolving bundler-style extensionless relative `.ts` imports inside `electron/` and `src/`.
@@ -48,7 +56,9 @@ if (typeof registerHooks === 'function') {
 const claudeBridgeMod = await import('../electron/plugins/agent-claude/bridge.ts');
 const claudeEnvMod = await import('../electron/plugins/agent-claude/env.ts');
 const codexBridgeMod = await import('../electron/plugins/agent-codex/bridge.ts');
+const codexQuotaMod = await import('../electron/plugins/agent-codex/quota.ts');
 const codexRpcMod = await import('../electron/plugins/agent-codex/rpcClient.ts');
+const quotaModelMod = await import('../src/plugins/hud-token-bar/quotaModel.ts');
 
 const { ClaudePluginBridge, buildClaudeMcpServersConfig } = claudeBridgeMod;
 const {
@@ -66,7 +76,13 @@ const {
   classifyCodexSteerRefusal,
   isInternalOrchestratorElicitation,
 } = codexBridgeMod;
+const {
+  CodexQuotaService,
+  discoverCodexQuotaAccounts,
+  readCodexAuthMeta,
+} = codexQuotaMod;
 const { CodexRpcError } = codexRpcMod;
+const { buildGlobalProviderSummaries, selectHudQuotaView } = quotaModelMod;
 
 // ============================================================================
 // 1. Claude bypassApprovesAsk & RED-978 Unit Tests
@@ -1316,6 +1332,547 @@ describe('CodexPluginBridge L2 turn/steer preconditions, MCP 600.0/deferred, and
       assert.deepEqual(extRes, { action: 'cancel' });
     } finally {
       bridge.dispose();
+    }
+  });
+
+  it('clears developerInstructions on Codex efficiency -> solo switch and strips SYSTEM_MESSAGE from reloaded Codex/Claude transcripts', async () => {
+    const events: AgentEvent[] = [];
+    const { bridge, harness } = createMockCodexBridge(events);
+    harness.setHandler('thread/resume', (p) => ({
+      thread: { id: String(p.threadId || 'thr-100') },
+      model: 'gpt-6.2-sol',
+    }));
+    harness.setHandler('thread/list', () => ({
+      data: [
+        {
+          id: 'thr-100',
+          preview: '리팩터링 해줘\n\n<SYSTEM_MESSAGE>\n[agy-desk Multi-Model',
+          cwd: '/tmp/ws',
+          updatedAt: Date.now(),
+          model: 'gpt-6.2-sol',
+        },
+      ],
+    }));
+    harness.setHandler('thread/read', () => ({
+      thread: {
+        id: 'thr-100',
+        model: 'gpt-6.2-sol',
+        turns: [
+          {
+            id: 'turn-1',
+            startedAt: Date.now(),
+            items: [
+              {
+                id: 'u-1',
+                type: 'userMessage',
+                content: [
+                  {
+                    type: 'text',
+                    text: applyOrchestratorTurnDirective(
+                      '리팩터링 해줘',
+                      '[agy-desk Multi-Model Orchestrator — Active Mode: EFFICIENCY]\nUse delegate_parallel.'
+                    ),
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }));
+
+    try {
+      // Turn 1: efficiency mode with MCP + developerInstructions
+      await bridge.sendPrompt(
+        makeBaseReq({
+          prompt: 'start orchestrated',
+          systemPromptAppend: 'Mode: EFFICIENCY',
+          mcpServers: [
+            {
+              name: 'agy-desk-orchestrator',
+              http: { type: 'http', url: 'http://127.0.0.1:4567/mcp', headers: { Authorization: 'Bearer tok' } },
+            },
+          ],
+        })
+      );
+      harness.notify('turn/started', { threadId: 'thr-100', turn: { id: 'turn-100' } });
+      harness.notify('turn/completed', { threadId: 'thr-100', turn: { id: 'turn-100', status: 'completed' } });
+
+      // Turn 2: switch to solo -> thread/resume MUST explicitly clear developerInstructions to ''
+      await bridge.sendPrompt(
+        makeBaseReq({
+          prompt: 'now solo',
+          externalSessionId: 'thr-100',
+        })
+      );
+      const resumeCall = harness.requests.find((r) => r.method === 'thread/resume');
+      assert.ok(resumeCall, 'switching mode must trigger thread/resume');
+      assert.equal(resumeCall.params.developerInstructions, '');
+
+      // Reloaded Codex session & session list strip injected SYSTEM_MESSAGE blocks
+      const listed = await bridge.listSessions(10);
+      assert.equal(listed[0]?.title, '리팩터링 해줘');
+      const loaded = await bridge.loadSession('thr-100');
+      assert.equal(loaded.messages[0]?.text, '리팩터링 해줘');
+    } finally {
+      bridge.dispose();
+    }
+
+    // Claude transcript loader & title extractor also strip injected SYSTEM_MESSAGE blocks
+    const tmpClaudeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-strip-test-'));
+    try {
+      const projDir = path.join(tmpClaudeDir, 'projects', 'demo-proj');
+      fs.mkdirSync(projDir, { recursive: true });
+      const sessFile = path.join(projDir, 'sess-claude-strip.jsonl');
+      const wrappedPrompt = applyOrchestratorTurnDirective(
+        '클로드 테스트 프롬프트',
+        '[agy-desk Multi-Model Orchestrator — Active Mode: PERFORMANCE]\nUse delegate_parallel.'
+      );
+      fs.writeFileSync(
+        sessFile,
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-1',
+          cwd: '/Users/demo/project',
+          timestamp: new Date().toISOString(),
+          message: { role: 'user', content: [{ type: 'text', text: wrappedPrompt }] },
+        }) + '\n',
+        'utf8'
+      );
+
+      const sessions = listRecentClaudeSessions(10, tmpClaudeDir);
+      assert.equal(sessions.length, 1);
+      assert.equal(sessions[0].title, '클로드 테스트 프롬프트');
+
+      const transcript = loadClaudeTranscript('sess-claude-strip', undefined, tmpClaudeDir);
+      assert.equal(transcript.messages.length, 1);
+      assert.equal(transcript.messages[0].text, '클로드 테스트 프롬프트');
+    } finally {
+      fs.rmSync(tmpClaudeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reclaims idle Claude workers after TTL with transparent resume + metrics carryover, and tears down immediately on closeSession()', async () => {
+    const { sdk, runs } = createMockClaudeSdk();
+    const events: AgentEvent[] = [];
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => ({
+        defaultModel: 'sonnet',
+        defaultEffort: 'medium',
+        localPermission: 'auto',
+        configDir: '',
+        cliPath: '',
+      }),
+      quota: makeFakeClaudeQuota(),
+      emit: (ev) => events.push(ev),
+      sdkLoader: async () => sdk,
+      idleTtlMs: 60,
+    });
+
+    try {
+      // 1. Start turn 1 -> must NOT be reaped while inTurn === true
+      const r1 = await bridge.sendPrompt(makeBaseReq({ tabSessionId: 'tab-idle-claude', prompt: 'turn 1' }));
+      assert.equal(r1.ok, true);
+      assert.equal(runs.length, 1);
+      assert.equal(bridge.getActiveWorkerCount(), 1);
+      const sess1 = String(runs[0].options.sessionId);
+      runs[0].emitSdkMessage({ type: 'system', subtype: 'init', session_id: sess1, model: 'claude-sonnet-4-6' });
+
+      await new Promise((r) => setTimeout(r, 110));
+      assert.equal(runs[0].closed, false, 'active in-turn Claude worker must never be idle-reaped');
+      assert.equal(bridge.getActiveWorkerCount(), 1);
+
+      // Complete turn 1 with usage metrics -> idle reaper fires after ~60ms
+      runs[0].emitSdkMessage({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        num_turns: 1,
+        usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 200, output_tokens: 300 },
+      });
+      await new Promise((r) => setTimeout(r, 140));
+      assert.equal(runs[0].closed, true, 'idle Claude worker must close after idleTtlMs');
+      assert.equal(bridge.getActiveWorkerCount(), 0);
+
+      // 2. Follow-up turn transparently resumes evicted sessionId even when caller omits externalSessionId
+      const r2 = await bridge.sendPrompt(makeBaseReq({ tabSessionId: 'tab-idle-claude', prompt: 'turn 2' }));
+      assert.equal(r2.ok, true);
+      assert.equal(runs.length, 2);
+      assert.equal(runs[1].options.resume, sess1, 'must transparently resume evicted Claude session');
+
+      runs[1].emitSdkMessage({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        num_turns: 1,
+        usage: { input_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 100, output_tokens: 100 },
+      });
+      await flushMicrotasks();
+      const metricsEvs = events.filter((e) => e.type === 'metrics' && e.tabSessionId === 'tab-idle-claude');
+      const lastMetrics = metricsEvs[metricsEvs.length - 1];
+      assert.ok(lastMetrics && lastMetrics.type === 'metrics');
+      assert.equal(lastMetrics.metrics.invocations, 2, 'carried-over invocations must accumulate across idle reap');
+
+      // 3. Explicit closeSession() tears down immediately and drops evicted resume state
+      bridge.closeSession('tab-idle-claude');
+      assert.equal(runs[1].closed, true);
+      assert.equal(bridge.getActiveWorkerCount(), 0);
+
+      const r3 = await bridge.sendPrompt(makeBaseReq({ tabSessionId: 'tab-idle-claude', prompt: 'fresh after close' }));
+      assert.equal(r3.ok, true);
+      assert.equal(runs.length, 3);
+      assert.equal(runs[2].options.resume, undefined, 'explicit closeSession must not auto-resume old session');
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('unsubscribes Codex threads on closeSession(), thread switch, and idle TTL with transparent thread/resume', async () => {
+    const events: AgentEvent[] = [];
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let onNotificationRef: ((method: string, params: Record<string, unknown>) => void) | null = null;
+    let startSeq = 0;
+
+    const bridge = new CodexPluginBridge({
+      getConfig: () => ({ defaultModel: 'default', defaultEffort: 'xhigh', localPermission: 'auto', codexHome: '', cliPath: '' }),
+      emit: (ev) => events.push(ev),
+      idleTtlMs: 60,
+      createClient: (opts) => {
+        onNotificationRef = opts.onNotification;
+        return {
+          isAlive: true,
+          async ensureStarted() {
+            return {};
+          },
+          async request<T = unknown>(method: string, params?: unknown): Promise<T> {
+            const p = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>;
+            requests.push({ method, params: p });
+            if (method === 'config/read') {
+              return { config: { model_reasoning_summary: 'auto', model: 'gpt-6.2-sol' } } as T;
+            }
+            if (method === 'thread/start') {
+              startSeq += 1;
+              return { thread: { id: `thr-reap-${startSeq}` }, model: 'gpt-6.2-sol' } as T;
+            }
+            if (method === 'thread/resume') {
+              return { thread: { id: String(p.threadId) }, model: 'gpt-6.2-sol' } as T;
+            }
+            if (method === 'turn/start') {
+              return { turn: { id: `turn-${requests.length}` } } as T;
+            }
+            if (method === 'thread/unsubscribe') {
+              return { status: 'unsubscribed' } as T;
+            }
+            return {} as T;
+          },
+          dispose() {},
+        } as unknown as import('../electron/plugins/agent-codex/rpcClient.ts').CodexAppServerClient;
+      },
+    });
+
+    try {
+      // 1. Active turn must NOT be unsubscribed while running
+      const s1 = await bridge.sendPrompt(makeBaseReq({ tabSessionId: 'tab-idle-codex', prompt: 'hello codex' }));
+      assert.equal(s1.ok, true);
+      assert.equal(bridge.getActiveThreadCount(), 1);
+      onNotificationRef?.('turn/started', { threadId: 'thr-reap-1', turn: { id: s1.turnId } });
+
+      await new Promise((r) => setTimeout(r, 110));
+      assert.equal(
+        requests.filter((r) => r.method === 'thread/unsubscribe').length,
+        0,
+        'active Codex turn must not be unsubscribed'
+      );
+
+      // Finish turn -> idle TTL unsubscribes `thr-reap-1`
+      onNotificationRef?.('turn/completed', { threadId: 'thr-reap-1', turn: { id: s1.turnId, status: 'completed' } });
+      await new Promise((r) => setTimeout(r, 140));
+      assert.equal(bridge.getActiveThreadCount(), 0);
+      assert.ok(
+        requests.some((r) => r.method === 'thread/unsubscribe' && r.params.threadId === 'thr-reap-1'),
+        'idle Codex thread must send thread/unsubscribe'
+      );
+
+      // 2. Follow-up turn transparently resumes `thr-reap-1` even without externalSessionId
+      const s2 = await bridge.sendPrompt(makeBaseReq({ tabSessionId: 'tab-idle-codex', prompt: 'follow up' }));
+      assert.equal(s2.ok, true);
+      assert.ok(
+        requests.some((r) => r.method === 'thread/resume' && r.params.threadId === 'thr-reap-1'),
+        'follow-up after idle reap must transparently thread/resume'
+      );
+      onNotificationRef?.('turn/started', { threadId: 'thr-reap-1', turn: { id: s2.turnId } });
+      onNotificationRef?.('turn/completed', { threadId: 'thr-reap-1', turn: { id: s2.turnId, status: 'completed' } });
+
+      // 3. Switching to another thread unsubscribes the old thread cleanly
+      const s3 = await bridge.sendPrompt(
+        makeBaseReq({ tabSessionId: 'tab-idle-codex', externalSessionId: 'thr-other-99', prompt: 'switch thread' })
+      );
+      assert.equal(s3.ok, true);
+      assert.equal(
+        requests.filter((r) => r.method === 'thread/unsubscribe' && r.params.threadId === 'thr-reap-1').length,
+        2,
+        'switching to a different threadId must unsubscribe prior thread'
+      );
+
+      // 4. Explicit closeSession() interrupts active turn + sends thread/unsubscribe
+      await bridge.closeSession('tab-idle-codex');
+      assert.equal(bridge.getActiveThreadCount(), 0);
+      assert.ok(
+        requests.some((r) => r.method === 'turn/interrupt' && r.params.threadId === 'thr-other-99'),
+        'closeSession on active turn must best-effort interrupt'
+      );
+      assert.ok(
+        requests.some((r) => r.method === 'thread/unsubscribe' && r.params.threadId === 'thr-other-99'),
+        'closeSession must send thread/unsubscribe'
+      );
+    } finally {
+      bridge.dispose();
+    }
+  });
+});
+
+// ============================================================================
+// 5. Codex Multi-Account Quota Discovery, Parallel Probe & Token Band Model
+// ============================================================================
+
+function makeFakeJwt(claims: Record<string, unknown>): string {
+  const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  return `${header}.${payload}.sig`;
+}
+
+function writeFakeCodexAuth(dir: string, opts: { email: string; plan: string; accountId: string }): void {
+  fs.mkdirSync(dir, { recursive: true });
+  const idToken = makeFakeJwt({
+    email: opts.email,
+    'https://api.openai.com/auth': {
+      chatgpt_plan_type: opts.plan,
+      chatgpt_account_id: opts.accountId,
+    },
+  });
+  fs.writeFileSync(
+    path.join(dir, 'auth.json'),
+    JSON.stringify({ auth_mode: 'chatgpt', tokens: { id_token: idToken } }),
+    'utf8'
+  );
+}
+
+describe('Codex multi-account quota discovery, probing & Token Band projection', () => {
+  it('discovers acct1/acct2 worker accounts in slot order and excludes free default ~/.codex noise', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-multi-'));
+    try {
+      const workersDir = path.join(tmpRoot, '.codex-workers');
+      const defaultHome = path.join(tmpRoot, '.codex');
+
+      writeFakeCodexAuth(path.join(workersDir, 'acct2'), {
+        email: 'account2@example.com',
+        plan: 'team',
+        accountId: 'ws-team-1',
+      });
+      writeFakeCodexAuth(path.join(workersDir, 'acct1'), {
+        email: 'account1@example.com',
+        plan: 'team',
+        accountId: 'ws-team-1',
+      });
+      writeFakeCodexAuth(defaultHome, {
+        email: 'account1@example.com',
+        plan: 'free',
+        accountId: 'ws-free-personal',
+      });
+
+      const meta = readCodexAuthMeta(path.join(workersDir, 'acct1'));
+      assert.equal(meta.email, 'account1@example.com');
+      assert.equal(meta.planTier, 'team');
+
+      const accounts = discoverCodexQuotaAccounts({ workersDir, defaultCodexHome: defaultHome });
+      assert.equal(accounts.length, 2, 'must exclude free ~/.codex when paid worker accounts exist');
+      assert.equal(accounts[0]!.id, 'acct1');
+      assert.equal(accounts[0]!.label, '계정 1 (acct1)');
+      assert.equal(accounts[0]!.email, 'account1@example.com');
+      assert.equal(accounts[1]!.id, 'acct2');
+      assert.equal(accounts[1]!.label, '계정 2 (acct2)');
+      assert.equal(accounts[1]!.email, 'account2@example.com');
+
+      // If ~/.codex has a distinct paid account, include it as account 3
+      writeFakeCodexAuth(defaultHome, {
+        email: 'third@example.com',
+        plan: 'pro',
+        accountId: 'ws-pro-3',
+      });
+      const withThird = discoverCodexQuotaAccounts({ workersDir, defaultCodexHome: defaultHome });
+      assert.equal(withThird.length, 3);
+      assert.equal(withThird[2]!.id, 'default');
+      assert.equal(withThird[2]!.planTier, 'pro');
+
+      // When no worker dir exists, fall back cleanly to single default account
+      const single = discoverCodexQuotaAccounts({
+        workersDir: path.join(tmpRoot, 'missing-workers'),
+        defaultCodexHome: defaultHome,
+      });
+      assert.equal(single.length, 1);
+      assert.equal(single[0]!.isDefaultSingle, true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('probes acct1 & acct2 in parallel, disposes ephemeral clients, isolates errors, and ignores untracked free sparse updates', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-probe-'));
+    try {
+      const workersDir = path.join(tmpRoot, '.codex-workers');
+      const acct1Home = path.join(workersDir, 'acct1');
+      const acct2Home = path.join(workersDir, 'acct2');
+      const freeHome = path.join(tmpRoot, '.codex');
+      fs.mkdirSync(acct1Home, { recursive: true });
+      fs.mkdirSync(acct2Home, { recursive: true });
+      fs.mkdirSync(freeHome, { recursive: true });
+
+      const discovered = [
+        {
+          id: 'acct1',
+          label: '계정 1 (acct1)',
+          homePath: acct1Home,
+          isDefaultSingle: false,
+          email: 'account1@example.com',
+          planTier: 'team',
+          chatgptAccountId: 'ws-1',
+        },
+        {
+          id: 'acct2',
+          label: '계정 2 (acct2)',
+          homePath: acct2Home,
+          isDefaultSingle: false,
+          email: 'account2@example.com',
+          planTier: 'team',
+          chatgptAccountId: 'ws-1',
+        },
+      ];
+
+      const disposedHomes: string[] = [];
+      let failAcct2 = false;
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      const service = new CodexQuotaService({
+        getClient: () => ({
+          isAlive: false,
+          ensureStarted: async () => ({}),
+          request: async () => ({}) as never,
+          dispose: () => {},
+        }),
+        getConfig: () => ({ codexHome: freeHome }),
+        discoverAccounts: () => discovered,
+        persistCache: false,
+        createProbeClient: ({ codexHome }) => ({
+          isAlive: true,
+          ensureStarted: async () => ({}),
+          request: async <T = unknown>(method: string): Promise<T> => {
+            if (codexHome === acct2Home && failAcct2) {
+              throw new Error('acct2 timeout');
+            }
+            if (method === 'account/read') {
+              return {
+                account: {
+                  type: 'chatgpt',
+                  email: codexHome === acct1Home ? 'account1@example.com' : 'account2@example.com',
+                  planType: 'team',
+                },
+              } as T;
+            }
+            if (method === 'account/rateLimits/read') {
+              const isAcct1 = codexHome === acct1Home;
+              return {
+                rateLimitsByLimitId: {
+                  codex: {
+                    limitId: 'codex',
+                    planType: 'team',
+                    primary: {
+                      usedPercent: isAcct1 ? 100 : 25,
+                      windowDurationMins: 300,
+                      resetsAt: nowSec + 7200,
+                    },
+                    secondary: {
+                      usedPercent: isAcct1 ? 36 : 38,
+                      windowDurationMins: 10080,
+                      resetsAt: nowSec + 360_000,
+                    },
+                  },
+                },
+              } as T;
+            }
+            return {} as T;
+          },
+          dispose: () => {
+            disposedHomes.push(codexHome);
+          },
+        }),
+      });
+
+      const snap = await service.fetchLiveQuota(true);
+      assert.equal(snap.accounts?.length, 2);
+      assert.equal(snap.buckets.length, 4);
+      assert.deepEqual(disposedHomes.sort(), [acct1Home, acct2Home].sort(), 'every ephemeral probe client must dispose');
+
+      const acct1Buckets = snap.accounts![0]!.buckets;
+      const acct2Buckets = snap.accounts![1]!.buckets;
+      assert.equal(acct1Buckets[0]!.id, 'codex-acct1-5h');
+      assert.equal(acct1Buckets[0]!.remainingFraction, 0);
+      assert.equal(acct1Buckets[1]!.id, 'codex-acct1-weekly');
+      assert.ok(Math.abs((acct1Buckets[1]!.remainingFraction ?? 0) - 0.64) < 1e-6);
+      assert.equal(acct2Buckets[0]!.id, 'codex-acct2-5h');
+      assert.ok(Math.abs((acct2Buckets[0]!.remainingFraction ?? 0) - 0.75) < 1e-6);
+
+      // Untracked free ~/.codex sparse notification must NOT clobber tracked acct1/acct2 snapshot
+      service.applySparseUpdate(
+        {
+          limitId: 'codex',
+          planType: 'free',
+          primary: { usedPercent: 0, windowDurationMins: 43200, resetsAt: nowSec + 2_592_000 },
+        },
+        freeHome
+      );
+      assert.equal(service.getCachedSnapshot().buckets.length, 4);
+      assert.equal(service.getCachedSnapshot().accounts?.length, 2);
+
+      // Matching acct1 sparse update updates ONLY acct1 while preserving acct2
+      service.applySparseUpdate(
+        {
+          limitId: 'codex',
+          planType: 'team',
+          primary: { usedPercent: 50, windowDurationMins: 300, resetsAt: nowSec + 7200 },
+        },
+        acct1Home
+      );
+      const afterSparse = service.getCachedSnapshot();
+      assert.equal(afterSparse.accounts![0]!.buckets[0]!.remainingFraction, 0.5);
+      assert.ok(Math.abs((afterSparse.accounts![1]!.buckets[0]!.remainingFraction ?? 0) - 0.75) < 1e-6);
+
+      // Partial failure preserves previous acct2 buckets while attaching error
+      failAcct2 = true;
+      const partial = await service.fetchLiveQuota(true);
+      assert.equal(partial.accounts![0]!.error, undefined);
+      assert.equal(partial.accounts![1]!.error, 'acct2 timeout');
+      assert.equal(partial.accounts![1]!.buckets.length, 2, 'must preserve prior cached buckets on partial failure');
+
+      // Token Band summary projection splits Codex into 2 pools and computes multi-account health accurately
+      const summaries = buildGlobalProviderSummaries([], { 'agent-codex': snap });
+      const codexCard = summaries.find((p) => p.adapterId === 'agent-codex')!;
+      assert.equal(codexCard.pools.length, 2);
+      assert.equal(codexCard.pools[0]!.label, '계정 1 (acct1)');
+      assert.equal(codexCard.pools[1]!.label, '계정 2 (acct2)');
+      assert.equal(codexCard.meta.sourceLabel, 'Codex app-server (2계정)');
+      // acct1 is 100% (danger) while acct2 is 38% (healthy) -> not global danger, warning only
+      assert.equal(codexCard.hasDanger, false);
+      assert.equal(codexCard.hasWarning, true);
+      assert.equal(codexCard.maxUsedPct, 38);
+
+      const hudView = selectHudQuotaView({
+        adapterId: 'agent-codex',
+        accountQuotaByAdapter: { 'agent-codex': snap },
+      });
+      assert.equal(hudView.title, 'Codex 한도 (2계정)');
+      assert.equal(hudView.accountGroups?.length, 2);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

@@ -37,11 +37,15 @@ export interface OrchestratorSettingsPanelProps {
   readonly snapshot: OrchestratorStatusSnapshot | null;
   readonly cliCheck: OrchestratorCliCheckResult | null;
   readonly checkingCli: boolean;
+  readonly runningHeartbeat?: boolean;
   readonly loading: boolean;
   readonly resettingBrake: boolean;
   readonly clearingCooldownKey: string | null;
   readonly onPatchConfig: (patch: Partial<OrchestratorPluginConfig>) => void;
+  readonly divergentChatCount?: number;
+  readonly onApplyModeToAllChats?: () => void;
   readonly onCheckCli: () => void;
+  readonly onRunQuotaHeartbeat?: () => void;
   readonly onRefreshStatus: () => void;
   readonly onClearCooldown: () => void;
   readonly onResetBrake: () => void;
@@ -72,11 +76,15 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
   snapshot,
   cliCheck,
   checkingCli,
+  runningHeartbeat = false,
   loading,
   resettingBrake,
   clearingCooldownKey,
   onPatchConfig,
+  divergentChatCount = 0,
+  onApplyModeToAllChats,
   onCheckCli,
+  onRunQuotaHeartbeat,
   onRefreshStatus,
   onClearCooldown,
   onResetBrake,
@@ -109,6 +117,16 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
     recipePreset,
     installedAdapters: installedIds,
   });
+
+  const liveOptimalPlan =
+    mode !== 'solo' && recipePreset === 'auto'
+      ? (snapshot?.optimalPlansByMode?.[mode] ??
+        (snapshot?.optimalPlan?.mode === mode ? snapshot.optimalPlan : null))
+      : null;
+  const effectiveRecipeId = liveOptimalPlan?.activeRecipeId ?? resolved.id;
+  const effectiveRecipeTitle = liveOptimalPlan?.recipeTitle ?? resolved.title;
+  const effectiveFallbackChain = liveOptimalPlan?.fallbackChain ?? resolved.fallbackChain;
+  const quotaHeartbeat = snapshot?.quotaHeartbeat;
 
   const cliStatusById = new Map(cliCheck?.adapters.map((a) => [a.adapterId, a]) ?? []);
 
@@ -157,6 +175,27 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
 
       {/* 1. 핵심 기본 설정 (3개 항목 + 문샷 보조 토글) */}
       <div className="space-y-2.5">
+        {divergentChatCount > 0 && onApplyModeToAllChats && (
+          <div
+            className="rounded-xl border px-3.5 py-2 flex items-center justify-between gap-2 flex-wrap text-[11.5px]"
+            style={{
+              background: 'color-mix(in srgb, var(--accent) 6%, var(--surface))',
+              borderColor: 'color-mix(in srgb, var(--accent) 28%, var(--border))',
+              color: 'var(--fg-soft)',
+            }}
+          >
+            <span>현재 개별 모드가 지정된 열린 채팅 탭이 {divergentChatCount}개 있습니다.</span>
+            <button
+              type="button"
+              data-orchestrator-apply-all="true"
+              onClick={onApplyModeToAllChats}
+              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer shrink-0 transition-opacity hover:opacity-90"
+              style={{ background: 'var(--accent)', color: '#fff' }}
+            >
+              열린 채팅 모두에 적용
+            </button>
+          </div>
+        )}
         <SchemaSettingsForm
           schema={CORE_ORCHESTRATOR_SCHEMA}
           values={cfg}
@@ -215,26 +254,48 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
 
       {/* 2. 내 CLI 연결 확인 & 현재 자동 매칭 레시피 */}
       <div className="space-y-2">
-        <div className="flex items-center justify-between gap-2 px-0.5">
+        <div className="flex items-center justify-between gap-2 px-0.5 flex-wrap">
           <div className="flex items-center gap-1.5 text-[12px] font-semibold" style={{ color: 'var(--muted)' }}>
             <Cpu size={13} />
-            <span>내 CLI 연결 상태 · 자동 매칭</span>
+            <span>내 CLI 연결 상태 · 20분 쿼타 하트비트</span>
           </div>
-          <button
-            type="button"
-            disabled={checkingCli}
-            onClick={onCheckCli}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] disabled:opacity-60"
-            style={{
-              background: 'var(--card)',
-              borderColor: 'var(--border-strong)',
-              color: 'var(--fg)',
-            }}
-            title="LLM 토큰을 소모하지 않고 설치·쿼타·연결 상태만 10초 내로 점검합니다"
-          >
-            <RefreshCw size={11} className={checkingCli ? 'animate-spin' : ''} />
-            <span>{checkingCli ? '연결 확인 중...' : '내 CLI 연결 확인'}</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            {onRunQuotaHeartbeat && (
+              <button
+                type="button"
+                disabled={runningHeartbeat || Boolean(quotaHeartbeat?.running)}
+                onClick={onRunQuotaHeartbeat}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] disabled:opacity-60"
+                style={{
+                  background: 'var(--card)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--fg)',
+                }}
+                title="LLM 토큰을 쓰지 않고 3사 잔여 쿼타를 측정해 최적 가성비 조합을 갱신합니다"
+              >
+                <RefreshCw
+                  size={11}
+                  className={runningHeartbeat || quotaHeartbeat?.running ? 'animate-spin' : ''}
+                />
+                <span>{runningHeartbeat || quotaHeartbeat?.running ? '측정 중...' : '3사 쿼타 측정'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={checkingCli}
+              onClick={onCheckCli}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] disabled:opacity-60"
+              style={{
+                background: 'var(--card)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--fg)',
+              }}
+              title="LLM 토큰을 소모하지 않고 설치·쿼타·연결 상태만 10초 내로 점검합니다"
+            >
+              <RefreshCw size={11} className={checkingCli ? 'animate-spin' : ''} />
+              <span>{checkingCli ? '연결 확인 중...' : '내 CLI 연결 확인'}</span>
+            </button>
+          </div>
         </div>
 
         <div
@@ -246,13 +307,18 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
             {CLI_DISPLAY_ORDER.map((item) => {
               const probe = cliStatusById.get(item.id);
               const isInstalled = probe ? probe.installed : installedSet.has(item.id);
+              const quotaRow = snapshot?.quotaStates.find(
+                (q) =>
+                  q.adapterId === item.id &&
+                  (item.id !== 'agent-agy' || q.quotaScope === 'gemini')
+              );
               const qState: QuotaHealthState =
                 probe?.quotaState ??
-                snapshot?.quotaStates.find((q) => q.adapterId === item.id)?.state ??
+                quotaRow?.state ??
                 'unknown';
               const maxPct =
                 probe?.maxUsedPct ??
-                snapshot?.quotaStates.find((q) => q.adapterId === item.id)?.maxUsedPct ??
+                quotaRow?.maxUsedPct ??
                 null;
               const qMeta = QUOTA_BADGE_META[qState] || QUOTA_BADGE_META.unknown;
 
@@ -295,15 +361,22 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
           {/* 현재 적용 조합 요약 */}
           <div
             className="rounded-lg border px-3 py-2.5 space-y-1.5 text-[11.5px]"
-            style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+            style={{
+              background: liveOptimalPlan?.dynamicApplied
+                ? 'color-mix(in srgb, var(--accent) 5%, var(--surface))'
+                : 'var(--surface)',
+              borderColor: liveOptimalPlan?.dynamicApplied
+                ? 'color-mix(in srgb, var(--accent) 28%, var(--border))'
+                : 'var(--border)',
+            }}
           >
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded-md" style={{ background: 'var(--card)', color: 'var(--accent)' }}>
-                  현재 적용 조합
+                  {liveOptimalPlan?.dynamicApplied ? '가성비 자동 조합' : '현재 적용 조합'}
                 </span>
                 <span className="font-semibold truncate" style={{ color: 'var(--fg)' }}>
-                  {resolved.title}
+                  {effectiveRecipeTitle}
                 </span>
               </div>
               <span
@@ -313,18 +386,31 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
                 카본 자동 제외
               </span>
             </div>
+            {liveOptimalPlan?.reason && (
+              <div className="text-[11px] leading-relaxed font-medium" style={{ color: 'var(--fg)' }}>
+                {liveOptimalPlan.reason}
+              </div>
+            )}
             <div className="text-[11px] leading-relaxed" style={{ color: 'var(--fg-soft)' }}>
               <span style={{ color: 'var(--muted)' }}>자동 우회: </span>
-              <span>{resolved.fallbackChain}</span>
+              <span>{effectiveFallbackChain}</span>
             </div>
+            {liveOptimalPlan?.leadRecommendation && (
+              <div className="text-[11px]" style={{ color: 'var(--warn)' }}>
+                {liveOptimalPlan.leadRecommendation.reason}
+              </div>
+            )}
             {resolved.warning && (
               <div className="text-[11px]" style={{ color: 'var(--warn)' }}>
                 {resolved.warning}
               </div>
             )}
-            {cliCheck && (
+            {(cliCheck || quotaHeartbeat) && (
               <div className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
-                마지막 점검: {(cliCheck.durationMs / 1000).toFixed(1)}초 소요 · 토큰 소모 없음
+                {quotaHeartbeat?.enabled
+                  ? `경량 하트비트 ${Math.round(quotaHeartbeat.intervalMs / 60_000)}분 주기 · 토큰 소모 없음`
+                  : '자동 하트비트 꺼짐'}
+                {cliCheck ? ` · CLI 점검 ${(cliCheck.durationMs / 1000).toFixed(1)}초` : ''}
               </div>
             )}
           </div>
@@ -355,7 +441,7 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
             const available = card.requiredAdapters.every((id) => installedSet.has(id));
             const isActive =
               mode !== 'solo' &&
-              (recipePreset === card.id || (recipePreset === 'auto' && resolved.id === card.id));
+              (recipePreset === card.id || (recipePreset === 'auto' && effectiveRecipeId === card.id));
 
             return (
               <button

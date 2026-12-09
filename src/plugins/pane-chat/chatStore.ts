@@ -102,7 +102,9 @@ export interface ChatTabState extends Record<string, unknown> {
   effort: string;
   mode: ChatMode;
   orchestrationMode?: OrchestrationMode;
+  orchestrationModePinned?: boolean;
   moonshotBoost?: boolean;
+  moonshotBoostPinned?: boolean;
   source?: 'cli' | 'app' | 'new';
   initialPrompt?: string;
 }
@@ -1041,11 +1043,15 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       if (
         ev.agyConversationId &&
         currentTab?.state &&
-        (currentTab.state.orchestrationMode || typeof currentTab.state.moonshotBoost === 'boolean')
+        (currentTab.state.orchestrationModePinned || currentTab.state.moonshotBoostPinned)
       ) {
         saveSessionOrchestrationPref(ev.agyConversationId, {
-          orchestrationMode: currentTab.state.orchestrationMode,
-          moonshotBoost: currentTab.state.moonshotBoost,
+          ...(currentTab.state.orchestrationModePinned
+            ? { orchestrationMode: currentTab.state.orchestrationMode }
+            : {}),
+          ...(currentTab.state.moonshotBoostPinned
+            ? { moonshotBoost: currentTab.state.moonshotBoost }
+            : {}),
         });
       }
       return;

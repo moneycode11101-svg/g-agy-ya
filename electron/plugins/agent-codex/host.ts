@@ -2,6 +2,7 @@ import os from 'node:os';
 import type { DeskHostContext, HostPluginModule } from '../../../src/kernel/shared/types';
 import {
   AGENT_BUS,
+  applyOrchestratorTurnDirective,
   type AgentAdapterHostService,
   type AgentSendPromptRequest,
 } from '../../../src/shared/agentProtocol';
@@ -31,6 +32,10 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
 
     const quota = new CodexQuotaService({
       getClient: () => bridge.getClient(),
+      getConfig: () => ctx.config.get(),
+      onEphemeralProbeFinished: () => {
+        bridge.releaseIdleClientIfUnused();
+      },
     });
     bridge.attachQuotaService(quota);
 
@@ -69,6 +74,7 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
         if (!req.mcpServers && req.deliveryMode !== 'steer') {
           const orch = ctx.services.get<OrchestratorHostService>(ORCHESTRATOR_SERVICE_TOKEN);
           const effectiveMode = req.mode || ctx.config.get().localPermission || 'auto';
+          const isSlash = req.prompt.trim().startsWith('/');
           const injection = orch?.prepareSessionInjection({
             tabSessionId: req.tabSessionId,
             adapterId: 'agent-codex',
@@ -77,21 +83,36 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
             orchestrationMode: req.orchestrationMode,
             moonshotBoost: req.moonshotBoost,
             delegatedFrom: req.delegatedFrom,
+            skipTurnDirective: isSlash,
           });
           if (injection) {
             const combinedAppend = [req.systemPromptAppend, injection.systemPromptAppend]
               .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
               .join('\n\n');
+            const nextPrompt =
+              !isSlash && injection.turnDirective
+                ? applyOrchestratorTurnDirective(req.prompt, injection.turnDirective)
+                : req.prompt;
             enriched = {
               ...req,
+              prompt: nextPrompt,
               mcpServers: [injection.mcpServer],
               ...(combinedAppend ? { systemPromptAppend: combinedAppend } : {}),
             };
+          } else if (!isSlash && !req.delegatedFrom) {
+            const pendingDirective = orch?.consumePendingTurnDirective?.(req.tabSessionId);
+            if (pendingDirective) {
+              enriched = {
+                ...req,
+                prompt: applyOrchestratorTurnDirective(req.prompt, pendingDirective),
+              };
+            }
           }
         }
         return bridge.sendPrompt(enriched);
       },
       cancelTurn: (tabSessionId) => bridge.cancelTurn(tabSessionId),
+      closeSession: (tabSessionId) => bridge.closeSession(tabSessionId),
       getActiveTurnId: (tabSessionId) => bridge.getActiveTurnId(tabSessionId),
       startCliLogin: () => bridge.startCliLogin(),
       cancelCliLogin: () => bridge.cancelCliLogin(),
@@ -136,6 +157,9 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
     );
     ctx.rpc.handle<{ tabSessionId: string; conversationId: string }>(CODEX_RPC.SESSIONS_WATCH, () => null);
     ctx.rpc.handle<{ tabSessionId: string }, void>(CODEX_RPC.SESSIONS_UNWATCH, () => {});
+    ctx.rpc.handle<{ tabSessionId: string }, void>(CODEX_RPC.SESSIONS_CLOSE, (payload) =>
+      bridge.closeSession(payload.tabSessionId)
+    );
     ctx.rpc.handle<AgentSendPromptRequest>(CODEX_RPC.PROMPT_SEND, (payload) => adapterService.sendPrompt(payload));
     ctx.rpc.handle<{ tabSessionId: string }>(CODEX_RPC.PROMPT_CANCEL, (payload) =>
       adapterService.cancelTurn(payload.tabSessionId)

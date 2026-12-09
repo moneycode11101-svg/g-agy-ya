@@ -1,6 +1,9 @@
 import type {
+  OrchestrationMode,
+  OrchestrationRecipeId,
   OrchestratorPluginConfig,
   OrchestratorRole,
+  QuotaOptimalPlan,
   QuotaScopeEvaluation,
   RoleRoutingSnapshot,
   RouteCandidate,
@@ -14,6 +17,7 @@ import type {
 import type { AgentAdapterId, AgentModelOption } from '../../../src/shared/agentProtocol';
 import type { AccountQuotaSnapshot, AgentErrorClass } from '../../../src/shared/types';
 import type { QuotaCooldownStore } from './cooldownStore';
+import { computeQuotaOptimalPlan } from './quotaOptimizer';
 import { evaluateAllQuotaScopes, evaluateQuotaScope, inferQuotaScope } from './quotaSnapshot';
 
 export interface RouterAdapterAvailability {
@@ -25,6 +29,8 @@ export interface RouterAdapterAvailability {
 interface PresetRung {
   readonly adapterId: AgentAdapterId;
   readonly model: string;
+  /** Optional ordered fallback models checked before defaulting to models[0] (e.g. Gemini 4 Hydrogen for fast role). */
+  readonly preferredModels?: readonly string[];
 }
 
 const ALL_ROLES: readonly OrchestratorRole[] = [
@@ -64,8 +70,12 @@ export const ROLE_PRESETS: Readonly<Record<OrchestratorRole, readonly PresetRung
     { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
   ],
   fast: [
-    { adapterId: 'agent-agy', model: 'gemini-3.8-flash-medium' },
-    { adapterId: 'agent-claude', model: 'haiku' },
+    {
+      adapterId: 'agent-agy',
+      model: 'gemini-3.8-flash-medium',
+      preferredModels: ['gemini-3.8-flash-medium', 'gemini-4-hydrogen-low', 'gemini-4-hydrogen-medium'],
+    },
+    { adapterId: 'agent-claude', model: 'haiku', preferredModels: ['haiku', 'sonnet'] },
     { adapterId: 'agent-codex', model: 'gpt-6.2-sol' },
   ],
   general: [
@@ -215,6 +225,19 @@ function resolveServedModel(
   return trimmed;
 }
 
+function resolveServedModelForRung(
+  adapter: RouterAdapterAvailability | undefined,
+  rung: PresetRung
+): string {
+  if (rung.preferredModels && rung.preferredModels.length > 0 && (adapter?.models.length ?? 0) > 0) {
+    for (const candidateModel of rung.preferredModels) {
+      const exactOrPrefix = resolveServedModel(adapter, rung.adapterId, candidateModel, true);
+      if (exactOrPrefix !== null) return exactOrPrefix;
+    }
+  }
+  return resolveServedModel(adapter, rung.adapterId, rung.model, false) ?? 'default';
+}
+
 function makeCandidate(
   adapterId: AgentAdapterId,
   model: string,
@@ -275,8 +298,7 @@ export function buildRoleRoutingSnapshots(
     const rungs = orderedPresetForRole(config, role);
     const resolvedCandidates: RouteCandidate[] = rungs.map((rung) => {
       const adapter = adapterMap.get(rung.adapterId);
-      const servedModel =
-        resolveServedModel(adapter, rung.adapterId, rung.model, false) ?? 'default';
+      const servedModel = resolveServedModelForRung(adapter, rung);
       return Object.freeze(makeCandidate(rung.adapterId, servedModel));
     });
 
@@ -358,6 +380,33 @@ export class QuotaRouter {
     });
   }
 
+  getOptimalPlan(opts?: {
+    orchestrationMode?: OrchestrationMode;
+    previousRecipeId?: Exclude<OrchestrationRecipeId, 'auto'> | null;
+  }): QuotaOptimalPlan {
+    const baseConfig = this.getConfig();
+    const effectiveMode: OrchestrationMode =
+      opts?.orchestrationMode ?? baseConfig.orchestrationMode ?? 'efficiency';
+    const effectiveRecipe: OrchestrationRecipeId =
+      opts?.orchestrationMode && opts.orchestrationMode !== baseConfig.orchestrationMode
+        ? 'auto'
+        : baseConfig.recipePreset ?? 'auto';
+    const adapters = this.getAdapters();
+    const installedAdapters = adapters.filter((a) => a.installed).map((a) => a.adapterId);
+    return computeQuotaOptimalPlan({
+      mode: effectiveMode,
+      recipePreset: effectiveRecipe,
+      quotaAutoOptimize: baseConfig.quotaAutoOptimize !== false,
+      installedAdapters,
+      quotaSnapshots: this.getQuotaSnapshots(),
+      isInCooldown: (adapterId, scope) => this.cooldowns.isInCooldown(adapterId, scope),
+      warningThresholdPct: baseConfig.warningThresholdPct,
+      dangerThresholdPct: baseConfig.dangerThresholdPct,
+      previousRecipeId: opts?.previousRecipeId ?? null,
+      nowMs: this.now(),
+    });
+  }
+
   resolve(req: RouteResolutionRequest): RouteResolutionDecision {
     const baseConfig = this.getConfig();
     const config: Readonly<OrchestratorPluginConfig> = req.orchestrationMode
@@ -390,7 +439,7 @@ export class QuotaRouter {
       });
     }
 
-    const rungs = this.buildCandidateRungs(req, config, snapshots, adapters);
+    const rungs = this.buildCandidateRungs(req, config, snapshots, adapters, quotaSnapshots, reservePolicy, nowMs);
     const attempted: string[] = [];
     const skippedReasons: Array<{ readonly candidate: string; readonly reason: string }> = [];
 
@@ -718,7 +767,10 @@ export class QuotaRouter {
     req: RouteResolutionRequest,
     config: Readonly<OrchestratorPluginConfig>,
     snapshots: Readonly<Record<OrchestratorRole, RoleRoutingSnapshot>>,
-    adapters: readonly RouterAdapterAvailability[]
+    adapters: readonly RouterAdapterAvailability[],
+    quotaSnapshots: ReadonlyMap<string, AccountQuotaSnapshot>,
+    reservePolicy: UsageReservePolicy,
+    nowMs: number
   ): CandidateRung[] {
     const role: OrchestratorRole = req.role ?? 'general';
     const snapshot = snapshots[role];
@@ -802,17 +854,136 @@ export class QuotaRouter {
       return rungs;
     }
 
-    // Stage 3 & 4: User role override vs role primary vs system default
+    // Stage 3 & 4: User role override vs dynamic quota cost-efficiency vs role primary
     const defaultPrimaryAdapter = ROLE_PRESETS[role][0]!.adapterId;
     const configuredPrimary = getConfiguredRolePrimaryAdapter(config, role);
     const isUserOverride = Boolean(
       configuredPrimary && configuredPrimary !== defaultPrimaryAdapter
     );
-    const primaryProvenance: RouteProvenance = !req.role
+    let primaryProvenance: RouteProvenance = !req.role
       ? 'system_default'
       : isUserOverride
         ? 'user_role_override'
         : 'role_primary';
+
+    // Proactive 3-provider quota cost-efficiency ordering (`quota_optimized`):
+    // - Only applies when user kept default role adapter & auto recipe preset & `quotaAutoOptimize` is on.
+    // - Only promotes ahead of the static primary when `reservePolicy === 'auto'` AND the static primary
+    //   is still healthy/unknown (preserving `confirm`/`fail-closed` and `quota_fallback`/`cooldown_fallback`
+    //   semantics whenever the static primary is in warning/danger/depleted/cooldown).
+    if (
+      !isUserOverride &&
+      (config.recipePreset ?? 'auto') === 'auto' &&
+      config.quotaAutoOptimize !== false &&
+      (config.orchestrationMode ?? 'efficiency') !== 'solo' &&
+      !(role === 'general' && req.callerAdapterId)
+    ) {
+      const installedAdapters = adapters.filter((a) => a.installed).map((a) => a.adapterId);
+      const plan = computeQuotaOptimalPlan({
+        mode: config.orchestrationMode ?? 'efficiency',
+        recipePreset: 'auto',
+        quotaAutoOptimize: true,
+        installedAdapters,
+        quotaSnapshots,
+        isInCooldown: (adapterId, scope) => this.cooldowns.isInCooldown(adapterId, scope),
+        warningThresholdPct: config.warningThresholdPct,
+        dangerThresholdPct: config.dangerThresholdPct,
+        nowMs,
+      });
+
+      const desiredAdapterOrder: readonly AgentAdapterId[] | null = (() => {
+        if (req.preferredAdapter) {
+          return [
+            req.preferredAdapter,
+            ...roleOrderedRungs
+              .map((c) => c.adapterId)
+              .filter((id) => id !== req.preferredAdapter),
+          ];
+        }
+        if (role === 'coder' && plan.dynamicApplied) {
+          return plan.coderOrder;
+        }
+        if (role === 'reviewer' && plan.dynamicApplied) {
+          return plan.reviewerOrder;
+        }
+        if (role === 'planner' || role === 'researcher') {
+          const agyInfo = plan.providers.find((p) => p.adapterId === 'agent-agy');
+          const bestPeer = plan.providers
+            .filter(
+              (p) =>
+                p.adapterId !== 'agent-agy' &&
+                p.installed &&
+                !p.inCooldown &&
+                p.state === 'healthy' &&
+                (p.abundanceScore ?? 0) >= 72
+            )
+            .sort((a, b) => (b.abundanceScore ?? 0) - (a.abundanceScore ?? 0))[0];
+          if (
+            agyInfo &&
+            agyInfo.abundanceScore != null &&
+            agyInfo.abundanceScore < 48 &&
+            bestPeer
+          ) {
+            return [
+              bestPeer.adapterId,
+              ...roleOrderedRungs
+                .map((c) => c.adapterId)
+                .filter((id) => id !== bestPeer.adapterId),
+            ];
+          }
+        }
+        return null;
+      })();
+
+      if (desiredAdapterOrder && desiredAdapterOrder.length > 0) {
+        const staticPrimary = roleOrderedRungs[0];
+        const staticPrimaryHealthy = (() => {
+          if (!staticPrimary) return false;
+          if (this.cooldowns.isInCooldown(staticPrimary.adapterId, staticPrimary.quotaScope)) {
+            return false;
+          }
+          const stEval = evaluateQuotaScope({
+            adapterId: staticPrimary.adapterId,
+            quotaScope: staticPrimary.quotaScope,
+            snapshot: quotaSnapshots.get(staticPrimary.adapterId),
+            warningThresholdPct: config.warningThresholdPct,
+            dangerThresholdPct: config.dangerThresholdPct,
+            nowMs,
+          });
+          return stEval.state === 'healthy' || stEval.state === 'unknown';
+        })();
+
+        const byAdapter = new Map(roleOrderedRungs.map((rc) => [rc.adapterId, rc]));
+        const reordered: RouteCandidate[] = [];
+        for (const id of desiredAdapterOrder) {
+          const hit = byAdapter.get(id);
+          if (hit) reordered.push(hit);
+        }
+        for (const rc of roleOrderedRungs) {
+          if (!reordered.some((x) => x.adapterId === rc.adapterId)) {
+            reordered.push(rc);
+          }
+        }
+
+        if (
+          reservePolicy === 'auto' &&
+          staticPrimaryHealthy &&
+          reordered[0] &&
+          staticPrimary &&
+          reordered[0].adapterId !== staticPrimary.adapterId
+        ) {
+          roleOrderedRungs = reordered;
+          primaryProvenance = 'quota_optimized';
+        } else if (!staticPrimaryHealthy && staticPrimary) {
+          // Keep strained static primary at index 0 so warning/danger/cooldown provenance & confirm/fail-closed stay intact,
+          // while ordering healthy fallbacks by abundance!
+          roleOrderedRungs = [
+            staticPrimary,
+            ...reordered.filter((rc) => rc.adapterId !== staticPrimary.adapterId),
+          ];
+        }
+      }
+    }
 
     roleOrderedRungs.forEach((rc, idx) => {
       pushUnique({

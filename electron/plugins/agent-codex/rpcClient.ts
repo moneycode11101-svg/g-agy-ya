@@ -133,6 +133,7 @@ interface PendingOutbound {
 export class CodexAppServerClient {
   private readonly cliPath?: string;
   private readonly codexHome?: string;
+  private readonly cwd?: string;
   private readonly onNotification: NotificationHandler;
   private readonly onServerRequest: ServerRequestHandler;
   private readonly onUnexpectedClose?: (reason: string) => void;
@@ -152,12 +153,14 @@ export class CodexAppServerClient {
   constructor(opts: {
     cliPath?: string;
     codexHome?: string;
+    cwd?: string;
     onNotification: NotificationHandler;
     onServerRequest: ServerRequestHandler;
     onUnexpectedClose?: (reason: string) => void;
   }) {
     this.cliPath = opts.cliPath;
     this.codexHome = opts.codexHome;
+    this.cwd = opts.cwd;
     this.onNotification = opts.onNotification;
     this.onServerRequest = opts.onServerRequest;
     this.onUnexpectedClose = opts.onUnexpectedClose;
@@ -193,7 +196,7 @@ export class CodexAppServerClient {
     const bin = resolveCodexBinary(this.cliPath);
     const args = ['app-server', '-c', 'thread_unload_delay_secs=0'];
     const proc = spawn(bin, args, {
-      cwd: os.homedir(),
+      cwd: this.cwd || os.homedir(),
       env: buildCodexSpawnEnv({ codexHome: this.codexHome }),
       stdio: ['pipe', 'pipe', 'pipe'],
     });

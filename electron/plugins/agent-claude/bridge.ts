@@ -74,6 +74,8 @@ export function buildClaudeMcpServersConfig(
 }
 
 const ADAPTER_ID = 'agent-claude';
+export const DEFAULT_CLAUDE_IDLE_TTL_MS = 10 * 60_000;
+const MAX_EVICTED_SESSION_CACHE = 64;
 const CLAUDE_AUTH_RE = /not logged in|please run.*login|authentication|unauthenticated|unauthorized|invalid api key|oauth.*expired|login required/i;
 const CLAUDE_AUTH_METHODS = [
   { id: 'claudeai', label: 'Claude 계정으로 CLI 로그인', description: '브라우저에서 Anthropic 구독 계정 로그인' },
@@ -224,11 +226,26 @@ class AsyncMessageQueue<T> implements AsyncIterable<T> {
 }
 
 interface PendingPermission {
+  tabSessionId: string;
   resolve: (optionId: string | null) => void;
 }
 
 interface PendingQuestion {
+  tabSessionId: string;
   resolve: (answers: Record<string, string | string[]> | null) => void;
+}
+
+interface EvictedClaudeSessionState {
+  sessionId: string;
+  cwd: string;
+  invocations: number;
+  sessionCumulative: number;
+  totalInputForCache: number;
+  totalCacheRead: number;
+  lastMeasuredContext: number;
+  reportedContextWindows: Map<string, number>;
+  toolDeltaMap: Map<string, { count: number; deltaTokens: number }>;
+  recentTurns: TurnHistoryItem[];
 }
 
 interface ClaudeWorkerSession {
@@ -288,6 +305,7 @@ interface ClaudeWorkerSession {
   recentTurns: TurnHistoryItem[];
   turnStartedAt: number;
   activeBashTails: Map<string, { timer: ReturnType<typeof setInterval>; offset: number; toolId: string }>;
+  idleTimer: ReturnType<typeof setTimeout> | null;
   closed: boolean;
 }
 
@@ -303,7 +321,9 @@ export class ClaudePluginBridge {
   private readonly onModelsUpdated?: (models: AgentModelOption[]) => void;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly sdkLoader: () => Promise<any>;
+  private readonly idleTtlMs: number;
   private readonly workers = new Map<string, ClaudeWorkerSession>();
+  private readonly evictedSessions = new Map<string, EvictedClaudeSessionState>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private readonly textCoalescer: TextDeltaCoalescer;
@@ -322,12 +342,18 @@ export class ClaudePluginBridge {
     onModelsUpdated?: (models: AgentModelOption[]) => void;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     sdkLoader?: () => Promise<any>;
+    /** Idle worker reclamation timeout in ms (default 10m; 0 disables idle reaping). */
+    idleTtlMs?: number;
   }) {
     this.getConfig = opts.getConfig;
     this.quota = opts.quota;
     this.emit = opts.emit;
     this.onModelsUpdated = opts.onModelsUpdated;
     this.sdkLoader = opts.sdkLoader ?? loadClaudeAgentSdk;
+    this.idleTtlMs =
+      typeof opts.idleTtlMs === 'number' && Number.isFinite(opts.idleTtlMs) && opts.idleTtlMs >= 0
+        ? opts.idleTtlMs
+        : DEFAULT_CLAUDE_IDLE_TTL_MS;
 
     const persistedModels = loadCachedAdapterModels(ADAPTER_ID);
     if (persistedModels && persistedModels.length > 0) {
@@ -607,6 +633,83 @@ export class ClaudePluginBridge {
     return w.activeTurnUuid;
   }
 
+  getActiveWorkerCount(): number {
+    return this.workers.size;
+  }
+
+  private hasPendingInteraction(tabSessionId: string): boolean {
+    for (const p of this.pendingPermissions.values()) {
+      if (p.tabSessionId === tabSessionId) return true;
+    }
+    for (const q of this.pendingQuestions.values()) {
+      if (q.tabSessionId === tabSessionId) return true;
+    }
+    return false;
+  }
+
+  private clearPendingInteractionsForTab(tabSessionId: string): void {
+    for (const [reqId, pending] of [...this.pendingPermissions.entries()]) {
+      if (pending.tabSessionId !== tabSessionId) continue;
+      this.pendingPermissions.delete(reqId);
+      pending.resolve(null);
+      this.emit({ type: 'permission_cleared', adapterId: ADAPTER_ID, tabSessionId, requestId: reqId });
+    }
+    for (const [reqId, pending] of [...this.pendingQuestions.entries()]) {
+      if (pending.tabSessionId !== tabSessionId) continue;
+      this.pendingQuestions.delete(reqId);
+      pending.resolve(null);
+      this.emit({ type: 'question_cleared', adapterId: ADAPTER_ID, tabSessionId, requestId: reqId });
+    }
+  }
+
+  private clearWorkerIdleTimer(worker: ClaudeWorkerSession): void {
+    if (worker.idleTimer) {
+      clearTimeout(worker.idleTimer);
+      worker.idleTimer = null;
+    }
+  }
+
+  private saveEvictedSession(worker: ClaudeWorkerSession): void {
+    if (!worker.sessionId || !worker.hasCommittedTurn) return;
+    this.evictedSessions.delete(worker.tabSessionId);
+    this.evictedSessions.set(worker.tabSessionId, {
+      sessionId: worker.sessionId,
+      cwd: worker.cwd,
+      invocations: worker.invocations,
+      sessionCumulative: worker.sessionCumulative,
+      totalInputForCache: worker.totalInputForCache,
+      totalCacheRead: worker.totalCacheRead,
+      lastMeasuredContext: worker.lastMeasuredContext,
+      reportedContextWindows: new Map(worker.reportedContextWindows),
+      toolDeltaMap: new Map(
+        Array.from(worker.toolDeltaMap.entries()).map(([k, v]) => [k, { count: v.count, deltaTokens: v.deltaTokens }])
+      ),
+      recentTurns: [...worker.recentTurns],
+    });
+    while (this.evictedSessions.size > MAX_EVICTED_SESSION_CACHE) {
+      const oldestKey = this.evictedSessions.keys().next().value;
+      if (!oldestKey) break;
+      this.evictedSessions.delete(oldestKey);
+    }
+  }
+
+  private scheduleWorkerIdleReap(worker: ClaudeWorkerSession): void {
+    this.clearWorkerIdleTimer(worker);
+    if (this.idleTtlMs <= 0 || worker.closed || worker.inTurn) return;
+    worker.idleTimer = setTimeout(() => {
+      worker.idleTimer = null;
+      if (worker.closed || worker.inTurn || this.workers.get(worker.tabSessionId) !== worker) {
+        return;
+      }
+      if (this.hasPendingInteraction(worker.tabSessionId)) {
+        this.scheduleWorkerIdleReap(worker);
+        return;
+      }
+      this.closeWorker(worker.tabSessionId, { preserveSession: true });
+    }, this.idleTtlMs);
+    worker.idleTimer.unref?.();
+  }
+
   private async withdrawUnstartedMessages(worker: ClaudeWorkerSession): Promise<void> {
     const uuids = [...worker.unstartedMessageUuids];
     worker.unstartedMessageUuids.clear();
@@ -774,7 +877,9 @@ export class ClaudePluginBridge {
       };
     }
 
+    let prevWorkerSessionId: string | null = null;
     if (canReuse && worker) {
+      this.clearWorkerIdleTimer(worker);
       // Live model/effort/plan-mode recovery without respawning process!
       try {
         if (worker.currentPermissionMode === 'plan' && worker.openedPermissionMode !== 'plan') {
@@ -799,15 +904,32 @@ export class ClaudePluginBridge {
         }
       } catch {
         // fallback to fresh worker if live mutation fails
-        this.closeWorker(req.tabSessionId);
+        const canCarry = !worker.closed && worker.cwd === cwd && Boolean(worker.sessionId);
+        if (canCarry) {
+          prevWorkerSessionId = worker.sessionId;
+        }
+        this.closeWorker(req.tabSessionId, { preserveSession: canCarry });
         worker = undefined;
       }
     } else if (worker) {
-      this.closeWorker(req.tabSessionId);
+      const canCarry = !worker.closed && worker.cwd === cwd && Boolean(worker.sessionId);
+      if (canCarry) {
+        prevWorkerSessionId = worker.sessionId;
+      }
+      this.closeWorker(req.tabSessionId, { preserveSession: canCarry });
       worker = undefined;
     }
 
     if (!worker) {
+      const evicted = this.evictedSessions.get(req.tabSessionId) ?? null;
+      const resumeSessionId =
+        requestedSessionId ||
+        prevWorkerSessionId ||
+        (evicted && evicted.cwd === cwd ? evicted.sessionId : null);
+      const carryoverMetrics =
+        evicted && resumeSessionId && evicted.sessionId === resumeSessionId ? evicted : null;
+      this.evictedSessions.delete(req.tabSessionId);
+
       const opened = await this.openWorker({
         tabSessionId: req.tabSessionId,
         cwd,
@@ -816,11 +938,12 @@ export class ClaudePluginBridge {
         effort: effectiveEffort,
         chatMode: effectiveMode,
         permMode,
-        resumeSessionId: requestedSessionId,
+        resumeSessionId,
         baseConfigKey,
         configKey,
         mcpServers: req.mcpServers,
         systemPromptAppend: req.systemPromptAppend,
+        carryoverMetrics,
       });
       if (!opened.ok) {
         if (CLAUDE_AUTH_RE.test(opened.error)) {
@@ -836,6 +959,7 @@ export class ClaudePluginBridge {
     }
 
     // Prepare turn state (always fresh UUID per turn to avoid CLI dedup-skipping)
+    this.clearWorkerIdleTimer(worker);
     const turnUuid = crypto.randomUUID();
     worker.inTurn = true;
     worker.activeTurnUuid = turnUuid;
@@ -903,6 +1027,7 @@ export class ClaudePluginBridge {
     configKey: string;
     mcpServers?: readonly McpServerInjection[];
     systemPromptAppend?: string;
+    carryoverMetrics?: EvictedClaudeSessionState | null;
   }): Promise<{ ok: true; worker: ClaudeWorkerSession } | { ok: false; error: string }> {
     const cfg = this.getConfig();
     const gen = this.nextGen++;
@@ -910,6 +1035,7 @@ export class ClaudePluginBridge {
     const isResume = Boolean(opts.resumeSessionId);
     const inputQueue = new AsyncMessageQueue<Record<string, unknown>>();
     const abortController = new AbortController();
+    const carry = opts.carryoverMetrics ?? null;
 
     const worker: ClaudeWorkerSession = {
       gen,
@@ -944,19 +1070,27 @@ export class ClaudePluginBridge {
       currentMessageId: '',
       noticeTexts: new Set(),
       streamUsage: null,
-      reportedContextWindows: new Map(),
+      reportedContextWindows: carry ? new Map(carry.reportedContextWindows) : new Map(),
       model: opts.model,
       effort: opts.effort,
-      invocations: 0,
-      sessionCumulative: 0,
-      totalInputForCache: 0,
-      totalCacheRead: 0,
-      lastMeasuredContext: 0,
+      invocations: carry?.invocations ?? 0,
+      sessionCumulative: carry?.sessionCumulative ?? 0,
+      totalInputForCache: carry?.totalInputForCache ?? 0,
+      totalCacheRead: carry?.totalCacheRead ?? 0,
+      lastMeasuredContext: carry?.lastMeasuredContext ?? 0,
       pendingToolNames: [],
-      toolDeltaMap: new Map(),
-      recentTurns: [],
+      toolDeltaMap: carry
+        ? new Map(
+            Array.from(carry.toolDeltaMap.entries()).map(([k, v]) => [
+              k,
+              { count: v.count, deltaTokens: v.deltaTokens },
+            ])
+          )
+        : new Map(),
+      recentTurns: carry ? [...carry.recentTurns] : [],
       turnStartedAt: 0,
       activeBashTails: new Map(),
+      idleTimer: null,
       closed: false,
     };
 
@@ -1033,11 +1167,28 @@ export class ClaudePluginBridge {
         }
       }
 
+      if (worker.closed || this.workers.get(opts.tabSessionId) !== worker) {
+        inputQueue.close();
+        abortController.abort();
+        try {
+          q?.close?.();
+        } catch {
+          // ignore
+        }
+        return { ok: false, error: '세션이 초기화 중 종료되었습니다.' };
+      }
+
       return { ok: true, worker };
     } catch (err) {
       worker.closed = true;
+      this.clearWorkerIdleTimer(worker);
       inputQueue.close();
       abortController.abort();
+      try {
+        worker.queryRuntime?.close?.();
+      } catch {
+        // ignore
+      }
       if (this.workers.get(opts.tabSessionId) === worker) {
         this.workers.delete(opts.tabSessionId);
       }
@@ -1100,7 +1251,7 @@ export class ClaudePluginBridge {
       const requestId = `claude-q-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`;
       const answers = await this.awaitWithAbort<Record<string, string | string[]>>(
         (resolve) => {
-          this.pendingQuestions.set(requestId, { resolve });
+          this.pendingQuestions.set(requestId, { tabSessionId: worker.tabSessionId, resolve });
         },
         () => {
           this.pendingQuestions.delete(requestId);
@@ -1214,7 +1365,7 @@ export class ClaudePluginBridge {
 
     const chosen = await this.awaitWithAbort<string | null>(
       (resolve) => {
-        this.pendingPermissions.set(requestId, { resolve });
+        this.pendingPermissions.set(requestId, { tabSessionId: worker.tabSessionId, resolve });
       },
       () => {
         this.pendingPermissions.delete(requestId);
@@ -1362,6 +1513,7 @@ export class ClaudePluginBridge {
         }
       }
     } finally {
+      this.clearWorkerIdleTimer(worker);
       this.clearWorkerBashTails(worker);
       worker.closed = true;
       worker.inputQueue.close();
@@ -2162,14 +2314,36 @@ export class ClaudePluginBridge {
       ...(extra?.usageLimitResetAt !== undefined ? { usageLimitResetAt: extra.usageLimitResetAt } : {}),
       ...(extra?.sessionInvalidated ? { sessionInvalidated: true } : {}),
     });
+
+    if (extra?.sessionInvalidated) {
+      this.evictedSessions.delete(worker.tabSessionId);
+    } else if (!worker.closed && this.workers.get(worker.tabSessionId) === worker) {
+      this.scheduleWorkerIdleReap(worker);
+    }
   }
 
-  closeWorker(tabSessionId: string): void {
+  closeSession(tabSessionId: string): void {
+    this.closeWorker(tabSessionId, { preserveSession: false });
+  }
+
+  closeWorker(tabSessionId: string, opts?: { preserveSession?: boolean }): void {
     const w = this.workers.get(tabSessionId);
+    if (!opts?.preserveSession) {
+      this.evictedSessions.delete(tabSessionId);
+    }
+    this.clearPendingInteractionsForTab(tabSessionId);
     if (!w) return;
+    if (opts?.preserveSession) {
+      this.saveEvictedSession(w);
+    }
+    this.clearWorkerIdleTimer(w);
     w.closed = true;
+    w.inTurn = false;
+    w.activeTurnUuid = null;
     this.workers.delete(tabSessionId);
     this.clearWorkerBashTails(w);
+    this.textCoalescer.flushTurn(w.currentTurnId);
+    this.thinkingCoalescer.flushTurn(w.currentTurnId);
     w.inputQueue.close();
     w.abortController.abort();
     try {
@@ -2184,6 +2358,7 @@ export class ClaudePluginBridge {
     for (const sid of [...this.workers.keys()]) {
       this.closeWorker(sid);
     }
+    this.evictedSessions.clear();
     for (const p of this.pendingPermissions.values()) p.resolve(null);
     this.pendingPermissions.clear();
     for (const q of this.pendingQuestions.values()) q.resolve(null);

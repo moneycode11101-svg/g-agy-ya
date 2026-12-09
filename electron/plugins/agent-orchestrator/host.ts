@@ -22,6 +22,7 @@ import {
   type OrchestratorStatusSnapshot,
   type OrchestratorTaskRecord,
   type OrchestratorTaskStatus,
+  type QuotaHeartbeatStatus,
   type QuotaScopeKey,
   type RouteResolutionDecision,
   type RouteResolutionRequest,
@@ -174,6 +175,7 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
 
     const hostService: OrchestratorHostService = {
       prepareSessionInjection: (params) => service.prepareSessionInjection(params),
+      consumePendingTurnDirective: (tabSessionId) => service.consumePendingTurnDirective(tabSessionId),
       setSessionMode: (tabSessionId, opts) => service.setSessionMode(tabSessionId, opts),
       clearSessionMode: (tabSessionId) => service.clearSessionMode(tabSessionId),
       getStatusSnapshot: () => service.getStatusSnapshot(),
@@ -246,6 +248,11 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
 
     ctx.rpc.handle<void, OrchestratorCliCheckResult>(ORCHESTRATOR_RPC.CLI_CHECK, () =>
       service.checkCliConnections()
+    );
+
+    ctx.rpc.handle<{ force?: boolean } | undefined, QuotaHeartbeatStatus>(
+      ORCHESTRATOR_RPC.QUOTA_HEARTBEAT_RUN,
+      (payload) => service.runQuotaHeartbeat({ force: payload?.force !== false })
     );
 
     ctx.rpc.handle<

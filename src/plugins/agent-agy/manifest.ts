@@ -102,6 +102,31 @@ export const AGENT_AGY_MANIFEST: PluginManifest = {
       placeholder: '예: npm test, git status',
       keywords: ['허용 명령', 'permissions', 'allow', '명령어', '규칙', 'command'],
     },
+    {
+      key: 'autoCompactEnabled',
+      label: 'Gemini 자동 컨텍스트 압축',
+      description:
+        'Gemini 1M 세션이 임계치에 도달하면 캐시가 유지된 턴 경계에서 자동으로 /compact를 실행합니다 (agy 기본 ~51.2만보다 먼저 압축).',
+      group: '컨텍스트 자동 압축 (Gemini)',
+      type: 'boolean',
+      widget: 'toggle',
+      defaultValue: true,
+      keywords: ['자동 압축', '컴팩트', 'compact', 'autoCompact', '캐시', '토큰', 'gemini', '40만'],
+    },
+    {
+      key: 'autoCompactThresholdK',
+      label: '자동 압축 기준 (천 토큰, K)',
+      description:
+        '컨텍스트가 이 토큰 수(K)에 도달하면 자동 /compact를 실행합니다. 기본 400 (= 40만 토큰).',
+      group: '컨텍스트 자동 압축 (Gemini)',
+      type: 'number',
+      widget: 'slider',
+      defaultValue: 400,
+      min: 150,
+      max: 500,
+      step: 25,
+      keywords: ['자동 압축', '임계치', '컴팩트', 'compact', '400', '40만', '토큰', 'threshold'],
+    },
   ],
   contributes: {
     slots: ['settings.section'],

@@ -55,7 +55,11 @@ export const ORCHESTRATOR_MCP_TOOLS: readonly McpToolDefinition[] = [
           description: 'Optional target adapter ID (agent-agy, agent-claude, agent-codex).',
         },
         targetModel: { type: 'string', description: 'Optional target model ID.' },
-        effort: { type: 'string', description: 'Optional reasoning effort level.' },
+        effort: {
+          type: 'string',
+          description:
+            'Optional reasoning effort (Pareto-calibrated: use "low" for quick lookups/simple edits, "medium" for standard coding, "high" only for deep architecture/debugging; omit to use automatic mode-calibrated effort).',
+        },
         mode: {
           type: 'string',
           enum: ['strict', 'plan', 'accept-edits', 'auto', 'turbo'],
@@ -114,7 +118,11 @@ export const ORCHESTRATOR_MCP_TOOLS: readonly McpToolDefinition[] = [
               },
               targetAdapter: { type: 'string' },
               targetModel: { type: 'string' },
-              effort: { type: 'string' },
+              effort: {
+                type: 'string',
+                description:
+                  'Optional Pareto reasoning effort ("low" for quick lookups, "medium" for standard coding, "high" only for complex reasoning; omit for auto-calibration).',
+              },
               mode: {
                 type: 'string',
                 enum: ['strict', 'plan', 'accept-edits', 'auto', 'turbo'],

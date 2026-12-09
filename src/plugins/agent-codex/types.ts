@@ -57,6 +57,7 @@ export const CODEX_RPC = {
   SESSIONS_LOAD: 'agent-codex:sessions.load',
   SESSIONS_WATCH: 'agent-codex:sessions.watch',
   SESSIONS_UNWATCH: 'agent-codex:sessions.unwatch',
+  SESSIONS_CLOSE: 'agent-codex:sessions.close',
   PROMPT_SEND: 'agent-codex:prompt.send',
   PROMPT_CANCEL: 'agent-codex:prompt.cancel',
   AUTH_LOGIN: 'agent-codex:auth.login',

@@ -27,6 +27,13 @@ import { saveSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
 import { ORCHESTRATION_MODE_META } from './benchmarks';
 import { AGENT_ORCHESTRATOR_MANIFEST } from './manifest';
 import { OrchestratorPane } from './OrchestratorPane';
+import {
+  computeGlobalSyncTabPatch,
+  countDivergentChatTabs,
+  normalizeOrchMode,
+  resolveFocusedChatOrchestration,
+  type ChatOrchStateShape,
+} from './sessionSync';
 import { OrchestratorSettingsPanel } from './SettingsPanel';
 import {
   ORCHESTRATOR_BUS,
@@ -40,6 +47,7 @@ import {
   type OrchestratorTaskRecord,
   type OrchestratorTaskStatus,
   type QuotaHealthState,
+  type QuotaHeartbeatStatus,
   type QuotaScopeKey,
   type RouteProvenance,
   type RouteResolutionDecision,
@@ -91,6 +99,7 @@ const PROVENANCE_LABELS: Partial<Record<RouteProvenance, string>> = {
   direct_pin: '직접 고정',
   explicit_target: '명시 지정',
   user_role_override: '역할 설정',
+  quota_optimized: '가성비 자동',
   role_primary: '역할 기본',
   quota_fallback: '쿼타 폴백',
   cooldown_fallback: '쿨다운 폴백',
@@ -147,6 +156,7 @@ interface OrchestratorUiStoreState {
   snapshot: OrchestratorStatusSnapshot | null;
   cliCheck: OrchestratorCliCheckResult | null;
   checkingCli: boolean;
+  runningHeartbeat: boolean;
   routingPreviews: Partial<Record<OrchestratorRole, RouteResolutionDecision>>;
   loading: boolean;
   loadingRouting: boolean;
@@ -159,6 +169,7 @@ interface OrchestratorUiStoreState {
   setSnapshot: (snap: OrchestratorStatusSnapshot) => void;
   setCliCheck: (res: OrchestratorCliCheckResult | null) => void;
   setCheckingCli: (v: boolean) => void;
+  setRunningHeartbeat: (v: boolean) => void;
   upsertTask: (task: OrchestratorTaskRecord) => void;
   setRoutingPreviews: (next: Partial<Record<OrchestratorRole, RouteResolutionDecision>>) => void;
   setLoading: (v: boolean) => void;
@@ -175,6 +186,7 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
   snapshot: null,
   cliCheck: null,
   checkingCli: false,
+  runningHeartbeat: false,
   routingPreviews: {},
   loading: false,
   loadingRouting: false,
@@ -187,6 +199,7 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
   setSnapshot: (snapshot) => set({ snapshot, lastError: null, connectionState: 'connected' }),
   setCliCheck: (cliCheck) => set({ cliCheck }),
   setCheckingCli: (checkingCli) => set({ checkingCli }),
+  setRunningHeartbeat: (runningHeartbeat) => set({ runningHeartbeat }),
 
   upsertTask: (task) =>
     set((prev) => {
@@ -242,6 +255,7 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
       snapshot: null,
       cliCheck: null,
       checkingCli: false,
+      runningHeartbeat: false,
       routingPreviews: {},
       loading: false,
       loadingRouting: false,
@@ -272,10 +286,12 @@ export function openOrchestratorPane(opts?: { splitIfMissing?: boolean }): void 
 
 interface OrchestratorActions {
   refreshStatus: () => Promise<void>;
-  refreshRoutingPreviews: () => Promise<void>;
+  refreshRoutingPreviews: (overrideMode?: OrchestrationMode) => Promise<void>;
+  runQuotaHeartbeat: (force?: boolean) => Promise<void>;
   cancelTask: (taskId: string) => Promise<void>;
   clearCooldown: (adapterId?: string, quotaScope?: QuotaScopeKey) => Promise<void>;
   resetBrake: () => Promise<void>;
+  selectModeForFocusedOrGlobal: (nextMode: OrchestrationMode) => void;
   openSettings: () => void;
   openStandalonePage: (opts?: { splitIfMissing?: boolean }) => void;
 }
@@ -292,12 +308,16 @@ const OrchestratorPopoverPanel: React.FC<{
   const routingPreviews = useOrchestratorUiStore((s) => s.routingPreviews);
   const loading = useOrchestratorUiStore((s) => s.loading);
   const loadingRouting = useOrchestratorUiStore((s) => s.loadingRouting);
+  const runningHeartbeat = useOrchestratorUiStore((s) => s.runningHeartbeat);
   const cancellingTaskIds = useOrchestratorUiStore((s) => s.cancellingTaskIds);
   const clearingCooldownKey = useOrchestratorUiStore((s) => s.clearingCooldownKey);
   const resettingBrake = useOrchestratorUiStore((s) => s.resettingBrake);
   const connectionState = useOrchestratorUiStore((s) => s.connectionState);
   const lastError = useOrchestratorUiStore((s) => s.lastError);
+  const groups = useLayoutStore((s) => s.groups);
+  const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
   const cfg = ctx.config.useConfig();
+  const focusedOrch = resolveFocusedChatOrchestration(groups, focusedGroupId, cfg);
 
   const [tab, setTab] = useState<'tasks' | 'health' | 'routing'>('tasks');
   const [coords, setCoords] = useState<{ top: number; left: number; maxHeight: number } | null>(null);
@@ -310,8 +330,8 @@ const OrchestratorPopoverPanel: React.FC<{
 
   useEffect(() => {
     if (!open || tab !== 'routing') return;
-    void actions.refreshRoutingPreviews();
-  }, [open, tab, actions]);
+    void actions.refreshRoutingPreviews(focusedOrch.mode);
+  }, [open, tab, focusedOrch.mode, actions]);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -493,6 +513,44 @@ const OrchestratorPopoverPanel: React.FC<{
           >
             <X size={12} />
           </button>
+        </div>
+      </div>
+
+      {/* 활성 세션 / 전역 협업 모드 빠른 전환 바 */}
+      <div
+        className="px-3.5 py-2 border-b flex items-center justify-between gap-2 shrink-0"
+        style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+      >
+        <span className="text-[11px] font-medium truncate" style={{ color: 'var(--muted)' }}>
+          {focusedOrch.focusedChatState ? '현재 채팅 모드' : '새 채팅 기본 모드'}
+        </span>
+        <div
+          className="inline-flex items-center rounded-lg p-[2px] border text-[11px] shrink-0"
+          style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+          role="group"
+          aria-label="협업 모드 빠른 전환"
+        >
+          {(['solo', 'efficiency', 'performance'] as const).map((m) => {
+            const selected = focusedOrch.mode === m;
+            return (
+              <button
+                key={m}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => actions.selectModeForFocusedOrGlobal(m)}
+                className="px-2 py-[2px] rounded-md cursor-pointer transition-all leading-tight"
+                style={{
+                  background: selected ? 'var(--card)' : 'transparent',
+                  color: selected ? (m === 'performance' ? 'var(--accent)' : 'var(--fg)') : 'var(--muted)',
+                  fontWeight: selected ? 600 : 400,
+                  boxShadow: selected ? 'var(--shadow-sm)' : undefined,
+                }}
+                title={ORCHESTRATION_MODE_META[m].tooltip}
+              >
+                {ORCHESTRATION_MODE_META[m].label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -784,6 +842,73 @@ const OrchestratorPopoverPanel: React.FC<{
               </div>
             </div>
 
+            {/* 3사 쿼타 가성비 자동 조합 + 20분 하트비트 */}
+            {(() => {
+              const plan = snapshot?.optimalPlansByMode?.[focusedOrch.mode] ?? snapshot?.optimalPlan;
+              const hb = snapshot?.quotaHeartbeat;
+              if (!plan && !hb) return null;
+              return (
+                <div
+                  className="rounded-xl border px-3 py-2 space-y-1.5"
+                  style={{
+                    background: plan?.dynamicApplied
+                      ? 'color-mix(in srgb, var(--accent) 6%, var(--bg))'
+                      : 'var(--bg)',
+                    borderColor: plan?.dynamicApplied
+                      ? 'color-mix(in srgb, var(--accent) 30%, var(--border))'
+                      : 'var(--border)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md shrink-0"
+                        style={{
+                          background: plan?.dynamicApplied
+                            ? 'color-mix(in srgb, var(--accent) 16%, var(--surface))'
+                            : 'var(--surface)',
+                          color: plan?.dynamicApplied ? 'var(--accent)' : 'var(--fg-soft)',
+                        }}
+                      >
+                        {plan?.dynamicApplied ? '가성비 자동' : '현재 조합'}
+                      </span>
+                      <span className="text-[11.5px] font-semibold truncate">
+                        {plan?.recipeTitle || '파레토 기본'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={runningHeartbeat || hb?.running}
+                      onClick={() => void actions.runQuotaHeartbeat(true)}
+                      className="inline-flex items-center gap-1 text-[10.5px] px-1.5 py-0.5 rounded-md hover:bg-[var(--surface)] cursor-pointer shrink-0 disabled:opacity-50"
+                      style={{ color: 'var(--accent)' }}
+                      title="LLM 토큰을 쓰지 않고 3사 쿼타를 지금 측정합니다"
+                    >
+                      <RefreshCw size={10} className={runningHeartbeat || hb?.running ? 'animate-spin' : ''} />
+                      <span>측정</span>
+                    </button>
+                  </div>
+                  {plan?.reason && (
+                    <div className="text-[10.5px] leading-snug" style={{ color: 'var(--muted)' }}>
+                      {plan.reason}
+                    </div>
+                  )}
+                  {hb && (
+                    <div className="text-[10px] flex items-center justify-between gap-2" style={{ color: 'var(--muted)' }}>
+                      <span>
+                        {hb.enabled
+                          ? `경량 하트비트 ${Math.round(hb.intervalMs / 60_000)}분 주기`
+                          : '자동 하트비트 꺼짐'}
+                      </span>
+                      <span className="num">
+                        {hb.lastRunAtMs ? `${fmtAgo(hb.lastRunAtMs) || '방금'} 측정` : '측정 대기'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* 쿼타 헬스 */}
             {quotaStates.length > 0 && (
               <div className="space-y-1.5">
@@ -809,6 +934,17 @@ const OrchestratorPopoverPanel: React.FC<{
                           <span className="font-mono text-[10.5px]" style={{ color: 'var(--muted)' }}>
                             {q.quotaScope}
                           </span>
+                          {q.weeklyAbundanceRatio != null && q.weeklyAbundanceRatio >= 1.5 && (
+                            <span
+                              className="text-[9.5px] px-1 py-[1px] rounded font-semibold num shrink-0"
+                              style={{
+                                background: 'color-mix(in srgb, var(--ok) 14%, var(--surface))',
+                                color: 'var(--ok)',
+                              }}
+                            >
+                              {q.weeklyAbundanceRatio.toFixed(1)}× 잉여
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           {q.maxUsedPct != null && (
@@ -910,11 +1046,11 @@ const OrchestratorPopoverPanel: React.FC<{
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
-                역할별 실시간 라우팅 프리뷰
+                역할별 실시간 라우팅 프리뷰 ({ORCHESTRATION_MODE_META[focusedOrch.mode].label})
               </span>
               <button
                 type="button"
-                onClick={() => void actions.refreshRoutingPreviews()}
+                onClick={() => void actions.refreshRoutingPreviews(focusedOrch.mode)}
                 className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-md hover:bg-[var(--surface)] cursor-pointer"
                 style={{ color: 'var(--muted)' }}
               >
@@ -966,11 +1102,17 @@ const OrchestratorPopoverPanel: React.FC<{
                         <span
                           className="text-[10px] px-1.5 py-0.5 rounded-md shrink-0"
                           style={{
-                            background: 'var(--surface)',
+                            background:
+                              dec?.provenance === 'quota_optimized'
+                                ? 'color-mix(in srgb, var(--accent) 14%, var(--surface))'
+                                : 'var(--surface)',
                             color:
-                              dec?.provenance === 'quota_fallback' || dec?.provenance === 'cooldown_fallback'
-                                ? 'var(--warn)'
-                                : 'var(--muted)',
+                              dec?.provenance === 'quota_optimized'
+                                ? 'var(--accent)'
+                                : dec?.provenance === 'quota_fallback' ||
+                                    dec?.provenance === 'cooldown_fallback'
+                                  ? 'var(--warn)'
+                                  : 'var(--muted)',
                           }}
                         >
                           {prov}
@@ -1055,14 +1197,21 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       return run;
     };
 
-    const refreshRoutingPreviews = async () => {
+    const refreshRoutingPreviews = async (overrideMode?: OrchestrationMode) => {
       store.getState().setLoadingRouting(true);
       try {
+        const layout = useLayoutStore.getState();
+        const resolved = resolveFocusedChatOrchestration(
+          layout.groups,
+          layout.focusedGroupId,
+          ctx.config.get()
+        );
+        const effectiveMode = overrideMode ?? resolved.mode;
         const results = await Promise.allSettled(
           PREVIEW_ROLES.map(async (role) => {
             const dec = await ctx.rpc.invoke<RouteResolutionDecision>(
               ORCHESTRATOR_RPC.ROUTING_PREVIEW,
-              { role }
+              { role, orchestrationMode: effectiveMode }
             );
             return [role, dec] as const;
           })
@@ -1156,12 +1305,190 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       }
     };
 
+    const runQuotaHeartbeat = async (force = true) => {
+      store.getState().setRunningHeartbeat(true);
+      try {
+        const res = await ctx.rpc.invoke<QuotaHeartbeatStatus>(
+          ORCHESTRATOR_RPC.QUOTA_HEARTBEAT_RUN,
+          { force }
+        );
+        await refreshStatus();
+        await refreshRoutingPreviews();
+        if (res && force) {
+          const sec = res.lastDurationMs != null ? `${(res.lastDurationMs / 1000).toFixed(1)}초` : '';
+          ctx.ui.toast(`3사 쿼타 경량 측정 완료${sec ? ` (${sec})` : ''} · 최적 가성비 조합 갱신`, 'info');
+        }
+      } catch (err) {
+        ctx.ui.toast(
+          `3사 쿼타 측정 실패: ${err instanceof Error ? err.message : String(err)}`,
+          'warn'
+        );
+      } finally {
+        store.getState().setRunningHeartbeat(false);
+      }
+    };
+
+    const syncTabsWithGlobalMode = (opts: {
+      prevGlobalMode: OrchestrationMode;
+      prevGlobalMoonshot: boolean;
+      nextMode?: OrchestrationMode;
+      nextMoonshot?: boolean;
+      forceAll?: boolean;
+    }): number => {
+      const layout = useLayoutStore.getState();
+      let syncedCount = 0;
+      for (const [grpId, grp] of Object.entries(layout.groups)) {
+        for (const tab of grp.tabs) {
+          if (tab.paneType !== 'chat') continue;
+          const st = (tab.state || {}) as ChatOrchStateShape;
+          const { patch: tabPatch, nextTabMode, nextTabMoonshot } = computeGlobalSyncTabPatch(
+            st,
+            opts
+          );
+
+          if (Object.keys(tabPatch).length > 0) {
+            layout.updateTabState(grpId, tab.id, tabPatch);
+            syncedCount += 1;
+            if (typeof st.sessionId === 'string' && st.sessionId) {
+              void ctx.rpc
+                .invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+                  tabSessionId: st.sessionId,
+                  orchestrationMode: nextTabMode,
+                  moonshotBoost: nextTabMoonshot,
+                })
+                .catch(() => {});
+            }
+            const convId = st.externalSessionId || st.agyConversationId;
+            if (convId && (opts.forceAll || st.orchestrationModePinned || st.moonshotBoostPinned)) {
+              saveSessionOrchestrationPref(convId, {
+                orchestrationMode: nextTabMode,
+                moonshotBoost: nextTabMoonshot,
+              });
+            }
+          }
+        }
+      }
+      return syncedCount;
+    };
+
+    const syncWorkspaceTabsToHost = () => {
+      const layout = useLayoutStore.getState();
+      const curCfg = ctx.config.get();
+      const fallbackMode = normalizeOrchMode(curCfg.orchestrationMode, 'efficiency');
+      const fallbackMoonshot = Boolean(curCfg.moonshotBoost);
+      for (const grp of Object.values(layout.groups)) {
+        for (const tab of grp.tabs) {
+          if (tab.paneType !== 'chat') continue;
+          const st = (tab.state || {}) as ChatOrchStateShape;
+          if (typeof st.sessionId !== 'string' || !st.sessionId) continue;
+          const hasExplicitTabSetting =
+            st.orchestrationMode === 'solo' ||
+            st.orchestrationMode === 'efficiency' ||
+            st.orchestrationMode === 'performance' ||
+            typeof st.moonshotBoost === 'boolean';
+          if (!hasExplicitTabSetting) continue;
+          void ctx.rpc
+            .invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+              tabSessionId: st.sessionId,
+              orchestrationMode: normalizeOrchMode(st.orchestrationMode, fallbackMode),
+              moonshotBoost:
+                typeof st.moonshotBoost === 'boolean' ? st.moonshotBoost : fallbackMoonshot,
+            })
+            .catch(() => {});
+        }
+      }
+    };
+
+    const handlePatchConfig = (patch: Partial<OrchestratorPluginConfig>) => {
+      const prevCfg = ctx.config.get();
+      const prevGlobalMode = normalizeOrchMode(prevCfg.orchestrationMode, 'efficiency');
+      const prevGlobalMoonshot = Boolean(prevCfg.moonshotBoost);
+      const nextMode =
+        patch.orchestrationMode !== undefined
+          ? normalizeOrchMode(patch.orchestrationMode, prevGlobalMode)
+          : undefined;
+      const nextMoonshot =
+        typeof patch.moonshotBoost === 'boolean' ? patch.moonshotBoost : undefined;
+
+      void ctx.config.set(patch);
+
+      if (nextMode !== undefined || typeof nextMoonshot === 'boolean') {
+        syncTabsWithGlobalMode({
+          prevGlobalMode,
+          prevGlobalMoonshot,
+          nextMode,
+          nextMoonshot,
+          forceAll: false,
+        });
+      }
+    };
+
+    const handleApplyModeToAllChats = () => {
+      const curCfg = ctx.config.get();
+      const globalMode = normalizeOrchMode(curCfg.orchestrationMode, 'efficiency');
+      const globalMoonshot = Boolean(curCfg.moonshotBoost);
+      const count = syncTabsWithGlobalMode({
+        prevGlobalMode: globalMode,
+        prevGlobalMoonshot: globalMoonshot,
+        nextMode: globalMode,
+        nextMoonshot: globalMoonshot,
+        forceAll: true,
+      });
+      if (count > 0) {
+        ctx.ui.toast(
+          `열린 채팅 ${count}개에 ${ORCHESTRATION_MODE_META[globalMode].label} 모드를 적용했습니다.`,
+          'info'
+        );
+      }
+    };
+
+    const selectModeForFocusedOrGlobal = (nextMode: OrchestrationMode) => {
+      const layout = useLayoutStore.getState();
+      const resolved = resolveFocusedChatOrchestration(
+        layout.groups,
+        layout.focusedGroupId,
+        ctx.config.get()
+      );
+      if (resolved.focusedTab && resolved.focusedChatState) {
+        layout.updateTabState(resolved.focusedGroupId, resolved.focusedTab.id, {
+          orchestrationMode: nextMode,
+          orchestrationModePinned: true,
+        });
+        const sid =
+          typeof resolved.focusedChatState.sessionId === 'string'
+            ? resolved.focusedChatState.sessionId
+            : '';
+        if (sid) {
+          void ctx.rpc
+            .invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+              tabSessionId: sid,
+              orchestrationMode: nextMode,
+              moonshotBoost: resolved.rawMoonshot,
+            })
+            .catch(() => {});
+        }
+        const convId =
+          resolved.focusedChatState.externalSessionId ||
+          resolved.focusedChatState.agyConversationId;
+        if (convId) {
+          saveSessionOrchestrationPref(convId, {
+            orchestrationMode: nextMode,
+            moonshotBoost: resolved.rawMoonshot,
+          });
+        }
+        return;
+      }
+      handlePatchConfig({ enabled: true, orchestrationMode: nextMode, recipePreset: 'auto' });
+    };
+
     const actions: OrchestratorActions = {
       refreshStatus,
       refreshRoutingPreviews,
+      runQuotaHeartbeat,
       cancelTask,
       clearCooldown,
       resetBrake,
+      selectModeForFocusedOrGlobal,
       openSettings: () => {
         void ctx.commands.execute('settings:open', 'agent-orchestrator-settings');
       },
@@ -1169,18 +1496,18 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
         openOrchestratorPane(opts);
       },
     };
-
-    const handlePatchConfig = (patch: Partial<OrchestratorPluginConfig>) => {
-      void ctx.config.set(patch);
-    };
     const handleCheckCli = () => {
       void checkCliConnections();
+    };
+    const handleRunQuotaHeartbeat = () => {
+      void runQuotaHeartbeat(true);
     };
     const handleRefreshStatus = () => {
       void refreshStatus();
     };
     const handleRefreshRouting = () => {
-      void refreshRoutingPreviews();
+      const globalMode = normalizeOrchMode(ctx.config.get().orchestrationMode, 'efficiency');
+      void refreshRoutingPreviews(globalMode);
     };
     const handleCancelTask = (taskId: string) => {
       void cancelTask(taskId);
@@ -1198,6 +1525,18 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
     // Initial snapshot load & real-time bus subscriptions (cleaned up automatically via ctx.scope)
     void refreshStatus();
+
+    let didSyncHydratedWorkspace = false;
+    if (useLayoutStore.getState().bootPhase === 'hydrated') {
+      didSyncHydratedWorkspace = true;
+      syncWorkspaceTabsToHost();
+    }
+    const unsubLayoutHydration = useLayoutStore.subscribe((state) => {
+      if (!didSyncHydratedWorkspace && state.bootPhase === 'hydrated') {
+        didSyncHydratedWorkspace = true;
+        syncWorkspaceTabsToHost();
+      }
+    });
 
     ctx.bus.subscribe<OrchestratorStatusSnapshot>(ORCHESTRATOR_BUS.STATE_UPDATED, (env) => {
       if (isStatusSnapshot(env.payload)) {
@@ -1243,6 +1582,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
     ctx.scope.onDispose(() => {
       disposed = true;
+      unsubLayoutHydration();
       clearReconnectTimer();
       store.getState().reset();
     }, 'agent-orchestrator:ui-store-reset');
@@ -1256,34 +1596,11 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const [open, setOpen] = useState(false);
       const btnRef = useRef<HTMLButtonElement | null>(null);
 
-      const globalMode: OrchestrationMode =
-        cfg.orchestrationMode === 'solo' ||
-        cfg.orchestrationMode === 'efficiency' ||
-        cfg.orchestrationMode === 'performance'
-          ? cfg.orchestrationMode
-          : 'efficiency';
-
-      const focusedGroup = groups[focusedGroupId];
-      const focusedTab = focusedGroup?.tabs.find((t) => t.id === focusedGroup.activeTabId);
-      const focusedChatState =
-        focusedTab?.paneType === 'chat'
-          ? ((focusedTab.state || {}) as {
-              orchestrationMode?: OrchestrationMode;
-              moonshotBoost?: boolean;
-            })
-          : null;
-
-      const mode: OrchestrationMode =
-        focusedChatState?.orchestrationMode === 'solo' ||
-        focusedChatState?.orchestrationMode === 'efficiency' ||
-        focusedChatState?.orchestrationMode === 'performance'
-          ? focusedChatState.orchestrationMode
-          : globalMode;
-      const rawMoonshot =
-        focusedChatState && typeof focusedChatState.moonshotBoost === 'boolean'
-          ? focusedChatState.moonshotBoost
-          : Boolean(cfg.moonshotBoost);
-      const moonshotBoost = rawMoonshot && mode !== 'solo';
+      const { focusedChatState, globalMode, mode, moonshotBoost } = resolveFocusedChatOrchestration(
+        groups,
+        focusedGroupId,
+        cfg
+      );
       const active = snapshot?.activeTaskCount ?? 0;
       const queued = snapshot?.queuedTaskCount ?? 0;
       const cooldownCount = snapshot?.cooldowns.length ?? 0;
@@ -1436,6 +1753,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const handleSelectMode = (nextMode: OrchestrationMode) => {
         useLayoutStore.getState().updateTabState(groupId, tab.id, {
           orchestrationMode: nextMode,
+          orchestrationModePinned: true,
         });
         if (tabSessionId) {
           void ctx.rpc
@@ -1459,6 +1777,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
         const nextMoonshot = !rawMoonshot;
         useLayoutStore.getState().updateTabState(groupId, tab.id, {
           moonshotBoost: nextMoonshot,
+          moonshotBoostPinned: true,
         });
         if (tabSessionId) {
           void ctx.rpc
@@ -1496,6 +1815,11 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
             {(['solo', 'efficiency', 'performance'] as const).map((m) => {
               const selected = mode === m;
               const meta = ORCHESTRATION_MODE_META[m];
+              const livePlan = m !== 'solo' ? snapshot?.optimalPlansByMode?.[m] : undefined;
+              const richTooltip =
+                livePlan && livePlan.dynamicApplied
+                  ? `${meta.label} 모드 — 현재 자동 가성비: ${livePlan.recipeTitle} (${livePlan.reason})`
+                  : meta.tooltip;
               return (
                 <button
                   key={m}
@@ -1514,7 +1838,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
                     fontWeight: selected ? 600 : 400,
                     boxShadow: selected ? 'var(--shadow-sm)' : undefined,
                   }}
-                  title={meta.tooltip}
+                  title={richTooltip}
                 >
                   {meta.label}
                 </button>
@@ -1621,9 +1945,11 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
     // 3. 단독 페이지 (`paneType: 'orchestrator'` — 전체 화면 멀티모델 협업 제어·14-Way 벤치·파레토 맵·실시간 모니터)
     const BoundOrchestratorPane: React.FC<PaneComponentProps> = () => {
       const cfg = ctx.config.useConfig();
+      const groups = useLayoutStore((s) => s.groups);
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
       const cliCheck = useOrchestratorUiStore((s) => s.cliCheck);
       const checkingCli = useOrchestratorUiStore((s) => s.checkingCli);
+      const runningHeartbeat = useOrchestratorUiStore((s) => s.runningHeartbeat);
       const routingPreviews = useOrchestratorUiStore((s) => s.routingPreviews);
       const loading = useOrchestratorUiStore((s) => s.loading);
       const loadingRouting = useOrchestratorUiStore((s) => s.loadingRouting);
@@ -1632,6 +1958,8 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const cancellingTaskIds = useOrchestratorUiStore((s) => s.cancellingTaskIds);
       const clearingCooldownKey = useOrchestratorUiStore((s) => s.clearingCooldownKey);
       const resettingBrake = useOrchestratorUiStore((s) => s.resettingBrake);
+      const globalMode = normalizeOrchMode(cfg.orchestrationMode, 'efficiency');
+      const divergentChatCount = countDivergentChatTabs(groups, globalMode, Boolean(cfg.moonshotBoost));
 
       return (
         <OrchestratorPane
@@ -1640,6 +1968,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           snapshot={snapshot}
           cliCheck={cliCheck}
           checkingCli={checkingCli}
+          runningHeartbeat={runningHeartbeat}
           routingPreviews={routingPreviews}
           loading={loading}
           loadingRouting={loadingRouting}
@@ -1649,7 +1978,10 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           clearingCooldownKey={clearingCooldownKey}
           resettingBrake={resettingBrake}
           onPatchConfig={handlePatchConfig}
+          divergentChatCount={divergentChatCount}
+          onApplyModeToAllChats={handleApplyModeToAllChats}
           onCheckCli={handleCheckCli}
+          onRunQuotaHeartbeat={handleRunQuotaHeartbeat}
           onRefreshStatus={handleRefreshStatus}
           onRefreshRouting={handleRefreshRouting}
           onCancelTask={handleCancelTask}
@@ -1666,18 +1998,14 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
       const cfg = ctx.config.useConfig();
 
-      const focusedGroup = groups[focusedGroupId];
-      const activeTab = focusedGroup?.tabs.find((t) => t.id === focusedGroup.activeTabId);
-      const isFocused = activeTab?.paneType === 'orchestrator';
-
-      const mode: OrchestrationMode =
-        cfg.orchestrationMode === 'solo' ||
-        cfg.orchestrationMode === 'efficiency' ||
-        cfg.orchestrationMode === 'performance'
-          ? cfg.orchestrationMode
-          : 'efficiency';
+      const { focusedTab, mode, moonshotBoost: rawMoonshotBoost } = resolveFocusedChatOrchestration(
+        groups,
+        focusedGroupId,
+        cfg
+      );
+      const isFocused = focusedTab?.paneType === 'orchestrator';
       const isEnabled = cfg.enabled !== false && (snapshot ? snapshot.enabled : true);
-      const moonshotBoost = Boolean(cfg.moonshotBoost) && mode !== 'solo' && isEnabled;
+      const moonshotBoost = rawMoonshotBoost && isEnabled;
       const active = snapshot?.activeTaskCount ?? 0;
       const queued = snapshot?.queuedTaskCount ?? 0;
       const cooldownCount = snapshot?.cooldowns.length ?? 0;
@@ -1758,12 +2086,16 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
     // 5. 설정 섹션 (`settings.section` — 핵심 3설정 + CLI 연결 확인 + 우승 레시피 + 14-Way 벤치 + 접이식 고급 설정)
     const OrchestratorSettingsSection: React.FC = () => {
       const cfg = ctx.config.useConfig();
+      const groups = useLayoutStore((s) => s.groups);
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
       const cliCheck = useOrchestratorUiStore((s) => s.cliCheck);
       const checkingCli = useOrchestratorUiStore((s) => s.checkingCli);
+      const runningHeartbeat = useOrchestratorUiStore((s) => s.runningHeartbeat);
       const loading = useOrchestratorUiStore((s) => s.loading);
       const resettingBrake = useOrchestratorUiStore((s) => s.resettingBrake);
       const clearingCooldownKey = useOrchestratorUiStore((s) => s.clearingCooldownKey);
+      const globalMode = normalizeOrchMode(cfg.orchestrationMode, 'efficiency');
+      const divergentChatCount = countDivergentChatTabs(groups, globalMode, Boolean(cfg.moonshotBoost));
 
       useEffect(() => {
         void refreshStatus();
@@ -1775,11 +2107,15 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           snapshot={snapshot}
           cliCheck={cliCheck}
           checkingCli={checkingCli}
+          runningHeartbeat={runningHeartbeat}
           loading={loading}
           resettingBrake={resettingBrake}
           clearingCooldownKey={clearingCooldownKey}
           onPatchConfig={handlePatchConfig}
+          divergentChatCount={divergentChatCount}
+          onApplyModeToAllChats={handleApplyModeToAllChats}
           onCheckCli={handleCheckCli}
+          onRunQuotaHeartbeat={handleRunQuotaHeartbeat}
           onRefreshStatus={handleRefreshStatus}
           onClearCooldown={() => handleClearCooldown()}
           onResetBrake={handleResetBrake}

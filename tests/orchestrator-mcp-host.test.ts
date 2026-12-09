@@ -7,6 +7,8 @@ import readline from 'node:readline';
 import { describe, it } from 'node:test';
 import {
   AGENT_BUS,
+  applyOrchestratorTurnDirective,
+  stripInjectedSystemMessages,
   type AgentAdapterHostService,
   type AgentAdapterId,
   type AgentModelOption,
@@ -21,6 +23,11 @@ import {
   type OrchestratorHostService,
   type OrchestratorPluginConfig,
 } from '../src/plugins/agent-orchestrator/types';
+import {
+  computeGlobalSyncTabPatch,
+  countDivergentChatTabs,
+  resolveFocusedChatOrchestration,
+} from '../src/plugins/agent-orchestrator/sessionSync';
 import {
   AgentAwaits,
   AgentInbox,
@@ -37,6 +44,9 @@ import {
   DEFAULT_ORCHESTRATOR_CONFIG,
   DEFAULT_WAIT_TIMEOUT_MS,
   OrchestratorCoreService,
+  buildOrchestratorSystemPromptAppend,
+  buildOrchestratorTurnDirective,
+  resolveCalibratedWorkerEffort,
   type AdapterRegistryLike,
 } from '../electron/plugins/agent-orchestrator/service';
 import {
@@ -2362,6 +2372,642 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       } finally {
         await opusService.dispose();
       }
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('emits one-shot turnDirective on mode activation/change, skips repeat/slash/child turns, and cleans up SYSTEM_MESSAGE', async () => {
+    const { registry } = makeHealthyRegistry(() => {});
+
+    const cfg: OrchestratorPluginConfig = {
+      ...DEFAULT_ORCHESTRATOR_CONFIG,
+      orchestrationMode: 'solo',
+      moonshotBoost: false,
+    };
+
+    const service = new OrchestratorCoreService({
+      adapters: registry,
+      getConfig: () => cfg,
+      stdioBridgePath: resolveBuiltStdioBridgePath(),
+    });
+    await service.start();
+
+    try {
+      // 1. Fresh solo session: null injection AND no noisy solo transition directive
+      const freshSolo = service.prepareSessionInjection({
+        tabSessionId: 'sess-dir',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'solo',
+      });
+      assert.equal(freshSolo, null);
+      assert.equal(service.consumePendingTurnDirective('sess-dir'), null);
+
+      // 2. Switching solo -> efficiency emits one-shot turnDirective + hashed agy tool hint
+      const eff1 = service.prepareSessionInjection({
+        tabSessionId: 'sess-dir',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'efficiency',
+      });
+      assert.ok(eff1);
+      assert.match(eff1.systemPromptAppend ?? '', /mcp_agy-desk-orchestrator_<hash>_delegate_parallel/);
+      assert.match(eff1.systemPromptAppend ?? '', /Active Delegation Policy/);
+      assert.ok(eff1.turnDirective);
+      assert.match(eff1.turnDirective, /Active Mode: EFFICIENCY/);
+      assert.match(eff1.turnDirective, /mcp_agy-desk-orchestrator_<hash>_delegate_parallel/);
+
+      // 3. Repeat turn in same mode emits NO turnDirective (keeps prompt cache untouched)
+      const eff2 = service.prepareSessionInjection({
+        tabSessionId: 'sess-dir',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'efficiency',
+      });
+      assert.ok(eff2);
+      assert.equal(eff2.turnDirective, undefined);
+
+      // 4. Slash command during switch to performance does NOT consume the transition directive
+      const perfSlash = service.prepareSessionInjection({
+        tabSessionId: 'sess-dir',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'performance',
+        skipTurnDirective: true,
+      });
+      assert.ok(perfSlash);
+      assert.equal(perfSlash.turnDirective, undefined);
+
+      // Next real prompt after the slash command receives the performance turnDirective
+      const perfReal = service.prepareSessionInjection({
+        tabSessionId: 'sess-dir',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'performance',
+      });
+      assert.ok(perfReal?.turnDirective);
+      assert.match(perfReal.turnDirective, /Active Mode: PERFORMANCE/);
+
+      // 5. Child worker (depth > 0) NEVER receives a root turnDirective
+      const childInj = service.prepareSessionInjection({
+        tabSessionId: 'sess-dir-child',
+        adapterId: 'agent-codex',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'performance',
+        delegatedFrom: {
+          taskId: 'task-child-1',
+          parentSessionId: 'sess-dir',
+          parentAdapterId: 'agent-agy',
+          parentMode: 'auto',
+          role: 'coder',
+          depth: 1,
+          maxDepth: 3,
+          isUnattended: true,
+          priority: 'work',
+        },
+      });
+      assert.ok(childInj);
+      assert.equal(childInj.turnDirective, undefined);
+
+      // 6. Switching performance -> solo returns null injection AND queues a one-shot SOLO directive
+      const backToSolo = service.prepareSessionInjection({
+        tabSessionId: 'sess-dir',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'solo',
+      });
+      assert.equal(backToSolo, null);
+      const soloDirective = service.consumePendingTurnDirective('sess-dir');
+      assert.ok(soloDirective);
+      assert.match(soloDirective, /Active Mode: SOLO/);
+      assert.equal(service.consumePendingTurnDirective('sess-dir'), null, 'solo directive must be one-shot');
+
+      // 7. Helper formatting & transcript stripping preserve user prefix and skip slash commands
+      const wrapped = applyOrchestratorTurnDirective('D4ML 프로젝트 구현해줘', eff1.turnDirective);
+      assert.ok(wrapped.startsWith('D4ML 프로젝트 구현해줘\n\n<SYSTEM_MESSAGE>\n'));
+      assert.ok(wrapped.endsWith('\n</SYSTEM_MESSAGE>'));
+      assert.equal(applyOrchestratorTurnDirective('/compact', eff1.turnDirective), '/compact');
+      assert.equal(stripInjectedSystemMessages(wrapped), 'D4ML 프로젝트 구현해줘');
+      assert.equal(
+        stripInjectedSystemMessages('짧은 제목\n\n<SYSTEM_MESSAGE>\n[agy-desk Multi-Model'),
+        '짧은 제목'
+      );
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('syncs unpinned & empty chat tabs with global mode changes while preserving pinned per-session overrides and resolving focused chat mode', () => {
+    // 1. Untouched empty chat tab with legacy stamped `solo` follows global change solo -> efficiency
+    const emptyLegacyTab = computeGlobalSyncTabPatch(
+      { sessionId: 's-empty', orchestrationMode: 'solo', moonshotBoost: false },
+      { prevGlobalMode: 'solo', prevGlobalMoonshot: false, nextMode: 'efficiency' }
+    );
+    assert.deepEqual(emptyLegacyTab.patch, { orchestrationMode: 'efficiency' });
+    assert.equal(emptyLegacyTab.nextTabMode, 'efficiency');
+
+    // 2. Active conversation pinned to `performance` via composer toggle is NOT overwritten by normal global change
+    const pinnedTab = computeGlobalSyncTabPatch(
+      {
+        sessionId: 's-pinned',
+        externalSessionId: 'conv-1',
+        orchestrationMode: 'performance',
+        orchestrationModePinned: true,
+        moonshotBoost: true,
+        moonshotBoostPinned: true,
+      },
+      { prevGlobalMode: 'solo', prevGlobalMoonshot: false, nextMode: 'efficiency', nextMoonshot: false }
+    );
+    assert.deepEqual(pinnedTab.patch, {});
+    assert.equal(pinnedTab.nextTabMode, 'performance');
+    assert.equal(pinnedTab.nextTabMoonshot, true);
+
+    // 3. `forceAll: true` ("열린 채팅에도 적용") updates even pinned tabs and clears pin flags
+    const forcedTab = computeGlobalSyncTabPatch(
+      {
+        sessionId: 's-pinned',
+        externalSessionId: 'conv-1',
+        orchestrationMode: 'performance',
+        orchestrationModePinned: true,
+        moonshotBoost: true,
+        moonshotBoostPinned: true,
+      },
+      {
+        prevGlobalMode: 'efficiency',
+        prevGlobalMoonshot: false,
+        nextMode: 'efficiency',
+        nextMoonshot: false,
+        forceAll: true,
+      }
+    );
+    assert.deepEqual(forcedTab.patch, {
+      orchestrationMode: 'efficiency',
+      orchestrationModePinned: false,
+      moonshotBoost: false,
+      moonshotBoostPinned: false,
+    });
+
+    // 4. Focused chat resolution reflects active chat tab for sidebar/titlebar/routing and falls back to global on non-chat pane
+    const groups = {
+      g1: {
+        activeTabId: 'tab-chat-1',
+        tabs: [
+          {
+            id: 'tab-chat-1',
+            paneType: 'chat',
+            title: '채팅 1',
+            state: { sessionId: 's1', orchestrationMode: 'performance', moonshotBoost: true },
+          },
+          {
+            id: 'tab-orch',
+            paneType: 'orchestrator',
+            title: '멀티모델 협업',
+            state: {},
+          },
+        ],
+      },
+    };
+    const onChat = resolveFocusedChatOrchestration(groups, 'g1', {
+      orchestrationMode: 'solo',
+      moonshotBoost: false,
+    });
+    assert.equal(onChat.mode, 'performance');
+    assert.equal(onChat.moonshotBoost, true);
+    assert.equal(countDivergentChatTabs(groups, 'solo', false), 1);
+    assert.equal(countDivergentChatTabs(groups, 'performance', true), 0);
+
+    const onOrchPane = resolveFocusedChatOrchestration(
+      { g1: { ...groups.g1, activeTabId: 'tab-orch' } },
+      'g1',
+      { orchestrationMode: 'solo', moonshotBoost: false }
+    );
+    assert.equal(onOrchPane.mode, 'solo');
+    assert.equal(onOrchPane.moonshotBoost, false);
+  });
+
+  it('reclaims child worker sessions via adapter.closeSession() on completion, fallback hop, and parent tab disposal', async () => {
+    const closedSessions: Array<{ adapterId: string; sessionId: string }> = [];
+    let svcRef: OrchestratorCoreService | null = null;
+    let codexFailOnce = true;
+
+    const makeReclaimAdapter = (
+      id: AgentAdapterId,
+      model: string,
+      onSend: (req: AgentSendPromptRequest) => void
+    ): AgentAdapterHostService => ({
+      id,
+      displayName: id,
+      capabilities: {
+        quota: true,
+        runtimeAssets: false,
+        sessionHistory: false,
+        interactiveApproval: true,
+        userQuestions: false,
+        steering: true,
+      },
+      sendPrompt(req) {
+        onSend(req);
+        return { ok: true, turnId: `t-${req.tabSessionId}` };
+      },
+      cancelTurn() {},
+      closeSession(tabSessionId) {
+        closedSessions.push({ adapterId: id, sessionId: tabSessionId });
+      },
+      respondPermission: () => true,
+      listSessions: () => [],
+      loadSession: () => ({ messages: [], metrics: null }),
+      getQuota: async () => ({
+        adapterId: id,
+        buckets: [{ label: id, usedPercent: 10, resetAt: null, scope: id === 'agent-claude' ? 'claude' : id === 'agent-codex' ? 'codex' : 'gemini' }],
+        updatedAt: Date.now(),
+      }),
+      listModels: async () => [{ value: model, label: model, isDefault: true }],
+      getRuntimeInfo: () => ({
+        appVersion: '0.1.6',
+        cliVersion: '1.5.22',
+        hostname: 'localhost',
+        email: null,
+        planTier: null,
+      }),
+    });
+
+    const pendingAsyncChildren: Array<{ adapterId: AgentAdapterId; tabSessionId: string }> = [];
+
+    const adapters: AgentAdapterHostService[] = [
+      makeReclaimAdapter('agent-agy', 'gemini-4-neon-high', (req) => {
+        setTimeout(() => {
+          svcRef?.onAgentEvent({ type: 'text_delta', adapterId: 'agent-agy', tabSessionId: req.tabSessionId, delta: 'agy done' });
+          svcRef?.onAgentEvent({ type: 'done', adapterId: 'agent-agy', tabSessionId: req.tabSessionId, exitCode: 0 });
+        }, 15);
+      }),
+      makeReclaimAdapter('agent-codex', 'gpt-6.2-astra', (req) => {
+        if (req.prompt.includes('HOLD_OPEN')) {
+          pendingAsyncChildren.push({ adapterId: 'agent-codex', tabSessionId: req.tabSessionId });
+          return;
+        }
+        if (req.prompt.includes('FAIL_HOP') && codexFailOnce) {
+          codexFailOnce = false;
+          setTimeout(() => {
+            svcRef?.onAgentEvent({
+              type: 'done',
+              adapterId: 'agent-codex',
+              tabSessionId: req.tabSessionId,
+              exitCode: 1,
+              error: 'rate limit exceeded (429)',
+              errorClass: 'rate_limited',
+            });
+          }, 10);
+          return;
+        }
+        setTimeout(() => {
+          svcRef?.onAgentEvent({ type: 'text_delta', adapterId: 'agent-codex', tabSessionId: req.tabSessionId, delta: 'codex done' });
+          svcRef?.onAgentEvent({ type: 'done', adapterId: 'agent-codex', tabSessionId: req.tabSessionId, exitCode: 0 });
+        }, 15);
+      }),
+      makeReclaimAdapter('agent-claude', 'opus', (req) => {
+        setTimeout(() => {
+          svcRef?.onAgentEvent({ type: 'text_delta', adapterId: 'agent-claude', tabSessionId: req.tabSessionId, delta: 'claude done' });
+          svcRef?.onAgentEvent({ type: 'done', adapterId: 'agent-claude', tabSessionId: req.tabSessionId, exitCode: 0 });
+        }, 15);
+      }),
+    ];
+
+    const registry: AdapterRegistryLike = {
+      getAdapters: () => adapters,
+      getAdapter: (id) => adapters.find((a) => a.id === id),
+    };
+
+    const service = new OrchestratorCoreService({
+      adapters: registry,
+      getConfig: () => ({ ...DEFAULT_ORCHESTRATOR_CONFIG, orchestrationMode: 'efficiency' }),
+      stdioBridgePath: resolveBuiltStdioBridgePath(),
+    });
+    svcRef = service;
+    await service.refreshAdapterModels();
+
+    try {
+      // 1. Completed delegated task immediately closes its child session
+      const res1 = await service.delegateFromHost(
+        { tabSessionId: 'parent-tab-1', adapterId: 'agent-agy', cwd: '/tmp', mode: 'auto' },
+        { role: 'coder', prompt: 'complete cleanly', waitMode: 'wait' }
+      );
+      assert.equal(res1.ok, true);
+      assert.ok(
+        closedSessions.some((c) => c.adapterId === res1.adapterId && c.sessionId === res1.childSessionId),
+        'completed child worker session must be closed immediately'
+      );
+
+      // 2. Fallback hop closes previous failed adapter session AND final adapter session on completion
+      const res2 = await service.delegateFromHost(
+        { tabSessionId: 'parent-tab-1', adapterId: 'agent-agy', cwd: '/tmp', mode: 'auto' },
+        { role: 'coder', prompt: 'FAIL_HOP then succeed', waitMode: 'wait' }
+      );
+      assert.equal(res2.ok, true);
+      assert.ok(
+        closedSessions.some((c) => c.adapterId === 'agent-codex' && c.sessionId === res2.childSessionId),
+        'failed pre-hop adapter session must be closed before hopping'
+      );
+      assert.ok(
+        closedSessions.some((c) => c.adapterId === res2.adapterId && c.sessionId === res2.childSessionId),
+        'post-hop adapter session must be closed on completion'
+      );
+
+      // 3. Closing parent tab (clearSessionMode) cancels & reclaims orphan running child tasks
+      service.clearCooldowns();
+      const res3 = await service.delegateFromHost(
+        { tabSessionId: 'parent-tab-2', adapterId: 'agent-agy', cwd: '/tmp', mode: 'auto' },
+        { role: 'coder', prompt: 'HOLD_OPEN forever', waitMode: 'async' }
+      );
+      assert.equal(res3.ok, true);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(pendingAsyncChildren.length, 1);
+
+      service.clearSessionMode('parent-tab-2');
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(
+        closedSessions.some((c) => c.sessionId === res3.childSessionId),
+        'closing parent tab must cancel & close orphan child sessions'
+      );
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('patches Pareto prompt triage, clamps efficiency over-effort, and preserves calibrated effort across fallback hops', async () => {
+    // 1. Prompt guidance explicitly prevents over-reasoning and over-delegating on simple questions
+    const effSys = buildOrchestratorSystemPromptAppend({
+      depth: 0,
+      maxDepth: 3,
+      parentTaskId: null,
+      callerAdapterId: 'agent-agy',
+      orchestrationMode: 'efficiency',
+    });
+    assert.match(effSys, /Pareto Complexity Triage/i);
+    assert.match(effSys, /Simple \/ Direct/i);
+    assert.match(effSys, /DO NOT spawn workers/i);
+
+    const effTurn = buildOrchestratorTurnDirective({
+      orchestrationMode: 'efficiency',
+      callerAdapterId: 'agent-agy',
+    });
+    assert.match(effTurn, /Pareto rule/i);
+    assert.match(effTurn, /simple question/i);
+
+    // 2. Calibrated worker effort clamps runaway xhigh/max in efficiency mode (non-moonshot)
+    assert.equal(
+      resolveCalibratedWorkerEffort({ role: 'coder', orchestrationMode: 'efficiency', explicitEffort: 'xhigh' }),
+      'high'
+    );
+    assert.equal(
+      resolveCalibratedWorkerEffort({ role: 'coder', orchestrationMode: 'efficiency', moonshotBoost: true, explicitEffort: 'xhigh' }),
+      'xhigh'
+    );
+    assert.equal(
+      resolveCalibratedWorkerEffort({ role: 'fast', orchestrationMode: 'performance', explicitEffort: 'high' }),
+      'low'
+    );
+    assert.equal(
+      resolveCalibratedWorkerEffort({ role: 'coder', orchestrationMode: 'efficiency' }),
+      'medium'
+    );
+
+    // 3. Fallback hop preserves efficiency calibrated effort ('medium') instead of resetting to 'default'
+    let serviceRef: OrchestratorCoreService | null = null;
+    const seenEfforts: Array<{ adapter: string; effort: string }> = [];
+    const { registry, codex, claude } = makeHealthyRegistry((ev) => serviceRef?.onAgentEvent(ev));
+
+    codex.setHandler(async (req) => {
+      seenEfforts.push({ adapter: 'agent-codex', effort: req.effort || '' });
+      setTimeout(() => {
+        serviceRef?.onAgentEvent({
+          type: 'done',
+          tabSessionId: req.tabSessionId,
+          exitCode: 1,
+          error: '429 rate limit exceeded',
+        });
+      }, 15);
+      return { ok: true };
+    });
+
+    claude.setHandler(async (req) => {
+      seenEfforts.push({ adapter: 'agent-claude', effort: req.effort || '' });
+      setTimeout(() => {
+        serviceRef?.onAgentEvent({
+          type: 'tool_use',
+          tabSessionId: req.tabSessionId,
+          tool: { id: 't-1', name: 'Read', status: 'running' },
+        });
+        serviceRef?.onAgentEvent({
+          type: 'text_delta',
+          tabSessionId: req.tabSessionId,
+          delta: 'hop ok',
+        });
+        serviceRef?.onAgentEvent({
+          type: 'done',
+          tabSessionId: req.tabSessionId,
+          exitCode: 0,
+        });
+      }, 15);
+      return { ok: true };
+    });
+
+    const service = new OrchestratorCoreService({
+      adapters: registry,
+      getConfig: () => ({ ...DEFAULT_ORCHESTRATOR_CONFIG, orchestrationMode: 'efficiency' }),
+      stdioBridgePath: resolveBuiltStdioBridgePath(),
+      quotaHeartbeatIntervalMs: 0,
+    });
+    serviceRef = service;
+    await service.refreshAdapterModels();
+
+    try {
+      const res = await service.delegateFromHost(
+        { tabSessionId: 'hop-parent', adapterId: 'agent-agy', cwd: '/tmp', mode: 'auto' },
+        { role: 'coder', prompt: 'test fallback effort', waitMode: 'wait' }
+      );
+      assert.equal(res.ok, true);
+      assert.equal(res.adapterId, 'agent-claude');
+      assert.deepEqual(seenEfforts, [
+        { adapter: 'agent-codex', effort: 'medium' },
+        { adapter: 'agent-claude', effort: 'medium' },
+      ]);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('runs lightweight 20-min quota heartbeat, skips fresh/uninstalled adapters, and auto-routes efficiency delegate_parallel to surplus Opus', async () => {
+    let nowMs = Date.parse('2026-12-03T12:48:00Z');
+    let serviceRef: OrchestratorCoreService | null = null;
+    const quotaCalls: Record<string, number> = { 'agent-agy': 0, 'agent-claude': 0, 'agent-codex': 0 };
+    const dispatchedAdapters: string[] = [];
+
+    const { registry, agy, claude, codex } = makeHealthyRegistry((ev) => serviceRef?.onAgentEvent(ev));
+
+    agy.service.getQuota = async () => {
+      quotaCalls['agent-agy'] += 1;
+      return {
+        adapterId: 'agent-agy',
+        updatedAt: new Date(nowMs).toISOString(),
+        buckets: [
+          {
+            id: 'gemini-5h',
+            group: 'gemini',
+            window: '5h',
+            remainingFraction: 0.76,
+            resetInSeconds: 6000,
+            resetTime: new Date(nowMs + 6_000_000).toISOString(),
+          },
+          {
+            id: 'gemini-weekly',
+            group: 'gemini',
+            window: 'weekly',
+            remainingFraction: 0.40,
+            resetInSeconds: 400_000,
+            resetTime: new Date(nowMs + 400_000_000).toISOString(),
+          },
+        ],
+      };
+    };
+    claude.service.getQuota = async () => {
+      quotaCalls['agent-claude'] += 1;
+      return {
+        adapterId: 'agent-claude',
+        updatedAt: new Date(nowMs).toISOString(),
+        buckets: [
+          {
+            id: 'claude-5h',
+            group: 'claude',
+            window: '5h',
+            remainingFraction: 0.94,
+            resetInSeconds: 6000,
+            resetTime: new Date(nowMs + 6_000_000).toISOString(),
+          },
+          {
+            id: 'claude-weekly',
+            group: 'claude',
+            window: 'weekly',
+            remainingFraction: 0.55,
+            resetInSeconds: 108_000,
+            resetTime: new Date(nowMs + 108_000_000).toISOString(),
+          },
+        ],
+      };
+    };
+    codex.service.getQuota = async () => {
+      quotaCalls['agent-codex'] += 1;
+      return {
+        adapterId: 'agent-codex',
+        updatedAt: new Date(nowMs).toISOString(),
+        buckets: [
+          {
+            id: 'codex-5h',
+            group: 'codex',
+            window: '5h',
+            remainingFraction: 0.95,
+            resetInSeconds: 16_000,
+            resetTime: new Date(nowMs + 16_000_000).toISOString(),
+          },
+          {
+            id: 'codex-weekly',
+            group: 'codex',
+            window: 'weekly',
+            remainingFraction: 0.87,
+            resetInSeconds: 588_000,
+            resetTime: new Date(nowMs + 588_000_000).toISOString(),
+          },
+        ],
+      };
+    };
+
+    const completeQuickly = (adapterId: string) => async (req: AgentSendPromptRequest) => {
+      dispatchedAdapters.push(adapterId);
+      setTimeout(() => {
+        serviceRef?.onAgentEvent({
+          type: 'tool_use',
+          tabSessionId: req.tabSessionId,
+          tool: { id: `t-${req.tabSessionId}`, name: 'Edit', status: 'running' },
+        });
+        serviceRef?.onAgentEvent({
+          type: 'text_delta',
+          tabSessionId: req.tabSessionId,
+          delta: `DONE:${adapterId}`,
+        });
+        serviceRef?.onAgentEvent({
+          type: 'done',
+          tabSessionId: req.tabSessionId,
+          exitCode: 0,
+        });
+      }, 20);
+      return { ok: true };
+    };
+    claude.setHandler(completeQuickly('agent-claude'));
+    codex.setHandler(completeQuickly('agent-codex'));
+
+    const service = new OrchestratorCoreService({
+      adapters: registry,
+      getConfig: () => ({
+        ...DEFAULT_ORCHESTRATOR_CONFIG,
+        orchestrationMode: 'efficiency',
+        quotaAutoOptimize: true,
+        quotaHeartbeatIntervalMin: 20,
+      }),
+      stdioBridgePath: resolveBuiltStdioBridgePath(),
+      now: () => nowMs,
+    });
+    serviceRef = service;
+    await service.refreshAdapterModels();
+
+    try {
+      // 1. Clicking 효율 triggers non-blocking freshness heartbeat when snapshots are missing
+      service.setSessionMode('eff-tab', { orchestrationMode: 'efficiency' });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(quotaCalls['agent-agy'], 1);
+      assert.equal(quotaCalls['agent-claude'], 1);
+      assert.equal(quotaCalls['agent-codex'], 1);
+
+      const snap = service.getStatusSnapshot();
+      assert.equal(snap.quotaHeartbeat?.enabled, true);
+      assert.equal(snap.quotaHeartbeat?.intervalMs, 20 * 60_000);
+      assert.equal(snap.optimalPlansByMode?.efficiency?.activeRecipeId, 'performance_opus');
+      assert.equal(snap.optimalPlansByMode?.efficiency?.dynamicApplied, true);
+
+      // 2. Non-forced heartbeat within freshness window (5 min later) skips spawning probes
+      nowMs += 5 * 60_000;
+      await service.runQuotaHeartbeat({ force: false });
+      assert.equal(quotaCalls['agent-claude'], 1, 'fresh snapshot (<15m) must skip probe');
+
+      // 3. After 20 min, non-forced heartbeat re-measures cleanly
+      nowMs += 20 * 60_000;
+      await service.runQuotaHeartbeat({ force: false });
+      assert.equal(quotaCalls['agent-claude'], 2, 'stale snapshot (>=15m) must re-measure');
+
+      // 4. delegate_parallel([{role:'coder'}, {role:'coder'}]) in efficiency mode routes BOTH to surplus Opus!
+      const scope = service.issueCallerScope({
+        tabSessionId: 'eff-tab',
+        adapterId: 'agent-agy',
+        cwd: '/tmp',
+        mode: 'auto',
+        orchestrationMode: 'efficiency',
+      });
+      const batch = await service.delegateParallel(scope, {
+        tasks: [
+          { role: 'coder', title: 'part-1', prompt: 'build part 1' },
+          { role: 'coder', title: 'part-2', prompt: 'build part 2' },
+        ],
+        waitMode: 'wait',
+      });
+      assert.equal(batch.ok, true);
+      assert.equal(batch.succeeded, 2);
+      assert.deepEqual(dispatchedAdapters, ['agent-claude', 'agent-claude']);
     } finally {
       await service.dispose();
     }

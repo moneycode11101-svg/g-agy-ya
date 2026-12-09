@@ -2,6 +2,7 @@ import os from 'node:os';
 import type { DeskHostContext, HostPluginModule } from '../../../src/kernel/shared/types';
 import {
   AGENT_BUS,
+  applyOrchestratorTurnDirective,
   type AgentAdapterHostService,
   type AgentSendPromptRequest,
   type AgentSendPromptResult,
@@ -100,6 +101,7 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
           const orchestrator = ctx.services.get<OrchestratorHostService>(ORCHESTRATOR_SERVICE_TOKEN);
           if (orchestrator) {
             const effectiveMode = req.mode || ctx.config.get().localPermission || 'auto';
+            const isSlashOrSteer = req.deliveryMode === 'steer' || req.prompt.trim().startsWith('/');
             const injection = orchestrator.prepareSessionInjection({
               tabSessionId: req.tabSessionId,
               adapterId: 'agent-agy',
@@ -108,16 +110,31 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
               orchestrationMode: req.orchestrationMode,
               moonshotBoost: req.moonshotBoost,
               delegatedFrom: req.delegatedFrom,
+              skipTurnDirective: isSlashOrSteer,
             });
             if (injection) {
               const mergedPromptAppend = [req.systemPromptAppend, injection.systemPromptAppend]
                 .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
                 .join('\n\n');
+              const nextPrompt =
+                !isSlashOrSteer && injection.turnDirective
+                  ? applyOrchestratorTurnDirective(req.prompt, injection.turnDirective)
+                  : req.prompt;
               return bridge.sendPrompt({
                 ...req,
+                prompt: nextPrompt,
                 mcpServers: [injection.mcpServer],
                 ...(mergedPromptAppend ? { systemPromptAppend: mergedPromptAppend } : {}),
               });
+            }
+            if (!isSlashOrSteer && !req.delegatedFrom) {
+              const pendingDirective = orchestrator.consumePendingTurnDirective?.(req.tabSessionId);
+              if (pendingDirective) {
+                return bridge.sendPrompt({
+                  ...req,
+                  prompt: applyOrchestratorTurnDirective(req.prompt, pendingDirective),
+                });
+              }
             }
           }
         }
@@ -131,6 +148,7 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
         bridge.respondPermission(tabSessionId, requestId, optionId),
       watchSession: (tabSessionId, conversationId) => bridge.watchSession(tabSessionId, conversationId),
       unwatchSession: (tabSessionId) => bridge.unwatchSession(tabSessionId),
+      closeSession: (tabSessionId) => bridge.closeSession(tabSessionId),
       listSessions: (limit = 40) => listRecentSessions(limit),
       loadSession: (conversationId) => ({
         messages: loadTranscriptMessages(conversationId),
@@ -182,6 +200,9 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
     ctx.rpc.handle<{ tabSessionId: string }, void>(AGY_RPC.SESSIONS_UNWATCH, (payload) => {
       bridge.unwatchSession(payload.tabSessionId);
     });
+    ctx.rpc.handle<{ tabSessionId: string }, void>(AGY_RPC.SESSIONS_CLOSE, (payload) =>
+      bridge.closeSession(payload.tabSessionId)
+    );
     ctx.rpc.handle<AgentSendPromptRequest, AgentSendPromptResult>(
       AGY_RPC.PROMPT_SEND,
       async (payload) => await adapterService.sendPrompt(payload)

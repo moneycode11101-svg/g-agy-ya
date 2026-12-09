@@ -12,12 +12,14 @@ import { computePaceTickPct, fmtAgo, fmtKo, fmtReset } from '../../utils/formatK
 import type { AgyPluginConfig } from '../agent-agy/types';
 import { useChatSessionStore, type ChatTabState } from '../pane-chat/chatStore';
 import type { HudTokenBarConfig } from './manifest';
+import { ProviderIcon } from './ProviderIcon';
 import {
   bucketUsedPct,
   bucketWindowLabel,
   inferBucketWindow,
   inferDefaultContextWindow,
   openGlobalTokenBandPane,
+  resolveTokenBarCacheStatus,
   selectHudQuotaView,
 } from './quotaModel';
 
@@ -35,14 +37,16 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
   const warnPct = typeof cfg.newRoomWarnPct === 'number' ? cfg.newRoomWarnPct : 35;
 
   const metrics = useChatSessionStore((s) => s.metricsBySession[sessionId]);
+  const isCompacting = useChatSessionStore((s) => Boolean(s.compactingSessions[sessionId]));
   const accountQuotaByAdapter = useChatSessionStore((s) => s.accountQuotaByAdapter);
   const legacyAgyQuota = useChatSessionStore((s) => s.accountQuota);
   const loadingThisQuota = useChatSessionStore((s) => Boolean(s.loadingQuotaByAdapter[adapterId]));
   const refreshAccountQuota = useChatSessionStore((s) => s.refreshAccountQuota);
   const groups = useLayoutStore((s) => s.groups);
-  const adapterDefaultModel = usePluginConfigStore(
-    (s) => (s.configsByPlugin[adapterId] as Partial<AgyPluginConfig> | undefined)?.defaultModel
+  const adapterConfig = usePluginConfigStore(
+    (s) => s.configsByPlugin[adapterId] as Partial<AgyPluginConfig> | undefined
   );
+  const adapterDefaultModel = adapterConfig?.defaultModel;
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'tools' | 'turns' | 'quota'>('tools');
@@ -84,8 +88,10 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
     metrics,
     agyPoolOverride,
   });
+  const accountGroups = quotaView.accountGroups ?? [];
+  const isMultiAccountQuota = accountGroups.length > 1;
   const activeBuckets = quotaView.buckets;
-  const hasQuota = activeBuckets.length > 0;
+  const hasQuota = activeBuckets.length > 0 || accountGroups.some((g) => g.buckets.length > 0);
 
   const ctxTokens = metrics?.currentContext ?? 0;
   const win = metrics?.contextWindow || inferDefaultContextWindow(adapterId, effectiveModel);
@@ -97,8 +103,21 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
         : 0;
   const hitPct = Math.round(metrics?.lastCacheHitPct ?? 0);
   const invocations = metrics?.invocations ?? 0;
-  const cacheBroken = invocations > 1 && ctxTokens > 5000 && hitPct < 20;
+  const { justCompacted, cacheBroken } = resolveTokenBarCacheStatus(metrics);
   const heavySession = usedPct >= warnPct;
+  const geminiAutoCompactThreshold = (() => {
+    if (adapterId !== BUILTIN_PLUGIN_IDS.AGENT_AGY) return null;
+    if (adapterConfig?.autoCompactEnabled === false) return null;
+    const m = effectiveModel.toLowerCase();
+    if (m.includes('claude') || m.includes('gpt') || /\bo[134]\b/.test(m)) return null;
+    if (win < 500_000) return null;
+    const raw = Number(adapterConfig?.autoCompactThresholdK);
+    const k =
+      Number.isFinite(raw) && raw > 0
+        ? Math.min(500, Math.max(150, raw >= 10_000 ? Math.round(raw / 1000) : Math.round(raw)))
+        : 400;
+    return k * 1000;
+  })();
   const ago = fmtAgo(metrics?.lastCallAt);
 
   const turnTokens = metrics?.lastTurnTokens ?? 0;
@@ -113,6 +132,19 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
   const compactQuotaText = (() => {
     if (!hasQuota) return '';
     const pctOf = (b: QuotaBucket) => (quotaDisplayMode === 'used' ? bucketUsedPct(b) : 100 - bucketUsedPct(b));
+    if (isMultiAccountQuota) {
+      const parts = accountGroups
+        .map((g, idx) => {
+          const tag = g.accountId || `#${idx + 1}`;
+          const h5 = g.buckets.find((b) => inferBucketWindow(b) === '5h');
+          const wk = g.buckets.find((b) => inferBucketWindow(b) === 'weekly');
+          if (h5 && wk) return `${tag} ${pctOf(h5)}%·${pctOf(wk)}%`;
+          if (g.buckets[0]) return `${tag} ${pctOf(g.buckets[0])}%`;
+          return null;
+        })
+        .filter((s): s is string => Boolean(s));
+      if (parts.length > 0) return `Codex ${parts.join(' | ')}`;
+    }
     const h5 = activeBuckets.find((b) => inferBucketWindow(b) === '5h');
     const wk = activeBuckets.find((b) => inferBucketWindow(b) === 'weekly');
     const shortLbl = quotaView.title.replace(/\s*한도$/, '');
@@ -144,9 +176,8 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
     const w = inferBucketWindow(b);
     const tickPct = unused ? null : computePaceTickPct(w, b.resetTime, b.resetInSeconds);
     const reset = unused ? '대기' : fmtReset(b.resetInSeconds, b.resetTime);
-    const nearLimit = rem <= 20;
-    const overPace = tickPct != null && used > tickPct + 10;
-    const barColor = nearLimit ? 'var(--danger)' : overPace ? 'var(--warn)' : quotaView.accent;
+    const exhausted = used >= 95;
+    const barColor = exhausted ? 'var(--danger)' : 'var(--fg)';
     const lbl = bucketWindowLabel(b);
 
     return (
@@ -177,13 +208,81 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
         </div>
         <span
           className="num text-right font-semibold"
-          style={{ color: nearLimit ? 'var(--danger)' : overPace ? 'var(--warn)' : 'var(--fg)' }}
+          style={{ color: exhausted ? 'var(--danger)' : 'var(--fg)' }}
         >
           {displayPct}%
         </span>
         <span className="num text-right truncate" style={{ color: 'var(--muted)' }}>
           {reset}
         </span>
+      </div>
+    );
+  };
+
+  const renderMultiAccountCardRow = (group: (typeof accountGroups)[number], idx: number) => {
+    const tag = group.accountId || `계정${idx + 1}`;
+    const h5 = group.buckets.find((b) => inferBucketWindow(b) === '5h');
+    const wk = group.buckets.find((b) => inferBucketWindow(b) === 'weekly') ?? group.buckets.find((b) => b !== h5);
+    const renderMini = (label: string, b?: QuotaBucket) => {
+      if (!b) {
+        return <span className="text-[10.5px]" style={{ color: 'var(--muted)' }}>{label} -</span>;
+      }
+      const used = bucketUsedPct(b);
+      const rem = 100 - used;
+      const pct = quotaDisplayMode === 'used' ? used : rem;
+      const exhausted = used >= 95;
+      const barColor = exhausted ? 'var(--danger)' : 'var(--fg)';
+      return (
+        <span className="inline-flex items-center gap-1 min-w-0 flex-1">
+          <span className="text-[10px] shrink-0" style={{ color: 'var(--muted)' }}>{label}</span>
+          <span className="track flex-1 min-w-[20px]">
+            <span
+              className="track-fill block h-full"
+              style={{ width: pct === 0 ? '0%' : `${pct}%`, minWidth: pct > 0 ? '2px' : '0px', background: barColor }}
+            />
+          </span>
+          <span
+            className="num text-[10.5px] font-semibold shrink-0"
+            style={{ color: exhausted ? 'var(--danger)' : 'var(--fg)' }}
+          >
+            {pct}%
+          </span>
+        </span>
+      );
+    };
+
+    const tooltip = [
+      group.label,
+      group.subtitle,
+      h5 ? `5시간 ${bucketUsedPct(h5)}% 사용` : null,
+      wk ? `주간 ${bucketUsedPct(wk)}% 사용` : null,
+      group.error ? `오류: ${group.error}` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    return (
+      <div
+        key={group.id}
+        className="flex items-center gap-1.5 text-[11px]"
+        title={tooltip}
+      >
+        <span
+          className="w-[34px] shrink-0 truncate font-semibold text-[10.5px]"
+          style={{ color: 'var(--fg-soft)' }}
+        >
+          {tag}
+        </span>
+        {group.buckets.length > 0 ? (
+          <div className="flex items-center gap-2 flex-1 min-w-0">
+            {renderMini('5h', h5)}
+            {renderMini('주', wk)}
+          </div>
+        ) : (
+          <span className="text-[10.5px] truncate" style={{ color: 'var(--danger)' }}>
+            {group.error || '미조회'}
+          </span>
+        )}
       </div>
     );
   };
@@ -279,11 +378,19 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
           </button>
           <button
             type="button"
+            disabled={isCompacting}
             onClick={handleCompactClick}
-            className="px-2 py-0.5 rounded-md text-[11px] cursor-pointer hover:bg-[var(--surface)]"
-            style={{ color: 'var(--muted)' }}
+            className="px-2 py-0.5 rounded-md text-[11px] cursor-pointer hover:bg-[var(--surface)] disabled:opacity-50 disabled:cursor-not-allowed"
+            style={{ color: isCompacting ? 'var(--accent)' : 'var(--muted)' }}
+            title={
+              isCompacting
+                ? '컨텍스트 압축 진행 중…'
+                : geminiAutoCompactThreshold
+                  ? `수동 /compact 실행 (Gemini 자동 압축 기준: ${fmtKo(geminiAutoCompactThreshold)})`
+                  : '수동 /compact 실행'
+            }
           >
-            /compact
+            {isCompacting ? '압축 중…' : '/compact'}
           </button>
           <button
             type="button"
@@ -316,7 +423,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                 <div className="flex-1 track">
                   <div
                     className="track-fill"
-                    style={{ width: `${Math.max(4, t.sharePct)}%`, background: quotaView.accent }}
+                    style={{ width: `${Math.max(4, t.sharePct)}%`, background: 'var(--fg)' }}
                   />
                 </div>
                 <span className="w-14 text-right font-semibold num">+{fmtKo(t.deltaTokens)}</span>
@@ -340,7 +447,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                 <span
                   className="w-28 num"
                   style={{
-                    color: t.cacheMiss ? 'var(--danger)' : t.compacted ? 'var(--accent)' : 'var(--muted)',
+                    color: t.compacted ? 'var(--accent)' : t.cacheMiss ? 'var(--danger)' : 'var(--muted)',
                     fontWeight: t.cacheMiss || t.compacted ? 600 : 400,
                   }}
                 >
@@ -363,18 +470,57 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
         )
       ) : hasQuota ? (
         <div className="space-y-2.5">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11.5px]">
-              <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: 'var(--fg)' }}>
-                <span className="w-2 h-2 rounded-full" style={{ background: quotaView.accent }} />
-                <span>{quotaView.title}</span>
-              </span>
-              <span style={{ color: 'var(--muted)' }}>
-                {quotaDisplayMode === 'used' ? '사용량 % · │ 균등' : '남은량 %'}
-              </span>
+          {isMultiAccountQuota ? (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between text-[11.5px]">
+                <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: 'var(--fg)' }}>
+                  <ProviderIcon adapterId={adapterId} size={13} style={{ color: 'var(--fg)' }} />
+                  <span>{quotaView.title}</span>
+                </span>
+                <span style={{ color: 'var(--muted)' }}>
+                  {quotaDisplayMode === 'used' ? '사용량 % · │ 균등' : '남은량 %'}
+                </span>
+              </div>
+              {accountGroups.map((group, idx) => (
+                <div
+                  key={group.id}
+                  className={`space-y-1 ${idx > 0 ? 'pt-2 border-t' : ''}`}
+                  style={idx > 0 ? { borderColor: 'var(--border)' } : undefined}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold" style={{ color: 'var(--fg-soft)' }}>
+                      {group.label}
+                    </span>
+                    {group.subtitle && (
+                      <span className="truncate text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                        {group.subtitle}
+                      </span>
+                    )}
+                  </div>
+                  {group.buckets.length > 0 ? (
+                    group.buckets.map((b) => renderQuotaRow(b, true))
+                  ) : (
+                    <div className="text-[11px]" style={{ color: 'var(--danger)' }}>
+                      {group.error || '조회된 한도가 없습니다.'}
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
-            {activeBuckets.map((b) => renderQuotaRow(b, true))}
-          </div>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11.5px]">
+                <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: 'var(--fg)' }}>
+                  <ProviderIcon adapterId={adapterId} size={13} style={{ color: 'var(--fg)' }} />
+                  <span>{quotaView.title}</span>
+                </span>
+                <span style={{ color: 'var(--muted)' }}>
+                  {quotaDisplayMode === 'used' ? '사용량 % · │ 균등' : '남은량 %'}
+                </span>
+              </div>
+              {activeBuckets.map((b) => renderQuotaRow(b, true))}
+            </div>
+          )}
           <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--muted)' }}>
             <span>
               {quotaView.updatedAt
@@ -446,7 +592,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
             title="클릭해서 상세 토큰·도구별 증가·사용 한도 보기"
           >
             <div className="flex items-center gap-2 min-w-0 truncate num">
-              <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: quotaView.accent }} />
+              <ProviderIcon adapterId={adapterId} size={12} style={{ color: 'var(--fg-soft)' }} />
               {invocations === 0 ? (
                 <>
                   <span>새 대화 · 0 / {fmtKo(win)}</span>
@@ -464,7 +610,17 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                   </span>
                   <span>({usedPct}%)</span>
                   <span style={{ color: 'var(--border-strong)' }}>·</span>
-                  <span style={{ color: cacheBroken ? 'var(--danger)' : undefined }}>캐시 {hitPct}%</span>
+                  {isCompacting ? (
+                    <span className="font-semibold" style={{ color: 'var(--accent)' }}>
+                      압축 중…
+                    </span>
+                  ) : justCompacted ? (
+                    <span className="font-semibold" style={{ color: 'var(--accent)' }}>
+                      {hitPct > 0 ? `압축됨 · ${hitPct}%` : '압축됨'}
+                    </span>
+                  ) : (
+                    <span style={{ color: cacheBroken ? 'var(--danger)' : undefined }}>캐시 {hitPct}%</span>
+                  )}
                   {compactQuotaText && (
                     <>
                       <span className="hidden @[340px]:inline" style={{ color: 'var(--border-strong)' }}>
@@ -547,15 +703,26 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                 <div
                   className="text-[11px] mt-0.5 truncate"
                   style={{
-                    color: cacheBroken ? 'var(--danger)' : 'var(--muted)',
-                    fontWeight: cacheBroken ? 600 : 400,
+                    color:
+                      isCompacting || justCompacted
+                        ? 'var(--accent)'
+                        : cacheBroken
+                          ? 'var(--danger)'
+                          : 'var(--muted)',
+                    fontWeight: isCompacting || justCompacted || cacheBroken ? 600 : 400,
                   }}
                 >
-                  {invocations === 0
-                    ? '새 대화 대기 중'
-                    : cacheBroken
-                      ? '캐시 깨짐 · 다시 읽음'
-                      : `캐시 ${hitPct}% 적중${ago ? ` · ${ago}` : ''}`}
+                  {isCompacting
+                    ? '컨텍스트 압축 중…'
+                    : invocations === 0
+                      ? '새 대화 대기 중'
+                      : justCompacted
+                        ? hitPct > 0
+                          ? `압축됨 · 캐시 ${hitPct}%${ago ? ` · ${ago}` : ''}`
+                          : `압축 완료 · 새 컨텍스트${ago ? ` · ${ago}` : ''}`
+                        : cacheBroken
+                          ? '캐시 깨짐 · 다시 읽음'
+                          : `캐시 ${hitPct}% 적중${ago ? ` · ${ago}` : ''}`}
                 </div>
               </div>
 
@@ -583,10 +750,16 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                   }}
                 >
                   {invocations === 0
-                    ? '이 대화 단독'
+                    ? geminiAutoCompactThreshold
+                      ? `자동 압축 ${fmtKo(geminiAutoCompactThreshold)}`
+                      : '이 대화 단독'
                     : heavySession
-                      ? `새 방 권장 · ${usedPct}%`
-                      : `여유 · 전체 ${usedPct}%`}
+                      ? geminiAutoCompactThreshold
+                        ? `새 방 권장 · 자동 ${fmtKo(geminiAutoCompactThreshold)}`
+                        : `새 방 권장 · ${usedPct}%`
+                      : geminiAutoCompactThreshold
+                        ? `여유 · 자동 ${fmtKo(geminiAutoCompactThreshold)}`
+                        : `여유 · 전체 ${usedPct}%`}
                 </div>
               </div>
 
@@ -616,7 +789,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                             : quotaView.title
                         }
                       >
-                        <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: quotaView.accent }} />
+                        <ProviderIcon adapterId={adapterId} size={12} style={{ color: 'var(--fg)' }} />
                         <span className="truncate">{quotaView.title}</span>
                       </button>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -642,15 +815,17 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                         </button>
                       </div>
                     </div>
-                    <div className={visibleCardBuckets.length > 2 ? 'space-y-1' : 'space-y-1.5'}>
-                      {visibleCardBuckets.map((b) => renderQuotaRow(b, false))}
+                    <div className={visibleCardBuckets.length > 2 || isMultiAccountQuota ? 'space-y-1' : 'space-y-1.5'}>
+                      {isMultiAccountQuota
+                        ? accountGroups.slice(0, 3).map((g, idx) => renderMultiAccountCardRow(g, idx))
+                        : visibleCardBuckets.map((b) => renderQuotaRow(b, false))}
                     </div>
                   </>
                 ) : (
                   <>
                     <div className="flex items-center justify-between text-[11px] mb-1.5" style={{ color: 'var(--muted)' }}>
                       <span className="inline-flex items-center gap-1.5 truncate">
-                        <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: quotaView.accent }} />
+                        <ProviderIcon adapterId={adapterId} size={12} style={{ color: 'var(--fg-soft)' }} />
                         <span className="truncate">{quotaView.title}</span>
                       </span>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -685,7 +860,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                         <div className="track">
                           <div
                             className="track-fill"
-                            style={{ width: `${Math.min(100, usedPct)}%`, background: quotaView.accent }}
+                            style={{ width: `${Math.min(100, usedPct)}%`, background: usedPct >= 95 ? 'var(--danger)' : 'var(--fg)' }}
                           />
                           <div className="track-tick" style={{ left: '50%' }} />
                         </div>

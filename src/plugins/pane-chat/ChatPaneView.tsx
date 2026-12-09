@@ -605,6 +605,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
 
   const handleSwitchAdapter = (nextAdapterId: string) => {
     if (nextAdapterId === adapterId) return;
+    void ctx.rpc.invoke(agentRpc(adapterId, 'sessions.close'), { tabSessionId: sessionId }).catch(() => {});
     const nextModels = useChatSessionStore.getState().availableModelsByAdapter[nextAdapterId] ?? [];
     const nextCfg = (usePluginConfigStore.getState().configsByPlugin[nextAdapterId] || {}) as {
       defaultModel?: string;

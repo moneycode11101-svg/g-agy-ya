@@ -52,6 +52,7 @@ export const CLAUDE_RPC = {
   SESSIONS_LOAD: 'agent-claude:sessions.load',
   SESSIONS_WATCH: 'agent-claude:sessions.watch',
   SESSIONS_UNWATCH: 'agent-claude:sessions.unwatch',
+  SESSIONS_CLOSE: 'agent-claude:sessions.close',
   PROMPT_SEND: 'agent-claude:prompt.send',
   PROMPT_CANCEL: 'agent-claude:prompt.cancel',
   AUTH_LOGIN: 'agent-claude:auth.login',

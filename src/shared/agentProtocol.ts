@@ -161,6 +161,8 @@ export interface AgentAdapterHostService {
   respondQuestion?(tabSessionId: string, requestId: string, answers: Record<string, string | string[]> | null): boolean;
   watchSession?(tabSessionId: string, conversationId: string): SessionMetrics | null;
   unwatchSession?(tabSessionId: string): void;
+  /** Reclaims live backend worker/thread/ACP resources for an unused or closed tab session. */
+  closeSession?(tabSessionId: string): Promise<void> | void;
   listSessions(limit?: number): Promise<SessionSummary[]> | SessionSummary[];
   loadSession(conversationId: string): Promise<AgentLoadedSession> | AgentLoadedSession;
   getQuota(force?: boolean): Promise<AccountQuotaSnapshot>;
@@ -190,6 +192,7 @@ export type AgentRpcMethod =
   | 'sessions.load'
   | 'sessions.watch'
   | 'sessions.unwatch'
+  | 'sessions.close'
   | 'prompt.send'
   | 'prompt.cancel'
   | 'auth.submitCode'
@@ -282,4 +285,37 @@ export function safeTruncateUtf16(input: string, maxChars: number, suffix = '…
 /** Strips ANSI/VT escape sequences from CLI stderr or permission reason text. */
 export function stripAnsi(input: string): string {
   return input.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
+}
+
+const SYSTEM_MESSAGE_BLOCK_RE = /<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi;
+const TRAILING_UNCLOSED_SYSTEM_MESSAGE_RE = /\s*<SYSTEM_MESSAGE>[\s\S]*$/i;
+
+/**
+ * Strips injected `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks (and any truncated trailing
+ * `<SYSTEM_MESSAGE>` tail in short session previews) so internal mode directives never appear
+ * in reloaded chat history or sidebar session titles.
+ */
+export function stripInjectedSystemMessages(input: string): string {
+  if (!input) return '';
+  return input
+    .replace(SYSTEM_MESSAGE_BLOCK_RE, '')
+    .replace(TRAILING_UNCLOSED_SYSTEM_MESSAGE_RE, '')
+    .trim();
+}
+
+/**
+ * Appends a one-shot `<SYSTEM_MESSAGE>` orchestrator mode directive to a user prompt.
+ * Placing it at the end preserves user prompt prefixes for session title/preview extractors
+ * and maximizes recency adherence in long conversations. Skips slash commands.
+ */
+export function applyOrchestratorTurnDirective(
+  prompt: string,
+  directive: string | null | undefined
+): string {
+  const cleanDirective = typeof directive === 'string' ? directive.trim() : '';
+  if (!cleanDirective) return prompt;
+  const trimmedPrompt = prompt.trim();
+  if (!trimmedPrompt || trimmedPrompt.startsWith('/')) return prompt;
+  if (prompt.includes('<SYSTEM_MESSAGE>\n[agy-desk Multi-Model Orchestrator')) return prompt;
+  return `${prompt}\n\n<SYSTEM_MESSAGE>\n${cleanDirective}\n</SYSTEM_MESSAGE>`;
 }

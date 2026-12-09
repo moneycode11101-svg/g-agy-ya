@@ -20,24 +20,37 @@ import {
 } from '../electron/plugins/agent-agy/mcpConfigSync';
 import {
   AgyPluginBridge,
+  DEFAULT_AUTO_COMPACT_THRESHOLD_K,
+  MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
   buildAcpMcpServers,
   buildAcpSessionMeta,
   compareSemver,
   decideAgyPermission,
   detectAgyTurnFailureNotice,
   filterAgyAvailableCommands,
+  formatCompactTokensKo,
+  isCompactSlashCommand,
+  isGeminiAutoCompactEligible,
   isInternalOrchestratorMcpCall,
   keepsTurnOpen,
   matchWithheldAgyCommand,
   parseAgySemver,
   parseInitializeCapabilities,
+  resolveAutoCompactConfig,
   selectAllowOnceOption,
+  shouldTriggerAutoCompact,
   supportsAgyPromptSteering,
 } from '../electron/plugins/agent-agy/bridge';
+import {
+  estimatePostCheckpointContext,
+  inspectTranscriptStepsCompactionState,
+  type TranscriptCheckpointInfo,
+} from '../electron/plugins/agent-agy/transcript';
 import { AgyQuotaService, buildAgySpawnEnv } from '../electron/plugins/agent-agy/quota';
 import { AGENT_AGY_MANIFEST } from '../src/plugins/agent-agy/manifest';
+import { resolveTokenBarCacheStatus } from '../src/plugins/hud-token-bar/quotaModel';
 import { ORCHESTRATOR_MCP_SERVER_NAME } from '../src/plugins/agent-orchestrator/types';
-import type { AgyEvent, PermissionOption } from '../src/shared/types';
+import type { AgyEvent, PermissionOption, SessionMetrics } from '../src/shared/types';
 import type { McpServerInjection } from '../src/shared/agentProtocol';
 
 // ============================================================================
@@ -562,6 +575,7 @@ describe('agy version gate, initialize capabilities, MCP stdio fallback, env & d
     assert.equal(caps1520.supportsPromptSteering, true);
     assert.equal(caps1520.supportsSystemPromptAppend, true);
     assert.equal(caps1520.supportsHttpMcp, false);
+    assert.equal(caps1520.supportsSessionClose, true);
 
     const injection: McpServerInjection = {
       name: ORCHESTRATOR_MCP_SERVER_NAME,
@@ -703,6 +717,17 @@ if (args[0] === 'acp') {
           },
         },
       });
+      return;
+    }
+
+    if (msg.method === 'session/close') {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+      return;
+    }
+
+    if (msg.method === 'session/resume') {
+      const sid = msg.params?.sessionId || ('fake-resumed-' + (++sessionCount));
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } });
       return;
     }
 
@@ -1030,6 +1055,20 @@ describe('AgyPluginBridge E2E with fake ACP server', () => {
       assert.equal(permEv.request.toolName, 'ask_question');
       await waitFor(() => events.find((e) => e.type === 'done' && e.tabSessionId === 'tab-1'));
 
+      // 7b) Switching tab-1 from orchestrated -> solo closes prior session and resumes SAME sessionId without MCP/_meta
+      events.length = 0;
+      const soloSwitchRes = await bridge.sendPrompt({
+        tabSessionId: 'tab-1',
+        agyConversationId: null,
+        prompt: 'SWITCH_TO_SOLO',
+        cwd: tmpDir,
+        model: 'default',
+        effort: 'default',
+        mode: 'auto',
+      });
+      assert.equal(soloSwitchRes.ok, true);
+      await waitFor(() => events.find((e) => e.type === 'done' && e.tabSessionId === 'tab-1'));
+
       // 8) One-shot `/help` empty exit 0 guard (#76)
       events.length = 0;
       await bridge.sendPrompt({
@@ -1095,6 +1134,104 @@ describe('AgyPluginBridge E2E with fake ACP server', () => {
       assert.deepEqual(autoReply?.result, {
         outcome: { outcome: 'selected', optionId: 'once' },
       });
+
+      // Mode switch (orchestrated -> solo): cleanly sent session/close then session/resume with empty mcpServers and no _meta
+      const closeReq = rpcMsgs.find((m) => m.method === 'session/close');
+      assert.ok(closeReq, 'session/close must be sent before re-resuming on mode/MCP switch');
+      assert.deepEqual(closeReq.params, { sessionId: 'fake-sess-1' });
+      const resumeReq = rpcMsgs.find((m) => m.method === 'session/resume');
+      assert.ok(resumeReq, 'session/resume must reuse prior binding sessionId');
+      const resumeParams = resumeReq.params as Record<string, unknown>;
+      assert.equal(resumeParams.sessionId, 'fake-sess-1');
+      assert.deepEqual(resumeParams.mcpServers, []);
+      assert.equal(resumeParams._meta, undefined);
+    } finally {
+      bridge.dispose();
+      quota.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reclaims idle AGY ACP sessions via session/close with transparent session/resume, and closes immediately on closeSession()', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-idle-reclaim-'));
+    const { binPath, logPath } = writeFakeAgyBinary(tmpDir);
+    const events: AgyEvent[] = [];
+    const quota = new AgyQuotaService();
+
+    const bridge = new AgyPluginBridge({
+      getConfig: () => ({
+        defaultModel: 'default',
+        defaultEffort: 'default',
+        defaultMode: 'auto',
+        localPermission: 'auto',
+        allowedCommands: [],
+      }),
+      quota,
+      emit: (ev) => events.push(ev),
+      resolveBinary: () => binPath,
+      persistSideEffects: false,
+      appVersion: '0.1.6-test',
+      idleTtlMs: 90,
+    });
+
+    try {
+      // 1. Turn 1 finishes -> binding reaped after idleTtlMs via `session/close`
+      const r1 = await bridge.sendPrompt({
+        tabSessionId: 'tab-idle-agy',
+        agyConversationId: null,
+        prompt: 'hello idle',
+        cwd: tmpDir,
+        model: 'default',
+        effort: 'default',
+        mode: 'auto',
+      });
+      assert.equal(r1.ok, true);
+      await waitFor(() => events.find((e) => e.type === 'done' && e.tabSessionId === 'tab-idle-agy'));
+      assert.equal(bridge.getActiveBindingCount(), 1);
+
+      await waitFor(() => (bridge.getActiveBindingCount() === 0 ? true : undefined), 2000);
+      assert.equal(bridge.getActiveBindingCount(), 0);
+
+      // 2. Follow-up turn transparently sends `session/resume` for `fake-sess-1`
+      const doneBefore = events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-idle-agy').length;
+      const r2 = await bridge.sendPrompt({
+        tabSessionId: 'tab-idle-agy',
+        agyConversationId: null,
+        prompt: 'resume after idle',
+        cwd: tmpDir,
+        model: 'default',
+        effort: 'default',
+        mode: 'auto',
+      });
+      assert.equal(r2.ok, true);
+      await waitFor(() =>
+        events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-idle-agy').length > doneBefore
+          ? true
+          : undefined
+      );
+      assert.equal(bridge.getActiveBindingCount(), 1);
+
+      // 3. Explicit closeSession() sends `session/close` immediately and drops evicted resume cache
+      await bridge.closeSession('tab-idle-agy');
+      assert.equal(bridge.getActiveBindingCount(), 0);
+
+      const logs = fs
+        .readFileSync(logPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const rpcMsgs = logs
+        .filter((l) => l.event === 'rpc_in')
+        .map((l) => l.msg as Record<string, unknown>);
+
+      const closeCalls = rpcMsgs.filter((m) => m.method === 'session/close');
+      assert.ok(closeCalls.length >= 2, 'expected session/close on both idle reap and explicit closeSession()');
+      assert.deepEqual(closeCalls[0].params, { sessionId: 'fake-sess-1' });
+      const resumeCalls = rpcMsgs.filter((m) => m.method === 'session/resume');
+      assert.ok(
+        resumeCalls.some((m) => (m.params as Record<string, unknown>)?.sessionId === 'fake-sess-1'),
+        'follow-up after idle reap must transparently session/resume'
+      );
     } finally {
       bridge.dispose();
       quota.dispose();
@@ -1102,4 +1239,1222 @@ describe('AgyPluginBridge E2E with fake ACP server', () => {
     }
   });
 });
+
+// ============================================================================
+// 8. Gemini 400K Auto-Compact (Claude Code-inspired)
+// ============================================================================
+
+function writeFakeCompactAgyBinary(
+  dir: string,
+  opts: {
+    compactDelayMs?: number;
+    failCompact?: boolean;
+    echoChatterOnCompact?: boolean;
+    rejectCompactOnCancel?: boolean;
+  } = {}
+): { binPath: string; logPath: string } {
+  const binPath = path.join(dir, 'fake-compact-agy.mjs');
+  const logPath = path.join(dir, 'fake-compact-log.jsonl');
+  const compactDelayMs = opts.compactDelayMs ?? 30;
+  const failCompact = Boolean(opts.failCompact);
+  const echoChatterOnCompact = Boolean(opts.echoChatterOnCompact);
+  const rejectCompactOnCancel = Boolean(opts.rejectCompactOnCancel);
+
+  const script = `#!${process.execPath}
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const logPath = ${JSON.stringify(logPath)};
+const log = (rec) => fs.appendFileSync(logPath, JSON.stringify(rec) + '\\n', 'utf8');
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  process.stdout.write('1.5.22\\n');
+  process.exit(0);
+}
+if (args[0] === 'acp') {
+  const rl = readline.createInterface({ input: process.stdin });
+  const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+  let sessionCount = 0;
+  let pendingCompact = null;
+
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    log({ event: 'rpc_in', msg });
+
+    if (msg.method === 'session/cancel' && ${rejectCompactOnCancel} && pendingCompact) {
+      const p = pendingCompact;
+      pendingCompact = null;
+      clearTimeout(p.timer);
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          id: p.id,
+          error: { code: -32800, message: 'request cancelled' },
+        });
+      }, 25);
+      return;
+    }
+
+    if (msg.method === 'initialize') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.22' },
+          agentCapabilities: {
+            sessionCapabilities: { resume: {}, close: {}, load: {}, list: {} },
+          },
+        },
+      });
+      return;
+    }
+
+    if (msg.method === 'session/new') {
+      sessionCount += 1;
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'compact-sess-' + sessionCount } });
+      return;
+    }
+
+    if (msg.method === 'session/resume') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params?.sessionId || 'compact-sess-1' } });
+      return;
+    }
+
+    if (msg.method === 'session/set_model' || msg.method === 'session/set_mode' || msg.method === 'session/close') {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+      return;
+    }
+
+    if (msg.method === 'session/prompt') {
+      const sid = msg.params.sessionId;
+      const text = msg.params.prompt?.[0]?.text || '';
+
+      if (text === '/compact') {
+        const timer = setTimeout(() => {
+          pendingCompact = null;
+          if (${failCompact}) {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32603, message: 'compact failed upstream' },
+            });
+            return;
+          }
+          if (${echoChatterOnCompact}) {
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'cannot compact empty' } },
+              },
+            });
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { stopReason: 'end_turn', usage: { inputTokens: 412000, outputTokens: 20, cachedReadTokens: 0 } },
+            });
+            return;
+          }
+          // Mirror real agy ACP CHECKPOINT: emits pre-compact + summary usage_update, zero text chunks, outputTokens > 0
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: { sessionUpdate: 'usage_update', used: 423500, size: 1048576 },
+            },
+          });
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              stopReason: 'end_turn',
+              usage: { inputTokens: 4500, cachedReadTokens: 413500, outputTokens: 5500, totalTokens: 423500 },
+            },
+          });
+        }, ${compactDelayMs});
+        pendingCompact = { id: msg.id, timer };
+        return;
+      }
+
+      if (text.startsWith('MULTITOOL_')) {
+        // Simulates a real agy 22-call turn at ~109K actual context whose turn-cumulative res.usage is ~1.6M.
+        const omitUsageUpdate = text.includes('NO_UPDATE');
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'read_file', title: 'read', status: 'running' },
+          },
+        });
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', name: 'read_file', status: 'completed', rawOutput: 'ok' },
+          },
+        });
+        if (!omitUsageUpdate) {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: { sessionUpdate: 'usage_update', used: 109500, size: 1048576 },
+            },
+          });
+        }
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'multi-tool reply' } },
+          },
+        });
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            stopReason: 'end_turn',
+            usage: { inputTokens: 120000, cachedReadTokens: 1500000, outputTokens: 8000, totalTokens: 1628000 },
+          },
+        });
+        return;
+      }
+
+      if (text.startsWith('HEAVY_')) {
+        const usedMatch = /HEAVY_(\\d+)/.exec(text);
+        const used = usedMatch ? Number(usedMatch[1]) : 415000;
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'heavy reply ' + used } },
+          },
+        });
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: 'usage_update', used, size: 1048576 },
+          },
+        });
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            stopReason: 'end_turn',
+            usage: { inputTokens: 15000, cachedReadTokens: Math.max(0, used - 15000), outputTokens: 300 },
+          },
+        });
+        return;
+      }
+
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'reply:' + text } },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: 'usage_update', used: 26000, size: 1048576 },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { stopReason: 'end_turn', usage: { inputTokens: 6000, cachedReadTokens: 20000, outputTokens: 120 } },
+      });
+    }
+  });
+}
+`;
+  fs.writeFileSync(binPath, script, { mode: 0o755 });
+  return { binPath, logPath };
+}
+
+describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () => {
+  it('resolves config defaults (enabled @ 400K), clamps bounds, and exposes manifest fields', () => {
+    assert.deepEqual(resolveAutoCompactConfig(undefined), {
+      enabled: true,
+      thresholdK: DEFAULT_AUTO_COMPACT_THRESHOLD_K,
+      thresholdTokens: 400_000,
+    });
+    assert.deepEqual(resolveAutoCompactConfig({ autoCompactEnabled: false, autoCompactThresholdK: 300 }), {
+      enabled: false,
+      thresholdK: 300,
+      thresholdTokens: 300_000,
+    });
+    assert.equal(resolveAutoCompactConfig({ autoCompactThresholdK: 50 }).thresholdTokens, 150_000);
+    assert.equal(resolveAutoCompactConfig({ autoCompactThresholdK: 900 }).thresholdTokens, 500_000);
+    assert.equal(resolveAutoCompactConfig({ autoCompactThresholdK: 350_000 }).thresholdTokens, 350_000);
+
+    const enabledField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'autoCompactEnabled');
+    const thresholdField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'autoCompactThresholdK');
+    assert.equal(enabledField?.defaultValue, true);
+    assert.equal(thresholdField?.defaultValue, 400);
+    assert.equal(isCompactSlashCommand('/compact'), true);
+    assert.equal(isCompactSlashCommand('  /compact focus on tests '), true);
+    assert.equal(isCompactSlashCommand('/compactify'), false);
+    assert.equal(formatCompactTokensKo(418_000), '41.8만');
+    assert.equal(formatCompactTokensKo(400_000), '40만');
+  });
+
+  it('restricts eligibility to Gemini 1M sessions and enforces circuit breaker + guardrails', () => {
+    assert.equal(isGeminiAutoCompactEligible('gemini-4-neon-xhigh', 1_048_576, 400_000), true);
+    assert.equal(isGeminiAutoCompactEligible('claude-opus-5-5-high', 200_000, 400_000), false);
+    assert.equal(isGeminiAutoCompactEligible('gpt-oss-120b-medium', 128_000, 400_000), false);
+    assert.equal(isGeminiAutoCompactEligible('', 1_048_576, 400_000), true);
+    assert.equal(isGeminiAutoCompactEligible('', 200_000, 400_000), false);
+
+    const base = {
+      phase: 'post_turn' as const,
+      enabled: true,
+      thresholdTokens: 400_000,
+      currentContextTokens: 410_000,
+      contextWindow: 1_048_576,
+      model: 'gemini-4-neon-xhigh',
+      compactedSinceLastTurn: false,
+      consecutiveFailures: 0,
+      isSlashCommand: false,
+      isSteer: false,
+      isDelegatedWorker: false,
+    };
+
+    assert.equal(shouldTriggerAutoCompact(base).trigger, true);
+    assert.equal(shouldTriggerAutoCompact({ ...base, currentContextTokens: 399_999 }).reason, 'below_threshold');
+    assert.equal(shouldTriggerAutoCompact({ ...base, compactedSinceLastTurn: true }).reason, 'already_compacted');
+    assert.equal(shouldTriggerAutoCompact({ ...base, isSlashCommand: true }).reason, 'slash_command');
+    assert.equal(shouldTriggerAutoCompact({ ...base, isDelegatedWorker: true }).reason, 'delegated_worker_post_turn');
+    assert.equal(
+      shouldTriggerAutoCompact({ ...base, phase: 'pre_turn', isDelegatedWorker: true }).trigger,
+      true
+    );
+    assert.equal(
+      shouldTriggerAutoCompact({ ...base, consecutiveFailures: MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES }).reason,
+      'circuit_breaker'
+    );
+  });
+
+  it('detects trailing CHECKPOINT steps in transcript logs and estimates post-compact context', () => {
+    const post = estimatePostCheckpointContext(16_500, 5_500, 420_000);
+    assert.equal(post, 22_000);
+
+    const stateAfterCompact = inspectTranscriptStepsCompactionState([
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', input_tokens: 16_000, cache_read_tokens: 0 },
+      { step_index: 2, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', input_tokens: 12_000, cache_read_tokens: 408_000 },
+      { step_index: 3, type: 'CHECKPOINT', input_tokens: 4_000, cache_read_tokens: 416_000, output_tokens: 6_000 },
+    ]);
+    assert.equal(stateAfterCompact.checkpointCount, 1);
+    assert.equal(stateAfterCompact.plannerCount, 2);
+    assert.equal(stateAfterCompact.compactedAfterLastPlanner, true);
+    assert.equal(stateAfterCompact.lastPlannerContext, 420_000);
+    assert.equal(stateAfterCompact.estimatedPostCheckpointContext, 22_000);
+
+    const stateNextTurn = inspectTranscriptStepsCompactionState([
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', input_tokens: 16_000, cache_read_tokens: 0 },
+      { step_index: 2, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', input_tokens: 12_000, cache_read_tokens: 408_000 },
+      { step_index: 3, type: 'CHECKPOINT', input_tokens: 4_000, cache_read_tokens: 416_000, output_tokens: 6_000 },
+      { step_index: 4, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', input_tokens: 23_500, cache_read_tokens: 0 },
+    ]);
+    assert.equal(stateNextTurn.plannerCount, 3);
+    assert.equal(stateNextTurn.compactedAfterLastPlanner, false);
+    assert.equal(stateNextTurn.lastPlannerContext, 23_500);
+  });
+
+  it('auto-compacts post-turn at >=400K while cache is warm, blocks steering during compact, and updates HUD usage', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-autocompact-post-'));
+    const { binPath, logPath } = writeFakeCompactAgyBinary(tmpDir, { compactDelayMs: 120 });
+    const events: AgyEvent[] = [];
+    const quota = new AgyQuotaService();
+
+    const bridge = new AgyPluginBridge({
+      getConfig: () => ({
+        defaultModel: 'gemini-4-neon-xhigh',
+        defaultEffort: 'default',
+        defaultMode: 'turbo',
+        localPermission: 'turbo',
+        allowedCommands: [],
+        autoCompactEnabled: true,
+        autoCompactThresholdK: 400,
+      }),
+      quota,
+      emit: (ev) => events.push(ev),
+      resolveBinary: () => binPath,
+      persistSideEffects: false,
+      idleTtlMs: 0,
+    });
+
+    try {
+      const r1 = await bridge.sendPrompt({
+        tabSessionId: 'tab-ac-1',
+        agyConversationId: null,
+        prompt: 'HEAVY_418000',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      assert.equal(r1.ok, true);
+
+      // Wait until auto-compact begins, then verify steering is cleanly refused during compaction
+      await waitFor(() =>
+        events.find((e) => e.type === 'turn_state' && e.tabSessionId === 'tab-ac-1' && e.phase === 'compacting')
+      );
+      const steerDuringCompact = await bridge.sendPrompt({
+        tabSessionId: 'tab-ac-1',
+        agyConversationId: null,
+        prompt: 'message typed during compact',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+        deliveryMode: 'steer',
+      });
+      assert.equal(steerDuringCompact.ok, false);
+      assert.equal(steerDuringCompact.steerRefused, 'not_steerable');
+
+      await waitFor(() => events.find((e) => e.type === 'done' && e.tabSessionId === 'tab-ac-1'));
+
+      const phases = events
+        .filter((e) => e.type === 'turn_state' && e.tabSessionId === 'tab-ac-1')
+        .map((e) => (e.type === 'turn_state' ? e.phase : ''));
+      assert.deepEqual(phases, ['started', 'compacting', 'compacted', 'idle']);
+
+      // Final usage_delta reflects compressed post-checkpoint context (~23.5K), not 423.5K spike
+      const usageEvents = events.filter(
+        (e): e is Extract<AgyEvent, { type: 'usage_delta' }> =>
+          e.type === 'usage_delta' && e.tabSessionId === 'tab-ac-1'
+      );
+      assert.ok(usageEvents.length >= 2);
+      assert.equal(usageEvents[0].used, 418_000);
+      assert.ok(usageEvents[usageEvents.length - 1].used < 40_000, 'post-compact usage_delta must drop sharply');
+
+      const infoNotice = events.find(
+        (e) => e.type === 'notice' && e.tabSessionId === 'tab-ac-1' && e.level === 'info' && e.text.includes('자동 압축')
+      );
+      assert.ok(infoNotice, 'expected info notice after auto-compact');
+
+      // Verify `/compact` was sent once after HEAVY_418000
+      const promptTexts = fs
+        .readFileSync(logPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((l) => l.event === 'rpc_in' && (l.msg as Record<string, unknown>).method === 'session/prompt')
+        .map((l) => (((l.msg as Record<string, unknown>).params as Record<string, unknown>).prompt as Array<{ text: string }>)[0]?.text);
+      assert.deepEqual(promptTexts, ['HEAVY_418000', '/compact']);
+    } finally {
+      bridge.dispose();
+      quota.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-compacts pre-turn when threshold is lowered below current context and still delivers user prompt', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-autocompact-pre-'));
+    const { binPath, logPath } = writeFakeCompactAgyBinary(tmpDir, { compactDelayMs: 25 });
+    const events: AgyEvent[] = [];
+    const quota = new AgyQuotaService();
+    let thresholdK = 500; // Turn 1 stays under 500K (no post-turn compact)
+
+    const bridge = new AgyPluginBridge({
+      getConfig: () => ({
+        defaultModel: 'gemini-4-neon-xhigh',
+        defaultEffort: 'default',
+        defaultMode: 'turbo',
+        localPermission: 'turbo',
+        allowedCommands: [],
+        autoCompactEnabled: true,
+        autoCompactThresholdK: thresholdK,
+      }),
+      quota,
+      emit: (ev) => events.push(ev),
+      resolveBinary: () => binPath,
+      persistSideEffects: false,
+      idleTtlMs: 0,
+    });
+
+    try {
+      // Turn 1 reaches 420K while threshold is 500K -> does NOT compact yet
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-pre-1',
+        agyConversationId: null,
+        prompt: 'HEAVY_420000',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() => events.find((e) => e.type === 'done' && e.tabSessionId === 'tab-pre-1'));
+
+      // Now user lowers threshold to 400K and sends a follow-up prompt -> pre-turn auto-compact runs FIRST
+      thresholdK = 400;
+      const doneBefore = events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-pre-1').length;
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-pre-1',
+        agyConversationId: null,
+        prompt: 'follow-up-question',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() =>
+        events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-pre-1').length > doneBefore
+          ? true
+          : undefined
+      );
+
+      const promptTexts = fs
+        .readFileSync(logPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((l) => l.event === 'rpc_in' && (l.msg as Record<string, unknown>).method === 'session/prompt')
+        .map((l) => (((l.msg as Record<string, unknown>).params as Record<string, unknown>).prompt as Array<{ text: string }>)[0]?.text);
+      assert.deepEqual(promptTexts, ['HEAVY_420000', '/compact', 'follow-up-question']);
+
+      const textJoined = events
+        .filter((e): e is Extract<AgyEvent, { type: 'text_delta' }> => e.type === 'text_delta')
+        .map((e) => e.delta)
+        .join('');
+      assert.ok(textJoined.includes('reply:follow-up-question'), 'original user prompt must be delivered after pre-turn compact');
+    } finally {
+      bridge.dispose();
+      quota.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('trips Claude Code-style circuit breaker after 3 consecutive auto-compact failures and skips Claude models', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-autocompact-cb-'));
+    const { binPath, logPath } = writeFakeCompactAgyBinary(tmpDir, { compactDelayMs: 15, failCompact: true });
+    const events: AgyEvent[] = [];
+    const quota = new AgyQuotaService();
+
+    const bridge = new AgyPluginBridge({
+      getConfig: () => ({
+        defaultModel: 'gemini-4-neon-xhigh',
+        defaultEffort: 'default',
+        defaultMode: 'turbo',
+        localPermission: 'turbo',
+        allowedCommands: [],
+        autoCompactEnabled: true,
+        autoCompactThresholdK: 400,
+      }),
+      quota,
+      emit: (ev) => events.push(ev),
+      resolveBinary: () => binPath,
+      persistSideEffects: false,
+      idleTtlMs: 0,
+    });
+
+    try {
+      // Trigger 3 consecutive failures on tab-cb-1 (post-turn 1, pre-turn 2, post-turn 2 -> trips at 3!)
+      for (let i = 1; i <= 3; i++) {
+        const doneBefore = events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-cb-1').length;
+        await bridge.sendPrompt({
+          tabSessionId: 'tab-cb-1',
+          agyConversationId: null,
+          prompt: `HEAVY_${410000 + i * 1000}`,
+          cwd: tmpDir,
+          model: 'gemini-4-neon-xhigh',
+          effort: '',
+          mode: 'turbo',
+        });
+        await waitFor(() =>
+          events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-cb-1').length > doneBefore
+            ? true
+            : undefined
+        );
+      }
+
+      const compactCalls = fs
+        .readFileSync(logPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((l) => l.event === 'rpc_in' && (l.msg as Record<string, unknown>).method === 'session/prompt')
+        .map((l) => (((l.msg as Record<string, unknown>).params as Record<string, unknown>).prompt as Array<{ text: string }>)[0]?.text)
+        .filter((t) => t === '/compact');
+      assert.equal(
+        compactCalls.length,
+        MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
+        'circuit breaker must stop auto-compact retries after 3 consecutive failures'
+      );
+
+      const breakerNotice = events.find(
+        (e) => e.type === 'notice' && e.tabSessionId === 'tab-cb-1' && e.level === 'warn' && e.text.includes('연속 실패')
+      );
+      assert.ok(breakerNotice, 'expected warning notice when circuit breaker trips');
+
+      // Non-Gemini model on agent-agy never triggers auto-compact
+      const claudeDoneBefore = events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-claude-agy').length;
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-claude-agy',
+        agyConversationId: null,
+        prompt: 'HEAVY_450000',
+        cwd: tmpDir,
+        model: 'claude-opus-5-5-high',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() =>
+        events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-claude-agy').length > claudeDoneBefore
+          ? true
+          : undefined
+      );
+      assert.equal(
+        events.some((e) => e.type === 'turn_state' && e.tabSessionId === 'tab-claude-agy' && e.phase === 'compacting'),
+        false,
+        'Claude models hosted on agent-agy must not trigger Gemini 400K auto-compact'
+      );
+    } finally {
+      bridge.dispose();
+      quota.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles manual /compact with compacting lifecycle + confirmation text, and recovers cleanly from auto-compact timeout', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-manual-compact-'));
+    const { binPath } = writeFakeCompactAgyBinary(tmpDir, { compactDelayMs: 120 });
+    const events: AgyEvent[] = [];
+    const quota = new AgyQuotaService();
+
+    const bridge = new AgyPluginBridge({
+      getConfig: () => ({
+        defaultModel: 'gemini-4-neon-xhigh',
+        defaultEffort: 'default',
+        defaultMode: 'turbo',
+        localPermission: 'turbo',
+        allowedCommands: [],
+        autoCompactEnabled: true,
+        autoCompactThresholdK: 400,
+      }),
+      quota,
+      emit: (ev) => events.push(ev),
+      resolveBinary: () => binPath,
+      persistSideEffects: false,
+      idleTtlMs: 0,
+      autoCompactTimeoutMs: 50, // shorter than fake compactDelayMs (120ms) to exercise timeout recovery
+    });
+
+    try {
+      // 1. Heavy turn triggers post-turn auto-compact -> times out cleanly at 50ms -> still finishes turn with exitCode 0!
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-timeout-1',
+        agyConversationId: null,
+        prompt: 'HEAVY_412000',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      const done1 = await waitFor(() =>
+        events.find((e) => e.type === 'done' && e.tabSessionId === 'tab-timeout-1')
+      );
+      assert.equal(done1.type === 'done' ? done1.exitCode : -1, 0);
+      assert.ok(
+        events.some(
+          (e) =>
+            e.type === 'notice' &&
+            e.tabSessionId === 'tab-timeout-1' &&
+            e.level === 'warn' &&
+            e.text.includes('시간 초과')
+        ),
+        'expected timeout warning notice without hanging turn'
+      );
+
+      // 2. Manual `/compact` emits compacting -> compacted, post-compact usage_delta, and clean 1-line confirmation
+      const doneBeforeManual = events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-timeout-1').length;
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-timeout-1',
+        agyConversationId: null,
+        prompt: '/compact',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() =>
+        events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-timeout-1').length > doneBeforeManual
+          ? true
+          : undefined
+      );
+
+      const manualText = events
+        .filter((e): e is Extract<AgyEvent, { type: 'text_delta' }> => e.type === 'text_delta' && e.tabSessionId === 'tab-timeout-1')
+        .map((e) => e.delta)
+        .join('');
+      assert.ok(manualText.includes('컨텍스트가 압축되었습니다'), 'manual /compact must emit clean confirmation text');
+      const lastUsage = events
+        .filter((e): e is Extract<AgyEvent, { type: 'usage_delta' }> => e.type === 'usage_delta' && e.tabSessionId === 'tab-timeout-1')
+        .at(-1);
+      assert.ok(lastUsage && lastUsage.used < 40_000, 'manual /compact must drop HUD context usage');
+    } finally {
+      bridge.dispose();
+      quota.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does NOT misfire auto-compact when multi-tool turn cumulative res.usage exceeds 400K while single-call context stays ~109K', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-autocompact-multitool-'));
+    const { binPath, logPath } = writeFakeCompactAgyBinary(tmpDir, { compactDelayMs: 20 });
+    const events: AgyEvent[] = [];
+    const quota = new AgyQuotaService();
+
+    const bridge = new AgyPluginBridge({
+      getConfig: () => ({
+        defaultModel: 'gemini-4-neon-xhigh',
+        defaultEffort: 'default',
+        defaultMode: 'turbo',
+        localPermission: 'turbo',
+        allowedCommands: [],
+        autoCompactEnabled: true,
+        autoCompactThresholdK: 400,
+      }),
+      quota,
+      emit: (ev) => events.push(ev),
+      resolveBinary: () => binPath,
+      persistSideEffects: false,
+      idleTtlMs: 0,
+    });
+
+    try {
+      // 1. Multi-tool turn with per-call usage_update=109.5K and cumulative res.usage=1.62M
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-mt-1',
+        agyConversationId: null,
+        prompt: 'MULTITOOL_WITH_UPDATE',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() => events.find((e) => e.type === 'done' && e.tabSessionId === 'tab-mt-1'));
+
+      // 2. Follow-up turn must NOT trigger pre_turn compact either (proving state was never poisoned to 1.62M)
+      const doneBefore2 = events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-mt-1').length;
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-mt-1',
+        agyConversationId: null,
+        prompt: 'MULTITOOL_NO_UPDATE',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() =>
+        events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-mt-1').length > doneBefore2
+          ? true
+          : undefined
+      );
+
+      // 3. Third turn after NO_UPDATE multi-tool turn also must NOT trigger pre_turn compact
+      const doneBefore3 = events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-mt-1').length;
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-mt-1',
+        agyConversationId: null,
+        prompt: 'normal follow-up',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() =>
+        events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-mt-1').length > doneBefore3
+          ? true
+          : undefined
+      );
+
+      assert.equal(
+        events.some((e) => e.type === 'turn_state' && e.tabSessionId === 'tab-mt-1' && e.phase === 'compacting'),
+        false,
+        'multi-tool cumulative res.usage must never trigger auto-compaction'
+      );
+
+      const promptTexts = fs
+        .readFileSync(logPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((l) => l.event === 'rpc_in' && (l.msg as Record<string, unknown>).method === 'session/prompt')
+        .map((l) => (((l.msg as Record<string, unknown>).params as Record<string, unknown>).prompt as Array<{ text: string }>)[0]?.text);
+      assert.deepEqual(promptTexts, ['MULTITOOL_WITH_UPDATE', 'MULTITOOL_NO_UPDATE', 'normal follow-up']);
+    } finally {
+      bridge.dispose();
+      quota.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers fresh disk PLANNER_RESPONSE, drops sticky context on hydrate, guards silentCompactAck on disk sessions, and blocks stale metrics overwrite', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-autocompact-disk-'));
+    const { binPath, logPath } = writeFakeCompactAgyBinary(tmpDir, { compactDelayMs: 20 });
+    const events: AgyEvent[] = [];
+    const quota = new AgyQuotaService();
+
+    let thresholdK = 400;
+    let diskQueue: TranscriptCheckpointInfo[] = [];
+    let currentDisk: TranscriptCheckpointInfo = {
+      checkpointCount: 0,
+      plannerCount: 0,
+      compactedAfterLastPlanner: false,
+      lastCheckpointOutputTokens: 0,
+      estimatedPostCheckpointContext: 0,
+      lastPlannerContext: 0,
+      firstPlannerContext: 18_000,
+      lastModel: 'gemini-4-neon-xhigh',
+    };
+    let diskMetrics: SessionMetrics | null = null;
+
+    const bridge = new AgyPluginBridge({
+      getConfig: () => ({
+        defaultModel: 'gemini-4-neon-xhigh',
+        defaultEffort: 'default',
+        defaultMode: 'turbo',
+        localPermission: 'turbo',
+        allowedCommands: [],
+        autoCompactEnabled: true,
+        autoCompactThresholdK: thresholdK,
+      }),
+      quota,
+      emit: (ev) => events.push(ev),
+      resolveBinary: () => binPath,
+      inspectTranscript: () => {
+        if (diskQueue.length > 0) {
+          currentDisk = diskQueue.shift()!;
+        }
+        return currentDisk;
+      },
+      analyzeSession: () => diskMetrics,
+      persistSideEffects: false,
+      idleTtlMs: 0,
+    });
+
+    try {
+      // Case A: usage_update.used is 401K (399K ctx + 2K out), while fresh disk PLANNER_RESPONSE
+      // advances plannerCount 0 -> 1 with lastPlannerContext=399K (< 400K) -> NO compact!
+      diskQueue = [
+        { ...currentDisk, plannerCount: 0, lastPlannerContext: 0, estimatedPostCheckpointContext: 0 },
+        { ...currentDisk, plannerCount: 1, lastPlannerContext: 399_000, estimatedPostCheckpointContext: 399_000 },
+      ];
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-disk-1',
+        agyConversationId: null,
+        prompt: 'HEAVY_401000',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() => events.find((e) => e.type === 'done' && e.tabSessionId === 'tab-disk-1'));
+      assert.equal(
+        events.some((e) => e.type === 'turn_state' && e.tabSessionId === 'tab-disk-1' && e.phase === 'compacting'),
+        false,
+        'fresh disk PLANNER_RESPONSE (399K) must win over usage_update (401K with output tokens)'
+      );
+
+      // Case B: Turn pushes context to 420K under 500K threshold, then disk drops to 35K after a
+      // mid-turn native checkpoint + follow-up planner. When threshold is lowered back to 400K,
+      // hydrateBindingCompactionState must drop lastObservedContextTokens from 420K to 35K (no Math.max stickiness).
+      thresholdK = 500;
+      diskQueue = [
+        { ...currentDisk, plannerCount: 1, lastPlannerContext: 399_000, estimatedPostCheckpointContext: 399_000 },
+        { ...currentDisk, plannerCount: 2, lastPlannerContext: 420_000, estimatedPostCheckpointContext: 420_000 },
+      ];
+      const doneBeforeB1 = events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-disk-1').length;
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-disk-1',
+        agyConversationId: null,
+        prompt: 'HEAVY_420000',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() =>
+        events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-disk-1').length > doneBeforeB1
+          ? true
+          : undefined
+      );
+
+      thresholdK = 400;
+      diskQueue = [
+        {
+          ...currentDisk,
+          checkpointCount: 1,
+          plannerCount: 3,
+          compactedAfterLastPlanner: false,
+          lastPlannerContext: 35_000,
+          estimatedPostCheckpointContext: 35_000,
+        },
+        {
+          ...currentDisk,
+          checkpointCount: 1,
+          plannerCount: 4,
+          compactedAfterLastPlanner: false,
+          lastPlannerContext: 38_000,
+          estimatedPostCheckpointContext: 38_000,
+        },
+      ];
+      const doneBeforeB2 = events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-disk-1').length;
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-disk-1',
+        agyConversationId: null,
+        prompt: 'normal question after native compact',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() =>
+        events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-disk-1').length > doneBeforeB2
+          ? true
+          : undefined
+      );
+      assert.equal(
+        events.some((e) => e.type === 'turn_state' && e.tabSessionId === 'tab-disk-1' && e.phase === 'compacting'),
+        false,
+        'hydrateBindingCompactionState must lower lastObservedContextTokens when disk dropped from 420K to 35K'
+      );
+
+      // Case C: Real transcript exists on disk, reaches 420K, /compact runs, but NO CHECKPOINT is written on disk
+      // -> must NOT false-succeed via silentCompactAck!
+      diskQueue = [
+        {
+          ...currentDisk,
+          checkpointCount: 1,
+          plannerCount: 4,
+          compactedAfterLastPlanner: false,
+          lastPlannerContext: 38_000,
+          estimatedPostCheckpointContext: 38_000,
+        },
+        {
+          ...currentDisk,
+          checkpointCount: 1,
+          plannerCount: 5,
+          compactedAfterLastPlanner: false,
+          lastPlannerContext: 420_000,
+          estimatedPostCheckpointContext: 420_000,
+        },
+      ];
+      const doneBeforeC = events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-disk-1').length;
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-disk-1',
+        agyConversationId: null,
+        prompt: 'HEAVY_420000',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(
+        () =>
+          events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-disk-1').length > doneBeforeC
+            ? true
+            : undefined,
+        5000
+      );
+      assert.equal(
+        events.some(
+          (e) => e.type === 'notice' && e.tabSessionId === 'tab-disk-1' && e.level === 'info' && e.text.includes('자동 압축되었습니다')
+        ),
+        false,
+        'silentCompactAck must not false-succeed when transcript exists on disk without a new CHECKPOINT'
+      );
+      assert.ok(
+        events.some(
+          (e) => e.type === 'notice' && e.tabSessionId === 'tab-disk-1' && e.level === 'warn' && e.text.includes('건너뛰었습니다')
+        ),
+        'missing disk CHECKPOINT must surface warning notice instead of fake success'
+      );
+
+      // Case D: Stale pre-compact metrics must NOT overwrite post-compact usage_delta when disk has not flushed CHECKPOINT into metrics yet
+      let inspectCount = 0;
+      const events2: AgyEvent[] = [];
+      const staleMetrics: SessionMetrics = {
+        conversationId: 'compact-sess-1',
+        model: 'gemini-4-neon-xhigh',
+        invocations: 5,
+        currentContext: 420_000,
+        contextWindow: 1_048_576,
+        usedPct: 40.1,
+        lastCacheRead: 400_000,
+        lastInputTokens: 20_000,
+        lastCacheHitPct: 95.2,
+        lastCallAt: Date.now(),
+        lastTurnTokens: 25_000,
+        lastTurnCalls: 2,
+        lastTurnOutput: 500,
+        tokPerSec: 80,
+        sessionCumulative: 800_000,
+        overallCacheHitPct: 92,
+        toolDeltas: [],
+        recentTurns: [
+          {
+            invocation: 5,
+            contextAtCall: 420_000,
+            cacheHitPct: 95.2,
+            outputTokens: 500,
+            tokPerSec: 80,
+            compacted: false,
+            cacheMiss: false,
+          },
+        ],
+        quotaBuckets: [],
+        quotaUpdatedAt: null,
+      };
+      const bridge2 = new AgyPluginBridge({
+        getConfig: () => ({
+          defaultModel: 'gemini-4-neon-xhigh',
+          defaultEffort: 'default',
+          defaultMode: 'turbo',
+          localPermission: 'turbo',
+          allowedCommands: [],
+          autoCompactEnabled: true,
+          autoCompactThresholdK: 400,
+        }),
+        quota,
+        emit: (ev) => events2.push(ev),
+        resolveBinary: () => binPath,
+        inspectTranscript: () => {
+          inspectCount += 1;
+          // Appear compacted once post-turn `/compact` polls disk
+          if (inspectCount >= 4) {
+            return {
+              checkpointCount: 1,
+              plannerCount: 5,
+              compactedAfterLastPlanner: true,
+              lastCheckpointOutputTokens: 5_000,
+              estimatedPostCheckpointContext: 23_000,
+              lastPlannerContext: 420_000,
+              firstPlannerContext: 18_000,
+              lastModel: 'gemini-4-neon-xhigh',
+            };
+          }
+          return {
+            checkpointCount: 0,
+            plannerCount: inspectCount === 1 ? 4 : 5,
+            compactedAfterLastPlanner: false,
+            lastCheckpointOutputTokens: 0,
+            estimatedPostCheckpointContext: 420_000,
+            lastPlannerContext: 420_000,
+            firstPlannerContext: 18_000,
+            lastModel: 'gemini-4-neon-xhigh',
+          };
+        },
+        analyzeSession: () => staleMetrics,
+        persistSideEffects: false,
+        idleTtlMs: 0,
+      });
+      try {
+        await bridge2.sendPrompt({
+          tabSessionId: 'tab-stale-1',
+          agyConversationId: null,
+          prompt: 'HEAVY_420000',
+          cwd: tmpDir,
+          model: 'gemini-4-neon-xhigh',
+          effort: '',
+          mode: 'turbo',
+        });
+        await waitFor(() => events2.find((e) => e.type === 'done' && e.tabSessionId === 'tab-stale-1'));
+        assert.equal(
+          events2.some((e) => e.type === 'metrics' && e.metrics.currentContext === 420_000),
+          false,
+          'stale pre-compact metrics (420K) must be suppressed once compaction has lowered HUD usage'
+        );
+      } finally {
+        bridge2.dispose();
+      }
+      assert.ok(fs.existsSync(logPath));
+    } finally {
+      bridge.dispose();
+      quota.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('settles cancelled pre_turn auto-compact timeout without unhandled rejections and delivers the user prompt', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-autocompact-pre-timeout-'));
+    const { binPath } = writeFakeCompactAgyBinary(tmpDir, {
+      compactDelayMs: 250,
+      rejectCompactOnCancel: true,
+    });
+    const events: AgyEvent[] = [];
+    const quota = new AgyQuotaService();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    let thresholdK = 500;
+    const bridge = new AgyPluginBridge({
+      getConfig: () => ({
+        defaultModel: 'gemini-4-neon-xhigh',
+        defaultEffort: 'default',
+        defaultMode: 'turbo',
+        localPermission: 'turbo',
+        allowedCommands: [],
+        autoCompactEnabled: true,
+        autoCompactThresholdK: thresholdK,
+      }),
+      quota,
+      emit: (ev) => events.push(ev),
+      resolveBinary: () => binPath,
+      persistSideEffects: false,
+      idleTtlMs: 0,
+      autoCompactTimeoutMs: 40,
+    });
+
+    try {
+      // Turn 1 builds context to 420K under 500K threshold
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-pre-to-1',
+        agyConversationId: null,
+        prompt: 'HEAVY_420000',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() => events.find((e) => e.type === 'done' && e.tabSessionId === 'tab-pre-to-1'));
+
+      // Lower threshold to 400K -> pre_turn compact times out at 40ms, rejects on cancel at +25ms, then delivers prompt
+      thresholdK = 400;
+      const doneBefore = events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-pre-to-1').length;
+      await bridge.sendPrompt({
+        tabSessionId: 'tab-pre-to-1',
+        agyConversationId: null,
+        prompt: 'after-pre-timeout',
+        cwd: tmpDir,
+        model: 'gemini-4-neon-xhigh',
+        effort: '',
+        mode: 'turbo',
+      });
+      await waitFor(() =>
+        events.filter((e) => e.type === 'done' && e.tabSessionId === 'tab-pre-to-1').length > doneBefore
+          ? true
+          : undefined
+      );
+      await new Promise<void>((resolve) => setTimeout(resolve, 60));
+
+      assert.equal(unhandled.length, 0, 'cancelled compact RPC rejection must never become unhandledRejection');
+      const joinedText = events
+        .filter((e): e is Extract<AgyEvent, { type: 'text_delta' }> => e.type === 'text_delta')
+        .map((e) => e.delta)
+        .join('');
+      assert.ok(joinedText.includes('reply:after-pre-timeout'), 'user prompt must still be delivered after pre_turn timeout');
+      assert.ok(
+        events.some((e) => e.type === 'focus_update' && e.focus === '메시지 처리 중…'),
+        'focus banner must clear compacting text when pre_turn compact is skipped'
+      );
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      bridge.dispose();
+      quota.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('classifies TokenBarWidget post-compact HUD state as compacted instead of false red cache-broken', () => {
+    const baseMetrics: SessionMetrics = {
+      conversationId: 'c1',
+      model: 'gemini-4-neon-xhigh',
+      invocations: 8,
+      currentContext: 22_000,
+      contextWindow: 1_048_576,
+      usedPct: 2.1,
+      lastCacheRead: 0,
+      lastInputTokens: 22_000,
+      lastCacheHitPct: 0,
+      lastCallAt: Date.now(),
+      lastTurnTokens: 22_000,
+      lastTurnCalls: 1,
+      lastTurnOutput: 5_000,
+      tokPerSec: null,
+      sessionCumulative: 350_000,
+      overallCacheHitPct: 88,
+      toolDeltas: [],
+      recentTurns: [],
+      quotaBuckets: [],
+      quotaUpdatedAt: null,
+    };
+
+    // Immediately after agy CHECKPOINT (0% cache hit, compacted: true, cacheMiss: false)
+    assert.deepEqual(
+      resolveTokenBarCacheStatus({
+        ...baseMetrics,
+        recentTurns: [
+          {
+            invocation: 9,
+            contextAtCall: 22_000,
+            cacheHitPct: 0,
+            outputTokens: 5_000,
+            tokPerSec: null,
+            compacted: true,
+            cacheMiss: false,
+          },
+        ],
+      }),
+      { justCompacted: true, cacheBroken: false }
+    );
+
+    // Claude/Codex post-compact turn where both compacted and cacheMiss are set
+    assert.deepEqual(
+      resolveTokenBarCacheStatus({
+        ...baseMetrics,
+        recentTurns: [
+          {
+            invocation: 9,
+            contextAtCall: 22_000,
+            cacheHitPct: 5,
+            outputTokens: 500,
+            tokPerSec: 60,
+            compacted: true,
+            cacheMiss: true,
+          },
+        ],
+      }),
+      { justCompacted: true, cacheBroken: false }
+    );
+
+    // Genuine uncompacted cache break must still warn
+    assert.deepEqual(
+      resolveTokenBarCacheStatus({
+        ...baseMetrics,
+        currentContext: 80_000,
+        recentTurns: [
+          {
+            invocation: 9,
+            contextAtCall: 80_000,
+            cacheHitPct: 4,
+            outputTokens: 400,
+            tokPerSec: 70,
+            compacted: false,
+            cacheMiss: true,
+          },
+        ],
+      }),
+      { justCompacted: false, cacheBroken: true }
+    );
+  });
+});
+
 

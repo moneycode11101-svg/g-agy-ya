@@ -24,6 +24,7 @@ import {
   type AgentSteerRefusalReason,
   type McpServerInjection,
   safeTruncateUtf16,
+  stripInjectedSystemMessages,
 } from '../../../src/shared/agentProtocol';
 import { FALLBACK_CODEX_MODELS, type CodexPluginConfig } from '../../../src/plugins/agent-codex/types';
 import { ORCHESTRATOR_MCP_SERVER_NAME } from '../../../src/plugins/agent-orchestrator/types';
@@ -41,6 +42,8 @@ import {
 import { CodexUsageLimitTracker } from './usageLimitTracker';
 
 const ADAPTER_ID = 'agent-codex';
+export const DEFAULT_CODEX_IDLE_TTL_MS = 10 * 60_000;
+const MAX_EVICTED_THREAD_CACHE = 64;
 const CODEX_AUTH_RE = /authentication required|not logged in|please log in|sign in|unauthorized|missing.*token|auth.*expired/i;
 const CODEX_AUTH_METHODS = [
   { id: 'codex-login', label: 'ChatGPT · OpenAI 계정으로 Codex CLI 로그인', description: '브라우저에서 공식 `codex login` 완료' },
@@ -293,13 +296,31 @@ interface ActiveThreadState {
   toolDeltaMap: Map<string, { count: number; deltaTokens: number }>;
   recentTurns: TurnHistoryItem[];
   turnStartedAt: number;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+}
+
+interface EvictedCodexThreadState {
+  threadId: string;
+  cwd: string;
+  model: string;
+  tokenBaseline: TokenBaseline | null;
+  invocations: number;
+  sessionCumulative: number;
+  totalInputForCache: number;
+  totalCacheRead: number;
+  contextWindow: number;
+  lastContextUsed: number;
+  toolDeltaMap: Map<string, { count: number; deltaTokens: number }>;
+  recentTurns: TurnHistoryItem[];
 }
 
 interface PendingPermission {
+  tabSessionId: string;
   resolve: (optionId: string | null) => void;
 }
 
 interface PendingQuestion {
+  tabSessionId: string;
   resolve: (answers: Record<string, string | string[]> | null) => void;
 }
 
@@ -312,6 +333,7 @@ export class CodexPluginBridge {
   private readonly getConfig: () => Readonly<CodexPluginConfig>;
   private readonly emit: (ev: AgentEvent) => void;
   private readonly createClient?: (opts: CodexRpcClientFactoryOpts) => CodexAppServerClient;
+  private readonly idleTtlMs: number;
   private quota: CodexQuotaService | null = null;
 
   private client: CodexAppServerClient | null = null;
@@ -325,6 +347,8 @@ export class CodexPluginBridge {
 
   private readonly tabToThread = new Map<string, ActiveThreadState>();
   private readonly threadToTab = new Map<string, string>();
+  private readonly evictedThreads = new Map<string, EvictedCodexThreadState>();
+  private readonly tabCloseGen = new Map<string, number>();
   private readonly closedThreadWaiters = new Map<string, Array<() => void>>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
@@ -335,10 +359,16 @@ export class CodexPluginBridge {
     getConfig: () => Readonly<CodexPluginConfig>;
     emit: (ev: AgentEvent) => void;
     createClient?: (factoryOpts: CodexRpcClientFactoryOpts) => CodexAppServerClient;
+    /** Idle thread reclamation timeout in ms (default 10m; 0 disables idle reaping). */
+    idleTtlMs?: number;
   }) {
     this.getConfig = opts.getConfig;
     this.emit = opts.emit;
     this.createClient = opts.createClient;
+    this.idleTtlMs =
+      typeof opts.idleTtlMs === 'number' && Number.isFinite(opts.idleTtlMs) && opts.idleTtlMs >= 0
+        ? opts.idleTtlMs
+        : DEFAULT_CODEX_IDLE_TTL_MS;
 
     this.textCoalescer = new TextDeltaCoalescer({
       flushIntervalMs: 50,
@@ -480,7 +510,9 @@ export class CodexPluginBridge {
       onServerRequest: (method, params, reqId, signal) =>
         this.handleServerRequest(method, params, reqId, signal),
       onUnexpectedClose: (reason) => {
-        for (const state of this.tabToThread.values()) {
+        for (const state of [...this.tabToThread.values()]) {
+          this.clearThreadIdleTimer(state);
+          this.saveEvictedThread(state);
           if (state.activeTurnId || state.pendingTurnStart) {
             state.activeTurnId = null;
             state.pendingTurnStart = false;
@@ -501,6 +533,8 @@ export class CodexPluginBridge {
             });
           }
         }
+        this.tabToThread.clear();
+        this.threadToTab.clear();
       },
     };
     this.client = this.createClient ? this.createClient(clientOpts) : new CodexAppServerClient(clientOpts);
@@ -660,7 +694,8 @@ export class CodexPluginBridge {
               ? Date.parse(rawUpdated)
               : Date.now();
         const cwd = t.cwd || '';
-        const title = (t.name || t.preview || t.id.slice(0, 8)).replace(/\s+/g, ' ').trim();
+        const rawTitle = stripInjectedSystemMessages(t.name || t.preview || '').replace(/\s+/g, ' ').trim();
+        const title = rawTitle || t.id.slice(0, 8);
         items.push({
           adapterId: ADAPTER_ID,
           conversationId: t.id,
@@ -711,11 +746,12 @@ export class CodexPluginBridge {
           const iType = String(item.type || '');
           if (iType === 'userMessage') {
             const content = Array.isArray(item.content) ? (item.content as Array<Record<string, unknown>>) : [];
-            const txt = content
-              .map((c) => (typeof c.text === 'string' ? c.text : ''))
-              .filter(Boolean)
-              .join('\n')
-              .trim();
+            const txt = stripInjectedSystemMessages(
+              content
+                .map((c) => (typeof c.text === 'string' ? c.text : ''))
+                .filter(Boolean)
+                .join('\n')
+            );
             if (txt) {
               messages.push({
                 id: String(item.id || `u-${messages.length}`),
@@ -783,6 +819,135 @@ export class CodexPluginBridge {
     return state.activeTurnId;
   }
 
+  getActiveThreadCount(): number {
+    return this.tabToThread.size;
+  }
+
+  private hasPendingInteraction(tabSessionId: string): boolean {
+    for (const p of this.pendingPermissions.values()) {
+      if (p.tabSessionId === tabSessionId) return true;
+    }
+    for (const q of this.pendingQuestions.values()) {
+      if (q.tabSessionId === tabSessionId) return true;
+    }
+    return false;
+  }
+
+  private clearPendingInteractionsForTab(tabSessionId: string): void {
+    for (const [reqId, pending] of [...this.pendingPermissions.entries()]) {
+      if (pending.tabSessionId !== tabSessionId) continue;
+      this.pendingPermissions.delete(reqId);
+      pending.resolve(null);
+      this.emit({ type: 'permission_cleared', adapterId: ADAPTER_ID, tabSessionId, requestId: reqId });
+    }
+    for (const [reqId, pending] of [...this.pendingQuestions.entries()]) {
+      if (pending.tabSessionId !== tabSessionId) continue;
+      this.pendingQuestions.delete(reqId);
+      pending.resolve(null);
+      this.emit({ type: 'question_cleared', adapterId: ADAPTER_ID, tabSessionId, requestId: reqId });
+    }
+  }
+
+  private clearThreadIdleTimer(state: ActiveThreadState): void {
+    if (state.idleTimer) {
+      clearTimeout(state.idleTimer);
+      state.idleTimer = null;
+    }
+  }
+
+  private saveEvictedThread(state: ActiveThreadState): void {
+    if (!state.threadId) return;
+    this.evictedThreads.delete(state.tabSessionId);
+    this.evictedThreads.set(state.tabSessionId, {
+      threadId: state.threadId,
+      cwd: state.cwd,
+      model: state.model,
+      tokenBaseline: state.tokenBaseline ? { ...state.tokenBaseline } : null,
+      invocations: state.invocations,
+      sessionCumulative: state.sessionCumulative,
+      totalInputForCache: state.totalInputForCache,
+      totalCacheRead: state.totalCacheRead,
+      contextWindow: state.contextWindow,
+      lastContextUsed: state.lastContextUsed,
+      toolDeltaMap: new Map(
+        Array.from(state.toolDeltaMap.entries()).map(([k, v]) => [k, { count: v.count, deltaTokens: v.deltaTokens }])
+      ),
+      recentTurns: [...state.recentTurns],
+    });
+    while (this.evictedThreads.size > MAX_EVICTED_THREAD_CACHE) {
+      const oldestKey = this.evictedThreads.keys().next().value;
+      if (!oldestKey) break;
+      this.evictedThreads.delete(oldestKey);
+    }
+  }
+
+  private scheduleThreadIdleReap(state: ActiveThreadState): void {
+    this.clearThreadIdleTimer(state);
+    if (this.idleTtlMs <= 0 || state.activeTurnId || state.pendingTurnStart || state.turnStarted) {
+      return;
+    }
+    state.idleTimer = setTimeout(() => {
+      state.idleTimer = null;
+      if (this.tabToThread.get(state.tabSessionId) !== state) return;
+      if (state.activeTurnId || state.pendingTurnStart || state.turnStarted || state.isCompacting) {
+        return;
+      }
+      if (this.hasPendingInteraction(state.tabSessionId)) {
+        this.scheduleThreadIdleReap(state);
+        return;
+      }
+      void this.closeSession(state.tabSessionId, { preserveSession: true });
+    }, this.idleTtlMs);
+    state.idleTimer.unref?.();
+  }
+
+  async closeSession(tabSessionId: string, opts?: { preserveSession?: boolean }): Promise<void> {
+    if (!opts?.preserveSession) {
+      this.tabCloseGen.set(tabSessionId, (this.tabCloseGen.get(tabSessionId) ?? 0) + 1);
+      this.evictedThreads.delete(tabSessionId);
+    }
+    this.clearPendingInteractionsForTab(tabSessionId);
+
+    const state = this.tabToThread.get(tabSessionId);
+    if (!state) return;
+
+    this.clearThreadIdleTimer(state);
+    if (opts?.preserveSession) {
+      this.saveEvictedThread(state);
+    }
+    this.tabToThread.delete(tabSessionId);
+    if (this.threadToTab.get(state.threadId) === tabSessionId) {
+      this.threadToTab.delete(state.threadId);
+    }
+    const activeTurnId = state.activeTurnId;
+    if (activeTurnId) {
+      const turnKey = `${tabSessionId}::${activeTurnId}`;
+      this.textCoalescer.flushTurn(turnKey);
+      this.thinkingCoalescer.flushTurn(turnKey);
+    }
+    state.activeTurnId = null;
+    state.pendingTurnStart = false;
+    state.turnStarted = false;
+    state.isCompacting = false;
+    state.activeToolIds.clear();
+    state.fileChangeCache.clear();
+
+    const client = this.client;
+    if (!client || !client.isAlive) return;
+    if (activeTurnId) {
+      try {
+        await client.request('turn/interrupt', { threadId: state.threadId, turnId: activeTurnId }, 2_500);
+      } catch {
+        // Best-effort interrupt before unsubscribe
+      }
+    }
+    try {
+      await client.request('thread/unsubscribe', { threadId: state.threadId }, 5_000);
+    } catch {
+      // Best-effort unload (thread may already be unloaded or server closed)
+    }
+  }
+
   async cancelTurn(tabSessionId: string): Promise<void> {
     const state = this.tabToThread.get(tabSessionId);
     if (!state || !state.activeTurnId) return;
@@ -837,7 +1002,11 @@ export class CodexPluginBridge {
       }
 
       const requestedThreadId = req.externalSessionId ?? req.agyConversationId ?? null;
+      const startCloseGen = this.tabCloseGen.get(req.tabSessionId) ?? 0;
       let state = this.tabToThread.get(req.tabSessionId);
+      if (state) {
+        this.clearThreadIdleTimer(state);
+      }
 
       // Steer active turn with strict `turnStarted` + `expectedTurnId` preconditions
       if (state && (state.activeTurnId || state.pendingTurnStart) && !state.interrupting) {
@@ -887,6 +1056,8 @@ export class CodexPluginBridge {
         (requestedThreadId && state.threadId !== requestedThreadId) ||
         state.mcpConfigKey !== mcpConfigKey
       ) {
+        const shouldClearDeveloperInstructions =
+          Boolean(state && state.mcpConfigKey !== mcpConfigKey) && !req.systemPromptAppend?.trim();
         const threadParams: Record<string, unknown> = {
           cwd,
           config: buildCodexThreadConfig(req.mcpServers),
@@ -894,10 +1065,21 @@ export class CodexPluginBridge {
           approvalsReviewer: policies.approvalsReviewer,
           sandbox: policies.sandbox,
           ...(effectiveModel && effectiveModel !== 'default' ? { model: effectiveModel } : {}),
-          ...(req.systemPromptAppend?.trim() ? { developerInstructions: req.systemPromptAppend } : {}),
+          ...(req.systemPromptAppend?.trim()
+            ? { developerInstructions: req.systemPromptAppend }
+            : shouldClearDeveloperInstructions
+              ? { developerInstructions: '' }
+              : {}),
         };
 
-        const resumeTargetId = requestedThreadId || (state ? state.threadId : null);
+        const evicted = !state ? (this.evictedThreads.get(req.tabSessionId) ?? null) : null;
+        const resumeTargetId =
+          requestedThreadId ||
+          (state ? state.threadId : evicted && evicted.cwd === cwd ? evicted.threadId : null);
+        const carryover =
+          evicted && resumeTargetId && evicted.threadId === resumeTargetId ? evicted : null;
+        this.evictedThreads.delete(req.tabSessionId);
+
         let threadId: string;
         let resolvedModel = effectiveModel;
         if (resumeTargetId) {
@@ -916,6 +1098,12 @@ export class CodexPluginBridge {
           if (started.model && effectiveModel === 'default') resolvedModel = started.model;
         }
 
+        // Guard against closeSession() racing with thread/start or thread/resume.
+        if ((this.tabCloseGen.get(req.tabSessionId) ?? 0) !== startCloseGen) {
+          void client.request('thread/unsubscribe', { threadId }, 5_000).catch(() => {});
+          return { ok: false, error: '세션이 종료되었습니다.' };
+        }
+
         if (state && state.threadId === threadId) {
           state.cwd = cwd;
           state.mcpConfigKey = mcpConfigKey;
@@ -925,6 +1113,15 @@ export class CodexPluginBridge {
           }
           if (resolvedModel !== 'default') state.model = resolvedModel;
         } else {
+          // Switching to a different thread on the same tab: unload the old thread cleanly.
+          if (state && state.threadId !== threadId) {
+            const oldThreadId = state.threadId;
+            this.clearThreadIdleTimer(state);
+            if (this.threadToTab.get(oldThreadId) === req.tabSessionId) {
+              this.threadToTab.delete(oldThreadId);
+            }
+            void client.request('thread/unsubscribe', { threadId: oldThreadId }, 5_000).catch(() => {});
+          }
           state = {
             tabSessionId: req.tabSessionId,
             threadId,
@@ -944,17 +1141,25 @@ export class CodexPluginBridge {
             fileChangeCache: new Map(),
             sessionAllowance: new Set(),
             latestErrorText: null,
-            tokenBaseline: null,
-            invocations: 0,
-            sessionCumulative: 0,
-            totalInputForCache: 0,
-            totalCacheRead: 0,
-            contextWindow: 400_000,
-            lastContextUsed: 0,
+            tokenBaseline: carryover?.tokenBaseline ? { ...carryover.tokenBaseline } : null,
+            invocations: carryover?.invocations ?? 0,
+            sessionCumulative: carryover?.sessionCumulative ?? 0,
+            totalInputForCache: carryover?.totalInputForCache ?? 0,
+            totalCacheRead: carryover?.totalCacheRead ?? 0,
+            contextWindow: carryover?.contextWindow ?? 400_000,
+            lastContextUsed: carryover?.lastContextUsed ?? 0,
             pendingToolNames: [],
-            toolDeltaMap: new Map(),
-            recentTurns: [],
+            toolDeltaMap: carryover
+              ? new Map(
+                  Array.from(carryover.toolDeltaMap.entries()).map(([k, v]) => [
+                    k,
+                    { count: v.count, deltaTokens: v.deltaTokens },
+                  ])
+                )
+              : new Map(),
+            recentTurns: carryover ? [...carryover.recentTurns] : [],
             turnStartedAt: 0,
+            idleTimer: null,
           };
           this.tabToThread.set(req.tabSessionId, state);
           this.threadToTab.set(threadId, req.tabSessionId);
@@ -1034,6 +1239,9 @@ export class CodexPluginBridge {
       if (st) {
         st.pendingTurnStart = false;
         st.turnStarted = false;
+        if (!st.activeTurnId) {
+          this.scheduleThreadIdleReap(st);
+        }
       }
       if (CODEX_AUTH_RE.test(msg)) {
         this.emitAuthRequired(req.tabSessionId);
@@ -1145,6 +1353,18 @@ export class CodexPluginBridge {
       if (waiters) {
         this.closedThreadWaiters.delete(tid);
         for (const w of waiters) w();
+      }
+      if (tid) {
+        const tabId = this.threadToTab.get(tid);
+        if (tabId) {
+          const st = this.tabToThread.get(tabId);
+          if (st && st.threadId === tid && !st.activeTurnId && !st.pendingTurnStart && !st.turnStarted) {
+            this.clearThreadIdleTimer(st);
+            this.saveEvictedThread(st);
+            this.threadToTab.delete(tid);
+            this.tabToThread.delete(tabId);
+          }
+        }
       }
       return;
     }
@@ -1518,6 +1738,9 @@ export class CodexPluginBridge {
           : {}),
       });
       state.interrupting = false;
+      if (this.tabToThread.get(state.tabSessionId) === state) {
+        this.scheduleThreadIdleReap(state);
+      }
     }
   }
 
@@ -1735,7 +1958,7 @@ export class CodexPluginBridge {
       });
 
       const answers = await this.awaitWithAbort<Record<string, string | string[]>>(
-        (resolve) => this.pendingQuestions.set(requestId, { resolve }),
+        (resolve) => this.pendingQuestions.set(requestId, { tabSessionId: state.tabSessionId, resolve }),
         () => {
           this.pendingQuestions.delete(requestId);
           this.emit({ type: 'question_cleared', adapterId: ADAPTER_ID, tabSessionId: state.tabSessionId, requestId });
@@ -1844,7 +2067,7 @@ export class CodexPluginBridge {
       });
 
       const rawDecision = await this.awaitWithAbort<string>(
-        (resolve) => this.pendingPermissions.set(requestId, { resolve }),
+        (resolve) => this.pendingPermissions.set(requestId, { tabSessionId: state.tabSessionId, resolve }),
         () => {
           this.pendingPermissions.delete(requestId);
           this.emit({ type: 'permission_cleared', adapterId: ADAPTER_ID, tabSessionId: state.tabSessionId, requestId });
@@ -1903,14 +2126,38 @@ export class CodexPluginBridge {
     });
   }
 
+  /**
+   * Releases an ephemeral `codex app-server` started solely for a background quota heartbeat
+   * when no Codex threads or interactive prompts are active, preventing idle RAM buildup.
+   */
+  releaseIdleClientIfUnused(): boolean {
+    if (!this.client || !this.client.isAlive) return false;
+    if (
+      this.tabToThread.size > 0 ||
+      this.pendingPermissions.size > 0 ||
+      this.pendingQuestions.size > 0 ||
+      this.activeLoginPromise !== null
+    ) {
+      return false;
+    }
+    this.client.dispose();
+    this.client = null;
+    return true;
+  }
+
   dispose(): void {
     this.cancelCliLogin();
+    for (const state of this.tabToThread.values()) {
+      this.clearThreadIdleTimer(state);
+    }
     for (const p of this.pendingPermissions.values()) p.resolve(null);
     this.pendingPermissions.clear();
     for (const q of this.pendingQuestions.values()) q.resolve(null);
     this.pendingQuestions.clear();
     this.tabToThread.clear();
     this.threadToTab.clear();
+    this.evictedThreads.clear();
+    this.tabCloseGen.clear();
     this.client?.dispose();
     this.client = null;
     this.textCoalescer.dispose();

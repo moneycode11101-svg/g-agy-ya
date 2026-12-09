@@ -54,6 +54,17 @@ export const CORE_ORCHESTRATOR_SCHEMA: readonly ConfigFieldSchema[] = [
     ],
     keywords: ['쿼타', '한도', '폴백', 'fallback', '자동 우회', '85%'],
   },
+  {
+    key: 'quotaAutoOptimize',
+    label: '3사 쿼타 기반 가성비 조합 자동 최적화',
+    description:
+      '20분 경량 하트비트로 반중력·Claude·Codex 잔여량과 주간 리셋 여유를 측정해 남는 쿼타(예: 소멸 임박 오푸스)를 우선 활용하는 최적 조합으로 자동 배치합니다.',
+    group: '기본 협업 설정',
+    type: 'boolean',
+    widget: 'toggle',
+    defaultValue: true,
+    keywords: ['가성비', '최적화', '하트비트', '쿼타', '오푸스', '자동 조합'],
+  },
 ];
 
 export const ADVANCED_ORCHESTRATOR_SCHEMA: readonly ConfigFieldSchema[] = [
@@ -89,6 +100,20 @@ export const ADVANCED_ORCHESTRATOR_SCHEMA: readonly ConfigFieldSchema[] = [
     widget: 'toggle',
     defaultValue: true,
     keywords: ['plan_only', '워치독', '자동 연속', '빈 완료'],
+  },
+  {
+    key: 'quotaHeartbeatIntervalMin',
+    label: '3사 쿼타 하트비트 주기 (분)',
+    description:
+      'LLM 토큰을 쓰지 않는 경량 프로브로 3사 잔여 쿼타를 주기 측정합니다. 0으로 두면 자동 하트비트를 끕니다 (기본 20분).',
+    group: '쿼타 임계치',
+    type: 'number',
+    widget: 'slider',
+    defaultValue: 20,
+    min: 0,
+    max: 60,
+    step: 5,
+    keywords: ['하트비트', '주기', '20분', 'heartbeat', '쿼타 측정'],
   },
   {
     key: 'warningThresholdPct',

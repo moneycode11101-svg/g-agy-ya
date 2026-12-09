@@ -103,12 +103,9 @@ export const agentCodexClientPlugin: ClientPluginModule<CodexPluginConfig> = {
       };
 
       useEffect(() => {
-        void ctx.rpc
-          .invoke<CodexRuntimeInfo>(CODEX_RPC.RUNTIME_INFO)
-          .then((info) => setRuntimeInfo(info))
-          .catch(() => {});
+        void loadQuota(false);
         const unsub = ctx.bus.subscribe<AccountQuotaSnapshot>(CODEX_BUS.QUOTA_UPDATED, (env) => {
-          if (env.payload?.buckets?.length) setQuota(env.payload);
+          if (env.payload?.buckets?.length || env.payload?.accounts?.length) setQuota(env.payload);
         });
         return () => {
           void unsub();
@@ -116,6 +113,8 @@ export const agentCodexClientPlugin: ClientPluginModule<CodexPluginConfig> = {
       }, []);
 
       const buckets = quota?.buckets || [];
+      const accounts = quota?.accounts || [];
+      const hasMultiAccounts = accounts.length > 0;
 
       return (
         <div className="space-y-5">
@@ -144,7 +143,58 @@ export const agentCodexClientPlugin: ClientPluginModule<CodexPluginConfig> = {
               className="rounded-xl border divide-y overflow-hidden"
               style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
             >
-              {buckets.length > 0 ? (
+              {hasMultiAccounts ? (
+                accounts.map((acct) => (
+                  <div key={acct.id} className="divide-y" style={{ borderColor: 'var(--border)' }}>
+                    <div
+                      className="px-4 py-2 flex items-center justify-between gap-3 text-[11.5px]"
+                      style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+                    >
+                      <span className="font-semibold truncate" style={{ color: 'var(--fg)' }}>
+                        {acct.label}
+                        {acct.email ? ` · ${acct.email}` : ''}
+                        {acct.planTier ? ` (${acct.planTier})` : ''}
+                      </span>
+                      {acct.homePath && (
+                        <span className="font-mono text-[10.5px] truncate shrink-0" style={{ color: 'var(--muted)' }}>
+                          {acct.homePath}
+                        </span>
+                      )}
+                    </div>
+                    {acct.buckets.length > 0 ? (
+                      acct.buckets.map((b) => {
+                        const remPct = b.remainingFraction != null ? Math.round(b.remainingFraction * 100) : 100;
+                        const usedPct = 100 - remPct;
+                        const reset = fmtReset(b.resetInSeconds, b.resetTime);
+                        return (
+                          <div
+                            key={b.id}
+                            className="px-4 py-2.5 flex items-center justify-between gap-4"
+                            style={{ borderColor: 'var(--border)' }}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[13px] font-medium" style={{ color: 'var(--fg)' }}>
+                                {quotaBucketTitle(b)}
+                              </div>
+                              <div className="text-[11.5px] mt-0.5" style={{ color: 'var(--muted)' }}>
+                                {reset ? `${reset} 초기화 · ${usedPct}% 사용` : `${usedPct}% 사용`}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              <span className="num text-[13.5px] font-semibold">{remPct}% 남음</span>
+                              <DonutRing pct={remPct} />
+                            </div>
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <div className="px-4 py-2.5 text-[12px]" style={{ color: acct.error ? 'var(--danger)' : 'var(--muted)' }}>
+                        {acct.error || '측정된 한도가 없습니다.'}
+                      </div>
+                    )}
+                  </div>
+                ))
+              ) : buckets.length > 0 ? (
                 buckets.map((b) => {
                   const remPct = b.remainingFraction != null ? Math.round(b.remainingFraction * 100) : 100;
                   const usedPct = 100 - remPct;

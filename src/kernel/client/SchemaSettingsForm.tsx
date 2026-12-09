@@ -215,7 +215,7 @@ export const SchemaSettingsForm: React.FC<SchemaSettingsFormProps> = ({
               onChange={(e) => onChange({ [field.key]: Number(e.target.value) })}
               className="w-24 accent-[var(--accent)] cursor-pointer"
             />
-            <span className="num text-[12px] font-mono w-10 text-right" style={{ color: 'var(--fg-soft)' }}>
+            <span className="num text-[12px] font-mono min-w-10 text-right" style={{ color: 'var(--fg-soft)' }}>
               {numVal}
             </span>
           </div>

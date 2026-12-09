@@ -94,7 +94,7 @@ export function bucketWindowLabel(b: QuotaBucket): string {
     const clean = (raw || scopedMatch[1]).slice(0, 7);
     return clean.charAt(0).toUpperCase() + clean.slice(1);
   }
-  if (b.id === 'codex-credits') return '크레딧';
+  if (b.id === 'codex-credits' || b.id.endsWith('-credits')) return '크레딧';
   const w = inferBucketWindow(b);
   if (w === '5h') return '5시간';
   if (w === 'weekly') return '주간';
@@ -128,12 +128,78 @@ function isAgyGeminiBucket(b: QuotaBucket): boolean {
   return `${b.id} ${b.groupName || ''}`.toLowerCase().includes('gemini');
 }
 
+const CODEX_ACCOUNT_ACCENTS = ['#10b981', '#0d9488', '#059669', '#14b8a6'] as const;
+
+function extractCodexAccountPools(
+  snap: AccountQuotaSnapshot | null | undefined,
+  allBuckets: QuotaBucket[]
+): GlobalProviderPool[] {
+  if (Array.isArray(snap?.accounts) && snap.accounts.length > 0) {
+    return snap.accounts.map((acct, idx) => {
+      const subtitle = [acct.email, acct.planTier].filter(Boolean).join(' · ') || undefined;
+      return {
+        id: `codex-account-${acct.id}`,
+        accountId: acct.id,
+        label: acct.label || `계정 ${idx + 1} (${acct.id})`,
+        subtitle,
+        accent: CODEX_ACCOUNT_ACCENTS[idx % CODEX_ACCOUNT_ACCENTS.length]!,
+        buckets: sortBucketsByWindow(acct.buckets || []),
+        error: acct.error,
+      };
+    });
+  }
+
+  // Fallback: group by bucket.accountId if snapshot came without explicit `accounts` array
+  const byAccount = new Map<string, QuotaBucket[]>();
+  for (const b of allBuckets) {
+    if (!b.accountId) continue;
+    const list = byAccount.get(b.accountId) || [];
+    list.push(b);
+    byAccount.set(b.accountId, list);
+  }
+  if (byAccount.size === 0) return [];
+
+  return Array.from(byAccount.entries()).map(([acctId, buckets], idx) => {
+    const first = buckets[0];
+    const subtitle = [first?.accountEmail, first?.accountPlan].filter(Boolean).join(' · ') || undefined;
+    return {
+      id: `codex-account-${acctId}`,
+      accountId: acctId,
+      label: first?.accountLabel || first?.groupName || `계정 ${idx + 1} (${acctId})`,
+      subtitle,
+      accent: CODEX_ACCOUNT_ACCENTS[idx % CODEX_ACCOUNT_ACCENTS.length]!,
+      buckets: sortBucketsByWindow(buckets),
+    };
+  });
+}
+
+function evaluateBucketHealth(buckets: readonly QuotaBucket[]): {
+  maxUsedPct: number | null;
+  hasWarning: boolean;
+  hasDanger: boolean;
+} {
+  let maxUsedPct: number | null = null;
+  let hasWarning = false;
+  let hasDanger = false;
+  for (const b of buckets) {
+    if (b.remainingFraction == null) continue;
+    const used = bucketUsedPct(b);
+    if (maxUsedPct == null || used > maxUsedPct) maxUsedPct = used;
+    if (100 - used <= 20) hasDanger = true;
+    const w = inferBucketWindow(b);
+    const tick = b.remainingFraction >= 0.9999 ? null : computePaceTickPct(w, b.resetTime, b.resetInSeconds);
+    if (used >= 70 || (tick != null && used > tick + 10)) hasWarning = true;
+  }
+  return { maxUsedPct, hasWarning, hasDanger };
+}
+
 export interface HudQuotaView {
   readonly adapterId: string;
   readonly title: string;
   readonly accent: string;
   readonly sourceLabel: string;
   readonly buckets: QuotaBucket[];
+  readonly accountGroups?: GlobalProviderPool[];
   readonly updatedAt: string | null;
   readonly error?: string;
   /** True only when inside `agent-agy` and both Gemini + Claude·GPT pools exist */
@@ -168,13 +234,19 @@ export function selectHudQuotaView(opts: {
   const error = snap?.error;
 
   if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_CODEX) {
-    const sorted = sortBucketsByWindow(rawBuckets);
+    const accountGroups = extractCodexAccountPools(snap, rawBuckets);
+    const sorted =
+      accountGroups.length > 0
+        ? accountGroups.flatMap((g) => g.buckets)
+        : sortBucketsByWindow(rawBuckets);
+    const isMulti = accountGroups.length > 1;
     return {
       adapterId,
-      title: 'Codex 한도',
+      title: isMulti ? `Codex 한도 (${accountGroups.length}계정)` : 'Codex 한도',
       accent: meta.accent,
-      sourceLabel: meta.sourceLabel,
+      sourceLabel: isMulti ? `${meta.sourceLabel} (${accountGroups.length}계정)` : meta.sourceLabel,
       buckets: sorted,
+      ...(accountGroups.length > 0 ? { accountGroups } : {}),
       updatedAt,
       error,
       canToggleAgyPool: false,
@@ -238,9 +310,12 @@ export function selectHudQuotaView(opts: {
 
 export interface GlobalProviderPool {
   readonly id: string;
+  readonly accountId?: string;
   readonly label: string;
+  readonly subtitle?: string;
   readonly accent: string;
   readonly buckets: QuotaBucket[];
+  readonly error?: string;
 }
 
 export interface GlobalProviderSummary {
@@ -272,12 +347,15 @@ export function buildGlobalProviderSummaries(
   const availableSet = new Set(availableAdapters.map((a) => a.id));
 
   return orderedIds.map((adapterId) => {
-    const meta = getProviderMeta(adapterId);
+    const baseMeta = getProviderMeta(adapterId);
     const snap =
       accountQuotaByAdapter[adapterId] ??
       (adapterId === BUILTIN_PLUGIN_IDS.AGENT_AGY ? legacyAgyQuota ?? null : null);
-    const allBuckets = sortBucketsByWindow(snap?.buckets || []);
+    const rawBuckets = snap?.buckets || [];
     const pools: GlobalProviderPool[] = [];
+    let meta = baseMeta;
+    let allBuckets = sortBucketsByWindow(rawBuckets);
+    let isMultiAccountCodex = false;
 
     if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_AGY) {
       const gem = sortBucketsByWindow(allBuckets.filter((b) => isAgyGeminiBucket(b)));
@@ -289,28 +367,56 @@ export function buildGlobalProviderSummaries(
       const scoped = allBuckets.filter((b) => /^claude-weekly-.+/.test(b.id));
       if (base.length > 0) pools.push({ id: 'claude-base', label: '구독 기본 한도', accent: '#d97706', buckets: base });
       if (scoped.length > 0) pools.push({ id: 'claude-scoped', label: '모델별 주간 한도', accent: '#f59e0b', buckets: scoped });
-    } else {
-      if (allBuckets.length > 0) {
+    } else if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_CODEX) {
+      const codexAccountPools = extractCodexAccountPools(snap, rawBuckets);
+      if (codexAccountPools.length > 0) {
+        pools.push(...codexAccountPools);
+        allBuckets = codexAccountPools.flatMap((p) => p.buckets);
+        if (codexAccountPools.length > 1) {
+          isMultiAccountCodex = true;
+          meta = {
+            ...baseMeta,
+            sourceLabel: `${baseMeta.sourceLabel} (${codexAccountPools.length}계정)`,
+          };
+        }
+      } else if (allBuckets.length > 0) {
         pools.push({
           id: `${adapterId}-main`,
-          label: adapterId === BUILTIN_PLUGIN_IDS.AGENT_CODEX ? 'Codex 구독 한도' : '계정 한도',
-          accent: meta.accent,
+          label: 'Codex 구독 한도',
+          accent: baseMeta.accent,
           buckets: allBuckets,
         });
       }
+    } else if (allBuckets.length > 0) {
+      pools.push({
+        id: `${adapterId}-main`,
+        label: '계정 한도',
+        accent: baseMeta.accent,
+        buckets: allBuckets,
+      });
     }
 
     let maxUsedPct: number | null = null;
     let hasWarning = false;
     let hasDanger = false;
-    for (const b of allBuckets) {
-      if (b.remainingFraction == null) continue;
-      const used = bucketUsedPct(b);
-      if (maxUsedPct == null || used > maxUsedPct) maxUsedPct = used;
-      if (100 - used <= 20) hasDanger = true;
-      const w = inferBucketWindow(b);
-      const tick = b.remainingFraction >= 0.9999 ? null : computePaceTickPct(w, b.resetTime, b.resetInSeconds);
-      if (used >= 70 || (tick != null && used > tick + 10)) hasWarning = true;
+
+    if (isMultiAccountCodex) {
+      const measuredPools = pools
+        .map((pool) => evaluateBucketHealth(pool.buckets))
+        .filter((h) => h.maxUsedPct != null);
+      if (measuredPools.length > 0) {
+        // Multi-account Codex stays healthy/warn as long as at least one account still has headroom;
+        // only escalates to danger when every measured account is near/at limit.
+        hasDanger = measuredPools.every((h) => h.hasDanger);
+        hasWarning = measuredPools.some((h) => h.hasDanger || h.hasWarning);
+        // Report effective headroom based on the healthiest available account.
+        maxUsedPct = Math.min(...measuredPools.map((h) => h.maxUsedPct!));
+      }
+    } else {
+      const health = evaluateBucketHealth(allBuckets);
+      maxUsedPct = health.maxUsedPct;
+      hasWarning = health.hasWarning;
+      hasDanger = health.hasDanger;
     }
 
     return {
@@ -343,4 +449,24 @@ export function openGlobalTokenBandPane(opts?: { splitIfMissing?: boolean }): vo
   } else {
     layout.openTab('token-band');
   }
+}
+
+/**
+ * Classifies latest cache status for TokenBarWidget so freshly compacted turns
+ * (which legitimately drop to 0% cache hit) are shown as compacted instead of
+ * false "캐시 깨짐 · 다시 읽음" warnings.
+ */
+export function resolveTokenBarCacheStatus(metrics?: SessionMetrics | null): {
+  justCompacted: boolean;
+  cacheBroken: boolean;
+} {
+  const invocations = metrics?.invocations ?? 0;
+  const ctxTokens = metrics?.currentContext ?? 0;
+  const hitPct = Math.round(metrics?.lastCacheHitPct ?? 0);
+  const latestTurn = metrics?.recentTurns?.[0];
+  const justCompacted = Boolean(latestTurn?.compacted);
+  const cacheBroken =
+    !justCompacted &&
+    (latestTurn ? Boolean(latestTurn.cacheMiss) : invocations > 1 && ctxTokens > 5000 && hitPct < 20);
+  return { justCompacted, cacheBroken };
 }

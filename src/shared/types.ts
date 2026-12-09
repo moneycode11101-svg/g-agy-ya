@@ -34,7 +34,9 @@ export interface ChatPaneTab extends BasePaneTab {
   effort: string;
   mode: ChatMode;
   orchestrationMode?: OrchestrationMode;
+  orchestrationModePinned?: boolean;
   moonshotBoost?: boolean;
+  moonshotBoostPinned?: boolean;
   source?: 'cli' | 'app' | 'new';
 }
 
@@ -140,11 +142,29 @@ export interface QuotaBucket {
   remainingFraction: number | null;
   resetInSeconds: number | null;
   resetTime: string | null;
+  /** Optional multi-account metadata (e.g. Codex acct1 / acct2) */
+  accountId?: string;
+  accountLabel?: string;
+  accountEmail?: string | null;
+  accountPlan?: string | null;
+  accountHome?: string;
+}
+
+export interface QuotaAccountSummary {
+  id: string;
+  label: string;
+  email?: string | null;
+  planTier?: string | null;
+  homePath?: string;
+  buckets: QuotaBucket[];
+  updatedAt: string | null;
+  error?: string;
 }
 
 export interface AccountQuotaSnapshot {
   adapterId?: string;
   buckets: QuotaBucket[];
+  accounts?: QuotaAccountSummary[];
   updatedAt: string | null;
   error?: string;
 }

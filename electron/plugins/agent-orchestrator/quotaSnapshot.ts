@@ -15,6 +15,119 @@ const PACE_WARNING_MARGIN_PCT = 10;
 
 const FIVE_HOURS_SEC = 5 * 3600;
 const SEVEN_DAYS_SEC = 7 * 86400;
+const MIN_REMAINING_DAYS_FLOOR = 0.25; // 6 hours floor so imminent reset stays bounded (~4x cap)
+const MAX_ABUNDANCE_RATIO = 4.0;
+
+function clamp(n: number, min: number, max: number): number {
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, n));
+}
+
+function isModelScopedSubBucket(b: QuotaBucket): boolean {
+  return /^claude-weekly-.+/.test(b.id) || b.id === 'codex-credits' || b.id.endsWith('-credits');
+}
+
+/**
+ * Computes composite 0..100 abundance (inverse opportunity cost) score from
+ * 5-hour and weekly quota windows. Higher score = cheaper/more abundant to use right now.
+ * - Expiring weekly surplus (high remaining % with little time until reset) approaches 95..100.
+ * - Over-burning weekly pace (<1.0x daily budget) drops steeply.
+ * - Tight 5-hour window (<30% remaining) gates the score down regardless of weekly surplus.
+ */
+export function computeQuotaAbundanceMetrics(params: {
+  fiveHourRemainingFraction: number | null;
+  weeklyRemainingFraction: number | null;
+  weeklyResetAtMs: number | null;
+  nowMs: number;
+  state: QuotaHealthState;
+}): {
+  weeklyPaceDeltaPct: number | null;
+  weeklyAbundanceRatio: number | null;
+  abundanceScore: number | null;
+} {
+  const { fiveHourRemainingFraction, weeklyRemainingFraction, weeklyResetAtMs, nowMs, state } = params;
+
+  if (state === 'unknown' && fiveHourRemainingFraction == null && weeklyRemainingFraction == null) {
+    return { weeklyPaceDeltaPct: null, weeklyAbundanceRatio: null, abundanceScore: null };
+  }
+
+  let weeklyPaceDeltaPct: number | null = null;
+  let weeklyAbundanceRatio: number | null = null;
+  let weeklyScore: number | null = null;
+
+  if (weeklyRemainingFraction != null && Number.isFinite(weeklyRemainingFraction)) {
+    const remW = clamp(weeklyRemainingFraction, 0, 1);
+    if (remW <= DEPLETED_REMAINING_FRACTION) {
+      weeklyAbundanceRatio = 0;
+      weeklyScore = 0;
+    } else if (weeklyResetAtMs != null && Number.isFinite(weeklyResetAtMs)) {
+      const remSecRaw = (weeklyResetAtMs - nowMs) / 1000;
+      const remDays = clamp(remSecRaw / 86_400, MIN_REMAINING_DAYS_FLOOR, 7.0);
+      const ratio = clamp((remW * 7.0) / remDays, 0, MAX_ABUNDANCE_RATIO);
+      weeklyAbundanceRatio = Math.round(ratio * 100) / 100;
+
+      const clampedRemSec = clamp(remSecRaw, 0, SEVEN_DAYS_SEC);
+      const elapsedPct = Math.round((1 - clampedRemSec / SEVEN_DAYS_SEC) * 100);
+      const usedPct = Math.round((1 - remW) * 100);
+      weeklyPaceDeltaPct = elapsedPct - usedPct;
+
+      weeklyScore =
+        ratio <= 1.0
+          ? 55 * Math.pow(ratio, 1.15)
+          : 55 + 45 * (1 - Math.exp(-0.85 * (ratio - 1.0)));
+    } else {
+      const ratio = clamp(remW / 0.5, 0, 2.0);
+      weeklyAbundanceRatio = Math.round(ratio * 100) / 100;
+      weeklyScore =
+        ratio <= 1.0
+          ? 55 * Math.pow(ratio, 1.15)
+          : 55 + 45 * (1 - Math.exp(-0.85 * (ratio - 1.0)));
+    }
+  }
+
+  if (state === 'depleted') {
+    return {
+      weeklyPaceDeltaPct,
+      weeklyAbundanceRatio,
+      abundanceScore: 0,
+    };
+  }
+
+  let fiveHourScore: number | null = null;
+  let fiveHourGateMultiplier = 1.0;
+
+  if (fiveHourRemainingFraction != null && Number.isFinite(fiveHourRemainingFraction)) {
+    const rem5h = clamp(fiveHourRemainingFraction, 0, 1);
+    fiveHourScore = rem5h * 100;
+    if (rem5h <= DEPLETED_REMAINING_FRACTION) {
+      fiveHourGateMultiplier = 0;
+    } else if (rem5h < 0.15) {
+      fiveHourGateMultiplier = 0.25 * (rem5h / 0.15);
+    } else if (rem5h < 0.30) {
+      fiveHourGateMultiplier = 0.25 + 0.75 * ((rem5h - 0.15) / 0.15);
+    } else {
+      fiveHourGateMultiplier = 1.0;
+    }
+  }
+
+  let rawScore: number;
+  if (weeklyScore != null && fiveHourScore != null) {
+    rawScore = 0.70 * weeklyScore + 0.30 * fiveHourScore;
+  } else if (weeklyScore != null) {
+    rawScore = weeklyScore;
+  } else if (fiveHourScore != null) {
+    rawScore = fiveHourScore;
+  } else {
+    return { weeklyPaceDeltaPct, weeklyAbundanceRatio, abundanceScore: null };
+  }
+
+  const gated = rawScore * fiveHourGateMultiplier;
+  return {
+    weeklyPaceDeltaPct,
+    weeklyAbundanceRatio,
+    abundanceScore: Math.round(clamp(gated, 0, 100)),
+  };
+}
 
 function inferBucketWindow(b: QuotaBucket): QuotaWindow | undefined {
   if (b.window === '5h' || b.window === 'weekly' || b.window === 'monthly') return b.window;
@@ -137,55 +250,24 @@ export function inferQuotaScope(adapterId: AgentAdapterId, model?: string): Quot
   return 'gemini';
 }
 
-/**
- * Pure quota scope health evaluator consistent with `hud-token-bar/quotaModel.ts`
- * (70% warning, pace + 10% warning, 85% danger, 99%+ / remainingFraction <= 0.01 depleted).
- */
-export function evaluateQuotaScope(params: {
+function evaluateMeasurableBuckets(params: {
   adapterId: AgentAdapterId;
   quotaScope: QuotaScopeKey;
-  snapshot: AccountQuotaSnapshot | null | undefined;
-  warningThresholdPct?: number;
-  dangerThresholdPct?: number;
-  nowMs?: number;
+  measurable: readonly QuotaBucket[];
+  warningThresholdPct: number;
+  dangerThresholdPct: number;
+  nowMs: number;
+  updatedAt: string | null;
 }): QuotaScopeEvaluation {
-  const { adapterId, quotaScope, snapshot } = params;
-  const warningThresholdPct = params.warningThresholdPct ?? DEFAULT_WARNING_THRESHOLD_PCT;
-  const dangerThresholdPct = params.dangerThresholdPct ?? DEFAULT_DANGER_THRESHOLD_PCT;
-  const nowMs = params.nowMs ?? Date.now();
-  const updatedAt = snapshot?.updatedAt ?? null;
-
-  const rawBuckets = snapshot?.buckets;
-  if (!Array.isArray(rawBuckets) || rawBuckets.length === 0) {
-    return {
-      adapterId,
-      quotaScope,
-      state: 'unknown',
-      maxUsedPct: null,
-      hasWarning: false,
-      hasDanger: false,
-      resetAtMs: null,
-      updatedAt,
-    };
-  }
-
-  const scopedBuckets = selectBucketsForScope(adapterId, quotaScope, rawBuckets);
-  const measurable = scopedBuckets.filter(
-    (b) => b.remainingFraction != null && Number.isFinite(b.remainingFraction)
-  );
-
-  if (measurable.length === 0) {
-    return {
-      adapterId,
-      quotaScope,
-      state: 'unknown',
-      maxUsedPct: null,
-      hasWarning: false,
-      hasDanger: false,
-      resetAtMs: null,
-      updatedAt,
-    };
-  }
+  const {
+    adapterId,
+    quotaScope,
+    measurable,
+    warningThresholdPct,
+    dangerThresholdPct,
+    nowMs,
+    updatedAt,
+  } = params;
 
   let overallState: QuotaHealthState = 'healthy';
   let maxUsedPct = 0;
@@ -196,12 +278,34 @@ export function evaluateQuotaScope(params: {
   let worstUsedPct = -1;
   let worstResetAtMs: number | null = null;
 
+  let fiveHourRemFraction: number | null = null;
+  let fiveHourResetAtMs: number | null = null;
+  let primaryWeeklyRemFraction: number | null = null;
+  let primaryWeeklyResetAtMs: number | null = null;
+  let fallbackWeeklyRemFraction: number | null = null;
+  let fallbackWeeklyResetAtMs: number | null = null;
+
   for (const b of measurable) {
     const remaining = b.remainingFraction!;
     const usedPct = bucketUsedPct(b);
     if (usedPct > maxUsedPct) maxUsedPct = usedPct;
 
     const win = inferBucketWindow(b);
+    const bucketResetAtMs = resolveBucketResetAtMs(b, nowMs);
+
+    if (win === '5h' && fiveHourRemFraction == null) {
+      fiveHourRemFraction = clamp(remaining, 0, 1);
+      fiveHourResetAtMs = bucketResetAtMs;
+    } else if (win === 'weekly') {
+      if (!isModelScopedSubBucket(b) && primaryWeeklyRemFraction == null) {
+        primaryWeeklyRemFraction = clamp(remaining, 0, 1);
+        primaryWeeklyResetAtMs = bucketResetAtMs;
+      } else if (fallbackWeeklyRemFraction == null) {
+        fallbackWeeklyRemFraction = clamp(remaining, 0, 1);
+        fallbackWeeklyResetAtMs = bucketResetAtMs;
+      }
+    }
+
     const paceTick =
       remaining >= UNUSED_REMAINING_FRACTION
         ? null
@@ -229,7 +333,6 @@ export function evaluateQuotaScope(params: {
       overallState = bucketState;
     }
 
-    const bucketResetAtMs = resolveBucketResetAtMs(b, nowMs);
     const isWorse =
       sev > worstSeverity ||
       (sev === worstSeverity && usedPct > worstUsedPct) ||
@@ -245,6 +348,16 @@ export function evaluateQuotaScope(params: {
     }
   }
 
+  const weeklyRemFraction = primaryWeeklyRemFraction ?? fallbackWeeklyRemFraction;
+  const weeklyResetAtMs = primaryWeeklyRemFraction != null ? primaryWeeklyResetAtMs : fallbackWeeklyResetAtMs;
+  const abundance = computeQuotaAbundanceMetrics({
+    fiveHourRemainingFraction: fiveHourRemFraction,
+    weeklyRemainingFraction: weeklyRemFraction,
+    weeklyResetAtMs,
+    nowMs,
+    state: overallState,
+  });
+
   return {
     adapterId,
     quotaScope,
@@ -254,7 +367,122 @@ export function evaluateQuotaScope(params: {
     hasDanger,
     resetAtMs: worstResetAtMs,
     updatedAt,
+    fiveHourRemainingPct: fiveHourRemFraction != null ? Math.round(fiveHourRemFraction * 100) : null,
+    fiveHourResetAtMs,
+    weeklyRemainingPct: weeklyRemFraction != null ? Math.round(weeklyRemFraction * 100) : null,
+    weeklyResetAtMs,
+    weeklyPaceDeltaPct: abundance.weeklyPaceDeltaPct,
+    weeklyAbundanceRatio: abundance.weeklyAbundanceRatio,
+    abundanceScore: abundance.abundanceScore,
   };
+}
+
+/**
+ * Pure quota scope health evaluator consistent with `hud-token-bar/quotaModel.ts`
+ * (70% warning, pace + 10% warning, 85% danger, 99%+ / remainingFraction <= 0.01 depleted).
+ * When multiple distinct `accountId`s are present (e.g. Codex acct1 + acct2), evaluates each
+ * account independently and returns the healthiest available account's capacity.
+ */
+export function evaluateQuotaScope(params: {
+  adapterId: AgentAdapterId;
+  quotaScope: QuotaScopeKey;
+  snapshot: AccountQuotaSnapshot | null | undefined;
+  warningThresholdPct?: number;
+  dangerThresholdPct?: number;
+  nowMs?: number;
+}): QuotaScopeEvaluation {
+  const { adapterId, quotaScope, snapshot } = params;
+  const warningThresholdPct = params.warningThresholdPct ?? DEFAULT_WARNING_THRESHOLD_PCT;
+  const dangerThresholdPct = params.dangerThresholdPct ?? DEFAULT_DANGER_THRESHOLD_PCT;
+  const nowMs = params.nowMs ?? Date.now();
+  const updatedAt = snapshot?.updatedAt ?? null;
+
+  const rawBuckets = snapshot?.buckets;
+  if (!Array.isArray(rawBuckets) || rawBuckets.length === 0) {
+    return {
+      adapterId,
+      quotaScope,
+      state: 'unknown',
+      maxUsedPct: null,
+      hasWarning: false,
+      hasDanger: false,
+      resetAtMs: null,
+      updatedAt,
+      fiveHourRemainingPct: null,
+      fiveHourResetAtMs: null,
+      weeklyRemainingPct: null,
+      weeklyResetAtMs: null,
+      weeklyPaceDeltaPct: null,
+      weeklyAbundanceRatio: null,
+      abundanceScore: null,
+    };
+  }
+
+  const scopedBuckets = selectBucketsForScope(adapterId, quotaScope, rawBuckets);
+  const measurable = scopedBuckets.filter(
+    (b) => b.remainingFraction != null && Number.isFinite(b.remainingFraction)
+  );
+
+  if (measurable.length === 0) {
+    return {
+      adapterId,
+      quotaScope,
+      state: 'unknown',
+      maxUsedPct: null,
+      hasWarning: false,
+      hasDanger: false,
+      resetAtMs: null,
+      updatedAt,
+      fiveHourRemainingPct: null,
+      fiveHourResetAtMs: null,
+      weeklyRemainingPct: null,
+      weeklyResetAtMs: null,
+      weeklyPaceDeltaPct: null,
+      weeklyAbundanceRatio: null,
+      abundanceScore: null,
+    };
+  }
+
+  const byAccount = new Map<string, QuotaBucket[]>();
+  for (const b of measurable) {
+    if (!b.accountId) continue;
+    const list = byAccount.get(b.accountId) || [];
+    list.push(b);
+    byAccount.set(b.accountId, list);
+  }
+
+  if (byAccount.size >= 2) {
+    const evals = Array.from(byAccount.values()).map((acctBuckets) =>
+      evaluateMeasurableBuckets({
+        adapterId,
+        quotaScope,
+        measurable: acctBuckets,
+        warningThresholdPct,
+        dangerThresholdPct,
+        nowMs,
+        updatedAt,
+      })
+    );
+    evals.sort((a, b) => {
+      const sevDiff = STATE_SEVERITY[a.state] - STATE_SEVERITY[b.state];
+      if (sevDiff !== 0) return sevDiff;
+      const scoreA = a.abundanceScore ?? -1;
+      const scoreB = b.abundanceScore ?? -1;
+      if (scoreA !== scoreB) return scoreB - scoreA;
+      return (a.maxUsedPct ?? 100) - (b.maxUsedPct ?? 100);
+    });
+    return evals[0]!;
+  }
+
+  return evaluateMeasurableBuckets({
+    adapterId,
+    quotaScope,
+    measurable,
+    warningThresholdPct,
+    dangerThresholdPct,
+    nowMs,
+    updatedAt,
+  });
 }
 
 /**

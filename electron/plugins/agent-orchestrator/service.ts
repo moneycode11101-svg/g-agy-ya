@@ -23,6 +23,8 @@ import {
   type OrchestratorStatusSnapshot,
   type OrchestratorTaskRecord,
   type OrchestratorTaskStatus,
+  type QuotaHeartbeatStatus,
+  type QuotaOptimalPlan,
   type QuotaScopeKey,
   type RouteExposureState,
   type RouteProvenance,
@@ -77,12 +79,16 @@ const MAX_SNAPSHOT_TASKS = 50;
 const SNAPSHOT_COALESCE_MS = 120;
 const SNAPSHOT_PROMPT_MAX_CHARS = 300;
 const PARTIAL_PREVIEW_MAX_CHARS = 1_200;
+export const DEFAULT_QUOTA_HEARTBEAT_INTERVAL_MIN = 20;
+const QUOTA_HEARTBEAT_ADAPTER_TIMEOUT_MS = 12_000;
 
 export const DEFAULT_ORCHESTRATOR_CONFIG: Readonly<OrchestratorPluginConfig> = Object.freeze({
   enabled: true,
   orchestrationMode: 'efficiency',
   moonshotBoost: false,
   recipePreset: 'auto',
+  quotaAutoOptimize: true,
+  quotaHeartbeatIntervalMin: DEFAULT_QUOTA_HEARTBEAT_INTERVAL_MIN,
   enableMcpInjection: true,
   usageReservePolicy: 'auto',
   warningThresholdPct: 70,
@@ -120,6 +126,8 @@ export interface OrchestratorCoreServiceOptions {
   readonly inboxBatchDelayMs?: number;
   readonly inboxMaxBatchWaitMs?: number;
   readonly watchdogSweepIntervalMs?: number;
+  /** Override 3-provider lightweight quota heartbeat interval in ms (0 disables timer; default 20m from config). */
+  readonly quotaHeartbeatIntervalMs?: number;
   readonly sampleCpuTime?: (pid: number) => Promise<number | null>;
   readonly onStateChanged?: (snapshot: OrchestratorStatusSnapshot) => void;
   readonly onTaskUpdated?: (task: OrchestratorTaskRecord) => void;
@@ -138,6 +146,7 @@ interface SessionContextInfo {
   readonly adapterId: AgentAdapterId;
   readonly cwd: string;
   readonly mode: ChatMode;
+  readonly externalSessionId?: string | null;
   readonly model?: string;
   readonly effort?: string;
   readonly orchestrationMode?: OrchestrationMode;
@@ -319,6 +328,42 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: 
   }
 }
 
+export function resolveCalibratedWorkerEffort(params: {
+  role: OrchestratorRole;
+  orchestrationMode: OrchestrationMode;
+  moonshotBoost?: boolean;
+  selectedEffort?: string;
+  explicitEffort?: string;
+}): string {
+  const rawExplicit =
+    params.selectedEffort && params.selectedEffort !== 'default'
+      ? params.selectedEffort
+      : params.explicitEffort && params.explicitEffort !== 'default'
+        ? params.explicitEffort
+        : undefined;
+
+  if (params.role === 'fast') {
+    if (rawExplicit === 'low' || rawExplicit === 'medium') return rawExplicit;
+    return 'low';
+  }
+
+  if (rawExplicit) {
+    // Pareto guard: prevent runaway xhigh/max over-reasoning burn in efficiency mode unless moonshot is ON.
+    if (
+      params.orchestrationMode === 'efficiency' &&
+      !params.moonshotBoost &&
+      (rawExplicit === 'xhigh' || rawExplicit === 'max')
+    ) {
+      return 'high';
+    }
+    return rawExplicit;
+  }
+
+  if (params.orchestrationMode === 'efficiency') return 'medium';
+  if (params.orchestrationMode === 'performance') return 'high';
+  return 'default';
+}
+
 export function formatOrchestratorToolName(tool: string, callerAdapterId?: AgentAdapterId): string {
   if (callerAdapterId === 'agent-agy') {
     return `mcp_${ORCHESTRATOR_MCP_SERVER_NAME}_${tool}`;
@@ -349,31 +394,48 @@ export function buildOrchestratorSystemPromptAppend(params: {
   const tList = formatOrchestratorToolName('list_tasks', params.callerAdapterId);
   const tCaps = formatOrchestratorToolName('orchestrator_capabilities', params.callerAdapterId);
 
+  const toolLine =
+    params.callerAdapterId === 'agent-agy'
+      ? `Available MCP tools on server "${ORCHESTRATOR_MCP_SERVER_NAME}": ${tParallel}, ${tDelegate}, ${tWait}, ${tStatus}, ${tCancel}, ${tSend}, ${tList}, ${tCaps} (note: agy may insert an 8-hex instance hash such as mcp_${ORCHESTRATOR_MCP_SERVER_NAME}_<hash>_delegate_parallel — always invoke the exact tool names declared in your tool schema).`
+      : `Available MCP tools (use these exact names): ${tParallel}, ${tDelegate}, ${tWait}, ${tStatus}, ${tCancel}, ${tSend}, ${tList}, ${tCaps}.`;
+
   const lines = [
     `[agy-desk Multi-Model Orchestrator (${ORCHESTRATOR_MCP_SERVER_NAME})]`,
-    `Available MCP tools (use these exact names): ${tParallel}, ${tDelegate}, ${tWait}, ${tStatus}, ${tCancel}, ${tSend}, ${tList}, ${tCaps}.`,
+    toolLine,
     `- Use ${tParallel}(tasks=[...]) for 2+ independent subtasks in ONE call (runs workers truly concurrently; separate blocking ${tDelegate} calls serialize on the host CLI). Use ${tDelegate}(role=..., prompt=...) for a single delegation (current depth: ${params.depth}/${params.maxDepth}).`,
     `- If any call returns promotedToAsync=true, continue waiting cleanly with ${tWait}(taskIds=[...]). Do NOT call ${tCaps} upfront unless a delegation fails or you need quota/cooldown diagnostics.`,
     '- Keep delegated prompts concise and surgical (target files, exact API contract/acceptance criteria, no boilerplate). Child permission mode is strictly capped at your current mode.',
   ];
   if (params.parentTaskId) {
     lines.push(
-      `- You are executing delegated task "${params.parentTaskId}". Finish the requested work completely inside the target workspace (do NOT inspect unrelated sibling/parent folders) and report concise results clearly (or call ${tSend} to report back early).`
+      `- You are executing delegated task "${params.parentTaskId}". Finish the requested work completely inside the target workspace (do NOT inspect unrelated sibling/parent folders), keep reasoning concise and proportional without over-engineering, and report results clearly (or call ${tSend} to report back early).`
     );
   } else {
+    lines.push(
+      `- Pareto Complexity Triage & Reasoning Budget: Match your thinking depth and delegation strictly to task complexity — never over-reason or over-delegate simple requests:`
+    );
+    lines.push(
+      `  1) Simple / Direct (casual chat, factual/concept Q&A, quick lookups, status checks, short explanations, or small 1-file edits <=~30 lines): answer directly and concisely right away with brief, proportional reasoning — DO NOT spawn workers or invent multi-step plans.`
+    );
+    lines.push(
+      `  2) Focused Medium (single-module implementation, targeted bugfix, or focused investigation): handle directly if faster, or call ONE ${tDelegate}(role=..., effort="low"|"medium") with proportional effort (use "low" for lookups/simple edits, "medium" for standard coding; reserve "high" for genuinely hard logic).`
+    );
+    lines.push(
+      `  3) Complex / Parallel (multi-file feature builds, cross-module refactors, deep multi-source audits, or explicit review/verification with 2+ independent workstreams): follow Active Delegation Policy — delegate via ${tParallel} or ${tDelegate} instead of substituting built-in single-provider subagents (invoke_subagent / run_workflow / Agent).`
+    );
     if (mode === 'performance') {
       if (recipe === 'performance_opus') {
         lines.push(
-          `- Mode: PERFORMANCE (Opus x2). Split complex work into 2 independent subtasks via ONE ${tParallel}(tasks=[{role:"coder",...}, {role:"reviewer",...}]) call without pinDirect=true or hardcoded targetAdapter/targetModel so automatic quota fallback stays active (Claude limit -> Astra x2).`
+          `- Mode: PERFORMANCE (Opus x2). For complex/parallel work, split into 2 independent subtasks via ONE ${tParallel}(tasks=[{role:"coder",...}, {role:"reviewer",...}]) call without pinDirect=true or hardcoded targetAdapter/targetModel so live quota-optimal routing & fallback stay active.`
         );
       } else {
         lines.push(
-          `- Mode: PERFORMANCE (3-provider cross-check). Use ONE ${tParallel}(tasks=[{role:"coder",...}, {role:"reviewer",...}]) call when subtasks have non-overlapping file ownership (e.g. coder implements modules while reviewer writes edge-case tests/contract audit, or split modules + follow-up reviewer audit), WITHOUT pinDirect=true or hardcoded targetAdapter/targetModel so quota exhaustion seamlessly auto-switches (Codex limit -> Opus x2; Claude limit -> Astra x2).`
+          `- Mode: PERFORMANCE (3-provider cross-check). For complex/parallel work, use ONE ${tParallel}(tasks=[{role:"coder",...}, {role:"reviewer",...}]) call when subtasks have non-overlapping file ownership, WITHOUT pinDirect=true or hardcoded targetAdapter/targetModel so live 3-provider quota optimization seamlessly routes surplus quota and auto-switches on limits (Codex limit -> Opus x2; Claude limit -> Astra x2).`
         );
       }
     } else {
       lines.push(
-        `- Mode: EFFICIENCY (fast parallel). Split independent subtasks into ONE ${tParallel}(tasks=[{role:"coder",...}, {role:"coder",...}]) call (routes to Astra x2 concurrently, auto-falls back to Opus if Codex quota runs low) without pinDirect=true or hardcoded targetAdapter.`
+        `- Mode: EFFICIENCY (Pareto fast parallel + auto quota value). Handle simple questions directly with light reasoning; for complex/parallel tasks, split independent subtasks into ONE ${tParallel}(tasks=[{role:"coder",...}, {role:"coder",...}]) call without pinDirect=true or hardcoded targetAdapter so the 3-provider quota optimizer automatically routes to the best cost-efficiency mix (e.g. surplus Opus or fast Astra).`
       );
     }
     if (params.moonshotBoost) {
@@ -385,6 +447,58 @@ export function buildOrchestratorSystemPromptAppend(params: {
       '- Start immediately with the final deliverable itself — never write an opening status/meta sentence (such as "의견 수집이 끝나...", "교차 검증 결과..."), and never mention internal workers, delegation steps, worker comparisons, or model names unless the user explicitly asks.'
     );
   }
+  return lines.join('\n');
+}
+
+export function buildOrchestratorTurnDirective(params: {
+  orchestrationMode: OrchestrationMode;
+  moonshotBoost?: boolean;
+  recipePreset?: OrchestrationRecipeId;
+  callerAdapterId?: AgentAdapterId;
+}): string {
+  const mode = params.orchestrationMode;
+  const tParallel = formatOrchestratorToolName('delegate_parallel', params.callerAdapterId);
+  const tDelegate = formatOrchestratorToolName('delegate_task', params.callerAdapterId);
+  const toolMatchHint =
+    params.callerAdapterId === 'agent-agy'
+      ? `match the exact tool names declared in your tool schema (e.g. ${tParallel} or mcp_${ORCHESTRATOR_MCP_SERVER_NAME}_<hash>_delegate_parallel)`
+      : `use ${tParallel} / ${tDelegate}`;
+
+  if (mode === 'solo') {
+    return [
+      `[agy-desk Multi-Model Orchestrator — Active Mode: SOLO]`,
+      `The user switched this chat to SOLO (단독) mode. Multi-model orchestration is now OFF and the "${ORCHESTRATOR_MCP_SERVER_NAME}" MCP server is detached.`,
+      `Handle this request directly yourself without calling orchestrator delegation tools, and do not mention this mode switch unless asked.`,
+    ].join('\n');
+  }
+
+  const lines: string[] = [];
+  if (mode === 'performance') {
+    const label = params.recipePreset === 'performance_opus' ? 'PERFORMANCE (Opus x2)' : 'PERFORMANCE (성능)';
+    lines.push(`[agy-desk Multi-Model Orchestrator — Active Mode: ${label}]`);
+    lines.push(
+      `The user activated ${label} multi-model orchestration for this chat. "${ORCHESTRATOR_MCP_SERVER_NAME}" MCP tools are attached (${toolMatchHint}).`
+    );
+    lines.push(
+      `Pareto rule: If this request is a simple question, quick lookup, status check, or tiny 1-file edit, answer directly right now with brief proportional reasoning and NO delegation. For genuinely complex/multi-file/review work, fan out via ONE delegate_parallel(tasks=[{role:"coder",...}, {role:"reviewer",...}]) (or delegate_task) without hardcoded targetAdapter/targetModel instead of native single-provider subagents.`
+    );
+  } else {
+    lines.push(`[agy-desk Multi-Model Orchestrator — Active Mode: EFFICIENCY (효율)]`);
+    lines.push(
+      `The user activated EFFICIENCY (효율) multi-model orchestration for this chat. "${ORCHESTRATOR_MCP_SERVER_NAME}" MCP tools are attached (${toolMatchHint}).`
+    );
+    lines.push(
+      `Pareto rule: If this request is a simple question, quick lookup, casual chat, or small 1-file tweak, answer directly right now with brief proportional reasoning and NO delegation. Only delegate (ONE delegate_task with effort="low"|"medium" for focused medium work, or ONE delegate_parallel(tasks=[{role:"coder",...}, {role:"coder",...}]) for 2+ independent complex subtasks) without hardcoded targetAdapter/targetModel so the live 3-provider quota optimizer automatically picks the best cost-efficiency mix.`
+    );
+  }
+  if (params.moonshotBoost) {
+    lines.push(
+      `Moonshot Boost is ON: for optimization or breakthrough problems, establish a numeric benchmark first, then fan out 3 orthodox workers + 1 bold unorthodox Moonshot worker in ONE delegate_parallel call plus 1 final reviewer bug-audit.`
+    );
+  }
+  lines.push(
+    `Reply directly with the deliverable — never mention this mode notice, internal workers, delegation steps, or model names unless the user explicitly asks.`
+  );
   return lines.join('\n');
 }
 
@@ -414,12 +528,24 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     string,
     { orchestrationMode?: OrchestrationMode; moonshotBoost?: boolean }
   >();
+  private readonly lastDeliveredOrchMode = new Map<string, string>();
+  private readonly pendingSoloDirectives = new Map<string, string>();
   private readonly consumedWaitTasks = new Set<string>();
   private readonly deferredInboxBatches = new Map<string, string[]>();
   private readonly deferredInboxLock = new KeyedLock();
   private lastSnapshotEmitMs = 0;
   private snapshotEmitTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly recipientDoneSeq = new Map<string, number>();
+  private quotaHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private quotaHeartbeatInFlight: Promise<QuotaHeartbeatStatus> | null = null;
+  private quotaHeartbeatLastRunAtMs: number | null = null;
+  private quotaHeartbeatNextRunAtMs: number | null = null;
+  private quotaHeartbeatLastDurationMs: number | null = null;
+  private quotaHeartbeatLastError: string | null = null;
+  private readonly lastAutoRecipeByMode = new Map<
+    OrchestrationMode,
+    Exclude<OrchestrationRecipeId, 'auto'>
+  >();
   private disposed = false;
 
   constructor(opts: OrchestratorCoreServiceOptions) {
@@ -574,6 +700,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
   async start(): Promise<{ host: string; port: number; url: string }> {
     const info = await this.mcpServer.start();
     void this.refreshAdapterModels();
+    this.startQuotaHeartbeatTimer();
     this.emitStateSnapshot();
     return info;
   }
@@ -581,6 +708,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopQuotaHeartbeatTimer();
 
     for (const task of this.tasks.values()) {
       if (!isTerminalStatus(task.status)) {
@@ -596,6 +724,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         }
         task.releaseWaitAwait?.();
         task.releaseWaitAwait = null;
+        this.closeTaskChildSession(task.adapterId, task.childSessionId);
         task.resolveCompletion();
       }
     }
@@ -610,19 +739,31 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     this.cooldowns.dispose();
     this.sessionScopes.clear();
     this.sessionOverrides.clear();
+    this.lastDeliveredOrchMode.clear();
+    this.pendingSoloDirectives.clear();
     this.deferredInboxBatches.clear();
     this.recipientDoneSeq.clear();
+    this.lastAutoRecipeByMode.clear();
     await this.mcpServer.stop();
   }
 
   getEffectiveConfig(): Readonly<OrchestratorPluginConfig> {
     const raw = this.opts.getConfig() ?? {};
+    const rawHeartbeatMin =
+      raw.quotaHeartbeatIntervalMin !== undefined
+        ? Number(raw.quotaHeartbeatIntervalMin)
+        : DEFAULT_QUOTA_HEARTBEAT_INTERVAL_MIN;
+    const quotaHeartbeatIntervalMin = Number.isFinite(rawHeartbeatMin)
+      ? Math.max(0, Math.min(60, Math.round(rawHeartbeatMin)))
+      : DEFAULT_QUOTA_HEARTBEAT_INTERVAL_MIN;
     return {
       ...DEFAULT_ORCHESTRATOR_CONFIG,
       ...raw,
       orchestrationMode: normalizeOrchestrationMode(raw.orchestrationMode),
       moonshotBoost: Boolean(raw.moonshotBoost ?? DEFAULT_ORCHESTRATOR_CONFIG.moonshotBoost),
       recipePreset: normalizeRecipePreset(raw.recipePreset),
+      quotaAutoOptimize: raw.quotaAutoOptimize !== false,
+      quotaHeartbeatIntervalMin,
       maxDelegationDepth: Math.max(
         1,
         Math.min(4, Number(raw.maxDelegationDepth ?? DEFAULT_ORCHESTRATOR_CONFIG.maxDelegationDepth) || 3)
@@ -648,7 +789,176 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     this.slotBroker.setLimit('agent-agy', Math.max(1, Math.floor(merged.agyMaxConcurrency || 3)));
     this.slotBroker.setLimit('agent-claude', Math.max(1, Math.floor(merged.claudeMaxConcurrency || 2)));
     this.slotBroker.setLimit('agent-codex', Math.max(1, Math.floor(merged.codexMaxConcurrency || 4)));
+    this.startQuotaHeartbeatTimer();
+    if (merged.enabled && merged.orchestrationMode !== 'solo') {
+      this.ensureFreshQuotaHeartbeat();
+    }
     this.emitStateSnapshot();
+  }
+
+  private resolveQuotaHeartbeatIntervalMs(): number {
+    if (
+      typeof this.opts.quotaHeartbeatIntervalMs === 'number' &&
+      Number.isFinite(this.opts.quotaHeartbeatIntervalMs)
+    ) {
+      return Math.max(0, Math.floor(this.opts.quotaHeartbeatIntervalMs));
+    }
+    const cfg = this.getEffectiveConfig();
+    const mins = cfg.quotaHeartbeatIntervalMin ?? DEFAULT_QUOTA_HEARTBEAT_INTERVAL_MIN;
+    return Math.max(0, Math.min(60, Math.round(mins))) * 60_000;
+  }
+
+  private stopQuotaHeartbeatTimer(): void {
+    if (this.quotaHeartbeatTimer) {
+      clearInterval(this.quotaHeartbeatTimer);
+      this.quotaHeartbeatTimer = null;
+    }
+    this.quotaHeartbeatNextRunAtMs = null;
+  }
+
+  private startQuotaHeartbeatTimer(): void {
+    this.stopQuotaHeartbeatTimer();
+    if (this.disposed) return;
+    const cfg = this.getEffectiveConfig();
+    const intervalMs = this.resolveQuotaHeartbeatIntervalMs();
+    if (!cfg.enabled || intervalMs <= 0) return;
+
+    this.quotaHeartbeatNextRunAtMs = this.now() + intervalMs;
+    this.quotaHeartbeatTimer = setInterval(() => {
+      if (this.disposed) return;
+      void this.runQuotaHeartbeat({ force: false });
+    }, intervalMs);
+    this.quotaHeartbeatTimer.unref?.();
+  }
+
+  getQuotaHeartbeatStatus(): QuotaHeartbeatStatus {
+    const cfg = this.getEffectiveConfig();
+    const intervalMs = this.resolveQuotaHeartbeatIntervalMs();
+    return {
+      enabled: Boolean(cfg.enabled && intervalMs > 0),
+      intervalMs,
+      lastRunAtMs: this.quotaHeartbeatLastRunAtMs,
+      nextRunAtMs: this.quotaHeartbeatNextRunAtMs,
+      lastDurationMs: this.quotaHeartbeatLastDurationMs,
+      running: this.quotaHeartbeatInFlight !== null,
+      lastError: this.quotaHeartbeatLastError,
+    };
+  }
+
+  /**
+   * Lightweight zero-token 3-provider quota heartbeat (default every 20 minutes).
+   * - Skips uninstalled adapters and (when `force === false`) adapters whose snapshot
+   *   was already updated within 75% of the heartbeat interval (e.g. via live turn events).
+   * - Coalesces overlapping triggers and caps each adapter probe at 12s.
+   */
+  async runQuotaHeartbeat(opts?: { force?: boolean }): Promise<QuotaHeartbeatStatus> {
+    if (this.disposed) return this.getQuotaHeartbeatStatus();
+    if (this.quotaHeartbeatInFlight) return this.quotaHeartbeatInFlight;
+
+    const force = Boolean(opts?.force);
+    const intervalMs = this.resolveQuotaHeartbeatIntervalMs();
+    const freshnessWindowMs =
+      intervalMs > 0 ? Math.max(60_000, Math.floor(intervalMs * 0.75)) : 15 * 60_000;
+
+    const run = (async (): Promise<QuotaHeartbeatStatus> => {
+      const startedMs = this.now();
+      let lastError: string | null = null;
+      this.emitStateSnapshot();
+
+      try {
+        const adapters = this.opts.adapters.getAdapters();
+        await Promise.allSettled(
+          adapters.map(async (adapter) => {
+            if (!adapter.capabilities?.quota) return;
+            if (!isAdapterCliInstalled(adapter).installed) return;
+
+            if (!force) {
+              const existing = this.quotaSnapshots.get(adapter.id);
+              const updatedMs = parseIsoOrMs(existing?.updatedAt);
+              if (
+                existing &&
+                existing.buckets.length > 0 &&
+                updatedMs != null &&
+                this.now() - updatedMs < freshnessWindowMs
+              ) {
+                return;
+              }
+            }
+
+            try {
+              const snap = await withTimeout(
+                adapter.getQuota(true),
+                QUOTA_HEARTBEAT_ADAPTER_TIMEOUT_MS,
+                null
+              );
+              if (snap && Array.isArray(snap.buckets) && snap.buckets.length > 0) {
+                this.quotaSnapshots.set(adapter.id, snap);
+              }
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+            }
+          })
+        );
+      } finally {
+        const finishedMs = this.now();
+        this.quotaHeartbeatLastRunAtMs = finishedMs;
+        this.quotaHeartbeatLastDurationMs = Math.max(0, finishedMs - startedMs);
+        this.quotaHeartbeatLastError = lastError;
+        this.quotaHeartbeatNextRunAtMs =
+          !this.disposed && this.quotaHeartbeatTimer && intervalMs > 0
+            ? finishedMs + intervalMs
+            : null;
+        this.quotaHeartbeatInFlight = null;
+        this.emitStateSnapshot();
+      }
+
+      return this.getQuotaHeartbeatStatus();
+    })();
+
+    this.quotaHeartbeatInFlight = run;
+    return run;
+  }
+
+  /**
+   * Non-blocking freshness check triggered when switching to `efficiency`/`performance`
+   * so clicking 효율 immediately measures any stale/unmeasured provider quotas.
+   */
+  ensureFreshQuotaHeartbeat(): void {
+    if (this.disposed || this.quotaHeartbeatInFlight) return;
+    const cfg = this.getEffectiveConfig();
+    const intervalMs = this.resolveQuotaHeartbeatIntervalMs();
+    if (!cfg.enabled || intervalMs <= 0) return;
+
+    const freshnessWindowMs = Math.max(60_000, Math.floor(intervalMs * 0.75));
+    const nowMs = this.now();
+    const adapters = this.opts.adapters.getAdapters();
+    const needsProbe = adapters.some((adapter) => {
+      if (!adapter.capabilities?.quota) return false;
+      if (!isAdapterCliInstalled(adapter).installed) return false;
+      const existing = this.quotaSnapshots.get(adapter.id);
+      if (!existing || existing.buckets.length === 0) return true;
+      const updatedMs = parseIsoOrMs(existing.updatedAt);
+      return updatedMs == null || nowMs - updatedMs >= freshnessWindowMs;
+    });
+
+    if (needsProbe) {
+      void this.runQuotaHeartbeat({ force: false });
+    }
+  }
+
+  private computeOptimalPlanForMode(mode: OrchestrationMode): QuotaOptimalPlan {
+    const prev = this.lastAutoRecipeByMode.get(mode) ?? null;
+    const plan = this.router.getOptimalPlan({
+      orchestrationMode: mode,
+      previousRecipeId: prev,
+    });
+    if (
+      plan.activeRecipeId !== 'solo' &&
+      plan.activeRecipeId !== 'single_cli'
+    ) {
+      this.lastAutoRecipeByMode.set(mode, plan.activeRecipeId);
+    }
+    return plan;
   }
 
   onQuotaUpdated(adapterId: string, snapshot: AccountQuotaSnapshot): void {
@@ -758,6 +1068,9 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         this.mcpServer.revokeScope(existing.scope.token);
         this.sessionScopes.delete(sid);
       }
+    } else {
+      // Clicking 효율/성능 triggers non-blocking freshness measurement if any provider quota is stale.
+      this.ensureFreshQuotaHeartbeat();
     }
 
     this.emitStateSnapshot();
@@ -769,14 +1082,33 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     if (!sid) return;
     const hadOverride = this.sessionOverrides.delete(sid);
     this.sessionContext.delete(sid);
+    this.lastDeliveredOrchMode.delete(sid);
+    this.pendingSoloDirectives.delete(sid);
+    this.deferredInboxBatches.delete(sid);
+    this.recipientDoneSeq.delete(sid);
     const existing = this.sessionScopes.get(sid);
     if (existing) {
       this.mcpServer.revokeScope(existing.scope.token);
       this.sessionScopes.delete(sid);
     }
+    for (const task of this.tasks.values()) {
+      if (task.parentSessionId === sid && !isTerminalStatus(task.status)) {
+        void this.cancelTask(task.taskId, 'Parent tab closed');
+      }
+    }
     if (hadOverride) {
       this.emitStateSnapshot();
     }
+  }
+
+  consumePendingTurnDirective(tabSessionId: string): string | null {
+    const sid = (tabSessionId || '').trim();
+    if (!sid) return null;
+    const directive = this.pendingSoloDirectives.get(sid) ?? null;
+    if (directive !== null) {
+      this.pendingSoloDirectives.delete(sid);
+    }
+    return directive;
   }
 
   prepareSessionInjection(params: {
@@ -787,6 +1119,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     orchestrationMode?: OrchestrationMode;
     moonshotBoost?: boolean;
     delegatedFrom?: AgentDelegationMetadata;
+    skipTurnDirective?: boolean;
   }): SessionInjectionResult | null {
     const cfg = this.getEffectiveConfig();
     const depth = params.delegatedFrom?.depth ?? 0;
@@ -810,10 +1143,12 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     const mode = resolved.orchestrationMode;
     const moonshotBoost = resolved.moonshotBoost;
 
+    const prevCtx = this.sessionContext.get(params.tabSessionId);
     this.sessionContext.set(params.tabSessionId, {
       adapterId: params.adapterId,
       cwd: params.cwd,
       mode: params.mode,
+      ...(prevCtx?.externalSessionId ? { externalSessionId: prevCtx.externalSessionId } : {}),
       orchestrationMode: mode,
       moonshotBoost,
     });
@@ -829,6 +1164,21 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         if (existing) {
           this.mcpServer.revokeScope(existing.scope.token);
           this.sessionScopes.delete(params.tabSessionId);
+        }
+        if (!params.skipTurnDirective) {
+          const prevKey = this.lastDeliveredOrchMode.get(params.tabSessionId);
+          if (prevKey && !prevKey.startsWith('solo|')) {
+            this.lastDeliveredOrchMode.set(params.tabSessionId, 'solo|0|auto');
+            this.pendingSoloDirectives.set(
+              params.tabSessionId,
+              buildOrchestratorTurnDirective({
+                orchestrationMode: 'solo',
+                callerAdapterId: params.adapterId,
+              })
+            );
+          } else if (!prevKey) {
+            this.lastDeliveredOrchMode.set(params.tabSessionId, 'solo|0|auto');
+          }
         }
       }
       return null;
@@ -868,6 +1218,21 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     const effectiveRecipePreset: OrchestrationRecipeId =
       mode === (cfg.orchestrationMode ?? 'efficiency') ? (cfg.recipePreset ?? 'auto') : 'auto';
 
+    let turnDirective: string | undefined;
+    if (depth === 0) {
+      this.pendingSoloDirectives.delete(params.tabSessionId);
+      const modeKey = `${mode}|${moonshotBoost ? 1 : 0}|${effectiveRecipePreset}`;
+      if (!params.skipTurnDirective && this.lastDeliveredOrchMode.get(params.tabSessionId) !== modeKey) {
+        turnDirective = buildOrchestratorTurnDirective({
+          orchestrationMode: mode,
+          moonshotBoost,
+          recipePreset: effectiveRecipePreset,
+          callerAdapterId: params.adapterId,
+        });
+        this.lastDeliveredOrchMode.set(params.tabSessionId, modeKey);
+      }
+    }
+
     return {
       mcpServer,
       systemPromptAppend: buildOrchestratorSystemPromptAppend({
@@ -879,6 +1244,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         moonshotBoost,
         recipePreset: effectiveRecipePreset,
       }),
+      ...(turnDirective ? { turnDirective } : {}),
     };
   }
 
@@ -1027,11 +1393,21 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       sessionModes[sid] = this.resolveSessionOrchestration(sid);
     }
 
+    const globalMode = cfg.orchestrationMode ?? 'efficiency';
+    const efficiencyPlan = this.computeOptimalPlanForMode('efficiency');
+    const performancePlan = this.computeOptimalPlanForMode('performance');
+    const optimalPlan =
+      globalMode === 'solo'
+        ? this.computeOptimalPlanForMode('solo')
+        : globalMode === 'performance'
+          ? performancePlan
+          : efficiencyPlan;
+
     return {
       enabled: cfg.enabled,
       mcpListening: this.mcpServer.isListening,
       mcpPort: this.mcpServer.port,
-      orchestrationMode: cfg.orchestrationMode ?? 'efficiency',
+      orchestrationMode: globalMode,
       moonshotBoost: Boolean(cfg.moonshotBoost),
       recipePreset: cfg.recipePreset ?? 'auto',
       sessionModes,
@@ -1041,6 +1417,12 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       tasks: taskList,
       slots: this.slotBroker.getSnapshots(adapterIds),
       quotaStates: this.router.getQuotaEvaluations(),
+      quotaHeartbeat: this.getQuotaHeartbeatStatus(),
+      optimalPlan,
+      optimalPlansByMode: {
+        efficiency: efficiencyPlan,
+        performance: performancePlan,
+      },
       cooldowns: this.cooldowns.listActiveCooldowns(),
       brakeState: brakeInfo.state,
       brakeReason: brakeInfo.reason,
@@ -1102,6 +1484,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       adapterId: caller.adapterId,
       cwd: caller.cwd,
       mode: caller.mode,
+      ...(prevCtx?.externalSessionId ? { externalSessionId: prevCtx.externalSessionId } : {}),
       ...(prevCtx?.orchestrationMode ? { orchestrationMode: prevCtx.orchestrationMode } : {}),
       ...(typeof prevCtx?.moonshotBoost === 'boolean' ? { moonshotBoost: prevCtx.moonshotBoost } : {}),
     });
@@ -1121,7 +1504,11 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     return this.delegateTask(syntheticScope, input);
   }
 
-  async delegateTask(caller: McpCallerScope, input: DelegateTaskInput): Promise<DelegateTaskResult> {
+  async delegateTask(
+    caller: McpCallerScope,
+    input: DelegateTaskInput,
+    internalRouting?: { readonly preferredAdapter?: AgentAdapterId }
+  ): Promise<DelegateTaskResult> {
     const cfg = this.getEffectiveConfig();
     if (!cfg.enabled) {
       return {
@@ -1193,6 +1580,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     const routeDecision = this.router.resolve({
       role,
       targetAdapter: input.targetAdapter,
+      preferredAdapter: internalRouting?.preferredAdapter,
       targetModel: input.targetModel,
       targetEffort: input.effort,
       pinDirect: input.pinDirect,
@@ -1257,16 +1645,13 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       resolveCompletion = resolve;
     });
 
-    const resolvedWorkerEffort =
-      selected.effort ??
-      (input.effort && input.effort !== 'default' ? input.effort : undefined) ??
-      (role === 'fast'
-        ? 'low'
-        : effectiveOrchMode === 'efficiency'
-          ? 'medium'
-          : effectiveOrchMode === 'performance'
-            ? 'high'
-            : 'default');
+    const resolvedWorkerEffort = resolveCalibratedWorkerEffort({
+      role,
+      orchestrationMode: effectiveOrchMode,
+      moonshotBoost: callerOrch.moonshotBoost,
+      selectedEffort: selected.effort,
+      explicitEffort: input.effort,
+    });
 
     const task: MutableTaskState = {
       taskId,
@@ -1379,13 +1764,46 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     if (this.modelsCache.size === 0) {
       await this.refreshAdapterModels();
     }
+    const callerOrch = this.resolveSessionOrchestration(caller.tabSessionId, {
+      scopeMode: caller.orchestrationMode,
+      scopeMoonshot: caller.moonshotBoost,
+    });
+    const plan = this.computeOptimalPlanForMode(callerOrch.orchestrationMode);
+    const eligibleCoderIndices: number[] = [];
+    params.tasks.forEach((item, idx) => {
+      const effectiveRole: OrchestratorRole = item.role ?? 'general';
+      if (
+        effectiveRole === 'coder' &&
+        !item.targetAdapter &&
+        !item.targetModel &&
+        !item.pinDirect
+      ) {
+        eligibleCoderIndices.push(idx);
+      }
+    });
+    const pairPreferenceByIndex = new Map<number, AgentAdapterId>();
+    if (plan.parallelCoderMix && eligibleCoderIndices.length >= 2) {
+      eligibleCoderIndices.forEach((taskIdx, orderIdx) => {
+        pairPreferenceByIndex.set(
+          taskIdx,
+          plan.parallelCoderMix![orderIdx % plan.parallelCoderMix!.length]!
+        );
+      });
+    }
+
     const results = await Promise.all(
-      params.tasks.map((item) =>
-        this.delegateTask(caller, {
-          ...item,
-          waitMode,
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        })
+      params.tasks.map((item, idx) =>
+        this.delegateTask(
+          caller,
+          {
+            ...item,
+            waitMode,
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          },
+          pairPreferenceByIndex.has(idx)
+            ? { preferredAdapter: pairPreferenceByIndex.get(idx) }
+            : undefined
+        )
       )
     );
     const succeeded = results.filter((r) => r.ok && !r.promotedToAsync).length;
@@ -1546,6 +1964,16 @@ export class OrchestratorCoreService implements OrchestratorHostService {
 
   onAgentEvent(ev: AgentEvent): void {
     if (!('tabSessionId' in ev) || !ev.tabSessionId) return;
+
+    if (ev.type === 'session_init' && ev.agyConversationId) {
+      const ctx = this.sessionContext.get(ev.tabSessionId);
+      if (ctx) {
+        this.sessionContext.set(ev.tabSessionId, {
+          ...ctx,
+          externalSessionId: ev.agyConversationId,
+        });
+      }
+    }
 
     // Flush any deferred inbox follow-up batches waiting for this recipient tab's active turn to finish.
     // Always advance recipientDoneSeq so in-flight deliverInboxBatch calls can detect a done race.
@@ -1810,6 +2238,11 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         },
       });
 
+      if (isTerminalStatus(task.status) || this.disposed) {
+        this.closeTaskChildSession(task.adapterId, task.childSessionId);
+        return;
+      }
+
       if (!sendRes.ok && !isTerminalStatus(task.status)) {
         task.currentLease?.release();
         task.currentLease = null;
@@ -1994,10 +2427,17 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         (nextRoute.selected.adapterId !== task.adapterId || nextRoute.selected.model !== task.model) &&
         this.opts.adapters.getAdapter(nextRoute.selected.adapterId)
       ) {
+        this.closeTaskChildSession(task.adapterId, task.childSessionId);
         task.fallbackAttempts += 1;
         task.adapterId = nextRoute.selected.adapterId;
         task.model = nextRoute.selected.model;
-        task.effort = nextRoute.selected.effort ?? task.targetEffort ?? 'default';
+        task.effort = resolveCalibratedWorkerEffort({
+          role: task.role,
+          orchestrationMode: task.orchestrationMode,
+          moonshotBoost: task.moonshotBoost,
+          selectedEffort: nextRoute.selected.effort,
+          explicitEffort: task.targetEffort,
+        });
         task.provenance = nextRoute.provenance ?? 'cooldown_fallback';
         task.outputBuffer = '';
         task.partialOutputPreview = '';
@@ -2137,6 +2577,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       this.mcpServer.revokeScope(task.childScopeToken);
       task.childScopeToken = null;
     }
+
+    this.closeTaskChildSession(task.adapterId, task.childSessionId);
 
     task.releaseWaitAwait?.();
     task.releaseWaitAwait = null;
@@ -2600,7 +3042,16 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         quotaScope: q.quotaScope,
         state: q.state,
         maxUsedPct: q.maxUsedPct,
+        abundanceScore: q.abundanceScore ?? null,
       })),
+      optimalPlan: status.optimalPlan
+        ? {
+            activeRecipeId: status.optimalPlan.activeRecipeId,
+            recipeTitle: status.optimalPlan.recipeTitle,
+            dynamicApplied: status.optimalPlan.dynamicApplied,
+            reason: status.optimalPlan.reason,
+          }
+        : undefined,
       cooldowns: status.cooldowns,
       slots: status.slots,
       brakeState: status.brakeState,
@@ -2647,7 +3098,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         // Always deliver completion/inbox reports as `follow_up` so an active turn is NEVER interrupted.
         const res = await adapter.sendPrompt({
           tabSessionId: recipientId,
-          agyConversationId: null,
+          agyConversationId: ctx.externalSessionId ?? null,
+          externalSessionId: ctx.externalSessionId ?? null,
           prompt: formattedBatch,
           cwd: ctx.cwd,
           model: ctx.model ?? 'default',
@@ -2702,7 +3154,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       try {
         const res = await adapter.sendPrompt({
           tabSessionId: recipientId,
-          agyConversationId: null,
+          agyConversationId: ctx.externalSessionId ?? null,
+          externalSessionId: ctx.externalSessionId ?? null,
           prompt: combined,
           cwd: ctx.cwd,
           model: ctx.model ?? 'default',
@@ -2732,6 +3185,16 @@ export class OrchestratorCoreService implements OrchestratorHostService {
 
     if (shouldRetryFlush && !this.disposed) {
       void this.flushDeferredInboxBatches(recipientId);
+    }
+  }
+
+  private closeTaskChildSession(adapterId: AgentAdapterId, childSessionId: string): void {
+    const adapter = this.opts.adapters.getAdapter(adapterId);
+    if (!adapter?.closeSession) return;
+    try {
+      void Promise.resolve(adapter.closeSession(childSessionId)).catch(() => {});
+    } catch {
+      // Best-effort worker/session memory reclamation
     }
   }
 

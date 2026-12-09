@@ -20,6 +20,7 @@ import { computePaceTickPct, fmtAgo, fmtKo, fmtReset } from '../../utils/formatK
 import type { AgyPluginConfig } from '../agent-agy/types';
 import { useChatSessionStore, type ChatTabState } from '../pane-chat/chatStore';
 import type { HudTokenBarConfig } from './manifest';
+import { ProviderIcon } from './ProviderIcon';
 import {
   bucketUsedPct,
   bucketWindowLabel,
@@ -51,9 +52,6 @@ interface OpenChatSessionRow {
 export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientContext<HudTokenBarConfig> }> = ({
   ctx,
 }) => {
-  const cfg = ctx.config.useConfig();
-  const warnPct = typeof cfg.newRoomWarnPct === 'number' ? cfg.newRoomWarnPct : 35;
-
   const availableAdapters = useChatSessionStore((s) => s.availableAdapters);
   const accountQuotaByAdapter = useChatSessionStore((s) => s.accountQuotaByAdapter);
   const legacyAgyQuota = useChatSessionStore((s) => s.accountQuota);
@@ -179,7 +177,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
     };
   }, [openSessions, metricsBySession]);
 
-  const renderBucketRow = (b: QuotaBucket, accent: string) => {
+  const renderBucketRow = (b: QuotaBucket) => {
     const unused = b.remainingFraction != null && b.remainingFraction >= 0.9999;
     const used = bucketUsedPct(b);
     const rem = 100 - used;
@@ -187,9 +185,8 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
     const w = inferBucketWindow(b);
     const tickPct = unused ? null : computePaceTickPct(w, b.resetTime, b.resetInSeconds);
     const reset = unused ? '대기' : fmtReset(b.resetInSeconds, b.resetTime);
-    const nearLimit = rem <= 20;
-    const overPace = tickPct != null && used > tickPct + 10;
-    const barColor = nearLimit ? 'var(--danger)' : overPace ? 'var(--warn)' : accent;
+    const exhausted = used >= 95;
+    const barColor = exhausted ? 'var(--danger)' : 'var(--fg)';
     const lbl = bucketWindowLabel(b);
 
     return (
@@ -220,7 +217,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
         </div>
         <span
           className="num text-right font-semibold"
-          style={{ color: nearLimit ? 'var(--danger)' : overPace ? 'var(--warn)' : 'var(--fg)' }}
+          style={{ color: exhausted ? 'var(--danger)' : 'var(--fg)' }}
         >
           {displayPct}%
         </span>
@@ -241,7 +238,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
         <div className="flex items-center gap-2.5 min-w-0">
           <div
             className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0"
-            style={{ background: 'color-mix(in srgb, var(--accent) 14%, transparent)', color: 'var(--accent)' }}
+            style={{ background: 'var(--surface)', color: 'var(--fg)' }}
           >
             <Gauge size={15} />
           </div>
@@ -320,13 +317,19 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
           <div className="grid grid-cols-1 @[760px]:grid-cols-3 gap-3.5">
             {providers.map((p) => {
               const isLoading = Boolean(loadingQuotaByAdapter[p.adapterId]);
+              const isMultiAccount = p.pools.length > 1 && p.pools.every((pool) => Boolean(pool.accountId));
+              const hasExhausted = isMultiAccount
+                ? p.pools.some((pool) => pool.buckets.length > 0) &&
+                  p.pools
+                    .filter((pool) => pool.buckets.length > 0)
+                    .every((pool) => pool.buckets.some((b) => bucketUsedPct(b) >= 95))
+                : p.allBuckets.some((b) => bucketUsedPct(b) >= 95);
+
               const statusBadge = p.allBuckets.length === 0
                 ? { label: isLoading ? '조회 중' : '미조회', bg: 'var(--surface)', color: 'var(--muted)' }
-                : p.hasDanger
-                  ? { label: '한도 임박', bg: 'color-mix(in srgb, var(--danger) 14%, transparent)', color: 'var(--danger)' }
-                  : p.hasWarning
-                    ? { label: '페이스 주의', bg: 'color-mix(in srgb, var(--warn) 14%, transparent)', color: 'var(--warn)' }
-                    : { label: '여유', bg: 'color-mix(in srgb, #10b981 14%, transparent)', color: '#10b981' };
+                : hasExhausted
+                  ? { label: '한도 소진', bg: 'color-mix(in srgb, var(--danger) 12%, transparent)', color: 'var(--danger)' }
+                  : { label: '여유', bg: 'var(--surface)', color: 'var(--fg-soft)' };
 
               return (
                 <div
@@ -339,7 +342,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: p.meta.accent }} />
+                          <ProviderIcon adapterId={p.adapterId} size={15} style={{ color: 'var(--fg)' }} />
                           <span className="text-[13.5px] font-bold truncate">{p.meta.name}</span>
                         </div>
                         <div className="text-[11px] mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
@@ -369,16 +372,49 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
                     {/* Pools */}
                     {p.pools.length > 0 ? (
                       <div className="space-y-3">
-                        {p.pools.map((pool) => (
-                          <div key={pool.id} className="space-y-1.5">
-                            <div className="flex items-center justify-between text-[11px]">
-                              <span className="font-semibold" style={{ color: 'var(--fg-soft)' }}>
+                        {p.pools.map((pool, poolIdx) => (
+                          <div
+                            key={pool.id}
+                            className={`space-y-1.5 ${poolIdx > 0 ? 'pt-2.5 border-t' : ''}`}
+                            style={poolIdx > 0 ? { borderColor: 'var(--border)' } : undefined}
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="font-semibold truncate shrink-0" style={{ color: 'var(--fg-soft)' }}>
                                 {pool.label}
                               </span>
+                              {pool.subtitle && (
+                                <span
+                                  className="text-[10.5px] truncate"
+                                  style={{ color: 'var(--muted)' }}
+                                  title={pool.subtitle}
+                                >
+                                  {pool.subtitle}
+                                </span>
+                              )}
                             </div>
-                            <div className="space-y-1.5">
-                              {pool.buckets.map((b) => renderBucketRow(b, pool.accent))}
-                            </div>
+                            {pool.buckets.length > 0 ? (
+                              <div className="space-y-1.5">
+                                {pool.buckets.map((b) => renderBucketRow(b))}
+                                {pool.error && (
+                                  <div
+                                    className="text-[10.5px] truncate"
+                                    style={{ color: 'var(--danger)' }}
+                                    title={pool.error}
+                                  >
+                                    최근 갱신 실패 (이전 값 표시): {pool.error}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <div
+                                className="rounded-lg border border-dashed px-2.5 py-2 text-[11px] leading-snug"
+                                style={{ borderColor: 'var(--border)', color: pool.error ? 'var(--danger)' : 'var(--muted)' }}
+                              >
+                                {isLoading
+                                  ? '한도 조회 중…'
+                                  : pool.error || '측정된 한도 정보가 없습니다.'}
+                              </div>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -394,31 +430,33 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
                     )}
                   </div>
 
-                  {/* Card Footer Actions */}
+                  {/* Card Footer Actions (icon-only: ghost settings + unified primary new chat) */}
                   <div
-                    className="pt-2.5 border-t flex items-center justify-between gap-2"
+                    className="pt-2.5 border-t flex items-center justify-end gap-1.5"
                     style={{ borderColor: 'var(--border)' }}
                   >
                     <button
                       type="button"
                       onClick={() => void ctx.commands.execute('settings:open', p.meta.settingsSectionId)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] cursor-pointer hover:bg-[var(--surface)]"
+                      className="w-7 h-7 rounded-lg inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--surface)]"
                       style={{ color: 'var(--muted)' }}
+                      title={`${p.meta.name} 설정·로그인`}
+                      aria-label={`${p.meta.name} 설정·로그인`}
                     >
-                      <Settings2 size={12} />
-                      <span>설정·로그인</span>
+                      <Settings2 size={14} />
                     </button>
                     <button
                       type="button"
                       onClick={() => ctx.workspace.openTab('chat', { adapterId: p.adapterId })}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium cursor-pointer transition-colors hover:opacity-90"
+                      className="w-7 h-7 rounded-lg inline-flex items-center justify-center cursor-pointer transition-opacity hover:opacity-85"
                       style={{
-                        background: `color-mix(in srgb, ${p.meta.accent} 14%, transparent)`,
-                        color: p.meta.accent,
+                        background: 'var(--fg)',
+                        color: 'var(--bg)',
                       }}
+                      title={`${p.meta.name} 새 채팅`}
+                      aria-label={`${p.meta.name} 새 채팅`}
                     >
-                      <MessageSquarePlus size={12} />
-                      <span>새 채팅</span>
+                      <MessageSquarePlus size={14} />
                     </button>
                   </div>
                 </div>
@@ -446,7 +484,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
               <div className="num text-[18px] font-bold mt-0.5">
                 {openSessions.length}개
                 {workspaceTotals.runningCount > 0 && (
-                  <span className="ml-1.5 text-[11px] font-semibold" style={{ color: 'var(--accent)' }}>
+                  <span className="ml-1.5 text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
                     ({workspaceTotals.runningCount} 실행 중)
                   </span>
                 )}
@@ -464,7 +502,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
               <div className="text-[11px]" style={{ color: 'var(--muted)' }}>최고 컨텍스트 점유</div>
               <div
                 className="num text-[18px] font-bold mt-0.5"
-                style={{ color: workspaceTotals.maxPct >= warnPct ? 'var(--warn)' : 'var(--fg)' }}
+                style={{ color: workspaceTotals.maxPct >= 95 ? 'var(--danger)' : 'var(--fg)' }}
               >
                 {workspaceTotals.maxPct}%
               </div>
@@ -478,7 +516,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
             >
               {openSessions.map((row, idx) => {
                 const meta = getProviderMeta(row.adapterId);
-                const heavy = row.usedPct >= warnPct;
+                const full = row.usedPct >= 95;
                 return (
                   <button
                     key={`${row.groupId}:${row.tabId}`}
@@ -488,21 +526,15 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
                     style={idx > 0 ? { borderColor: 'var(--border)' } : undefined}
                   >
                     <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <span
-                        className={`w-2 h-2 rounded-full shrink-0 ${row.running ? 'animate-pulse' : ''}`}
-                        style={{ background: meta.accent }}
+                      <ProviderIcon
+                        adapterId={row.adapterId}
+                        size={15}
+                        className={row.running ? 'animate-pulse' : undefined}
+                        style={{ color: 'var(--fg-soft)' }}
+                        title={meta.name}
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className="px-1.5 py-0.2 rounded text-[10.5px] font-semibold shrink-0"
-                            style={{
-                              background: `color-mix(in srgb, ${meta.accent} 14%, transparent)`,
-                              color: meta.accent,
-                            }}
-                          >
-                            {meta.shortName}
-                          </span>
                           <span className="text-[13px] font-semibold truncate">{row.title}</span>
                           <span className="text-[11px] truncate hidden @[600px]:inline" style={{ color: 'var(--muted)' }}>
                             {row.model}
@@ -514,15 +546,14 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
                               className="track-fill"
                               style={{
                                 width: `${Math.min(100, row.usedPct)}%`,
-                                background: row.cacheBroken
-                                  ? 'var(--danger)'
-                                  : heavy
-                                    ? 'var(--warn)'
-                                    : meta.accent,
+                                background: row.cacheBroken || full ? 'var(--danger)' : 'var(--fg)',
                               }}
                             />
                           </div>
-                          <span className="num text-[11.5px] font-medium" style={{ color: heavy ? 'var(--warn)' : 'var(--fg-soft)' }}>
+                          <span
+                            className="num text-[11.5px] font-medium"
+                            style={{ color: row.cacheBroken || full ? 'var(--danger)' : 'var(--fg-soft)' }}
+                          >
                             {fmtKo(row.ctxTokens)} / {fmtKo(row.ctxWin)} ({row.usedPct}%)
                           </span>
                         </div>
@@ -579,7 +610,10 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
                       {t.count}회
                     </span>
                     <div className="track h-[7px]">
-                      <div className="track-fill" style={{ width: `${Math.max(4, t.sharePct)}%` }} />
+                      <div
+                        className="track-fill"
+                        style={{ width: `${Math.max(4, t.sharePct)}%`, background: 'var(--fg)' }}
+                      />
                     </div>
                     <span className="num text-right font-semibold">+{fmtKo(t.deltaTokens)}</span>
                   </div>
