@@ -13,6 +13,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
+import { ProviderIcon } from '../../components/ProviderIcon';
 import { create } from 'zustand';
 import {
   PANE_WIDGET_ANCHORS,
@@ -697,7 +698,7 @@ const OrchestratorPopoverPanel: React.FC<{
                               {ROLE_LABELS[t.role] || t.role}
                             </span>
                             <span className="inline-flex items-center gap-1 text-[11px] font-medium">
-                              <span className="w-1.5 h-1.5 rounded-full" style={{ background: ad.color }} />
+                              <ProviderIcon adapterId={t.adapterId} size={12} tone="brand" />
                               <span>{ad.label}</span>
                             </span>
                             <span className="text-[10.5px] font-mono truncate max-w-[130px]" style={{ color: 'var(--muted)' }}>
@@ -821,7 +822,7 @@ const OrchestratorPopoverPanel: React.FC<{
                         style={{ borderColor: 'var(--border)' }}
                       >
                         <span className="inline-flex items-center gap-1.5 w-16 shrink-0 text-[11.5px] font-medium">
-                          <span className="w-1.5 h-1.5 rounded-full" style={{ background: ad.color }} />
+                          <ProviderIcon adapterId={s.adapterId} size={12} tone="brand" />
                           <span>{ad.label}</span>
                         </span>
                         <div className="flex-1 track">
@@ -942,7 +943,7 @@ const OrchestratorPopoverPanel: React.FC<{
                         style={{ borderColor: 'var(--border)' }}
                       >
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: ad.color }} />
+                          <ProviderIcon adapterId={q.adapterId} size={12} tone="brand" />
                           <span className="font-medium">{ad.label}</span>
                           <span className="font-mono text-[10.5px]" style={{ color: 'var(--muted)' }}>
                             {q.quotaScope}
@@ -1101,7 +1102,7 @@ const OrchestratorPopoverPanel: React.FC<{
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                            <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: ad.color }} />
+                            <ProviderIcon adapterId={selectedAdapter} size={12} tone="brand" />
                             <span className="font-medium shrink-0">{ad.label}</span>
                             {dec?.selected?.model && (
                               <span className="font-mono text-[10.5px] truncate" style={{ color: 'var(--muted)' }}>
@@ -2064,7 +2065,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           type="button"
           data-orchestrator-sidebar-entry="true"
           onClick={() => openOrchestratorPane({ splitIfMissing: false })}
-          className="w-full h-7 flex items-center justify-between gap-2 px-2 rounded-md text-[12px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+          className="flex-1 min-w-0 h-[26px] flex items-center justify-between gap-1.5 px-2 rounded-md text-[11.5px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
           style={{
             background: isFocused ? 'var(--surface-active)' : undefined,
             color: isFocused ? 'var(--fg)' : 'var(--fg-soft)',
@@ -2072,15 +2073,17 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           }}
           title="멀티모델 협업 단독 페이지 열기 (⌘⇧O)"
         >
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
             <Network
-              size={13.5}
+              size={13}
               style={{
                 color: brakeOpen
-                  ? 'var(--danger)'
+                  ? 'var(--sig-red)'
                   : cooldownCount > 0
-                    ? 'var(--warn)'
-                    : 'var(--accent)',
+                    ? 'var(--sig-amber)'
+                    : busy
+                      ? 'var(--fg-soft)'
+                      : 'var(--muted)',
               }}
               className="shrink-0"
             />
@@ -2088,20 +2091,20 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           </div>
           <span className="flex items-center gap-1 shrink-0">
             {brakeOpen ? (
-              <span className="text-[10.5px] font-semibold" style={{ color: 'var(--danger)' }}>
+              <span className="text-[10.5px] font-semibold" style={{ color: 'var(--sig-red)' }}>
                 브레이크
               </span>
             ) : cooldownCount > 0 ? (
-              <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--warn)' }}>
+              <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--sig-amber)' }}>
                 쿨다운 {cooldownCount}
               </span>
             ) : busy ? (
               <>
                 <span
                   className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
-                  style={{ background: 'var(--accent)' }}
+                  style={{ background: 'var(--fg-soft)' }}
                 />
-                <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--accent)' }}>
+                <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--fg-soft)' }}>
                   워커 {active + queued}
                 </span>
               </>
@@ -2110,19 +2113,16 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
                 <span
                   className="w-1.5 h-1.5 rounded-full shrink-0"
                   style={{
-                    background:
-                      !isEnabled || mode === 'solo'
-                        ? 'var(--border-strong)'
-                        : snapshot?.mcpListening
-                          ? 'var(--ok)'
-                          : 'var(--border-strong)',
+                    background: isEnabled && mode !== 'solo' && snapshot?.mcpListening
+                      ? 'var(--sig-green)'
+                      : 'var(--muted)',
                     opacity: isEnabled ? 0.9 : 0.45,
                   }}
                 />
                 <span className="text-[10.5px] font-medium" style={{ color: 'var(--muted)' }}>
                   {isEnabled ? ORCHESTRATION_MODE_META[mode].label : '꺼짐'}
                 </span>
-                {moonshotBoost && <Sparkles size={10} style={{ color: 'var(--warn)' }} className="shrink-0" />}
+                {moonshotBoost && <Sparkles size={10} style={{ color: 'var(--sig-amber)' }} className="shrink-0" />}
               </>
             )}
           </span>

@@ -53,16 +53,17 @@ const SidebarTokenBandEntryButton: React.FC = () => {
     <button
       type="button"
       onClick={() => openGlobalTokenBandPane({ splitIfMissing: false })}
-      className="w-full h-7 flex items-center justify-between gap-2 px-2 rounded-md text-[12px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+      className="relative overflow-hidden w-full h-8 flex items-center justify-between gap-2 px-2.5 rounded-[7px] border text-[11.5px] cursor-pointer transition-colors hover:bg-[var(--surface-active)] hover:border-[var(--border-strong)]"
       style={{
-        background: isFocused ? 'var(--surface-active)' : undefined,
+        background: isFocused ? 'var(--surface-active)' : 'color-mix(in srgb, var(--fg) 3.5%, transparent)',
+        borderColor: isFocused ? 'var(--border-strong)' : 'var(--border)',
         color: isFocused ? 'var(--fg)' : 'var(--fg-soft)',
         fontWeight: isFocused ? 600 : 500,
       }}
       title="전역 토큰 밴드 보드 열기 (⌘⇧U)"
     >
       <span className="flex items-center gap-2 min-w-0">
-        <Gauge size={13.5} style={{ color: anyExhausted ? 'var(--danger)' : 'var(--fg-soft)' }} className="shrink-0" />
+        <Gauge size={13} style={{ color: anyExhausted ? 'var(--sig-red)' : 'var(--muted)' }} className="shrink-0" />
         <span className="truncate">토큰 밴드</span>
       </span>
       <span className="flex items-center gap-1 shrink-0">
@@ -79,9 +80,10 @@ const SidebarTokenBandEntryButton: React.FC = () => {
               <ProviderIcon
                 key={p.adapterId}
                 adapterId={p.adapterId}
-                size={10}
+                size={10.5}
+                tone="mono"
                 style={{
-                  color: exhausted ? 'var(--danger)' : 'var(--fg-soft)',
+                  color: exhausted ? 'var(--sig-red)' : 'var(--muted)',
                   opacity: p.allBuckets.length > 0 ? (exhausted ? 1 : 0.72) : 0.3,
                 }}
                 title={`${p.meta.shortName}: ${p.maxUsedPct != null ? `최대 ${p.maxUsedPct}% 사용` : '미조회'}`}
@@ -91,12 +93,21 @@ const SidebarTokenBandEntryButton: React.FC = () => {
         </span>
         {highestPct != null && (
           <span
-            className="num text-[10.5px] font-semibold ml-0.5"
-            style={{ color: anyExhausted ? 'var(--danger)' : 'var(--muted)' }}
+            className="num text-[11px] font-semibold ml-0.5"
+            style={{ color: anyExhausted ? 'var(--sig-red)' : 'var(--muted)' }}
           >
             {highestPct}%
           </span>
         )}
+      </span>
+      <span className="absolute left-0 right-0 bottom-0 h-[1.5px] pointer-events-none">
+        <span
+          className="block h-full"
+          style={{
+            width: `${Math.max(0, Math.min(100, highestPct ?? 0))}%`,
+            background: anyExhausted ? 'var(--sig-red)' : 'var(--sidebar-bar-fill)',
+          }}
+        />
       </span>
     </button>
   );
@@ -197,7 +208,7 @@ export const hudTokenBarClientPlugin: ClientPluginModule<HudTokenBarConfig> = {
     // 3. Sidebar Footer Entry
     ctx.slots.register('sidebar.section', {
       id: 'token-band-nav',
-      zone: 'footer',
+      zone: 'top',
       order: 10,
       Component: SidebarTokenBandEntryButton,
     });

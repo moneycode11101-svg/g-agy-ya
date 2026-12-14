@@ -5,6 +5,8 @@ export interface SidebarWorkspaceConfig extends Record<string, unknown> {
   projectFolders: string[];
   sessionLimit: number;
   viewMode?: 'projects' | 'orchestration';
+  sidebarDensity?: 'comfortable' | 'compact';
+  showWorkspaceDock?: boolean;
   leadOnly?: boolean;
   autoExpandAttention?: boolean;
 }
@@ -41,9 +43,29 @@ export const SIDEBAR_WORKSPACE_MANIFEST: PluginManifest = {
       widget: 'segmented',
       defaultValue: 'projects',
       options: [
-        { value: 'projects', label: '프로젝트' },
+        { value: 'projects', label: '세션' },
         { value: 'orchestration', label: '오케 계층' },
       ],
+    },
+    {
+      key: 'sidebarDensity',
+      label: '세션 밀도',
+      group: '사이드바 레이아웃',
+      type: 'enum',
+      widget: 'segmented',
+      defaultValue: 'comfortable',
+      options: [
+        { value: 'comfortable', label: '여유' },
+        { value: 'compact', label: '컴팩트' },
+      ],
+    },
+    {
+      key: 'showWorkspaceDock',
+      label: '작업공간 표시',
+      group: '사이드바 레이아웃',
+      type: 'boolean',
+      widget: 'toggle',
+      defaultValue: true,
     },
     {
       key: 'leadOnly',

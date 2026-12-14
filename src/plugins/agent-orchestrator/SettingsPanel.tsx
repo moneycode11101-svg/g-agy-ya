@@ -13,6 +13,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
+import { ProviderIcon } from '../../components/ProviderIcon';
 import { SchemaSettingsForm } from '../../kernel/client';
 import type { AgentAdapterId } from '../../shared/agentProtocol';
 import {
@@ -330,7 +331,7 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
                 >
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="inline-flex items-center gap-1.5 text-[12px] font-medium truncate">
-                      <span className="w-2 h-2 rounded-full shrink-0" style={{ background: item.color }} />
+                      <ProviderIcon adapterId={item.id} size={13} tone="brand" />
                       <span className="truncate">{item.name}</span>
                     </span>
                     {isInstalled ? (

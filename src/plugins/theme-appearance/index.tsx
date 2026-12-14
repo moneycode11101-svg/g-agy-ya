@@ -502,12 +502,12 @@ export const themeAppearanceClient: ClientPluginModule = {
         <button
           type="button"
           onClick={() => useDynamicSettingsModalStore.getState().openModal()}
-          className="w-full flex items-center gap-2 h-7 px-2 rounded-md text-[12px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
-          style={{ color: 'var(--fg-soft)' }}
+          className="shrink-0 h-[26px] w-[26px] inline-flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--fg)]"
+          style={{ color: 'var(--muted)' }}
+          title="설정 (⌘,)"
+          aria-label="설정"
         >
-          <Settings size={13.5} style={{ color: 'var(--muted)' }} />
-          <span>설정</span>
-          <kbd className="ml-auto font-sans text-[11px] text-[var(--muted)]">⌘,</kbd>
+          <Settings size={13.5} />
         </button>
       ),
     });

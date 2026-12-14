@@ -1,15 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getProviderBrandMeta, ProviderIcon } from '../../components/ProviderIcon';
 import {
   AtSign,
   ChevronDown,
   ChevronRight,
   Columns2,
   Copy,
-  Folder,
   FolderOpen,
   FolderPlus,
   MessageSquare,
-  Network,
   Pencil,
   Plus,
   RefreshCw,
@@ -52,15 +51,18 @@ import {
   type WorkspaceProjectRecord,
 } from './types';
 
-function adapterBadgeMeta(adapterId?: string): { label: string; color: string } {
-  if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_CLAUDE) {
-    return { label: 'Claude', color: '#d97706' };
-  }
-  if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_CODEX) {
-    return { label: 'Codex', color: '#10b981' };
-  }
-  return { label: 'agy', color: 'var(--accent)' };
-}
+import {
+  BranchGlyphIcon, CheckCircleIcon, ComposeIcon, DashedSpinnerIcon, FilterLinesIcon,
+  ShieldAlertIcon, SwarmIcon, WorkspaceGlyph, WorkspacePlusIcon,
+} from './SidebarIcons';
+import {
+  computeWorkspacePathHints, partitionFlatSessions, resolveSessionFeedStatus,
+  type SessionFilterMode,
+} from './sidebarModel';
+
+const iconButton = 'grid place-items-center size-[22px] shrink-0 rounded cursor-pointer hover:bg-[var(--surface-active)] hover:text-[var(--fg)] aria-expanded:bg-[var(--surface-active)]';
+const filterLabels = { all: '전체', active: '활성', done: '완료' };
+const filterCycle = { all: 'active', active: 'done', done: 'all' } as const;
 
 function normalizePathKey(p: string): string {
   const cleaned = p.trim().replace(/[\\/]+$/, '').normalize('NFC');
@@ -105,15 +107,31 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     ctx.services, 'orchestrator:activity', null
   );
   const chat = useActivity(ctx.services, 'chat:activity', EMPTY_CHAT);
-  const hierarchy = useMemo(() => {
+  const { hierarchy, activities } = useMemo(() => {
     const tabs = Object.values(groups).flatMap(group =>
       group.tabs.filter(tab => tab.paneType === 'chat').map(tab => ({
         groupId: group.id, tabId: tab.id, title: tab.title, state: tab.state as ChatTabState,
       }))
     );
-    return buildOrchestrationHierarchy(
+    const activities = new Map<string, ChatActivityEntry>();
+    for (const { state } of tabs) {
+      const external = state.externalSessionId ?? state.agyConversationId;
+      const activity = chat[state.sessionId];
+      if (!external || !activity) continue;
+      const key = conversationKey(state.adapterId, external);
+      const previous = activities.get(key);
+      activities.set(key, previous ? {
+        running: previous.running || activity.running,
+        compacting: previous.compacting || activity.compacting,
+        permissionPending: previous.permissionPending || activity.permissionPending,
+        questionPending: previous.questionPending || activity.questionPending,
+        authPending: previous.authPending || activity.authPending,
+      } : activity);
+    }
+    const hierarchy = buildOrchestrationHierarchy(
       recentSessions, tabs, snapshot?.tasks ?? [], chat, snapshot?.enabled ? snapshot.mode : undefined
     );
+    return { hierarchy, activities };
   }, [groups, recentSessions, snapshot, chat]);
   const { counts } = hierarchy;
   const openBoard = () => {
@@ -126,7 +144,10 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
 
   const [sharedProjects, setSharedProjects] = useState<WorkspaceProjectRecord[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
-  const [filterOpen, setFilterOpen] = useState(false);
+  const compact = cfg.sidebarDensity === 'compact';
+  const [filterMode, setFilterMode] = useState<SessionFilterMode>('all');
+  const [workingCollapsed, setWorkingCollapsed] = useState(false);
+  const [settledCollapsed, setSettledCollapsed] = useState(true);
   const [filterQuery, setFilterQuery] = useState('');
   const [collapsedKeys, setCollapsedKeys] = useState<Record<string, boolean>>({});
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
@@ -265,18 +286,12 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     };
   }, [projectMenuOpen]);
 
-  useEffect(() => {
-    if (filterOpen) {
-      filterInputRef.current?.focus();
-    }
-  }, [filterOpen]);
-
   const focusedGroup = groups[focusedGroupId];
   const activeTab = focusedGroup?.tabs.find((t) => t.id === focusedGroup.activeTabId);
   const activeChatState = activeTab?.paneType === 'chat' ? (activeTab.state as ChatTabState) : null;
   const activeConvId = activeChatState?.externalSessionId ?? activeChatState?.agyConversationId ?? null;
 
-  const { projectGroups, standaloneSessions } = useMemo(() => {
+  const { projectGroups, standaloneSessions, pathHints } = useMemo(() => {
     const byKey = new Map<string, MergedProjectGroup>();
     const byProjectId = new Map<string, MergedProjectGroup>();
     const byFolderKey = new Map<string, MergedProjectGroup>();
@@ -323,12 +338,6 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         continue;
       }
       const label = folderBasename(dir);
-      const existingByLabel = byLabelKey.get(label.toLowerCase());
-      if (existingByLabel) {
-        if (!existingByLabel.pinnedFolderPath) existingByLabel.pinnedFolderPath = dir;
-        if (!existingByLabel.resolvedCwd) existingByLabel.resolvedCwd = dir;
-        continue;
-      }
       registerEntry({
         key: `pin:${fKey || label}`,
         label,
@@ -354,9 +363,9 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         target = byFolderKey.get(normalizePathKey(inferredCwd));
       }
       if (!target && projectLabel) {
-        target = byLabelKey.get(projectLabel.toLowerCase());
+        const named = byLabelKey.get(projectLabel.toLowerCase());
+        if (!inferredCwd || !named?.resolvedCwd || s.projectId === 'default-cli-project') target = named;
       }
-
       if (target) {
         if (!target.resolvedCwd && inferredCwd) {
           target.resolvedCwd = inferredCwd;
@@ -365,7 +374,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
       } else if (projectLabel) {
         const isDefaultCliProject = s.projectId === 'default-cli-project';
         const entry: MergedProjectGroup = {
-          key: `label:${projectLabel.toLowerCase()}`,
+          key: `label:${projectLabel.toLowerCase()}:${normalizePathKey(inferredCwd || '')}`,
           label: projectLabel,
           folders: !isDefaultCliProject && inferredCwd ? [inferredCwd] : [],
           resolvedCwd: inferredCwd,
@@ -377,31 +386,38 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
       }
     }
 
-    const q = filterQuery.trim().normalize('NFC').toLowerCase();
-    const allGroups = Array.from(byKey.values());
-    if (!q) {
-      return { projectGroups: allGroups, standaloneSessions: standalone };
-    }
+    const projectGroups = Array.from(byKey.values());
+    const pathHints = computeWorkspacePathHints(projectGroups, window.deskKernel?.env.homeDir);
+    return { projectGroups, standaloneSessions: standalone, pathHints };
+  }, [recentSessions, sharedProjects, projectFolders]);
 
-    const filteredGroups: MergedProjectGroup[] = [];
-    for (const g of allGroups) {
-      const nameMatches =
-        g.label.toLowerCase().includes(q) ||
-        g.folders.some((f) => f.normalize('NFC').toLowerCase().includes(q));
-      if (nameMatches) {
-        filteredGroups.push(g);
-      } else {
-        const matchingItems = g.items.filter((s) => s.title.normalize('NFC').toLowerCase().includes(q));
-        if (matchingItems.length > 0) {
-          filteredGroups.push({ ...g, items: matchingItems });
-        }
-      }
-    }
-    const filteredStandalone = standalone.filter((s) =>
-      s.title.normalize('NFC').toLowerCase().includes(q)
-    );
-    return { projectGroups: filteredGroups, standaloneSessions: filteredStandalone };
-  }, [recentSessions, sharedProjects, projectFolders, filterQuery]);
+  const toEntry = (sess: SessionSummary, group?: MergedProjectGroup) => {
+    const key = conversationKey(sess.adapterId, sess.conversationId);
+    const hierarchyNode = hierarchy.byConversation.get(key);
+    return {
+      ...sess, sess,
+      workspaceLabel: group?.label || (sess.cwd ? folderBasename(sess.cwd) : '독립 세션'),
+      workspacePath: group?.resolvedCwd || sess.cwd,
+      pathHint: group && pathHints[group.key],
+      workers: hierarchyNode?.totalTasks,
+      status: resolveSessionFeedStatus({ activity: activities.get(key), hierarchyNode }),
+    };
+  };
+  const workspaces = projectGroups.map(group => ({
+    ...group, items: group.items.map(sess => toEntry(sess, group)),
+  }));
+  const entries = workspaces.flatMap(group => group.items).concat(standaloneSessions.map(sess => toEntry(sess)));
+  const { working, recent, settled } = partitionFlatSessions(entries, {
+    filterMode, query: filterQuery, nowMs: Date.now(),
+  });
+  const query = filterQuery.trim().normalize('NFC').toLowerCase();
+  const matches = new Set([...working, ...recent, ...settled]);
+  const visibleGroups = query ? workspaces.flatMap(group => {
+    if ([group.label, pathHints[group.key], ...group.folders].some(value =>
+      value?.normalize('NFC').toLowerCase().includes(query))) return [group];
+    const items = group.items.filter(item => matches.has(item));
+    return items.length ? [{ ...group, items }] : [];
+  }) : workspaces;
 
   const openProjectModal = (req: ProjectModalRequest) => {
     setProjectMenuOpen(false);
@@ -488,12 +504,14 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     void ctx.commands.execute('pane-chat:open-session', { summary, split });
   };
 
-  const renderSessionRow = (sess: SessionSummary) => {
+  const renderSessionRow = (entry: ReturnType<typeof toEntry>, nested = false) => {
+    const { sess, status, workspaceLabel, workspacePath, pathHint, workers } = entry;
     const sessAdapter = sess.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
     const activeAdapter = activeChatState?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
     const isSelected = activeConvId === sess.conversationId && activeAdapter === sessAdapter;
-    const badge = adapterBadgeMeta(sessAdapter);
-    const workers = hierarchy.byConversation.get(conversationKey(sessAdapter, sess.conversationId));
+    const badge = getProviderBrandMeta(sessAdapter);
+    const provider = <ProviderIcon adapterId={sessAdapter} size={10.5} tone="mono" title={badge.label} style={{ opacity: 0.65 }} />;
+    const hint = workers ? '워커 ' + workers : sess.model || (sess.cwd && folderBasename(sess.cwd));
     const mentionPayload: MentionedConversation = {
       conversationId: sess.conversationId,
       title: sess.title,
@@ -565,7 +583,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             },
           ]);
         }}
-        className="group flex min-h-[30px] items-center gap-2 rounded-lg px-2 py-1 cursor-pointer transition-colors text-[var(--fg-soft)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)]"
+        className={`group relative flex items-center gap-1 rounded-md px-2 cursor-pointer text-[var(--fg-soft)] hover:bg-[var(--surface-active)] ${nested ? 'h-6' : compact ? 'py-1' : 'py-1.5'}`}
         style={isSelected ? {
           background: 'var(--sidebar-row-active, var(--surface-active))',
           boxShadow: 'var(--sidebar-row-active-shadow, none)',
@@ -574,85 +592,95 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         } : undefined}
         title={`[${badge.label}] ${sess.title} · 채팅 입력창으로 드래그해 멘션`}
       >
-        <button
-          type="button"
-          aria-current={isSelected ? 'true' : undefined}
-          className="flex flex-1 items-center gap-2 min-w-0 cursor-pointer text-left"
-        >
-          <span
-            className="w-1.5 h-1.5 rounded-full shrink-0"
-            style={{ background: badge.color }}
-            title={badge.label}
-          />
-          <span className="truncate text-[12.5px]">{sess.title}</span>
+        <button type="button" aria-current={isSelected || undefined}
+          className="min-w-0 flex-1 text-left cursor-pointer">
+          {nested ? (
+            <span className="flex items-center gap-1.5 text-[11.5px]">
+              {provider}
+              <span className="truncate">{sess.title}</span>
+              <span className="ml-auto shrink-0 group-hover:invisible group-focus-within:invisible" style={{ color: statusColors[status] }}>
+                <StatusIcon status={status} />
+              </span>
+            </span>
+          ) : (
+            <>
+              <span className="flex items-center gap-1 h-4 text-[10.5px] text-[var(--muted)]">
+                <WorkspaceGlyph name={workspaceLabel} path={workspacePath} size={12} className="shrink-0" />
+                <span className="truncate">{workspaceLabel}</span>
+                {pathHint && <span className="truncate opacity-75">{pathHint}</span>}
+                <span className="ml-auto flex items-center gap-1 shrink-0 tabular-nums group-hover:invisible group-focus-within:invisible"
+                  style={{ color: statusColors[status] }}>
+                  <StatusIcon status={status} />
+                  {status === 'idle' ? fmtAgo(sess.updatedAt) : status === 'attention' ? '승인' : statusLabels[status]}
+                </span>
+              </span>
+              <span className={`flex items-center gap-1 text-[var(--fg)] ${compact ? 'text-[12px]' : 'text-[12.5px]'} ${isSelected ? 'font-medium' : ''}`}>
+                <span className="truncate flex-1">{sess.title}</span>
+                {compact && !!workers && <span className="text-[10px] text-[var(--muted)]">{hint}</span>}
+                {compact && provider}
+              </span>
+              {!compact && (
+                <span className="flex items-center justify-between gap-2 text-[10.5px] text-[var(--muted)]">
+                  <span className="truncate">{hint}</span>
+                  {provider}
+                </span>
+              )}
+            </>
+          )}
         </button>
-
-        {workers && (workers.attentionCount > 0 || workers.runningCount > 0) && (
-          <span className="desk-orch-chip" style={{ color: workers.attentionCount ? 'var(--warn)' : 'var(--accent)' }}>
-            {workers.attentionCount ? '승인 ' + workers.attentionCount : '⚡' + workers.runningCount}
-          </span>
-        )}
-        <div className="grid items-center justify-items-end shrink-0">
-          <span
-            className="col-start-1 row-start-1 text-[10.5px] num group-hover:invisible group-focus-within:invisible"
-            style={{ color: 'var(--muted)' }}
-          >
-            {fmtAgo(sess.updatedAt)}
-          </span>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              openSession(sess, 'h');
-            }}
-            className="col-start-1 row-start-1 invisible group-hover:visible group-focus-within:visible p-1 rounded hover:bg-[var(--card)] cursor-pointer"
-            style={{ color: 'var(--muted)' }}
-            title="옆 창으로 분할 열기"
-          >
-            <Columns2 size={13} />
-          </button>
-        </div>
+        <button type="button" title="옆 창으로 분할 열기"
+          className={`${iconButton} absolute right-1 top-0.5 invisible group-hover:visible group-focus-within:visible`}
+          onClick={event => {
+            event.stopPropagation();
+            openSession(sess, 'h');
+          }}>
+          <Columns2 size={12.5} />
+        </button>
       </div>
     );
   };
 
   return (
-    <div className="flex flex-col">
-      <div className="sticky top-0 z-10 -mx-2 px-2 pt-2.5 pb-2 border-b" style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}>
+    <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+      <div className="shrink-0 px-2.5 pt-0.5 pb-2 border-b border-[var(--border)] relative z-10">
         <div className="flex items-center gap-1 text-[var(--fg-soft)]">
-          <button
-            type="button"
-            onClick={() => ctx.workspace.openTab('chat')}
-            className="flex flex-1 h-8 items-center gap-2 px-2.5 rounded-lg border text-[12.5px] font-medium cursor-pointer transition-colors border-[var(--border)] hover:border-[var(--border-strong)]"
-            style={{ background: 'var(--card)', boxShadow: 'var(--shadow-sm, none)', color: 'var(--fg)' }}
-            title="새 대화 (⌘N)"
-          >
-            <Plus size={15} />
-            <span>새 대화</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              if (filterOpen) setFilterQuery('');
-              setFilterOpen(!filterOpen);
-            }}
-            aria-expanded={filterOpen}
-            className="grid place-items-center h-8 w-8 rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--fg)] aria-expanded:bg-[var(--surface-active)] aria-expanded:text-[var(--fg)]"
-            title="프로젝트·대화 검색"
-            aria-label="프로젝트·대화 검색"
-          >
-            <Search size={15} />
-          </button>
+          <div className="flex flex-1 min-w-0 h-7 items-center gap-1.5 px-2 rounded-md border border-[var(--border)] focus-within:border-[var(--border-strong)] text-[var(--muted)]">
+            <Search size={12.5} className="shrink-0" />
+            <input ref={filterInputRef} value={filterQuery} placeholder="Search" aria-label="프로젝트·대화 검색"
+              className="min-w-0 flex-1 bg-transparent outline-none text-[12px] text-[var(--fg)]"
+              onChange={event => setFilterQuery(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === 'Escape') {
+                  event.stopPropagation();
+                  setFilterQuery('');
+                }
+              }} />
+            {filterQuery && (
+              <button type="button" aria-label="검색어 지우기" className="cursor-pointer hover:text-[var(--fg)]"
+                onClick={() => {
+                  setFilterQuery('');
+                  filterInputRef.current?.focus();
+                }}><X size={11} /></button>
+            )}
+          </div>
+          {!orchestration && (
+            <button type="button" className={`${iconButton} relative`}
+              title={`세션 필터: ${filterLabels[filterMode]} → ${filterLabels[filterCycle[filterMode]]}`}
+              onClick={() => setFilterMode(filterCycle[filterMode])}>
+              <FilterLinesIcon size={15} />
+              {filterMode !== 'all' && <span className="absolute -bottom-1 text-[8px] leading-none">{filterLabels[filterMode]}</span>}
+            </button>
+          )}
           <div ref={projectMenuWrapRef} className="relative">
             <button
               type="button"
               onClick={() => setProjectMenuOpen((v) => !v)}
               aria-expanded={projectMenuOpen}
-              className="grid place-items-center h-8 w-8 rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--fg)] aria-expanded:bg-[var(--surface-active)] aria-expanded:text-[var(--fg)]"
+              className={iconButton}
               title="새 프로젝트 (⌘⇧N)"
               aria-label="새 프로젝트"
             >
-              <FolderPlus size={16} />
+              <WorkspacePlusIcon size={15} />
             </button>
 
             {projectMenuOpen && (
@@ -689,6 +717,9 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
               </div>
             )}
           </div>
+          <button type="button" className={iconButton} title="새 대화 (⌘N)" onClick={() => ctx.workspace.openTab('chat')}>
+            <ComposeIcon size={15} />
+          </button>
         </div>
         <div className="mt-2 flex rounded-lg bg-[var(--surface-active)] p-0.5 text-[12px]">
           {(['projects', 'orchestration'] as const).map(viewMode => (
@@ -699,12 +730,12 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
               onClick={() => void ctx.config.set({ viewMode })}
               className="flex flex-1 items-center justify-center gap-1 h-7 rounded-md cursor-pointer text-[var(--muted)] hover:text-[var(--fg)] aria-pressed:bg-[var(--card)] aria-pressed:text-[var(--fg)] aria-pressed:shadow-sm"
             >
-              {viewMode === 'projects' ? '프로젝트' : (
+              {viewMode === 'projects' ? '세션' : (
                 <>
-                  오케 계층
-                  {counts.runningCount > 0 && <span className="text-[10px] text-[var(--accent)]" title="실행 중">∙ {counts.runningCount}</span>}
-                  {counts.attentionCount > 0 && <span className="desk-orch-chip text-[var(--warn)]" title="승인 필요">{counts.attentionCount}</span>}
-                  {counts.failedCount > 0 && <span className="desk-orch-chip text-[var(--danger)]" title="실패">{counts.failedCount}</span>}
+                  <BranchGlyphIcon size={12} /> 오케 계층
+                  {counts.runningCount > 0 && <span className="text-[10px] text-[var(--fg-soft)]" title="실행 중">∙ {counts.runningCount}</span>}
+                  {counts.attentionCount > 0 && <span className="desk-orch-chip text-[var(--sig-amber)]" title="승인 필요">{counts.attentionCount}</span>}
+                  {counts.failedCount > 0 && <span className="desk-orch-chip text-[var(--sig-red)]" title="실패">{counts.failedCount}</span>}
                 </>
               )}
             </button>
@@ -712,334 +743,384 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         </div>
         {orchestration && (
           <div className="mt-1.5 flex items-center gap-1 text-[11px] text-[var(--muted)]">
-            <button type="button" aria-pressed={leadOnly} className="desk-orch-toggle"
+            <button type="button" aria-pressed={leadOnly} className="rounded px-1.5 py-1 cursor-pointer hover:bg-[var(--surface-active)] aria-pressed:bg-[var(--surface-active)] aria-pressed:text-[var(--fg)]"
               onClick={() => void ctx.config.set({ leadOnly: !leadOnly })}>리드만</button>
-            <button type="button" aria-pressed={autoExpandAttention} className="desk-orch-toggle"
+            <button type="button" aria-pressed={autoExpandAttention} className="rounded px-1.5 py-1 cursor-pointer hover:bg-[var(--surface-active)] aria-pressed:bg-[var(--surface-active)] aria-pressed:text-[var(--fg)]"
               onClick={() => void ctx.config.set({ autoExpandAttention: !autoExpandAttention })}>막힘 자동펼침</button>
             <button type="button" onClick={openBoard} title="오케 보드 열기 (⌘⇧O)" aria-label="오케 보드 열기"
               className="ml-auto rounded-md p-1.5 cursor-pointer hover:bg-[var(--surface-active)] hover:text-[var(--fg)]">
-              <Network size={14} />
+              <SwarmIcon size={14} />
             </button>
-          </div>
-        )}
-        {filterOpen && (
-          <div
-            className="mt-2 flex items-center gap-1.5 h-7.5 px-2 py-1 rounded-lg border text-[12px]"
-            style={{ background: 'var(--card)', borderColor: 'var(--border-strong)' }}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.stopPropagation();
-                setFilterQuery('');
-                setFilterOpen(false);
-              }
-            }}
-          >
-            <Search size={12} style={{ color: 'var(--muted)' }} className="shrink-0" />
-            <input
-              ref={filterInputRef}
-              type="text"
-              value={filterQuery}
-              onChange={(e) => setFilterQuery(e.target.value)}
-              placeholder="프로젝트·대화 검색..."
-              aria-label="프로젝트·대화 검색"
-              className="flex-1 min-w-0 bg-transparent outline-none text-[var(--fg)]"
-            />
-            {filterQuery && (
-              <button
-                type="button"
-                onClick={() => {
-                  setFilterQuery('');
-                  filterInputRef.current?.focus();
-                }}
-                aria-label="검색어 지우기"
-                className="p-0.5 rounded hover:bg-[var(--surface)] cursor-pointer text-[var(--muted)]"
-              >
-                <X size={11} />
-              </button>
-            )}
           </div>
         )}
       </div>
 
       {orchestration ? (
-        <HierarchyTree
-          hierarchy={hierarchy}
-          leadOnly={leadOnly}
-          autoExpandAttention={autoExpandAttention}
-          activeTabId={activeTab?.id}
-          query={filterQuery}
-          openBoard={openBoard}
-          onOpen={({ tab, summary, task }) => {
-            if (tab) {
-              ctx.workspace.focusTab(tab.groupId, tab.tabId);
-              void ctx.commands.execute('pane-chat:sync-session', { sessionId: tab.state.sessionId });
-              if (!task) {
-                void refreshSessions();
-                void ctx.services.get<OrchestratorActivityService>('orchestrator:activity')?.refresh();
-              }
-            } else if (!task && summary) openSession(summary);
-            else openBoard();
-          }}
-        />
-      ) : <>
-      <div>
-        <div className="flex items-center justify-between px-2 h-7 text-[11px] font-semibold tracking-[0.01em] uppercase text-[var(--muted)]">
-          <span>프로젝트 <span className="num">{projectGroups.length}</span></span>
-          <button
-            type="button"
-            onClick={() => void refreshAll()}
-            className="p-1 rounded hover:bg-[var(--surface-active)] hover:text-[var(--fg)] cursor-pointer"
-            title="새로고침"
-            aria-label="새로고침"
-          >
-            <RefreshCw size={12} className={loadingSessions ? 'animate-spin' : ''} />
-          </button>
+        <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 py-1.5">
+          <HierarchyTree
+            hierarchy={hierarchy}
+            leadOnly={leadOnly}
+            autoExpandAttention={autoExpandAttention}
+            activeTabId={activeTab?.id}
+            query={filterQuery}
+            openBoard={openBoard}
+            onOpen={({ tab, summary, task }) => {
+              if (tab) {
+                ctx.workspace.focusTab(tab.groupId, tab.tabId);
+                void ctx.commands.execute('pane-chat:sync-session', { sessionId: tab.state.sessionId });
+                if (!task) {
+                  void refreshSessions();
+                  void ctx.services.get<OrchestratorActivityService>('orchestrator:activity')?.refresh();
+                }
+              } else if (!task && summary) openSession(summary);
+              else openBoard();
+            }}
+          />
         </div>
+      ) : (
+        <>
+          <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 py-1.5">
+            {working.length > 0 && (
+              <FeedSection label="Working" count={working.length} collapsed={workingCollapsed}
+                onToggle={() => setWorkingCollapsed(value => !value)}>
+                {working.map(entry => renderSessionRow(entry))}
+              </FeedSection>
+            )}
+            {recent.map(entry => renderSessionRow(entry))}
+            {settled.length > 0 && (
+              <FeedSection label="Settled" count={settled.length} collapsed={settledCollapsed}
+                onToggle={() => setSettledCollapsed(value => !value)}>
+                {settled.map(entry => renderSessionRow(entry))}
+              </FeedSection>
+            )}
+            {!matches.size && (
+              <div className="px-2 py-3 text-[12px] text-[var(--muted)]">
+                {loadingSessions ? '불러오는 중…' : query || filterMode !== 'all' ? '일치하는 대화가 없습니다.' : '저장된 대화가 없습니다.'}
+              </div>
+            )}
+          </div>
+          {cfg.showWorkspaceDock !== false && (
+            <WorkspaceDock count={visibleGroups.length} loading={loadingSessions}
+              onRefresh={() => void refreshAll()} onCreate={() => openProjectModal({ mode: 'create' })}>
+              {visibleGroups.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => openProjectModal({ mode: 'create' })}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[12px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  <FolderPlus size={13} />
+                  <span>{filterQuery ? '일치하는 프로젝트 없음' : '새 프로젝트 만들기...'}</span>
+                </button>
+              ) : (
+                <div className="space-y-1">
+                  {visibleGroups.map((pg) => {
+                    const attention = pg.items.some(item => item.status === 'attention');
+                    const live = attention || pg.items.some(item => item.status === 'running');
+                    const targetCwd = pg.resolvedCwd || pg.folders[0];
+                    const extraDirs = pg.folders.length > 1 ? pg.folders.slice(1) : [];
+                    const isCollapsed = Boolean(collapsedKeys[pg.key]) && !query;
+                    const openNewChatInProject = (split?: SplitDir) => {
+                      const paneChatCfg = usePluginConfigStore.getState().configsByPlugin[
+                        BUILTIN_PLUGIN_IDS.PANE_CHAT
+                      ] as { defaultCwd?: string } | undefined;
+                      const defaultFallbackCwd =
+                        (typeof paneChatCfg?.defaultCwd === 'string' && paneChatCfg.defaultCwd.trim()) ||
+                        window.deskKernel?.env.homeDir ||
+                        '/';
+                      const effectiveCwd = targetCwd || defaultFallbackCwd;
+                      const init: Record<string, unknown> = {
+                        cwd: effectiveCwd,
+                        inheritCwd: false,
+                        ...(extraDirs.length > 0 ? { addDirs: extraDirs } : {}),
+                        projectLabel: pg.label,
+                      };
+                      ctx.workspace.openTab('chat', init, split ? { split } : undefined);
+                    };
 
-        {projectGroups.length === 0 ? (
-          <button
-            type="button"
-            onClick={() => openProjectModal({ mode: 'create' })}
-            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[12px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
-            style={{ color: 'var(--muted)' }}
-          >
-            <FolderPlus size={13} />
-            <span>{filterQuery ? '일치하는 프로젝트 없음' : '새 프로젝트 만들기...'}</span>
-          </button>
-        ) : (
-          <div className="space-y-1">
-            {projectGroups.map((pg) => {
-              const targetCwd = pg.resolvedCwd || pg.folders[0];
-              const extraDirs = pg.folders.length > 1 ? pg.folders.slice(1) : [];
-              const isCollapsed = Boolean(collapsedKeys[pg.key]) && !filterQuery.trim();
-              const openNewChatInProject = (split?: SplitDir) => {
-                const paneChatCfg = usePluginConfigStore.getState().configsByPlugin[
-                  BUILTIN_PLUGIN_IDS.PANE_CHAT
-                ] as { defaultCwd?: string } | undefined;
-                const defaultFallbackCwd =
-                  (typeof paneChatCfg?.defaultCwd === 'string' && paneChatCfg.defaultCwd.trim()) ||
-                  window.deskKernel?.env.homeDir ||
-                  '/';
-                const effectiveCwd = targetCwd || defaultFallbackCwd;
-                const init: Record<string, unknown> = {
-                  cwd: effectiveCwd,
-                  inheritCwd: false,
-                  ...(extraDirs.length > 0 ? { addDirs: extraDirs } : {}),
-                  projectLabel: pg.label,
-                };
-                ctx.workspace.openTab('chat', init, split ? { split } : undefined);
-              };
-
-              return (
-                <div key={pg.key} className="space-y-0.5">
-                  <div
-                    onClick={() => {
-                      if (pg.items.length > 0) {
-                        toggleProjectCollapsed(pg.key);
-                      } else {
-                        openNewChatInProject();
-                      }
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      ctx.ui.showContextMenu(e.clientX, e.clientY, [
-                        {
-                          type: 'item',
-                          label: `${pg.label}에서 새 대화`,
-                          icon: <MessageSquare size={13} />,
-                          onSelect: () => openNewChatInProject(),
-                        },
-                        {
-                          type: 'item',
-                          label: '오른쪽 분할로 새 대화',
-                          icon: <Columns2 size={13} />,
-                          onSelect: () => openNewChatInProject('h'),
-                        },
-                        { type: 'separator' },
-                        ...(pg.projectRecord
-                          ? [
-                              {
-                                type: 'item' as const,
-                                label: '프로젝트 편집...',
-                                icon: <Pencil size={13} />,
-                                onSelect: () =>
-                                  openProjectModal({
-                                    mode: 'edit',
-                                    project: pg.projectRecord,
-                                  }),
-                              },
-                            ]
-                          : targetCwd
-                            ? [
-                                {
-                                  type: 'item' as const,
-                                  label: '공용 프로젝트로 저장...',
-                                  icon: <FolderPlus size={13} />,
-                                  onSelect: () =>
-                                    openProjectModal({
-                                      mode: 'create',
-                                      initialName: pg.label,
-                                      initialFolders: [targetCwd],
-                                      initialFolderMode: 'existing',
-                                    }),
-                                },
-                              ]
-                            : []),
-                        ...(targetCwd
-                          ? [
-                              {
-                                type: 'item' as const,
-                                label: 'Finder에서 열기',
-                                icon: <FolderOpen size={13} />,
-                                onSelect: () =>
-                                  void ctx.rpc.invoke(SIDEBAR_WORKSPACE_RPC.SHOW_IN_FOLDER, {
-                                    targetPath: targetCwd,
-                                  }),
-                              },
-                            ]
-                          : []),
-                        ...(pg.projectRecord
-                          ? [
-                              { type: 'separator' as const },
-                              {
-                                type: 'item' as const,
-                                label: '프로젝트 삭제',
-                                icon: <Trash2 size={13} />,
-                                danger: true,
-                                onSelect: () =>
-                                  void handleDeleteProject(pg.projectRecord!, pg.pinnedFolderPath),
-                              },
-                            ]
-                          : pg.pinnedFolderPath
-                            ? [
-                                { type: 'separator' as const },
-                                {
-                                  type: 'item' as const,
-                                  label: '프로젝트 목록에서 제거',
-                                  icon: <Trash2 size={13} />,
-                                  danger: true,
-                                  onSelect: () => void handleRemovePinnedFolder(pg.pinnedFolderPath!),
-                                },
-                              ]
-                            : []),
-                      ]);
-                    }}
-                    className="group flex h-8 items-center gap-2 px-2 text-[12.5px] font-medium rounded-lg cursor-pointer transition-colors text-[var(--fg-soft)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)]"
-                  >
-                    <button
-                      type="button"
-                      aria-expanded={pg.items.length > 0 ? !isCollapsed : undefined}
-                      className="flex flex-1 items-center gap-2 min-w-0 text-left cursor-pointer"
-                    >
-                      <span className="flex items-center gap-1 shrink-0 text-[var(--muted)]">
-                        {pg.items.length > 0 && (
-                          isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />
-                        )}
-                        {pg.items.length > 0 && !isCollapsed ? <FolderOpen size={14} /> : <Folder size={14} />}
-                      </span>
-                      <span
-                        className="truncate"
-                        title={(
-                          pg.folders.length > 1
-                            ? `${pg.label} (${pg.folders.length}개 폴더)\n${pg.folders.join('\n')}`
-                            : targetCwd || pg.label
-                        ).normalize('NFC')}
-                      >
-                        {pg.label}
-                      </span>
-                      {pg.folders.length > 1 && (
-                        <span
-                          className="text-[10px] px-1 rounded num shrink-0"
-                          style={{ background: 'var(--surface)', color: 'var(--muted)' }}
-                        >
-                          {pg.folders.length}
-                        </span>
-                      )}
-                    </button>
-
-                    {isCollapsed && pg.items.length > 0 && (
-                      <span className="text-[10.5px] num px-1 rounded bg-[var(--surface)] text-[var(--muted)] group-hover:hidden group-focus-within:hidden">
-                        {pg.items.length}
-                      </span>
-                    )}
-                    <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
-                      {pg.projectRecord && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openProjectModal({ mode: 'edit', project: pg.projectRecord });
-                          }}
-                          className="grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer"
-                          style={{ color: 'var(--muted)' }}
-                          title="프로젝트 편집"
-                        >
-                          <Pencil size={11} />
-                        </button>
-                      )}
-                      {(pg.projectRecord || pg.pinnedFolderPath) && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (pg.projectRecord) {
-                              void handleDeleteProject(pg.projectRecord, pg.pinnedFolderPath);
-                            } else if (pg.pinnedFolderPath) {
-                              void handleRemovePinnedFolder(pg.pinnedFolderPath);
+                    return (
+                      <div key={pg.key} className="space-y-0.5">
+                        <div
+                          onClick={() => {
+                            if (pg.items.length > 0) {
+                              toggleProjectCollapsed(pg.key);
+                            } else {
+                              openNewChatInProject();
                             }
                           }}
-                          className="grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer"
-                          style={{ color: 'var(--muted)' }}
-                          title={pg.projectRecord ? '프로젝트 삭제' : '프로젝트 목록에서 제거'}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            ctx.ui.showContextMenu(e.clientX, e.clientY, [
+                              {
+                                type: 'item',
+                                label: `${pg.label}에서 새 대화`,
+                                icon: <MessageSquare size={13} />,
+                                onSelect: () => openNewChatInProject(),
+                              },
+                              {
+                                type: 'item',
+                                label: '오른쪽 분할로 새 대화',
+                                icon: <Columns2 size={13} />,
+                                onSelect: () => openNewChatInProject('h'),
+                              },
+                              { type: 'separator' },
+                              ...(pg.projectRecord
+                                ? [
+                                    {
+                                      type: 'item' as const,
+                                      label: '프로젝트 편집...',
+                                      icon: <Pencil size={13} />,
+                                      onSelect: () =>
+                                        openProjectModal({
+                                          mode: 'edit',
+                                          project: pg.projectRecord,
+                                        }),
+                                    },
+                                  ]
+                                : targetCwd
+                                  ? [
+                                      {
+                                        type: 'item' as const,
+                                        label: '공용 프로젝트로 저장...',
+                                        icon: <FolderPlus size={13} />,
+                                        onSelect: () =>
+                                          openProjectModal({
+                                            mode: 'create',
+                                            initialName: pg.label,
+                                            initialFolders: [targetCwd],
+                                            initialFolderMode: 'existing',
+                                          }),
+                                      },
+                                    ]
+                                  : []),
+                              ...(targetCwd
+                                ? [
+                                    {
+                                      type: 'item' as const,
+                                      label: 'Finder에서 열기',
+                                      icon: <FolderOpen size={13} />,
+                                      onSelect: () =>
+                                        void ctx.rpc.invoke(SIDEBAR_WORKSPACE_RPC.SHOW_IN_FOLDER, {
+                                          targetPath: targetCwd,
+                                        }),
+                                    },
+                                  ]
+                                : []),
+                              ...(pg.projectRecord
+                                ? [
+                                    { type: 'separator' as const },
+                                    {
+                                      type: 'item' as const,
+                                      label: '프로젝트 삭제',
+                                      icon: <Trash2 size={13} />,
+                                      danger: true,
+                                      onSelect: () =>
+                                        void handleDeleteProject(pg.projectRecord!, pg.pinnedFolderPath),
+                                    },
+                                  ]
+                                : pg.pinnedFolderPath
+                                  ? [
+                                      { type: 'separator' as const },
+                                      {
+                                        type: 'item' as const,
+                                        label: '프로젝트 목록에서 제거',
+                                        icon: <Trash2 size={13} />,
+                                        danger: true,
+                                        onSelect: () => void handleRemovePinnedFolder(pg.pinnedFolderPath!),
+                                      },
+                                    ]
+                                  : []),
+                            ]);
+                          }}
+                          className="group flex h-7 items-center gap-1.5 px-2 text-[12px] font-medium rounded-lg cursor-pointer transition-colors text-[var(--fg-soft)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)]"
                         >
-                          <Trash2 size={11} />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openNewChatInProject();
-                        }}
-                        className="grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer"
-                        style={{ color: 'var(--muted)' }}
-                        title={`${pg.label}에서 새 대화`}
-                        aria-label={`${pg.label}에서 새 대화`}
-                      >
-                        <Plus size={13} />
-                      </button>
-                    </div>
-                  </div>
-                  {!isCollapsed && pg.items.length > 0 && (
-                    <div className="ml-3 pl-2 border-l space-y-0.5" style={{ borderColor: 'var(--border)' }}>
-                      {pg.items.map(renderSessionRow)}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+                          <button
+                            type="button"
+                            aria-expanded={pg.items.length > 0 ? !isCollapsed : undefined}
+                            className="flex flex-1 items-center gap-2 min-w-0 text-left cursor-pointer"
+                          >
+                            <span className="flex items-center gap-1 shrink-0 text-[var(--muted)]">
+                              {pg.items.length > 0 && (
+                                isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />
+                              )}
+                              <WorkspaceGlyph name={pg.label} path={targetCwd} />
+                            </span>
+                            <span
+                              className="truncate"
+                              title={(
+                                pg.folders.length > 1
+                                  ? `${pg.label} (${pg.folders.length}개 폴더)\n${pg.folders.join('\n')}`
+                                  : targetCwd || pg.label
+                              ).normalize('NFC')}
+                            >
+                              {pg.label}
+                            </span>
+                            {pathHints[pg.key] && <span className="truncate text-[10px] font-normal text-[var(--muted)]">{pathHints[pg.key]}</span>}
+                            {live && <span className="size-1.5 rounded-full shrink-0"
+                              style={{ background: attention ? 'var(--sig-amber)' : 'var(--fg-soft)' }} />}
+                          </button>
 
-      {(standaloneSessions.length > 0 || projectGroups.length === 0) && (
-        <div className="mt-3">
-          <div className="flex items-center px-2 h-7 text-[11px] font-semibold tracking-[0.01em] uppercase text-[var(--muted)]">
-            대화
-          </div>
-          {standaloneSessions.length === 0 ? (
-            <div className="px-2.5 py-3 text-[12px]" style={{ color: 'var(--muted)' }}>
-              {filterQuery.trim() ? '일치하는 대화가 없습니다.' : '저장된 대화가 없습니다.'}
-            </div>
-          ) : (
-            <div className="space-y-0.5">{standaloneSessions.map(renderSessionRow)}</div>
+                          {pg.items.length > 0 && (
+                            <span className="text-[10.5px] num px-1 rounded bg-[var(--surface)] text-[var(--muted)] group-hover:hidden group-focus-within:hidden">
+                              {pg.items.length}
+                            </span>
+                          )}
+                          <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
+                            {pg.projectRecord && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openProjectModal({ mode: 'edit', project: pg.projectRecord });
+                                }}
+                                className="grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer"
+                                style={{ color: 'var(--muted)' }}
+                                title="프로젝트 편집"
+                              >
+                                <Pencil size={11} />
+                              </button>
+                            )}
+                            {(pg.projectRecord || pg.pinnedFolderPath) && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (pg.projectRecord) {
+                                    void handleDeleteProject(pg.projectRecord, pg.pinnedFolderPath);
+                                  } else if (pg.pinnedFolderPath) {
+                                    void handleRemovePinnedFolder(pg.pinnedFolderPath);
+                                  }
+                                }}
+                                className="grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer"
+                                style={{ color: 'var(--muted)' }}
+                                title={pg.projectRecord ? '프로젝트 삭제' : '프로젝트 목록에서 제거'}
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openNewChatInProject();
+                              }}
+                              className="grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer"
+                              style={{ color: 'var(--muted)' }}
+                              title={`${pg.label}에서 새 대화`}
+                              aria-label={`${pg.label}에서 새 대화`}
+                            >
+                              <Plus size={13} />
+                            </button>
+                          </div>
+                        </div>
+                        {!isCollapsed && pg.items.length > 0 && (
+                          <div className="ml-3 pl-2 border-l space-y-0.5" style={{ borderColor: 'var(--border)' }}>
+                            {pg.items.map(item => renderSessionRow(item, true))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </WorkspaceDock>
           )}
-        </div>
+        </>
       )}
-      </>}
     </div>
   );
 };
+
+function FeedSection({ label, count, collapsed, onToggle, children }: React.PropsWithChildren<{
+  label: string;
+  count: number;
+  collapsed: boolean;
+  onToggle: () => void;
+}>) {
+  return (
+    <section>
+      <button type="button" aria-expanded={!collapsed} onClick={onToggle}
+        className="flex w-full h-7 items-center gap-1 px-1.5 cursor-pointer text-[11px] text-[var(--muted)] hover:text-[var(--fg)]">
+        {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+        {label} <span className="tabular-nums">{count}</span>
+      </button>
+      {!collapsed && children}
+    </section>
+  );
+}
+
+const dockHeightKey = 'agy-desk:sidebar-ws-dock-height';
+const clampHeight = (height: number) => Math.max(110, Math.min(380, height));
+
+function WorkspaceDock({ count, loading, onRefresh, onCreate, children }: React.PropsWithChildren<{
+  count: number;
+  loading: boolean;
+  onRefresh: () => void;
+  onCreate: () => void;
+}>) {
+  const [wsDockCollapsed, setCollapsed] = useState(false);
+  const [height, setHeight] = useState(() => {
+    const saved = Number(localStorage.getItem(dockHeightKey) ?? 196);
+    return Number.isFinite(saved) ? clampHeight(saved) : 196;
+  });
+  const [drag, setDrag] = useState<{ y: number; height: number } | null>(null);
+  useEffect(() => {
+    if (!drag) localStorage.setItem(dockHeightKey, String(height));
+  }, [height, drag]);
+
+  return (
+    <>
+      <div className={`desk-sidebar-split-handle ${drag ? 'dragging' : ''}`}
+        role="separator" aria-label="작업공간 높이" aria-orientation="horizontal"
+        aria-valuemin={110} aria-valuemax={380} aria-valuenow={height} tabIndex={wsDockCollapsed ? -1 : 0}
+        style={{ touchAction: 'none', cursor: wsDockCollapsed ? 'default' : 'row-resize' }}
+        onKeyDown={event => {
+          if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+          event.preventDefault();
+          setHeight(clampHeight(height + (event.key === 'ArrowUp' ? 10 : -10)));
+        }}
+        onPointerDown={event => {
+          if (wsDockCollapsed || event.button !== 0 || !event.isPrimary) return;
+          event.preventDefault();
+          event.currentTarget.setPointerCapture(event.pointerId);
+          setDrag({ y: event.clientY, height });
+        }}
+        onPointerMove={event => {
+          if (drag && event.currentTarget.hasPointerCapture(event.pointerId)) {
+            setHeight(clampHeight(drag.height + drag.y - event.clientY));
+          }
+        }}
+        onLostPointerCapture={() => setDrag(null)}
+      />
+      <section className="flex flex-col shrink-0 min-h-0 max-h-[80%] text-[var(--muted)]"
+        style={{ height: wsDockCollapsed ? 30 : height, background: 'var(--sidebar-dock-bg)' }}>
+        <div className="flex items-center h-[30px] px-2.5 shrink-0 gap-1">
+          <button type="button" aria-expanded={!wsDockCollapsed} onClick={() => setCollapsed(value => !value)}
+            className="flex flex-1 items-center gap-1.5 text-[11px] font-medium cursor-pointer hover:text-[var(--fg)]">
+            {wsDockCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+            작업공간 <span className="tabular-nums">{count}</span>
+          </button>
+          <button type="button" className={iconButton} onClick={onRefresh} title="새로고침">
+            <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
+          </button>
+          <button type="button" className={iconButton} onClick={onCreate} title="새 프로젝트">
+            <Plus size={14} />
+          </button>
+        </div>
+        {!wsDockCollapsed && (
+          <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-1.5 pb-1.5">{children}</div>
+        )}
+      </section>
+    </>
+  );
+}
+
+function StatusIcon({ status }: { status: keyof typeof statusColors }) {
+  if (status === 'running') return <DashedSpinnerIcon size={12} />;
+  if (status === 'attention' || status === 'failed') return <ShieldAlertIcon size={12} />;
+  if (status === 'completed' || status === 'done') return <CheckCircleIcon size={12} />;
+  return null;
+}
 
 const EMPTY_CHAT: Readonly<Record<string, ChatActivityEntry>> = {};
 
@@ -1072,11 +1153,11 @@ const roleLabels = {
 };
 const statusLabels = {
   attention: '승인 필요', failed: '실패', running: '실행 중', queued: '대기',
-  completed: '완료', cancelled: '취소', idle: '유휴',
+  done: '완료', completed: '완료', cancelled: '취소', idle: '유휴',
 };
 const statusColors = {
-  attention: 'var(--warn)', failed: 'var(--danger)', running: 'var(--accent)',
-  queued: 'var(--muted)', completed: 'var(--ok)', cancelled: 'var(--muted)', idle: 'var(--muted)',
+  attention: 'var(--sig-amber)', failed: 'var(--sig-red)', running: 'var(--fg-soft)',
+  queued: 'var(--muted)', done: 'var(--sig-green)', completed: 'var(--sig-green)', cancelled: 'var(--muted)', idle: 'var(--muted)',
 };
 
 function nodeProgress(node: HierarchyNode, now: number) {
@@ -1127,7 +1208,8 @@ function HierarchyTree({
 
     const locked = !!search || (autoExpandAttention && attentionCount > 0);
     const selected = !!node.tab && node.tab.tabId === activeTabId;
-    const provider = adapterBadgeMeta(task?.adapterId);
+    const nodeAdapterId = task?.adapterId || node.tab?.state?.adapterId || node.summary?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
+    const provider = getProviderBrandMeta(nodeAdapterId);
     const role = !task ? '리드' : branch ? '오케' : roleLabels[task.role];
     return (
       <div key={key} className="desk-orch-node">
@@ -1155,14 +1237,17 @@ function HierarchyTree({
             title={title + ' · ' + statusLabels[status] + (task ? ' · ' + provider.label : '')}
             className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] cursor-pointer"
           >
-            <span
-              className={'h-1.5 w-1.5 shrink-0 rounded-full' + (status === 'running' ? ' motion-safe:animate-pulse' : '')}
-              style={{ background: task ? provider.color : statusColors[status] }}
-              title={task ? provider.label : statusLabels[status]}
+            <ProviderIcon
+              adapterId={nodeAdapterId}
+              size={13}
+              tone="mono"
+              className="opacity-65"
+              title={provider.label}
             />
-            <span className="desk-orch-chip text-[var(--muted)]">{role}</span>
+            <span className="rounded bg-[var(--surface-active)] text-[10px] px-1 shrink-0 text-[var(--muted)]">{role}</span>
             <span className="truncate flex-1">{title}</span>
-            <span className={branch ? 'desk-orch-chip' : 'num shrink-0 text-[10.5px]'} style={{ color: statusColors[status] }}>
+            <span className="flex items-center gap-1 tabular-nums shrink-0 text-[10.5px]" style={{ color: statusColors[status] }}>
+              <StatusIcon status={status} />
               {nodeProgress(node, now)}
             </span>
           </button>
@@ -1190,8 +1275,8 @@ function HierarchyTree({
         <div className="px-2 py-3 leading-relaxed">
           멀티모델 협업(효율/성능)으로 대화를 시작하면 리드·워커 계층이 실시간으로 표시됩니다.
           <button type="button" onClick={openBoard}
-            className="mt-2 flex items-center gap-1.5 cursor-pointer text-[var(--accent)] hover:underline">
-            <Network size={13} />멀티모델 협업 열기
+            className="mt-2 flex items-center gap-1.5 cursor-pointer text-[var(--fg-soft)] hover:underline">
+            <SwarmIcon size={13} />멀티모델 협업 열기
           </button>
         </div>
       )}

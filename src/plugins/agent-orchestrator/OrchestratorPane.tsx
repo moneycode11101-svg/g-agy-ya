@@ -20,6 +20,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
+import { ProviderIcon } from '../../components/ProviderIcon';
 import {
   SchemaSettingsForm,
   type DeskClientContext,
@@ -1167,7 +1168,7 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: item.color }} />
+                          <ProviderIcon adapterId={item.id} size={15} tone="brand" />
                           <span className="text-[13.5px] font-bold truncate">{item.name}</span>
                         </div>
                         <div className="text-[11px] mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
@@ -1864,7 +1865,7 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
                                 {ROLE_LABELS[t.role] || t.role}
                               </span>
                               <span className="inline-flex items-center gap-1 text-[11.5px] font-medium">
-                                <span className="w-1.5 h-1.5 rounded-full" style={{ background: ad.color }} />
+                                <ProviderIcon adapterId={t.adapterId} size={12} tone="brand" />
                                 <span>{ad.label}</span>
                               </span>
                               <span className="text-[11px] font-mono truncate max-w-[160px]" style={{ color: 'var(--muted)' }}>
@@ -2039,7 +2040,7 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                                <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: ad.color }} />
+                                <ProviderIcon adapterId={selectedAdapter} size={12} tone="brand" />
                                 <span className="font-medium shrink-0">{ad.label}</span>
                                 {dec?.selected?.model && (
                                   <span className="font-mono text-[10.5px] truncate" style={{ color: 'var(--muted)' }}>

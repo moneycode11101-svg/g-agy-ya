@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ProviderIcon } from '../../components/ProviderIcon';
 import {
   AlertTriangle,
   ArrowRight,
@@ -1372,10 +1373,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                           boxShadow: active ? 'var(--shadow-sm)' : undefined,
                         }}
                       >
-                        <span
-                          className="w-2 h-2 rounded-full shrink-0"
-                          style={{ background: a.accentColor }}
-                        />
+                        <ProviderIcon adapterId={a.id} size={13} tone="brand" />
                         <span>{a.shortLabel}</span>
                       </button>
                     );
@@ -2355,10 +2353,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                         : `현재 엔진: ${currentAdapter?.displayName || adapterId}`
                     }
                   >
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{ background: currentAdapter?.accentColor || 'var(--accent)' }}
-                    />
+                    <ProviderIcon adapterId={adapterId} size={12} tone="brand" />
                     <span>{currentAdapter?.shortLabel || adapterId}</span>
                   </button>
                 )}

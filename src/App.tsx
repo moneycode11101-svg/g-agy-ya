@@ -249,7 +249,7 @@ export const App: React.FC = () => {
       >
         <div
           className={`h-full flex items-center justify-between px-3 shrink-0 transition-all ${
-            showSidebar ? 'w-[248px] border-r' : 'w-auto'
+            showSidebar ? 'w-[260px] border-r' : 'w-auto'
           }`}
           style={{
             background: showSidebar ? 'var(--sidebar)' : 'var(--bg)',
@@ -308,17 +308,17 @@ export const App: React.FC = () => {
       <div className="flex-1 min-h-0 flex">
         {showSidebar && (
           <aside
-            className="w-[248px] shrink-0 border-r flex flex-col select-none min-h-0"
+            className="w-[260px] shrink-0 border-r flex flex-col select-none min-h-0"
             style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}
             data-desk-slot="sidebar.section"
           >
-            <div className="empty:hidden px-2 pt-2 pb-1.5 space-y-0.5 shrink-0">
+            <div className="empty:hidden px-2.5 pt-2 pb-1.5 shrink-0">
               <SlotOutlet slotId="sidebar.section" zone="top" />
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 pb-3 flex flex-col">
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
               <SlotOutlet slotId="sidebar.section" zone="body" />
             </div>
-            <div className="px-2 py-1.5 border-t shrink-0 space-y-0.5" style={{ borderColor: 'var(--border)' }}>
+            <div className="h-9 px-2 border-t shrink-0 flex items-center gap-1" style={{ borderColor: 'var(--border)' }}>
               <SlotOutlet slotId="sidebar.section" zone="footer" />
             </div>
           </aside>

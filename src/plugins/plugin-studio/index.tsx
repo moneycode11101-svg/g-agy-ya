@@ -36,35 +36,21 @@ const SidebarStudioEntryButton: React.FC = () => {
     <button
       type="button"
       onClick={() => toggleStudio()}
-      className="w-full h-7 flex items-center justify-between gap-2 px-2 rounded-md text-[12px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+      className="relative shrink-0 h-[26px] w-[26px] inline-flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
       style={{
         background: isStudioFocused ? 'var(--surface-active)' : undefined,
-        color: isStudioFocused ? 'var(--fg)' : 'var(--fg-soft)',
-        fontWeight: isStudioFocused ? 600 : 500,
+        color: isStudioFocused ? 'var(--fg)' : 'var(--muted)',
       }}
-      title="라이브 플러그인 스튜디오 열기 (⌘⇧P)"
+      title={`라이브 플러그인 스튜디오 열기 (⌘⇧P) · 로컬 ${localCount}개 · 오류 ${errorCount}개`}
+      aria-label="플러그인 스튜디오"
     >
-      <span className="flex items-center gap-2 min-w-0">
-        <Blocks size={13.5} style={{ color: 'var(--accent)' }} className="shrink-0" />
-        <span className="truncate">플러그인 스튜디오</span>
-      </span>
-      <span className="flex items-center gap-1 shrink-0">
-        {localCount > 0 && (
-          <span
-            className="px-1.5 py-0.2 rounded text-[10px] font-mono"
-            style={{ background: 'color-mix(in srgb, #9333ea 14%, transparent)', color: '#9333ea' }}
-          >
-            +{localCount}
-          </span>
-        )}
-        {errorCount > 0 && (
-          <span
-            className="w-2 h-2 rounded-full animate-pulse"
-            style={{ background: 'var(--danger)' }}
-            title={`오류 플러그인 ${errorCount}개`}
-          />
-        )}
-      </span>
+      <Blocks size={13.5} />
+      {(errorCount > 0 || localCount > 0) && (
+        <span
+          className="w-1.5 h-1.5 rounded-full absolute top-1 right-1"
+          style={{ background: errorCount > 0 ? 'var(--sig-red)' : 'var(--fg-soft)' }}
+        />
+      )}
     </button>
   );
 };

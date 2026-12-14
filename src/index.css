@@ -3,6 +3,11 @@
 :root {
   --bg: #ffffff;
   --sidebar: #f7f7f9;
+  --sig-amber: #b47818;
+  --sig-green: #2c8a5a;
+  --sig-red: #b54545;
+  --sidebar-dock-bg: color-mix(in srgb, var(--sidebar) 95%, #0f172a 5%);
+  --sidebar-bar-fill: color-mix(in srgb, var(--fg) 34%, transparent);
   --surface: #f1f2f5;
   --surface-active: rgba(15, 23, 42, 0.06);
   --card: #ffffff;
@@ -26,8 +31,21 @@
   --shadow-tab: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05);
 }
 
+:root[data-theme="dark"] {
+  --sig-amber: #d4a04a;
+  --sig-green: #52b07f;
+  --sig-red: #c96262;
+  --sidebar-dock-bg: color-mix(in srgb, var(--sidebar) 88%, #000000 12%);
+  --sidebar-bar-fill: color-mix(in srgb, var(--fg) 36%, transparent);
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
+    --sig-amber: #d4a04a;
+    --sig-green: #52b07f;
+    --sig-red: #c96262;
+    --sidebar-dock-bg: color-mix(in srgb, var(--sidebar) 88%, #000000 12%);
+    --sidebar-bar-fill: color-mix(in srgb, var(--fg) 36%, transparent);
     --bg: #0f1013;
     --sidebar: #15161a;
     --surface: #1c1e24;
@@ -219,17 +237,66 @@ body,
   background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
+@keyframes deskSpin {
+  to { transform: rotate(360deg); }
+}
+
+.desk-t3-spinner {
+  animation: deskSpin 1.5s linear infinite;
+}
+
+.desk-sidebar-split-handle {
+  height: 5px;
+  cursor: row-resize;
+  position: relative;
+  flex-shrink: 0;
+  background: transparent;
+}
+
+.desk-sidebar-split-handle::after {
+  content: "";
+  position: absolute;
+  inset: 2px 0;
+  background: var(--border);
+  transition: background 140ms;
+}
+
+.desk-sidebar-split-handle:hover::after,
+.desk-sidebar-split-handle.dragging::after {
+  background: var(--border-strong);
+}
+
 .desk-sidebar-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
-  mask-image: linear-gradient(to bottom, black 0, black calc(100% - 8px), rgba(0, 0, 0, 0.25));
+  --scroll-thumb: transparent;
 }
 
 .desk-sidebar-scroll:is(:hover, :focus-within) {
-  scrollbar-color: color-mix(in srgb, var(--fg) 16%, transparent) transparent;
+  --scroll-thumb: color-mix(in srgb, var(--fg) 16%, transparent);
+}
+
+.desk-sidebar-scroll::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+  background: transparent;
+}
+
+.desk-sidebar-scroll::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 2px;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .desk-sidebar-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .desk-t3-spinner {
+    animation: none;
+  }
+
   .desk-tab-strip, .desk-tab, .desk-tab *, .app-drag, .app-drag * {
     transition: none;
     scroll-behavior: auto;

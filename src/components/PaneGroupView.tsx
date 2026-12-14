@@ -551,6 +551,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
               const isDropTarget = tabDropTargetId === tab.id;
               const paneDef = paneTypesMap[tab.paneType];
               const Icon = paneDef?.icon || LayoutGrid;
+              const TabIcon = paneDef?.TabIcon;
               const TabBadge = paneDef?.TabBadge;
               const closeButton = !tab.pinned && !isEditing && (
                 <button
@@ -639,7 +640,13 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
                   )}
                   {tab.pinned && <Pin size={10} className="shrink-0 opacity-70" />}
                   <span className="shrink-0">
-                    <Icon size={12} />
+                    {TabIcon ? (
+                      <PluginErrorBoundary pluginId={tab.ownerPluginId} slotId="pane.type" compact>
+                        <TabIcon tab={tab} active={isActive} size={12} />
+                      </PluginErrorBoundary>
+                    ) : (
+                      <Icon size={12} />
+                    )}
                   </span>
 
                   {isEditing ? (
@@ -819,7 +826,9 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
                   <p className="p-2 text-xs text-[var(--muted)]">일치하는 탭이 없습니다.</p>
                 )}
                 {matchingTabs.map((tab) => {
-                  const Icon = paneTypesMap[tab.paneType]?.icon || LayoutGrid;
+                  const paneDef = paneTypesMap[tab.paneType];
+                  const Icon = paneDef?.icon || LayoutGrid;
+                  const TabIcon = paneDef?.TabIcon;
                   return (
                     <div
                       key={tab.id}
@@ -832,7 +841,15 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
                         aria-current={tab.id === activeTab?.id}
                         onClick={() => selectTab(tab)}
                       >
-                        <span className="shrink-0"><Icon size={13} /></span>
+                        <span className="shrink-0">
+                          {TabIcon ? (
+                            <PluginErrorBoundary pluginId={tab.ownerPluginId} slotId="pane.type" compact>
+                              <TabIcon tab={tab} active={tab.id === activeTab?.id} size={13} />
+                            </PluginErrorBoundary>
+                          ) : (
+                            <Icon size={13} />
+                          )}
+                        </span>
                         <span className="truncate">{tab.title}</span>
                       </button>
                       {tab.pinned ? (

@@ -1,4 +1,5 @@
 import React from 'react';
+import { ProviderIcon, getProviderBrandMeta } from '../../components/ProviderIcon';
 import { MessageSquare } from 'lucide-react';
 import {
   BUILTIN_PLUGIN_IDS,
@@ -325,30 +326,33 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
       <ChatPaneView {...props} ctx={ctx} />
     );
 
+    const ChatTabIcon: React.FC<{ tab: PaneTabRecord<ChatTabState>; active: boolean; size?: number }> = ({
+      tab,
+      size = 12,
+    }) => {
+      const running = useChatSessionStore((s) => Boolean(s.runningSessions[tab.state?.sessionId]));
+      return (
+        <ProviderIcon
+          adapterId={tab.state?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY}
+          size={size}
+          tone="brand"
+          className={running ? 'motion-safe:animate-pulse' : undefined}
+        />
+      );
+    };
+
     const ChatTabBadge: React.FC<{ tab: PaneTabRecord<ChatTabState>; active: boolean }> = ({ tab }) => {
       const running = useChatSessionStore((s) => Boolean(s.runningSessions[tab.state?.sessionId]));
-      const adapterId = tab.state?.adapterId || 'agent-agy';
-      const dotColor =
-        adapterId === 'agent-claude' ? '#d97706' : adapterId === 'agent-codex' ? '#10b981' : 'var(--accent)';
-      if (running) {
-        return (
-          <span
-            className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
-            style={{ background: dotColor }}
-            title="응답 생성 중"
-          />
-        );
-      }
-      if (adapterId === 'agent-claude' || adapterId === 'agent-codex') {
-        return (
-          <span
-            className="w-1.5 h-1.5 rounded-full shrink-0 opacity-75"
-            style={{ background: dotColor }}
-            title={adapterId === 'agent-claude' ? 'Claude Code' : 'Codex CLI'}
-          />
-        );
-      }
-      return null;
+      if (!running) return null;
+
+      const adapterId = tab.state?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
+      return (
+        <span
+          className="w-1.5 h-1.5 rounded-full motion-safe:animate-pulse shrink-0"
+          style={{ background: getProviderBrandMeta(adapterId).brandColor }}
+          title="응답 생성 중"
+        />
+      );
     };
 
     ctx.panes.registerType<ChatTabState>({
@@ -433,6 +437,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         }
         useChatSessionStore.getState().cleanupSession(sid);
       },
+      TabIcon: ChatTabIcon,
       TabBadge: ChatTabBadge,
       Component: BoundChatPane,
     });
