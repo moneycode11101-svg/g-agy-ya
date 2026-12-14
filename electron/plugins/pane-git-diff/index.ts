@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import { BrowserWindow, dialog } from 'electron';
+import { createWorktree, listWorktrees, removeWorktree, worktreePath } from './worktrees';
 import {
   BUILTIN_PLUGIN_IDS,
   type BuiltinPluginPackage,
@@ -54,7 +56,7 @@ export const paneGitDiffManifest: PluginManifest = {
     host: './electron/plugins/pane-git-diff/index.ts',
     client: './src/plugins/pane-git-diff/index.tsx',
   },
-  capabilities: ['process:spawn', 'fs:read'],
+  capabilities: ['process:spawn', 'fs:read', 'fs:write'],
   configSchema: paneGitDiffConfigSchema,
   contributes: {
     slots: ['pane.type', 'sidebar.section', 'settings.section'],
@@ -79,17 +81,18 @@ function runGitDiffSnapshot(cwd: string, diffBase: 'working' | 'head', filePath?
         return;
       }
       const branch = branchOut.trim();
-      execFile('git', ['status', '--short'], { cwd: dir }, (_stErr, statusOut) => {
+      execFile('git', ['-c', 'core.quotePath=false', 'status', '--short', '--no-renames'], { cwd: dir }, (_stErr, statusOut) => {
         const files: GitDiffFile[] = (statusOut || '')
           .split('\n')
           .map((l) => l.trimEnd())
           .filter(Boolean)
           .map((line) => ({
             status: line.slice(0, 2).trim() || 'M',
-            path: line.slice(3).trim(),
+            path: line.slice(3),
           }));
 
-        const diffArgs = diffBase === 'head' ? ['diff', 'HEAD', '--no-color'] : ['diff', '--no-color'];
+        const diffArgs = ['-c', 'core.quotePath=false', '--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/'];
+        if (diffBase === 'head') diffArgs.push('HEAD');
         if (filePath) diffArgs.push('--', filePath);
         execFile('git', diffArgs, { cwd: dir, maxBuffer: 2 * 1024 * 1024 }, (_dErr, diffOut) => {
           resolve({
@@ -105,8 +108,38 @@ function runGitDiffSnapshot(cwd: string, diffBase: 'working' | 'head', filePath?
   });
 }
 
+type TreeRequest = { cwd: string; slug: string };
+
+function requester(id: number) {
+  const win = BrowserWindow.getAllWindows().find(w => !w.isDestroyed() && w.webContents.id === id);
+  if (!win) throw new Error('앱 창에서만 요청할 수 있습니다.');
+  return win;
+}
+
+async function changeTree({ cwd, slug }: TreeRequest, callerId: number, remove: boolean) {
+  const win = requester(callerId);
+  worktreePath(cwd, slug);
+  if (!(await fs.promises.lstat(cwd)).isDirectory()) throw new Error('실제 저장소 폴더를 선택해 주세요.');
+  const root = await fs.promises.realpath(cwd);
+  const target = worktreePath(root, slug);
+  const { response } = await dialog.showMessageBox(win, {
+    type: remove ? 'warning' : 'question',
+    message: remove ? '격리 워크트리 폴더를 정리할까요?' : '현재 HEAD에서 새 워크트리를 만들까요?',
+    detail: target + '\n' + (remove ? '브랜치는 보존됩니다. 미커밋 또는 미추적 파일이 있으면 중단합니다.' : '새 브랜치: agy/' + slug),
+    buttons: ['취소', remove ? '폴더 삭제' : '생성'], defaultId: 0, cancelId: 0,
+  });
+  if (response !== 1 || win.isDestroyed() || await fs.promises.realpath(cwd) !== root) throw new Error('워크트리 변경을 취소했습니다.');
+  return remove ? removeWorktree(root, slug) : createWorktree(root, slug);
+}
+
 export const paneGitDiffHost: HostPluginModule = {
   activate(ctx) {
+    ctx.rpc.handle('pane-git-diff:worktree-list', ({ cwd }: { cwd: string }, caller) => {
+      requester(caller.webContentsId);
+      return listWorktrees(cwd);
+    });
+    ctx.rpc.handle('pane-git-diff:worktree-create', (req: TreeRequest, caller) => changeTree(req, caller.webContentsId, false));
+    ctx.rpc.handle('pane-git-diff:worktree-remove', (req: TreeRequest, caller) => changeTree(req, caller.webContentsId, true));
     ctx.rpc.handle<{ cwd: string; filePath?: string }, GitDiffSnapshot>(
       'pane-git-diff:snapshot',
       async ({ cwd, filePath }) => {

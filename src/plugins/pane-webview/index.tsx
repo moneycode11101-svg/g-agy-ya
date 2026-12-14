@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useReviewTools } from './useReviewTools';
 import {
   ArrowLeft,
   ArrowRight,
@@ -27,6 +28,7 @@ import {
 export interface WebviewTabState extends Record<string, unknown> {
   url: string;
   partition: string;
+  cwd?: string;
 }
 
 interface WebviewElement extends HTMLElement {
@@ -38,6 +40,7 @@ interface WebviewElement extends HTMLElement {
   reload: () => void;
   stop: () => void;
   getURL: () => string;
+  getWebContentsId: () => number;
   getTitle: () => string;
   openDevTools: () => void;
   isDevToolsOpened: () => boolean;
@@ -87,6 +90,15 @@ const configSchema: readonly ConfigFieldSchema[] = [
     defaultValue: 'http://localhost:5173',
     placeholder: 'http://localhost:5173',
     keywords: ['기본 url', 'localhost', '웹사이트', 'webview'],
+  },
+  {
+    key: 'reviewOrigins',
+    label: '요소·콘솔 첨부 허용 사이트',
+    description: '기본은 로컬 개발·테스트 사이트만 허용합니다. 추가할 HTTPS 원본 주소(경로 제외)를 쉼표로 구분해 입력하세요.',
+    group: '웹뷰 동작',
+    type: 'string',
+    defaultValue: '',
+    placeholder: 'https://preview.example.org',
   },
   {
     key: 'downloadDir',
@@ -143,6 +155,8 @@ function createWebviewComponent(ctx: DeskClientContext): React.FC<PaneComponentP
     const [canBack, setCanBack] = useState(false);
     const [canFwd, setCanFwd] = useState(false);
     const initialSrcRef = useRef(initialUrl);
+    const origins = usePluginConfigStore(s => s.configsByPlugin[BUILTIN_PLUGIN_IDS.PANE_WEBVIEW]?.reviewOrigins);
+    const review = useReviewTools(ctx, webviewRef, active, tab.id, tab.state.cwd, origins);
 
     useEffect(() => {
       const wv = webviewRef.current;
@@ -294,7 +308,7 @@ function createWebviewComponent(ctx: DeskClientContext): React.FC<PaneComponentP
           </button>
 
           <form
-            className="flex-1 flex items-center"
+            className="flex-1 min-w-0 flex items-center"
             onSubmit={(e) => {
               e.preventDefault();
               navigate(urlInput);
@@ -328,6 +342,7 @@ function createWebviewComponent(ctx: DeskClientContext): React.FC<PaneComponentP
             ))}
           </div>
 
+          {review.tools}
           <button
             type="button"
             onClick={toggleDevTools}
@@ -358,6 +373,7 @@ function createWebviewComponent(ctx: DeskClientContext): React.FC<PaneComponentP
             style: { display: 'flex', width: '100%', height: '100%' },
           })}
 
+          {review.overlay}
           {loadError && (
             <div
               className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center gap-3"
@@ -405,7 +421,10 @@ export const paneWebviewClient: ClientPluginModule = {
     const openUrlInWebviewTab = (rawUrl: string) => {
       const url = normalizeWebviewUrl(rawUrl);
       const layout = useLayoutStore.getState();
-      const webGroup = Object.values(layout.groups).find((g) => g.tabs.some((t) => t.paneType === 'webview'));
+      const focused = layout.groups[layout.focusedGroupId];
+      const cwd = focused?.tabs.find(t => t.id === focused.activeTabId)?.state.cwd;
+      const webGroup = Object.values(layout.groups).find(g =>
+        g.tabs.some(t => t.id === g.activeTabId && t.paneType === 'webview' && t.state.cwd === cwd));
       if (webGroup) {
         layout.addTabToGroup(webGroup.id, 'webview', { url });
       } else {
@@ -430,7 +449,7 @@ export const paneWebviewClient: ClientPluginModule = {
         const title = typeof init?.title === 'string' && init.title ? init.title : titleFromUrl(targetUrl);
         return {
           title,
-          state: { url: targetUrl, partition: 'persist:agy-desk-browser' },
+          state: { url: targetUrl, partition: 'persist:agy-desk-browser', cwd: typeof init?.cwd === 'string' ? init.cwd : undefined },
         };
       },
       matchOmnibox: (query) => {

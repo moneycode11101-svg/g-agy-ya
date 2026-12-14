@@ -1345,6 +1345,47 @@ describe('security: resolveDelegatedChatMode & evaluateMcpToolGate', () => {
     if (!restricted.allowed) assert.equal(restricted.code, 'forbidden_tool');
   });
 
+  it('does not extend the worker send_message exemption to session creation or transcript access', () => {
+    const onlyStatus = makeScope({ allowedTools: ['task_status'], parentTaskId: 'task-1' });
+    for (const toolName of [
+      'start_session', 'hand_off_to_session', 'list_sessions', 'get_session', 'list_events', 'search_session_transcripts',
+    ]) {
+      const blocked = evaluateMcpToolGate({ scope: onlyStatus, toolName, args: {} });
+      assert.equal(blocked.allowed, false, toolName);
+      if (!blocked.allowed) assert.equal(blocked.code, 'forbidden_tool');
+    }
+  });
+
+  it('applies the delegation depth ceiling to start_session and hand_off_to_session', () => {
+    for (const toolName of ['start_session', 'hand_off_to_session']) {
+      const args = { title: 'Fixture', initiation: 'offer', remaining_plan: 'Check tests' };
+      const denied = evaluateMcpToolGate({ scope: makeScope({ depth: 3, maxDepth: 3 }), toolName, args });
+      assert.equal(denied.allowed, false);
+      if (!denied.allowed) assert.equal(denied.code, 'max_depth_exceeded');
+    }
+  });
+
+  it('blocks session-task permission and directory expansion, invalid depths and duplicate work', () => {
+    for (const toolName of ['start_session', 'hand_off_to_session']) {
+      const body = toolName === 'start_session'
+        ? { initiation: 'user_asked', title: 'test', prompt: 'run checks' }
+        : { title: 'test', remaining_plan: 'run checks' };
+      for (const extra of [{ mode: 'turbo' }, { addDirs: ['..'] }, { use_worktree: true }]) {
+        const result = evaluateMcpToolGate({ scope: makeScope({ mode: 'plan' }), toolName, args: { ...body, ...extra } });
+        assert.equal(result.allowed, false);
+      }
+      for (const depth of [-1, 0.5, NaN, 4]) {
+        assert.equal(evaluateMcpToolGate({ scope: makeScope({ depth, maxDepth: 99 }), toolName, args: body }).allowed, false);
+      }
+      const duplicate = evaluateMcpToolGate({
+        scope: makeScope(), toolName, args: body,
+        hasActiveDuplicateDelegation: (id, hash) => id === 'sess-parent' && hash === hashDelegationPrompt('run  checks'),
+      });
+      assert.equal(duplicate.allowed, false);
+      if (!duplicate.allowed) assert.equal(duplicate.code, 'self_recursion_denied');
+    }
+  });
+
   it('grants send_message callback exemption only for delegated workers and logs audit entry', () => {
     const logs: Array<{ level: string; message: string }> = [];
 

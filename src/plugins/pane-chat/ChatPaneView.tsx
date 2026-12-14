@@ -62,6 +62,11 @@ import {
 } from './composerMentions';
 import { ModelPickerPopover } from './ModelPickerPopover';
 import { QuestionPromptCard } from './QuestionPromptCard';
+import { BtwQuickAskPopover } from './BtwQuickAskPopover';
+import { SessionActions } from './SessionActions';
+import { followTabLink, watchReviews } from './SessionTabs';
+import { btwQuestion, tabLinkId, type QuickAsk } from './sessionUx';
+import { ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
 import {
   useChatSessionStore,
   type ChatPromptDeliveryOption,
@@ -222,6 +227,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
 
   const [input, setInput] = useState(state.initialPrompt || '');
   const [authCode, setAuthCode] = useState('');
+  const [quickAsk, setQuickAsk] = useState<QuickAsk | null>(null);
   const [attachedImages, setAttachedImages] = useState<string[]>([]);
   const [attachedLinks, setAttachedLinks] = useState<AttachedWebLink[]>([]);
   const [mentionedConversations, setMentionedConversations] = useState<MentionedConversation[]>([]);
@@ -285,6 +291,21 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       void unsub();
     };
   }, [ctx.bus, groupId, tab.id]);
+
+  const appendDraft = React.useCallback((text: string) => {
+    const editor = textareaRef.current;
+    if (!editor || isComposingRef.current || editor.value.trimStart().startsWith('/')) return false;
+    setInput(prev => prev ? prev + '\n\n' + text : text);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+    return true;
+  }, []);
+
+  useEffect(() => {
+    const off = watchReviews(ctx, tab.id, appendDraft);
+    return () => { void off(); };
+  }, [ctx, tab.id, appendDraft]);
+
+  useEffect(() => { setQuickAsk(null); }, [sessionId]);
 
   // Consume one-shot initialPrompt (e.g. from X-Ray "Ask Agent") so it does not repeat on reload
   useEffect(() => {
@@ -441,6 +462,10 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     const seen = new Set(items.map((i) => i.command.toLowerCase()));
     const builtinSet = new Set(BUILTIN_SLASH_COMMANDS.map((i) => i.command.toLowerCase()));
 
+    if (!seen.has('/btw')) {
+      seen.add('/btw');
+      items.push({ command: '/btw', description: '본 대화와 분리된 짧은 곁질문', category: '내장 명령' });
+    }
     // Merge live official commands/skills announced by `agy acp`
     for (const acpCmd of availableCommands) {
       const cmd = acpCmd.name.startsWith('/') ? acpCmd.name : `/${acpCmd.name}`;
@@ -780,6 +805,21 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       });
     }
 
+    const question = btwQuestion(raw);
+    if (question !== null) {
+      if (!adapterAvailable || question.length > 4000) {
+        ctx.ui.toast('활성 모델에서 4,000자 이내의 곁질문을 입력하세요.', 'warn');
+        return;
+      }
+      if (quickAsk || !question || attachedImages.length || attachedLinks.length || mentionedConversations.length) {
+        ctx.ui.toast(quickAsk ? '먼저 열린 곁질문을 닫아 주세요.' :
+          !question ? '/btw 뒤에 질문을 입력하세요.' : '곁질문은 첨부 없는 텍스트만 보냅니다.', 'warn');
+        return;
+      }
+      setQuickAsk({ question, adapterId, cwd: state.cwd, model: state.model, effort: state.effort });
+      setInput('');
+      return;
+    }
     const formattedText = formatPromptWithMentions(raw, attachedLinks, mentionedConversations);
     if (!formattedText && attachedImages.length === 0) return;
 
@@ -809,13 +849,29 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     setAttachedImages([]);
     setAttachedLinks([]);
     setMentionedConversations([]);
+    // Only a composer submission resets human-input counters. Do not duplicate
+    // private message bodies, review attachments or quoted answers into the directory.
+    await ctx.rpc.invoke(ORCHESTRATOR_RPC.SESSION_HUMAN_INPUT, { tabSessionId: sessionId }).catch(() => {});
     await sendPrompt(groupId, tab.id, state, formattedText, imgs, delivery);
+  };
+
+  const jump = (target: string) => {
+    void followTabLink(ctx, sessionId, target).catch(() => false).then(opened => {
+      if (!opened) ctx.ui.toast('연결된 탭을 찾을 수 없습니다. 다른 세션은 열지 않았습니다.', 'warn');
+    });
   };
 
   const handleMarkdownClick = (e: React.MouseEvent) => {
     const anchor = (e.target as HTMLElement | null)?.closest('a');
     if (!anchor) return;
     const href = anchor.getAttribute('href');
+    const target = tabLinkId(href || '');
+    if (target) {
+      e.preventDefault();
+      e.stopPropagation();
+      jump(target);
+      return;
+    }
     if (href && /^https?:\/\//i.test(href)) {
       e.preventDefault();
       void openExternalSafe(href);
@@ -1861,6 +1917,14 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
               )}
             </div>
           )}
+
+          <SessionActions key={sessionId} ctx={ctx} sessionId={sessionId} adapter={adapterId}
+            available={availableAdapters.map(a => a.id)} jump={jump} />
+          {quickAsk && <BtwQuickAskPopover key={"btw:" + sessionId} ctx={ctx} ask={quickAsk}
+            onClose={() => setQuickAsk(null)} onContinue={text => {
+              if (appendDraft(text)) setQuickAsk(null);
+              else ctx.ui.toast('입력 중인 명령을 정리한 뒤 다시 시도하세요.', 'warn');
+            }} />}
 
           {/* 플로팅 컴포저 카드 */}
           <form

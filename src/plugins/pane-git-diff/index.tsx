@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { attachReview, reviewTarget, formatDiffComments, parseDiffLines, type DiffComment } from './comments';
+import { WorktreePanel } from './WorktreePanel';
 import { Columns2, FolderOpen, GitBranch, GitCompareArrows, RotateCw, Rows2, Terminal, Trash2 } from 'lucide-react';
 import {
   BUILTIN_PLUGIN_IDS,
@@ -15,6 +17,7 @@ import {
 export interface DiffTabState extends Record<string, unknown> {
   cwd: string;
   selectedFile?: string;
+  comments?: DiffComment[];
 }
 
 interface GitDiffSnapshot {
@@ -57,7 +60,7 @@ export const paneGitDiffClientManifest: PluginManifest = {
     host: './electron/plugins/pane-git-diff/index.ts',
     client: './src/plugins/pane-git-diff/index.tsx',
   },
-  capabilities: ['process:spawn', 'fs:read'],
+  capabilities: ['process:spawn', 'fs:read', 'fs:write'],
   configSchema,
   contributes: {
     slots: ['pane.type', 'sidebar.section', 'settings.section'],
@@ -78,14 +81,22 @@ function createDiffComponent(ctx: DeskClientContext): React.FC<PaneComponentProp
 
     const [snap, setSnap] = useState<GitDiffSnapshot | null>(null);
     const [loading, setLoading] = useState(false);
+    const [showTrees, setShowTrees] = useState(false);
+    const [editor, setEditor] = useState<number | null>(null);
+    const [attaching, setAttaching] = useState(false);
+    const comments = Array.isArray(tab.state.comments) ? tab.state.comments : [];
+    const sequence = useRef(0);
 
     const load = useCallback(
       async (dir: string, file?: string) => {
+        const request = ++sequence.current;
+        setEditor(null);
         setLoading(true);
         try {
           const res = await ctx.rpc.invoke<GitDiffSnapshot>('pane-git-diff:snapshot', { cwd: dir, filePath: file });
-          setSnap(res);
+          if (sequence.current === request) setSnap(res);
         } catch (err) {
+          if (sequence.current !== request) return;
           setSnap({
             ok: false,
             cwd: dir,
@@ -95,7 +106,7 @@ function createDiffComponent(ctx: DeskClientContext): React.FC<PaneComponentProp
             error: err instanceof Error ? err.message : 'Git Diff 조회 실패',
           });
         } finally {
-          setLoading(false);
+          if (sequence.current === request) setLoading(false);
         }
       },
       []
@@ -107,12 +118,23 @@ function createDiffComponent(ctx: DeskClientContext): React.FC<PaneComponentProp
 
     const handlePickDir = async () => {
       const dir = await ctx.rpc.invoke<string | null>('kernel:dialog:pick-dir').catch(() => null);
-      if (dir) {
-        updateState({ cwd: dir, selectedFile: undefined });
+      if (dir && dir !== cwd) {
+        if (comments.length) ctx.workspace.openTab('diff', { cwd: dir });
+        else updateState({ cwd: dir, selectedFile: undefined });
       }
     };
 
-    const lines = (snap?.diffText || '').split('\n');
+    const lines = useMemo(() => parseDiffLines(snap?.diffText || ''), [snap?.diffText]);
+    const attach = async () => {
+      if (attaching) return;
+      setAttaching(true);
+      try {
+        await attachReview(ctx, 'diff', formatDiffComments(comments),
+          reviewTarget(useLayoutStore.getState().groups, 'diff', tab.id, cwd));
+      } finally {
+        setAttaching(false);
+      }
+    };
 
     const handleContextMenu = (e: React.MouseEvent) => {
       e.preventDefault();
@@ -158,6 +180,8 @@ function createDiffComponent(ctx: DeskClientContext): React.FC<PaneComponentProp
               </span>
             )}
           </div>
+          <button type="button" className="ml-auto shrink-0 px-1.5 py-1 rounded border" style={{ borderColor: 'var(--border)' }}
+            aria-expanded={showTrees} onClick={() => setShowTrees(v => !v)}>워크트리</button>
           <button
             type="button"
             onClick={() => void load(cwd, selectedFile)}
@@ -169,6 +193,25 @@ function createDiffComponent(ctx: DeskClientContext): React.FC<PaneComponentProp
           </button>
         </div>
 
+        {showTrees && <WorktreePanel key={cwd} ctx={ctx} cwd={cwd} refresh={() => void load(cwd, selectedFile)} />}
+        {comments.length > 0 && (
+          <section className="shrink-0 border-b max-h-36 overflow-auto p-2 space-y-1" style={{ borderColor: 'var(--border)' }}>
+            <div className="flex items-center justify-between gap-2">
+              <strong>리뷰 {comments.length}</strong>
+              <button type="button" className="rounded border px-2 py-1" disabled={attaching}
+                style={{ borderColor: 'var(--border)', color: 'var(--accent)' }} onClick={e => { if (e.nativeEvent.isTrusted) void attach(); }}>
+                채팅 입력창에 리뷰 코멘트 첨부
+              </button>
+            </div>
+            {comments.map((c, index) => (
+              <div key={index} className="flex gap-2 items-start">
+                <span className="font-mono shrink-0 truncate max-w-[40%]" title={c.path}>{c.path}:{c.line} ({c.side})</span>
+                <span className="whitespace-pre-wrap break-all flex-1">{c.text}</span>
+                <button type="button" onClick={() => updateState({ comments: comments.filter((_, j) => j !== index) })}>삭제</button>
+              </div>
+            ))}
+          </section>
+        )}
         {!snap?.ok ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-2 p-6" style={{ color: 'var(--muted)' }}>
             <div>{snap?.error || 'Git 상태를 불러오는 중...'}</div>
@@ -220,13 +263,13 @@ function createDiffComponent(ctx: DeskClientContext): React.FC<PaneComponentProp
 
             <div className="flex-1 min-w-0 overflow-auto scroll-thin p-2.5 font-mono text-[11px] leading-relaxed">
               {snap.diffText.trim() ? (
-                lines.map((line, i) => {
+                lines.map(({ text: line, location }, i) => {
                   let bg = 'transparent';
                   let color = 'var(--fg)';
-                  if (line.startsWith('+') && !line.startsWith('+++')) {
+                  if (location && line.startsWith('+')) {
                     bg = 'color-mix(in srgb, var(--ok) 14%, transparent)';
                     color = 'var(--ok)';
-                  } else if (line.startsWith('-') && !line.startsWith('---')) {
+                  } else if (location && line.startsWith('-')) {
                     bg = 'color-mix(in srgb, var(--danger) 14%, transparent)';
                     color = 'var(--danger)';
                   } else if (line.startsWith('@@')) {
@@ -236,9 +279,36 @@ function createDiffComponent(ctx: DeskClientContext): React.FC<PaneComponentProp
                     color = 'var(--muted)';
                   }
                   return (
-                    <div key={i} className="px-1.5 whitespace-pre" style={{ background: bg, color }}>
-                      {line || ' '}
-                    </div>
+                    <React.Fragment key={i}>
+                      {location ? (
+                        <button type="button" className="block min-w-full text-left px-1.5 whitespace-pre hover:underline"
+                          style={{ background: bg, color }} disabled={loading}
+                          title={location.path + ':' + location.line + ' · 리뷰 코멘트 쓰기'}
+                          onClick={() => setEditor(editor === i ? null : i)}>
+                          <span className="inline-block w-12 opacity-60 select-none">{location.line}</span>{line}
+                        </button>
+                      ) : <div className="px-1.5 whitespace-pre" style={{ background: bg, color }}>{line || ' '}</div>}
+                      {location && editor === i && (
+                        <form className="sticky left-0 p-2 flex gap-1 items-center" onSubmit={e => {
+                          e.preventDefault();
+                          const text = String(new FormData(e.currentTarget).get('comment') || '').trim();
+                          if (!text) return;
+                          const next = [...comments, { ...location, text }];
+                          if (formatDiffComments(next).length > 8000) {
+                            ctx.ui.toast('리뷰가 8,000자를 넘습니다. 기존 코멘트를 먼저 첨부하세요.', 'warn');
+                            return;
+                          }
+                          updateState({ comments: next });
+                          setEditor(null);
+                        }}>
+                          <textarea name="comment" className="flex-1 min-w-0 rounded p-1 border" autoFocus rows={2}
+                            aria-label="리뷰 코멘트" placeholder="이 줄에 대한 코멘트" maxLength={2000} required
+                            onKeyDown={e => { if (e.key === 'Escape') setEditor(null); }} />
+                          <button type="submit">추가</button>
+                          <button type="button" onClick={() => setEditor(null)}>취소</button>
+                        </form>
+                      )}
+                    </React.Fragment>
                   );
                 })
               ) : (

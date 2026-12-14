@@ -96,6 +96,8 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
       getConfig: () => ctx.config.get(),
       stdioBridgePath,
       logger: ctx.logger,
+      onSessionUxChanged: () => ctx.bus.publish(ORCHESTRATOR_BUS.SESSION_UX_CHANGED, {}),
+      onSideStarted: ({ prompt: _brief, ...child }) => ctx.bus.publish(ORCHESTRATOR_BUS.SIDE_STARTED, child),
       onStateChanged: (snapshot) => {
         ctx.bus.publish(ORCHESTRATOR_BUS.STATE_UPDATED, snapshot);
       },
@@ -152,7 +154,8 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
     );
 
     const unsubAgentEvent = ctx.bus.subscribe<AgentEvent>(AGENT_BUS.EVENT, (env) => {
-      if (env.payload) {
+      if (env.payload && ['agent-claude', 'agent-agy', 'agent-codex'].includes(env.source) &&
+          (!('adapterId' in env.payload) || !env.payload.adapterId || env.payload.adapterId === env.source)) {
         service.onAgentEvent(env.payload);
       }
     });
@@ -185,7 +188,33 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
 
     ctx.services.provide(ORCHESTRATOR_SERVICE_TOKEN, hostService);
 
-    // Register all 7 ORCHESTRATOR_RPC handlers.
+    type TabRequest = { tabSessionId: string };
+    const sessionId = (request: TabRequest) =>
+      typeof request?.tabSessionId === 'string' ? request.tabSessionId.trim() : '';
+    ctx.rpc.handle<TabRequest>(ORCHESTRATOR_RPC.SESSION_UX_GET, req => service.ux.snapshot(sessionId(req)));
+    ctx.rpc.handle<TabRequest>(ORCHESTRATOR_RPC.SESSION_HUMAN_INPUT,
+      req => service.ux.humanInput(sessionId(req)));
+    ctx.rpc.handle<TabRequest & { targetSessionId: string; enabled: boolean }>(ORCHESTRATOR_RPC.PEER_LINK,
+      req => service.ux.link(sessionId(req), req?.targetSessionId, req?.enabled));
+    ctx.rpc.handle<TabRequest & { messageId: string; decision: 'released' | 'dropped' }>(
+      ORCHESTRATOR_RPC.PEER_DECIDE_HOLD, req => service.ux.peers.decideHold(sessionId(req), req?.messageId, req?.decision)
+    );
+    ctx.rpc.handle<TabRequest & { messageId: string }>(ORCHESTRATOR_RPC.PEER_MARK_READ,
+      req => service.ux.peers.markRead(sessionId(req), req?.messageId));
+    ctx.rpc.handle<TabRequest & {
+      proposalId: string; decision: 'here' | 'new_session'; targetAdapter?: AgentAdapterId; remember?: boolean;
+    }>(ORCHESTRATOR_RPC.SIDE_DECIDE, async req => {
+      if (!req || (req.decision !== 'here' && req.decision !== 'new_session')) return { ok: false };
+      const result = await service.ux.side.decide({
+        parentSessionId: sessionId(req), proposal_id: req.proposalId,
+        decision: req.decision === 'here' ? 'here' : 'accept', targetAdapter: req.targetAdapter,
+      });
+      if (result.ok && req.remember === true && req.decision === 'new_session') {
+        await ctx.config.set({ newTaskPromptMode: 'new_session' });
+      }
+      return result;
+    });
+
     ctx.rpc.handle<void, OrchestratorStatusSnapshot>(ORCHESTRATOR_RPC.STATUS_GET, () =>
       service.getStatusSnapshot()
     );

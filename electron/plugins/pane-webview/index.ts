@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { inspectGuest, type PickRequest } from './inspect';
 import path from 'node:path';
 import {
   BUILTIN_PLUGIN_IDS,
@@ -31,6 +32,15 @@ export const paneWebviewConfigSchema: readonly ConfigFieldSchema[] = [
     defaultValue: 'http://localhost:5173',
     placeholder: 'http://localhost:5173',
     keywords: ['기본 url', 'localhost', '웹사이트', 'webview'],
+  },
+  {
+    key: 'reviewOrigins',
+    label: '요소·콘솔 첨부 허용 사이트',
+    description: '기본은 로컬 개발·테스트 사이트만 허용합니다. 추가할 HTTPS 원본 주소(경로 제외)를 쉼표로 구분해 입력하세요.',
+    group: '웹뷰 동작',
+    type: 'string',
+    defaultValue: '',
+    placeholder: 'https://preview.example.org',
   },
   {
     key: 'downloadDir',
@@ -88,6 +98,8 @@ export const paneWebviewHost: HostPluginModule = {
         return target === 'external' ? 'external' : 'embedded';
       },
     });
+
+    ctx.rpc.handle('pane-webview:inspect-pick', (request: PickRequest, caller) => inspectGuest(request, caller.webContentsId, ctx.config.getKey('reviewOrigins')));
 
     ctx.rpc.handle('pane-webview:clear-history', async () =>
       ctx.host.clearBrowserPartitionData('persist:agy-desk-browser')

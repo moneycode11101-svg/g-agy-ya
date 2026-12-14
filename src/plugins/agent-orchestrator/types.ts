@@ -12,6 +12,12 @@ export const ORCHESTRATOR_SERVICE_TOKEN = 'agent-orchestrator' as const;
 export const ORCHESTRATOR_MCP_SERVER_NAME = 'agy-desk-orchestrator' as const;
 
 export const ORCHESTRATOR_RPC = {
+  SESSION_UX_GET: 'orchestrator:session-ux-get',
+  SESSION_HUMAN_INPUT: 'orchestrator:session-human-input',
+  SIDE_DECIDE: 'orchestrator:side-decide',
+  PEER_LINK: 'orchestrator:peer-link',
+  PEER_DECIDE_HOLD: 'orchestrator:peer-decide-hold',
+  PEER_MARK_READ: 'orchestrator:peer-mark-read',
   STATUS_GET: 'agent-orchestrator:status.get',
   TASKS_LIST: 'agent-orchestrator:tasks.list',
   TASKS_DELEGATE: 'agent-orchestrator:tasks.delegate',
@@ -26,6 +32,8 @@ export const ORCHESTRATOR_RPC = {
 } as const;
 
 export const ORCHESTRATOR_BUS = {
+  SESSION_UX_CHANGED: 'orchestrator:session-ux-changed',
+  SIDE_STARTED: 'orchestrator:side-started',
   STATE_UPDATED: 'agent-orchestrator:state.updated',
   TASK_UPDATED: 'agent-orchestrator:task.updated',
   ROUTE_DECIDED: 'agent-orchestrator:route.decided',
@@ -204,7 +212,13 @@ export type McpToolName =
   | 'task_status'
   | 'task_cancel'
   | 'send_message'
-  | 'list_tasks';
+  | 'list_tasks'
+  | 'start_session'
+  | 'hand_off_to_session'
+  | 'list_sessions'
+  | 'get_session'
+  | 'list_events'
+  | 'search_session_transcripts';
 
 export interface McpCallerScope {
   readonly token: string;
@@ -453,4 +467,6 @@ export interface OrchestratorPluginConfig extends Record<string, unknown> {
   researcherAdapter: AgentAdapterId;
   fastAdapter: AgentAdapterId;
   enablePlanOnlyContinuation: boolean;
+  newTaskPromptMode?: 'ask' | 'here' | 'new_session';
+  peerMessagePolicy?: 'hold' | 'auto';
 }

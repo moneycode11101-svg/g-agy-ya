@@ -23,6 +23,7 @@ import type { AgentEvent, ChatMode, OrchestrationMode, SessionSummary } from '..
 import { loadSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
 import { ORCHESTRATOR_PLUGIN_ID, ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
 import { ChatPaneView } from './ChatPaneView';
+import { bindSessionTabs } from './SessionTabs';
 import { useChatSessionStore, type ChatTabState } from './chatStore';
 import { PANE_CHAT_MANIFEST, type PaneChatConfig } from './manifest';
 import { resolveConcreteModelSelection } from './modelCatalog';
@@ -237,6 +238,8 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         syncAdapters();
       };
     });
+
+    ctx.scope.onDispose(bindSessionTabs(ctx), 'pane-chat:session-tabs');
 
     // Unified cross-adapter Event Bus subscription (`agent:event` + `agent:quota.updated`)
     ctx.bus.subscribe<AgentEvent>(AGENT_BUS.EVENT, (env) => {

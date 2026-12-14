@@ -64,14 +64,7 @@ import type { DeskHostContext, EventEnvelope } from '../src/kernel/shared/types'
 import { AGENT_ORCHESTRATOR_MANIFEST } from '../src/plugins/agent-orchestrator/manifest';
 
 function resolveBuiltStdioBridgePath(): string {
-  const candidates = [
-    path.resolve(process.cwd(), 'dist-electron/mcp-stdio-bridge.cjs'),
-    path.resolve('/Users/lee/.gemini/antigravity/scratch/agy-desk/dist-electron/mcp-stdio-bridge.cjs'),
-  ];
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
-  }
-  return candidates[0];
+  return path.resolve(process.cwd(), 'dist-electron/mcp-stdio-bridge.cjs');
 }
 
 function httpPostRaw(
@@ -291,7 +284,6 @@ describe('OrchestratorMcpServer (loopback HTTP + Fail-Closed gate)', () => {
       assert.equal(notifRes.status, 202);
       assert.equal(notifRes.body, '');
 
-      // tools/list -> all 8 tools (including delegate_parallel & wait_tasks)
       const listRes = await httpPostRaw(
         bound.url,
         JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list' }),
@@ -308,6 +300,12 @@ describe('OrchestratorMcpServer (loopback HTTP + Fail-Closed gate)', () => {
         'task_cancel',
         'send_message',
         'list_tasks',
+        'start_session',
+        'hand_off_to_session',
+        'list_sessions',
+        'get_session',
+        'list_events',
+        'search_session_transcripts',
       ]);
 
       // tools/call: mode escalation (plan -> turbo) must be blocked by evaluateMcpToolGate BEFORE handler!
@@ -1489,7 +1487,7 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       const svc = fakeCtx.services.get<OrchestratorHostService>(ORCHESTRATOR_SERVICE_TOKEN);
       assert.ok(svc);
 
-      // All 7 RPC methods registered
+      // All RPC methods registered
       for (const method of Object.values(ORCHESTRATOR_RPC)) {
         assert.ok(rpcHandlers.has(method), `Expected RPC handler ${method}`);
       }
@@ -1499,6 +1497,21 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
         slots: Array<{ adapterId: string; limit: number }>;
       };
       assert.equal(status.mcpListening, true);
+
+      // Only an accepted, live offer may persist a preference. Unknown peers have no authority.
+      const decide = rpcHandlers.get(ORCHESTRATOR_RPC.SIDE_DECIDE)!;
+      const invalid = { tabSessionId: 'unknown', proposalId: 'task_00000000', remember: true };
+      for (const decision of ['new_session', 'accept', 'unknown']) {
+        assert.equal((await decide({ ...invalid, decision }) as { ok: boolean }).ok, false);
+        assert.equal(currentConfig.newTaskPromptMode, 'ask');
+      }
+      for (const method of [ORCHESTRATOR_RPC.PEER_MARK_READ, ORCHESTRATOR_RPC.PEER_DECIDE_HOLD, ORCHESTRATOR_RPC.PEER_LINK]) {
+        const result = await rpcHandlers.get(method)!({
+          tabSessionId: 'unknown', targetSessionId: 'missing', messageId: 'mock', enabled: true, decision: 'released',
+        }) as { ok: boolean };
+        assert.equal(result.ok, false);
+      }
+      assert.equal(agy.sentPrompts.length + claude.sentPrompts.length + codex.sentPrompts.length, 0);
 
       // Config change resizes semaphore limit in-place
       await fakeCtx.config.set({ claudeMaxConcurrency: 5 });
@@ -1618,6 +1631,109 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       assert.ok(taskRecord);
       assert.equal(taskRecord.planOnlyContinuations, 2);
       assert.equal(taskRecord.terminalReason, 'needs_followup');
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('serves scoped session tools over authenticated HTTP without granting peer access to unrelated roots', async () => {
+    let service!: OrchestratorCoreService;
+    const { registry, agy, codex, claude } = makeHealthyRegistry((ev) => service.onAgentEvent(ev));
+    service = new OrchestratorCoreService({
+      adapters: registry,
+      getConfig: () => ({ ...DEFAULT_ORCHESTRATOR_CONFIG, newTaskPromptMode: 'ask' }),
+      stdioBridgePath: resolveBuiltStdioBridgePath(),
+      watchdogSweepIntervalMs: 0,
+    });
+    await service.start();
+    try {
+      const root = { cwd: process.cwd(), mode: 'plan', adapterId: 'agent-agy' } as const;
+      const caller = service.issueCallerScope({ ...root, tabSessionId: 'ux-root' });
+      service.issueCallerScope({ ...root, tabSessionId: 'unlinked-root' });
+      let id = 0;
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const res = await httpPostRaw(
+          service.mcpEndpointUrl,
+          JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }),
+          { Authorization: 'Bearer ' + caller.token }
+        );
+        assert.equal(res.status, 200);
+        const reply = JSON.parse(res.body).result;
+        return JSON.parse(reply.content[0].text);
+      };
+      assert.equal((await call('get_session', { sessionId: 'self' })).session.sessionId, 'ux-root');
+      assert.deepEqual((await call('list_sessions', { linkedOnly: false })).sessions, []);
+      for (const name of ['get_session', 'list_events']) {
+        assert.equal((await call(name, { sessionId: 'unlinked-root' })).ok, false);
+      }
+      assert.equal((await call('send_message', { targetSessionId: 'unlinked-root', message: 'fixture' })).ok, false);
+      assert.equal((await call('search_session_transcripts', { query: 'x' })).ok, false);
+      const proposal = await call('start_session', { title: 'Test offer', initiation: 'offer' });
+      assert.equal(proposal.status, 'offered');
+      assert.ok(proposal.proposal_id);
+      assert.equal(agy.sentPrompts.length + codex.sentPrompts.length + claude.sentPrompts.length, 0);
+      const pending = await call('start_session', {
+        initiation: 'user_asked', title: 'Review', prompt: 'Inspect a fixture',
+        background: 'Synthetic fixture only. '.repeat(5), targetAdapter: 'agent-claude',
+      });
+      assert.equal(pending.status, 'offered', 'an agent label is not proof of user consent');
+      assert.ok(pending.proposal_id);
+      assert.equal(agy.sentPrompts.length + codex.sentPrompts.length + claude.sentPrompts.length, 0);
+      const selected = service.ux.snapshot('ux-root').offers.find(item => item.proposal_id === pending.proposal_id);
+      assert.equal(selected?.preview?.prompt, 'Inspect a fixture');
+      assert.equal(selected?.targetAdapter, 'agent-claude');
+      const decision = { parentSessionId: 'ux-root', proposal_id: pending.proposal_id, decision: 'accept' as const };
+      assert.equal((await service.ux.side.decide({ ...decision, parentSessionId: 'unlinked-root' })).ok, false);
+      const started = await service.ux.side.decide(decision);
+      assert.equal((await service.ux.side.decide(decision)).ok, false);
+      assert.equal(started.status, 'started', JSON.stringify(started));
+      assert.ok(started.childSessionId);
+      assert.equal((await call('get_session', { sessionId: started.childSessionId })).session.parentSessionId, 'ux-root');
+      assert.equal(claude.sentPrompts.length, 1);
+      assert.equal(codex.sentPrompts.length + agy.sentPrompts.length, 0);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('does not count peer queue acceptance as delivery: an authorized recipient must release and start a turn', { timeout: 5000 }, async () => {
+    let service!: OrchestratorCoreService;
+    const { registry, claude } = makeHealthyRegistry((ev) => service.onAgentEvent(ev));
+    const sent = new Promise<AgentSendPromptRequest>((resolve) => {
+      claude.setHandler((request) => { resolve(request); return { ok: true }; });
+    });
+    service = new OrchestratorCoreService({
+      adapters: registry,
+      getConfig: () => ({ ...DEFAULT_ORCHESTRATOR_CONFIG, peerMessagePolicy: 'hold' }),
+      stdioBridgePath: resolveBuiltStdioBridgePath(),
+      watchdogSweepIntervalMs: 0, inboxBatchDelayMs: 0, inboxMaxBatchWaitMs: 0,
+    });
+    await service.start();
+    try {
+      const workspace = { cwd: process.cwd(), mode: 'plan' } as const;
+      const caller = service.issueCallerScope({ ...workspace, tabSessionId: 'peer-a', adapterId: 'agent-agy' });
+      service.issueCallerScope({ ...workspace, tabSessionId: 'peer-b', adapterId: 'agent-claude' });
+      assert.equal(service.ux.link('peer-a', 'peer-b', true).ok, true);
+      const response = await httpPostRaw(service.mcpEndpointUrl, JSON.stringify({
+        jsonrpc: '2.0', id: 53, method: 'tools/call',
+        params: { name: 'send_message', arguments: { targetSessionId: 'peer-b', message: '/compact fixture', hold: false } },
+      }), { Authorization: 'Bearer ' + caller.token });
+      assert.equal(response.status, 200);
+      const result = JSON.parse(JSON.parse(response.body).result.content[0].text);
+      assert.equal(result.receipt.hold, 'held');
+      assert.equal(service.ux.snapshot('peer-a').holds.length, 0);
+      assert.equal(service.ux.snapshot('peer-b').holds[0].messageId, result.messageId);
+      assert.equal(claude.sentPrompts.length, 0);
+      assert.equal(service.ux.peers.decideHold('peer-b', result.messageId, 'release').ok, true);
+      const received = await sent;
+      assert.equal(received.tabSessionId, 'peer-b');
+      assert.equal(parseTrailingEnvelope(received.prompt)?.origin, 'peer');
+      assert.ok(!received.prompt.startsWith('/'));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(service.ux.snapshot('peer-a').receipts[0].status, 'queued');
+      service.onAgentEvent({ type: 'turn_state', phase: 'started', tabSessionId: 'peer-b', adapterId: 'agent-claude' });
+      assert.equal(service.ux.snapshot('peer-a').receipts[0].status, 'delivered');
+      assert.equal(claude.sentPrompts.length, 1);
     } finally {
       await service.dispose();
     }

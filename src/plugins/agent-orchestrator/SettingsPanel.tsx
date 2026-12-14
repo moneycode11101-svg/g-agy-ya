@@ -198,7 +198,7 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
         )}
         <SchemaSettingsForm
           schema={CORE_ORCHESTRATOR_SCHEMA}
-          values={cfg}
+          values={{ ...cfg, newTaskPromptMode: cfg.newTaskPromptMode ?? 'ask', peerMessagePolicy: cfg.peerMessagePolicy ?? 'hold' }}
           onChange={handleCoreSchemaChange}
         />
 

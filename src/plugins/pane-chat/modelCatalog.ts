@@ -580,6 +580,7 @@ export interface SlashCommandItem {
 }
 
 export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandItem[] = [
+  { command: '/btw', description: '본 대화에 남기지 않고 별도로 짧게 질문합니다', category: '내장 명령' },
   { command: '/compact', description: '대화 컨텍스트를 압축해 토큰 사용량을 줄입니다', category: '내장 명령' },
   { command: '/plan', description: '복잡한 작업을 실행 전 단계별로 계획합니다', category: '내장 명령' },
   { command: '/goal', description: '목표가 완전히 달성될 때까지 자율 반복 실행합니다', category: '내장 명령' },

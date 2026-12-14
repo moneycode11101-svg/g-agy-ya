@@ -181,6 +181,7 @@ export interface ChatSessionStoreState {
     answers: Record<string, string | string[]> | null
   ) => Promise<void>;
   dismissNotice: (tabSessionId: string, noticeId: string) => void;
+  attachStartedSession: (tabSessionId: string) => void;
   handleAgyEvent: (ev: AgentEvent) => void;
   handleAgentEvent: (ev: AgentEvent) => void;
   cleanupSession: (tabSessionId: string) => void;
@@ -995,9 +996,16 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     }));
   },
 
+  attachStartedSession: (sid) => {
+    set(prev => ({
+      runningSessions: { ...prev.runningSessions, [sid]: prev.runningSessions[sid] ?? true },
+    }));
+  },
+
   handleAgyEvent: (ev) => get().handleAgentEvent(ev),
 
   handleAgentEvent: (ev) => {
+    if ('tabSessionId' in ev && ev.tabSessionId?.startsWith('btw-')) return;
     if (ev.type === 'commands_update') {
       if (ev.commands.length > 0) {
         set({ availableCommands: ev.commands });
@@ -1066,6 +1074,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       set((prev) => {
         if (ev.phase === 'started') {
           return {
+            runningSessions: { ...prev.runningSessions, [sid]: true },
             activeTurnIdBySession: {
               ...prev.activeTurnIdBySession,
               [sid]: ev.turnId || prev.activeTurnIdBySession[sid] || 'active',

@@ -1,4 +1,5 @@
 import { marked } from 'marked';
+import { tabLinkId } from './sessionUx';
 
 marked.setOptions({ breaks: true, gfm: true });
 
@@ -126,6 +127,8 @@ function sanitizeHref(raw: string, baseCwd?: string): { href: string; localFile?
   if (!trimmed) return null;
   // Reject control characters / protocol-relative URLs
   if (/[\u0000-\u001f\u007f]/.test(trimmed) || trimmed.startsWith('//')) return null;
+
+  if (tabLinkId(trimmed)) return { href: trimmed };
 
   if (/^file:/i.test(trimmed)) {
     const localFile = decodeFileUrlToPath(trimmed);

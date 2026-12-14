@@ -10,6 +10,8 @@ import {
 } from '../../../src/plugins/agent-orchestrator/types';
 import { MCP_BRIDGE_TOKEN_ENV, MCP_BRIDGE_URL_ENV } from './mcpStdioBridge';
 import { evaluateMcpToolGate } from './security';
+import { SIDE_SESSION_TOOLS } from './sideSession';
+import { SESSION_DIRECTORY_TOOLS } from './sessionDirectory';
 
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 const MCP_SERVER_VERSION = '1.0.0';
@@ -212,6 +214,8 @@ export const ORCHESTRATOR_MCP_TOOLS: readonly McpToolDefinition[] = [
         message: { type: 'string', description: 'Message text to deliver.' },
         taskId: { type: 'string', description: 'Optional associated delegated task ID.' },
         kind: { type: 'string', description: 'Optional message kind tag (default agent-message).' },
+        clientRequestId: { type: 'string', description: 'Stable retry ID; do not resend an unconfirmed message.' },
+        hold: { type: 'boolean', description: 'Request receiver approval. Cannot override receiver policy.' },
       },
       additionalProperties: false,
     },
@@ -232,6 +236,8 @@ export const ORCHESTRATOR_MCP_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
+  ...SIDE_SESSION_TOOLS,
+  ...SESSION_DIRECTORY_TOOLS,
 ];
 
 export interface IssueScopeInput {

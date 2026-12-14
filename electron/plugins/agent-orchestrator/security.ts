@@ -24,6 +24,12 @@ const KNOWN_MCP_TOOLS: ReadonlySet<string> = new Set<McpToolName>([
   'task_cancel',
   'send_message',
   'list_tasks',
+  'start_session',
+  'hand_off_to_session',
+  'list_sessions',
+  'get_session',
+  'list_events',
+  'search_session_transcripts',
 ]);
 
 const HARD_MAX_DELEGATION_DEPTH = 4;
@@ -167,6 +173,21 @@ export function evaluateMcpToolGate(params: {
   }
 
   // 4. Tool-specific security invariants
+  if (toolName === 'start_session' || toolName === 'hand_off_to_session') {
+    if (!Number.isInteger(scope.depth) || !Number.isInteger(scope.maxDepth) ||
+        scope.depth < 0 || scope.depth >= Math.min(scope.maxDepth, HARD_MAX_DELEGATION_DEPTH)) {
+      return { allowed: false, code: 'max_depth_exceeded', reason: '최대 중첩 위임 깊이를 초과했습니다.' };
+    }
+    if (args.mode !== undefined || args.addDirs !== undefined ||
+        (args.use_worktree && (scope.mode === 'strict' || scope.mode === 'plan'))) {
+      return { allowed: false, code: 'forbidden_tool', reason: '세션 권한 또는 작업 범위를 확장할 수 없습니다.' };
+    }
+    const brief = toolName === 'start_session' ? args.prompt : args.remaining_plan;
+    if (typeof brief === 'string' && hasActiveDuplicateDelegation?.(scope.tabSessionId, hashDelegationPrompt(brief))) {
+      return { allowed: false, code: 'self_recursion_denied', reason: '동일한 작업이 이미 진행 중입니다.' };
+    }
+  }
+
   if (toolName === 'delegate_task') {
     const rawMaxDepth = Number.isFinite(scope.maxDepth) ? Math.trunc(scope.maxDepth) : 0;
     const effectiveMaxDepth = Math.min(HARD_MAX_DELEGATION_DEPTH, Math.max(0, rawMaxDepth));
