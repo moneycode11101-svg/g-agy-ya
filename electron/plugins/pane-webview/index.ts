@@ -3,6 +3,7 @@ import { inspectGuest, type PickRequest } from './inspect';
 import path from 'node:path';
 import {
   BUILTIN_PLUGIN_IDS,
+  DEFAULT_WEBVIEW_URL,
   type BuiltinPluginPackage,
   type ConfigFieldSchema,
   type HostPluginModule,
@@ -29,8 +30,8 @@ export const paneWebviewConfigSchema: readonly ConfigFieldSchema[] = [
     description: '새 웹사이트 탭/분할을 열 때 처음 이동할 주소입니다.',
     group: '웹뷰 동작',
     type: 'string',
-    defaultValue: 'http://localhost:5173',
-    placeholder: 'http://localhost:5173',
+    defaultValue: DEFAULT_WEBVIEW_URL,
+    placeholder: DEFAULT_WEBVIEW_URL,
     keywords: ['기본 url', 'localhost', '웹사이트', 'webview'],
   },
   {

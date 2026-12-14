@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   BUILTIN_PLUGIN_IDS,
+  DEFAULT_WEBVIEW_URL,
   SchemaSettingsForm,
   useLayoutStore,
   usePluginConfigStore,
@@ -24,6 +25,15 @@ import {
   type PaneComponentProps,
   type PluginManifest,
 } from '../../kernel/client';
+
+const QUICK_LINKS = [
+  ['Google', DEFAULT_WEBVIEW_URL],
+  ['Gemini', 'https://gemini.google.com'],
+  ['AI Studio', 'https://aistudio.google.com'],
+  ['GitHub', 'https://github.com'],
+  ['localhost:3000', 'http://localhost:3000'],
+  ['localhost:5173', 'http://localhost:5173'],
+] as const;
 
 export interface WebviewTabState extends Record<string, unknown> {
   url: string;
@@ -87,8 +97,8 @@ const configSchema: readonly ConfigFieldSchema[] = [
     description: '새 웹사이트 탭/분할을 열 때 처음 이동할 주소입니다.',
     group: '웹뷰 동작',
     type: 'string',
-    defaultValue: 'http://localhost:5173',
-    placeholder: 'http://localhost:5173',
+    defaultValue: DEFAULT_WEBVIEW_URL,
+    placeholder: DEFAULT_WEBVIEW_URL,
     keywords: ['기본 url', 'localhost', '웹사이트', 'webview'],
   },
   {
@@ -143,7 +153,7 @@ function createWebviewComponent(ctx: DeskClientContext): React.FC<PaneComponentP
     const splitGroup = useLayoutStore((s) => s.splitGroup);
     const closeTab = useLayoutStore((s) => s.closeTab);
     const webviewRef = useRef<WebviewElement | null>(null);
-    const initialUrl = typeof tab.state.url === 'string' && tab.state.url ? tab.state.url : 'http://localhost:5173';
+    const initialUrl = typeof tab.state.url === 'string' && tab.state.url ? tab.state.url : DEFAULT_WEBVIEW_URL;
     const partition =
       typeof tab.state.partition === 'string' && tab.state.partition.startsWith('persist:agy-desk-')
         ? tab.state.partition
@@ -277,7 +287,7 @@ function createWebviewComponent(ctx: DeskClientContext): React.FC<PaneComponentP
         onContextMenu={handleContextMenu}
       >
         <div
-          className="h-9 shrink-0 px-2 border-b flex items-center gap-1.5 text-xs"
+          className="min-h-9 py-1 shrink-0 px-2 border-b flex flex-wrap items-center gap-1.5 text-xs"
           style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
         >
           <button
@@ -318,26 +328,23 @@ function createWebviewComponent(ctx: DeskClientContext): React.FC<PaneComponentP
               type="text"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="URL 또는 localhost:5173 입력..."
+              placeholder="URL 또는 검색어 입력 (예: google.com, localhost:5173)..."
               className="w-full px-2.5 py-1 rounded-md border text-xs font-mono outline-none"
               style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--fg)' }}
             />
           </form>
 
-          <div className="hidden @[440px]:flex items-center gap-1">
-            {[
-              ['3000', 'http://localhost:3000'],
-              ['5173', 'http://localhost:5173'],
-            ].map(([lbl, u]) => (
+          <div className="hidden @[440px]:flex order-last basis-full justify-center @[660px]:order-none @[660px]:basis-auto items-center gap-1">
+            {QUICK_LINKS.map(([lbl, u]) => (
               <button
                 key={lbl}
                 type="button"
                 onClick={() => navigate(u)}
-                className="px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer hover:opacity-80"
+                className="px-1 py-0.5 rounded border text-[10px] whitespace-nowrap cursor-pointer hover:opacity-80"
                 style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
                 title={u}
               >
-                :{lbl}
+                {lbl.replace(/^localhost:/, ':')}
               </button>
             ))}
           </div>
@@ -381,15 +388,10 @@ function createWebviewComponent(ctx: DeskClientContext): React.FC<PaneComponentP
             >
               <div className="text-sm font-semibold">{urlInput} 에 연결할 수 없습니다</div>
               <div className="text-xs max-w-xs" style={{ color: 'var(--muted)' }}>
-                로컬 개발 서버를 실행하거나 아래 바로가기 / 주소창에 원하는 사이트를 입력하세요. ({loadError})
+                아래 바로가기를 선택하거나 주소창에 다른 주소를 입력하세요. ({loadError})
               </div>
               <div className="flex flex-wrap justify-center gap-1.5 pt-1 text-xs">
-                {[
-                  ['localhost:3000', 'http://localhost:3000'],
-                  ['localhost:5173', 'http://localhost:5173'],
-                  ['GitHub', 'https://github.com'],
-                  ['Google', 'https://www.google.com'],
-                ].map(([lbl, u]) => (
+                {QUICK_LINKS.map(([lbl, u]) => (
                   <button
                     key={lbl}
                     type="button"
@@ -415,7 +417,7 @@ export const paneWebviewClient: ClientPluginModule = {
       const cfg = ctx.config.get();
       return typeof cfg.defaultWebviewUrl === 'string' && cfg.defaultWebviewUrl.trim()
         ? cfg.defaultWebviewUrl
-        : 'http://localhost:5173';
+        : DEFAULT_WEBVIEW_URL;
     };
 
     const openUrlInWebviewTab = (rawUrl: string) => {

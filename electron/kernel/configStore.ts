@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   BUILTIN_PLUGIN_IDS,
+  DEFAULT_WEBVIEW_URL,
   type ConfigFieldSchema,
   type Disposer,
   type LocalPluginMount,
@@ -331,14 +332,15 @@ export class KernelConfigStore {
         this.lastWriteHash = raw;
         const parsed = JSON.parse(raw) as Partial<PluginsConfigDocument>;
         if (parsed && parsed.schemaVersion === 1) {
-          return {
+          return this.applyWebviewMigration({
             schemaVersion: 1,
+            migratedLegacyWebviewDefaultUrl: parsed.migratedLegacyWebviewDefaultUrl,
             migratedFromLegacySettings: Boolean(parsed.migratedFromLegacySettings),
             safeMode: Boolean(parsed.safeMode),
             mounts: Array.isArray(parsed.mounts) ? parsed.mounts : [],
             plugins: parsed.plugins && typeof parsed.plugins === 'object' ? parsed.plugins : {},
             slots: parsed.slots && typeof parsed.slots === 'object' ? parsed.slots : {},
-          };
+          });
         }
       }
     } catch (err) {
@@ -355,9 +357,27 @@ export class KernelConfigStore {
         }
       : base;
 
-    this.doc = initial;
-    void this.enqueuePersist();
-    return initial;
+    return this.applyWebviewMigration(initial, true);
+  }
+
+  private applyWebviewMigration(doc: PluginsConfigDocument, persist = false): PluginsConfigDocument {
+    if (doc.migratedLegacyWebviewDefaultUrl === true) return doc;
+
+    const config = doc.plugins[BUILTIN_PLUGIN_IDS.PANE_WEBVIEW]?.config;
+    const url = config?.defaultWebviewUrl;
+    if (config && (url === 'http://localhost:5173' || url === 'http://localhost:5173/')) {
+      config.defaultWebviewUrl = DEFAULT_WEBVIEW_URL;
+      persist = true;
+    }
+
+    // Mark even fresh/custom configs so a later explicit localhost choice survives restart.
+    this.doc = { ...doc, migratedLegacyWebviewDefaultUrl: true };
+    if (persist) {
+      void this.enqueuePersist().catch((err) => {
+        console.warn('[KernelConfigStore] Failed saving initial config:', err);
+      });
+    }
+    return this.doc;
   }
 
   private reloadFromDiskExternal(): void {
@@ -371,6 +391,7 @@ export class KernelConfigStore {
       const prevDoc = this.doc;
       const nextDoc: PluginsConfigDocument = {
         schemaVersion: 1,
+        migratedLegacyWebviewDefaultUrl: prevDoc.migratedLegacyWebviewDefaultUrl || parsed.migratedLegacyWebviewDefaultUrl === true,
         migratedFromLegacySettings: Boolean(parsed.migratedFromLegacySettings),
         safeMode: Boolean(parsed.safeMode),
         mounts: Array.isArray(parsed.mounts) ? parsed.mounts : [],

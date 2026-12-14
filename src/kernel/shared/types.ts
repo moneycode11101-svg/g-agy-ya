@@ -5,6 +5,7 @@ import type React from 'react';
 // ============================================================================
 
 export const KERNEL_API_VERSION = '1.0.0';
+export const DEFAULT_WEBVIEW_URL = 'https://www.google.com';
 
 /** Canonical 14 built-in plugin bundle IDs shared across Kernel, Runtime, Visualizer & Migrations */
 export const BUILTIN_PLUGIN_IDS = {
@@ -514,6 +515,7 @@ export interface SlotLayoutOverride {
 export interface PluginsConfigDocument {
   readonly schemaVersion: 1;
   readonly migratedFromLegacySettings?: boolean;
+  readonly migratedLegacyWebviewDefaultUrl?: boolean;
   readonly safeMode?: boolean;
   readonly mounts: LocalPluginMount[];
   readonly plugins: Record<string, PluginPatchEntry>;
