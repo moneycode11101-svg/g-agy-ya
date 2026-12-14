@@ -17,6 +17,18 @@ import { SHELL_CLIENT_PLUGINS } from './plugins/shell-group';
 import { VISUAL_CLIENT_PLUGINS } from './plugins/visual-group';
 import { useContextMenuStore } from './store/contextMenuStore';
 
+interface SsdAlert {
+  id: string;
+  level: 'warn' | 'critical';
+  filePath: string;
+  fileName: string;
+  sizeBytes: number;
+  reason: 'truncate_rewrite' | 'rapid_growth';
+  updatesInWindow: number;
+  detectedAtMs: number;
+  message: string;
+}
+
 const ALL_CLIENT_PLUGINS: readonly BuiltinPluginPackage[] = [
   ...AGENT_CLIENT_PLUGINS,
   ...SHELL_CLIENT_PLUGINS,
@@ -52,6 +64,8 @@ export const App: React.FC = () => {
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
   const resetLayout = useLayoutStore((s) => s.resetLayout);
   const sidebarEntries = useSlotRegistry((s) => s.bySlot['sidebar.section']);
+  const [ssdAlert, setSsdAlert] = useState<SsdAlert | null>(null);
+  const alertColor = ssdAlert?.level === 'critical' ? 'var(--danger)' : 'var(--warn)';
   const [safeModeDismissed, setSafeModeDismissed] = useState(false);
 
   useEffect(() => {
@@ -79,6 +93,40 @@ export const App: React.FC = () => {
       },
     });
 
+    const offCloseAllTabsCmd = useCommandRegistry.getState().register({
+      id: 'kernel:close-all-tabs',
+      title: '현재 창의 모든 탭 닫기',
+      pluginId: 'kernel',
+      shortcut: 'Mod+Shift+W',
+      run: () => {
+        const s = useLayoutStore.getState();
+        const grp = s.groups[s.focusedGroupId];
+        if (grp) return s.closeAllTabs(grp.id);
+      },
+    });
+
+    const offCloseOtherTabsCmd = useCommandRegistry.getState().register({
+      id: 'kernel:close-other-tabs',
+      title: '현재 창의 다른 탭 닫기',
+      pluginId: 'kernel',
+      run: () => {
+        const s = useLayoutStore.getState();
+        const grp = s.groups[s.focusedGroupId];
+        if (grp?.activeTabId) return s.closeOtherTabs(grp.id, grp.activeTabId);
+      },
+    });
+
+    const offSsdAlert = getDeskKernelBridge()?.bus.subscribe('agent-agy:ssd-alert', ({ payload }) => {
+      const alert = payload as SsdAlert | null;
+      if (
+        alert && (alert.level === 'warn' || alert.level === 'critical') &&
+        typeof alert.fileName === 'string' && typeof alert.filePath === 'string' &&
+        Number.isFinite(alert.sizeBytes) && typeof alert.message === 'string'
+      ) {
+        setSsdAlert(current => current?.level === 'critical' && alert.level === 'warn' ? current : alert);
+      }
+    });
+
     const onWindowDragOver = (e: DragEvent) => {
       if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
         e.preventDefault();
@@ -95,6 +143,9 @@ export const App: React.FC = () => {
     return () => {
       void offSidebarCmd();
       void offCloseTabCmd();
+      void offCloseAllTabsCmd();
+      void offCloseOtherTabsCmd();
+      void offSsdAlert?.();
       window.removeEventListener('dragover', onWindowDragOver);
       window.removeEventListener('drop', onWindowDrop);
     };
@@ -161,6 +212,33 @@ export const App: React.FC = () => {
               안전 모드 해제
             </button>
           </div>
+        </div>
+      )}
+
+      {ssdAlert && (
+        <div
+          role="alert"
+          className="h-8 shrink-0 px-3 border-b flex items-center gap-2 text-[12px] whitespace-nowrap"
+          style={{
+            paddingLeft: isMac && (!isSafeMode || safeModeDismissed) ? '78px' : undefined,
+            background: `color-mix(in srgb, ${alertColor} 14%, var(--card))`,
+            borderColor: `color-mix(in srgb, ${alertColor} 40%, var(--border))`,
+          }}
+        >
+          <ShieldAlert size={13} className="shrink-0" style={{ color: alertColor }} />
+          <span className="font-semibold" style={{ color: alertColor }}>
+            SSD 쓰기 {ssdAlert.level === 'critical' ? '위험' : '경고'}
+          </span>
+          <span className="truncate max-w-[30%]" title={ssdAlert.filePath}>{ssdAlert.fileName}</span>
+          <span className="num">{(ssdAlert.sizeBytes / 1048576).toFixed(1)} MiB</span>
+          <span className="flex-1 truncate" title={ssdAlert.message}>{ssdAlert.message}</span>
+          <button
+            type="button"
+            onClick={() => setSsdAlert(null)}
+            className="shrink-0 px-2 py-0.5 rounded border border-[var(--border)] text-[11px] cursor-pointer hover:bg-[var(--surface)]"
+          >
+            닫기
+          </button>
         </div>
       )}
 

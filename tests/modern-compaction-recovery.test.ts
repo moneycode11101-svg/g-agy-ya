@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { createRequire } from 'node:module';
+import { resolve as resolvePath } from 'node:path';
+import { CompactionDetails } from '../src/plugins/hud-token-bar/CompactionStatus';
 import {
   CONTEXT_CONTINUE_MESSAGE, ContextRecovery, isContextOverflow, isEffectiveCompaction,
 } from '../electron/plugins/agent-core/contextRecovery';
@@ -37,6 +40,10 @@ describe('ContextRecovery', () => {
       assert.ok(isContextOverflow({ error: { message } }));
     }
     assert.ok(isContextOverflow(new Error('prompt too long')));
+    for (const code of ['context_overflow', 'prompt_too_long', 'contextWindowExceeded']) {
+      assert.ok(isContextOverflow({ error: { code } }));
+      assert.equal(isContextOverflow({ request: { code }, output: code }), false);
+    }
     assert.equal(isContextOverflow({ prompt: 'prompt too long', message: 'quota exhausted' }), false);
     assert.equal(isContextOverflow('tool output too long'), false);
   });
@@ -93,6 +100,45 @@ describe('ContextRecovery', () => {
     assert.equal(engine.handleError('prompt too long'), false);
   });
 
+  it('never replays a continuation whose delivery was rejected or uncertain', async () => {
+    const clock = fakeClock();
+    let resumed = 0;
+    const errors: unknown[] = [];
+    const engine = new ContextRecovery({
+      ...clock,
+      compact: () => ({ success: true, preTokens: 200_000, postTokens: 20_000 }),
+      resume: async () => { resumed++; throw new Error('lost acknowledgement'); },
+      onError: error => errors.push(error),
+    });
+    assert.ok(engine.handleError('prompt too long'));
+    await clock.advance(1500);
+    assert.equal(engine.state, 'stopped');
+    assert.equal(errors.length, 1);
+    assert.equal(engine.handleError('prompt too long'), false);
+    await clock.advance(60_000);
+    assert.equal(resumed, 1);
+    assert.equal(clock.queue.size, 0);
+  });
+
+  it('re-checks writer ownership after compression before sending any continuation', async () => {
+    const clock = fakeClock();
+    let owner = true;
+    let resumed = 0;
+    const engine = new ContextRecovery({
+      ...clock, canRun: () => owner,
+      compact: () => {
+        owner = false;
+        return { success: true, preTokens: 200_000, postTokens: 20_000 };
+      },
+      resume: () => { resumed++; },
+    });
+    engine.handleError('prompt too long');
+    await clock.advance(1500);
+    assert.equal(engine.state, 'stopped');
+    assert.equal(resumed, 0);
+    assert.equal(clock.queue.size, 0);
+  });
+
   it('never continues after new input, even with an in-flight or already-dequeued callback', async () => {
     const clock = fakeClock();
     let complete!: (result: { success: boolean }) => void;
@@ -138,6 +184,18 @@ describe('IdleCompactionScheduler', () => {
     assert.equal(idle.scheduledAt, clock.now() + 900);
     await clock.advance(900);
     assert.equal(n, 2);
+  });
+
+  it('skips an early callback after a backward wall-clock adjustment', () => {
+    const clock = fakeClock();
+    let n = 0;
+    const idle = new IdleCompactionScheduler({ ...clock, compact: () => { n++; }, delayMs: 1000 });
+    assert.ok(idle.schedule({ turnId: 1, tokens: 300_000 }));
+    const [queued] = clock.queue.keys();
+    queued();
+    assert.equal(n, 0);
+    assert.equal(idle.scheduledAt, null);
+    idle.dispose();
   });
 
   it('rejects drift >60s, busy, superseded, manually interrupted and closed turns', async () => {
@@ -309,6 +367,35 @@ describe('Restoration hints and HUD', () => {
       });
     });
   }
+
+  it('does not overwrite an established goal with a short acknowledgement', () => {
+    const tracker = new PostCompactRestoreTracker();
+    const goal = '이전 작업의 맥락을 유지한 채 회귀 테스트를 실행하고 검증해 줘';
+    tracker.update({ goal });
+    for (const reply of ['ㅇ', '했다']) {
+      tracker.update({ goal: reply });
+      assert.equal(tracker.snapshot().goal, goal);
+    }
+  });
+
+  it('hides stale AGY rollover and Codex precompute flags, keeping Claude SDK controls visible', () => {
+    const require = createRequire(resolvePath('package.json'));
+    const { renderToStaticMarkup } = require('react-dom/server') as typeof import('react-dom/server');
+    const stale = { precomputeCompactionEnabled: true };
+    const config = { precomputeRolloverEnabled: true, precomputeCompactionEnabled: false };
+    for (const adapter of ['agent-agy', 'agent-codex']) {
+      const hud = resolveCompactionHud(adapter, 'gemini', 1_048_576, stale, config);
+      assert.equal(hud.precompute, undefined);
+      assert.equal(resolveCompactionHud(adapter, 'gemini', 1_048_576, {}, config).precompute, undefined);
+      const markup = renderToStaticMarkup(CompactionDetails({ hud }));
+      assert.doesNotMatch(markup, /선제 압축|롤오버/);
+      assert.match(markup, /유휴 압축/);
+    }
+    const claude = resolveCompactionHud('agent-claude', 'sonnet', 200_000, stale, config);
+    assert.equal(claude.precompute, true);
+    assert.match(renderToStaticMarkup(CompactionDetails({ hud: claude })), /선제 압축.*켜짐/);
+    assert.equal(resolveCompactionHud('agent-claude', 'sonnet', 200_000, {}, config).precompute, false);
+  });
 
   it('keeps AGY legacy units but never fabricates a threshold from an SDK window override', () => {
     assert.equal(resolveCompactionHud('agent-agy', 'gemini', 1_048_576, {}, { autoCompactThresholdK: 350_000 }).threshold, 350_000);

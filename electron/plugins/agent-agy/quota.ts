@@ -8,7 +8,7 @@ import { buildAugmentedPath } from '../shared/shellPath';
 
 const HOME = os.homedir();
 export const LIVE_QUOTA_PATH = path.join(HOME, '.gemini', 'antigravity', 'token-band', 'live-quota.json');
-const MIN_REFRESH_GAP_MS = 30_000;
+const MIN_REFRESH_GAP_MS = 120_000;
 
 export function resolveAgyBinary(): string {
   const candidates = [
@@ -38,9 +38,9 @@ interface LiveQuotaFile {
   quota?: Record<
     string,
     {
-      remaining_fraction?: number;
-      reset_in_seconds?: number;
-      reset_time?: string;
+      remaining_fraction?: number | null;
+      reset_in_seconds?: number | null;
+      reset_time?: string | null;
       window?: string;
       group?: string;
       group_name?: string;
@@ -49,7 +49,17 @@ interface LiveQuotaFile {
   > | null;
 }
 
+function quotaSignature(file: LiveQuotaFile): string {
+  const quota = file.quota || {};
+  return JSON.stringify([file.email, file.planTier, Object.keys(quota).sort().map((id) => {
+    const b = quota[id];
+    return [id, b.remaining_fraction, b.reset_time, b.window, b.group, b.group_name, !!b.disabled];
+  })]);
+}
+
 interface RawUsageJson {
+  email?: string;
+  planTier?: string;
   status?: string;
   error?: string;
   command?: {
@@ -104,7 +114,10 @@ function computeResetInSeconds(resetTime: string | null): number | null {
 export class AgyQuotaService {
   private cachedSnapshot: AccountQuotaSnapshot | null = null;
   private cachedAccount: { email: string | null; planTier: string | null } = { email: null, planTier: null };
-  private lastFetchMs = 0;
+  private lastFetchMs = -Infinity;
+  private lastAttemptMs = -Infinity;
+  private nextAllowedAttemptMs = 0;
+  private failureDelayMs = 0;
   private lastSelfWriteMs = 0;
   private inFlight: Promise<AccountQuotaSnapshot> | null = null;
   private listeners = new Set<(snap: AccountQuotaSnapshot) => void>();
@@ -174,13 +187,18 @@ export class AgyQuotaService {
   fetchLiveQuota(force = false): Promise<AccountQuotaSnapshot> {
     if (this.disposed) return Promise.resolve(this.getCachedSnapshot());
     const now = Date.now();
-    if (!force && this.cachedSnapshot && this.cachedSnapshot.buckets.length > 0 && now - this.lastFetchMs < MIN_REFRESH_GAP_MS) {
-      return Promise.resolve(this.cachedSnapshot);
-    }
     if (this.inFlight) return this.inFlight;
-
+    if (!force && (now < this.nextAllowedAttemptMs || now - this.lastFetchMs < MIN_REFRESH_GAP_MS)) {
+      return Promise.resolve(this.getCachedSnapshot());
+    }
+    this.lastAttemptMs = now;
     const agyBin = resolveAgyBinary();
     this.inFlight = new Promise<AccountQuotaSnapshot>((resolve) => {
+      const fail = (error: string) => {
+        this.failureDelayMs = Math.min(300_000, this.failureDelayMs * 2 || 30_000);
+        this.nextAllowedAttemptMs = Math.max(Date.now(), this.lastAttemptMs) + this.failureDelayMs;
+        resolve({ ...this.getCachedSnapshot(), error });
+      };
       execFile(
         agyBin,
         ['-p=/usage', '--output-format', 'json'],
@@ -197,8 +215,7 @@ export class AgyQuotaService {
             return;
           }
           if (err && !stdout) {
-            const fallback = this.getCachedSnapshot();
-            resolve({ ...fallback, error: err.message });
+            fail(err.message);
             return;
           }
           try {
@@ -207,8 +224,7 @@ export class AgyQuotaService {
             const parsed = JSON.parse(jsonStart >= 0 ? trimmed.slice(jsonStart) : trimmed) as RawUsageJson;
             const groups = parsed.command?.data?.groups;
             if (!Array.isArray(groups) || groups.length === 0) {
-              const fallback = this.getCachedSnapshot();
-              resolve({ ...fallback, error: parsed.error || '사용 한도 데이터를 찾지 못했습니다.' });
+              fail(parsed.error || '사용 한도 데이터를 찾지 못했습니다.');
               return;
             }
 
@@ -230,20 +246,19 @@ export class AgyQuotaService {
               }
             }
 
+            if (!buckets.length) return fail(parsed.error || '사용 한도 버킷이 비어 있습니다.');
             const sorted = sortBuckets(buckets);
             const updatedAt = new Date().toISOString();
             const snap: AccountQuotaSnapshot = { buckets: sorted, updatedAt };
             this.cachedSnapshot = snap;
             this.lastFetchMs = Date.now();
-            this.persistToDisk(sorted, updatedAt);
+            this.failureDelayMs = 0;
+            this.nextAllowedAttemptMs = 0;
+            this.persistToDisk(sorted, updatedAt, parsed);
             this.notify(snap);
             resolve(snap);
           } catch (parseErr) {
-            const fallback = this.getCachedSnapshot();
-            resolve({
-              ...fallback,
-              error: parseErr instanceof Error ? parseErr.message : String(parseErr),
-            });
+            fail(parseErr instanceof Error ? parseErr.message : String(parseErr));
           }
         }
       );
@@ -299,17 +314,17 @@ export class AgyQuotaService {
     }
   }
 
-  private persistToDisk(buckets: QuotaBucket[], updatedAt: string): void {
+  private persistToDisk(buckets: QuotaBucket[], updatedAt: string, usage: RawUsageJson): void {
     try {
-      let existing: Record<string, unknown> = {};
+      let existing: LiveQuotaFile = {};
       if (fs.existsSync(LIVE_QUOTA_PATH)) {
         try {
-          existing = JSON.parse(fs.readFileSync(LIVE_QUOTA_PATH, 'utf8')) as Record<string, unknown>;
+          existing = JSON.parse(fs.readFileSync(LIVE_QUOTA_PATH, 'utf8')) as LiveQuotaFile;
         } catch {
           existing = {};
         }
       }
-      const quotaMap: Record<string, Record<string, unknown>> = {};
+      const quotaMap: NonNullable<LiveQuotaFile['quota']> = {};
       for (const b of buckets) {
         quotaMap[b.id] = {
           remaining_fraction: b.remainingFraction,
@@ -322,10 +337,15 @@ export class AgyQuotaService {
       }
       const next = {
         ...existing,
+        email: usage.email ?? existing.email,
+        planTier: usage.planTier ?? existing.planTier,
         source: 'antigravity-cli',
         updatedAt,
         quota: quotaMap,
       };
+      this.cachedAccount = { email: next.email || null, planTier: next.planTier || null };
+      const age = Date.now() - Date.parse(existing.updatedAt || '');
+      if (age >= 0 && age < 300_000 && quotaSignature(existing) === quotaSignature(next)) return;
       fs.mkdirSync(path.dirname(LIVE_QUOTA_PATH), { recursive: true });
       this.lastSelfWriteMs = Date.now();
       const tmp = `${LIVE_QUOTA_PATH}.tmp.${process.pid}`;

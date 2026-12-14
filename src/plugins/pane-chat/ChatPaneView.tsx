@@ -44,7 +44,7 @@ import {
 } from '../../kernel/client';
 import type { AdminPolicySnapshot } from '../../shared/adminPolicy';
 import type { ChatMessage, ChatMode, SessionMetrics } from '../../shared/types';
-import { agentRpc, preservePromptText, type AgentLoadedSession } from '../../shared/agentProtocol';
+import { agentRpc, preservePromptText } from '../../shared/agentProtocol';
 import { fmtKo } from '../../utils/formatKo';
 import { AssistantTurnView, UserMessageBubble } from './AssistantTurnView';
 import { ComposerAttachmentStrip } from './AttachmentThumbnail';
@@ -69,6 +69,7 @@ import { btwQuestion, tabLinkId, type QuickAsk } from './sessionUx';
 import { ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
 import {
   useChatSessionStore,
+  withRuntimeMetrics,
   type ChatPromptDeliveryOption,
   type ChatTabState,
   type QueuedPromptItem,
@@ -168,7 +169,7 @@ export interface ChatPaneViewProps extends PaneComponentProps<ChatTabState> {
   ctx: DeskClientContext<PaneChatConfig>;
 }
 
-export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, updateState, ctx }) => {
+export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, updateState, ctx, active }) => {
   const state = tab.state;
   const sessionId = state.sessionId;
   const adapterId = state.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
@@ -212,7 +213,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const respondPermission = useChatSessionStore((s) => s.respondPermission);
   const respondQuestion = useChatSessionStore((s) => s.respondQuestion);
   const dismissNotice = useChatSessionStore((s) => s.dismissNotice);
-  const hydrateSession = useChatSessionStore((s) => s.hydrateSession);
+  const syncTrigger = useChatSessionStore((s) => s.syncTriggerBySession[sessionId] || 0);
   const setSessionMetrics = useChatSessionStore((s) => s.setSessionMetrics);
 
   const groups = useLayoutStore((s) => s.groups);
@@ -247,6 +248,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const [editingQueueText, setEditingQueueText] = useState('');
   const [pendingSwitch, setPendingSwitch] = useState<{ patch: Partial<ChatTabState>; label: string } | null>(null);
 
+  const nearBottom = useRef(true);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const modelBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -348,11 +350,20 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     }
     return messages[messages.length - 1];
   }, [messages]);
+  const last = messages.at(-1);
+  const lastMsgKey = [messages.length, last?.id, last?.role, last?.text, last?.blocks?.length].join(':');
+  const previousTrigger = useRef(syncTrigger);
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    const explicit = previousTrigger.current !== syncTrigger;
+    previousTrigger.current = syncTrigger;
+    if (el && (explicit || nearBottom.current)) {
+      nearBottom.current = true;
+      el.scrollTop = el.scrollHeight;
+    }
   }, [
-    messages.length,
+    syncTrigger,
+    lastMsgKey,
     queuedPrompts.length,
     activeStreamingMessage?.text,
     activeStreamingMessage?.thinking,
@@ -385,31 +396,55 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     return () => window.removeEventListener('click', onClick);
   }, [modeMenuOpen, plusMenuOpen]);
 
-  // Hydrate & fs.watch with proper cleanup (`unwatchSession`) + race guard (mandatory fix b)
+  const lastSyncAt = useRef(0);
+  const lastTrigger = useRef(0);
+  useEffect(() => {
+    if (!externalSessionId || !adapterAvailable) return;
+    const force = syncTrigger > lastTrigger.current;
+    lastTrigger.current = syncTrigger;
+    lastSyncAt.current = Date.now();
+    void useChatSessionStore.getState().syncSessionFromDisk(sessionId, adapterId, externalSessionId, { force });
+  }, [adapterAvailable, adapterId, externalSessionId, sessionId, syncTrigger]);
+
+  useEffect(() => {
+    if (!active || !externalSessionId || !adapterAvailable) return;
+    const refresh = () => {
+      const now = Date.now();
+      if (now - lastSyncAt.current < 2000) return;
+      lastSyncAt.current = now;
+      void useChatSessionStore.getState().syncSessionFromDisk(sessionId, adapterId, externalSessionId);
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [active, adapterAvailable, adapterId, externalSessionId, sessionId]);
+
+  useEffect(() => {
+    if (!externalSessionId || !adapterAvailable) return;
+    const unsub = ctx.bus.subscribe<{
+      adapterId: string; conversationId: string; tabSessionId?: string; revision?: string;
+    }>('agent:transcript-updated', ({ payload }) => {
+      if (payload?.adapterId !== adapterId || payload.conversationId !== externalSessionId) return;
+      void useChatSessionStore.getState().syncSessionFromDisk(sessionId, adapterId, externalSessionId, { force: true });
+    });
+    return () => { void unsub(); };
+  }, [adapterAvailable, adapterId, ctx.bus, externalSessionId, sessionId]);
+
   useEffect(() => {
     if (!externalSessionId || !adapterAvailable) return;
     let cancelled = false;
-
-    const existingMsgs = useChatSessionStore.getState().messagesBySession[sessionId];
-    const existingMetrics = useChatSessionStore.getState().metricsBySession[sessionId];
-    if (!existingMsgs?.length && !existingMetrics) {
-      void ctx.rpc
-        .invoke<AgentLoadedSession>(agentRpc(adapterId, 'sessions.load'), { conversationId: externalSessionId })
-        .then((loaded) => {
-          if (cancelled || !loaded) return;
-          hydrateSession(sessionId, loaded.messages, loaded.metrics);
-        })
-        .catch(() => {});
-    }
-
+    const initialMetrics = useChatSessionStore.getState().metricsBySession[sessionId];
     void ctx.rpc
       .invoke<SessionMetrics | null>(agentRpc(adapterId, 'sessions.watch'), {
         tabSessionId: sessionId,
         conversationId: externalSessionId,
       })
       .then((watched) => {
-        if (cancelled || !watched) return;
-        setSessionMetrics(sessionId, watched);
+        if (cancelled || !watched || watched.conversationId !== externalSessionId) return;
+        const current = useChatSessionStore.getState().metricsBySession[sessionId];
+        // A disk load can win the race with watch. Fill only missing runtime fields.
+        setSessionMetrics(sessionId, current && current !== initialMetrics
+          ? withRuntimeMetrics(current, watched) : watched);
       })
       .catch(() => {});
 
@@ -417,7 +452,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       cancelled = true;
       void ctx.rpc.invoke(agentRpc(adapterId, 'sessions.unwatch'), { tabSessionId: sessionId }).catch(() => {});
     };
-  }, [adapterAvailable, adapterId, ctx.rpc, externalSessionId, hydrateSession, sessionId, setSessionMetrics]);
+  }, [adapterAvailable, adapterId, ctx.rpc, externalSessionId, sessionId, setSessionMetrics]);
 
   const modelFamilies = useMemo(() => groupModelsIntoFamilies(availableModels), [availableModels]);
 
@@ -1273,6 +1308,9 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       {/* 중앙 채팅 스크롤 영역 */}
       <div
         ref={scrollRef}
+        onScroll={({ currentTarget: el }) => {
+          nearBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+        }}
         onClick={handleMarkdownClick}
         className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden scroll-thin"
       >
@@ -1469,7 +1507,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     color: 'var(--fg-soft)',
                   }}
                 >
-                  <span className="truncate">{n.text}</span>
+                  <span className="break-words min-w-0">{n.text}</span>
                   <button
                     type="button"
                     onClick={() => dismissNotice(sessionId, n.id)}

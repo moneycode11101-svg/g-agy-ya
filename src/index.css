@@ -175,6 +175,50 @@ body,
   display: none;
 }
 
+.desk-orch-branch {
+  margin-left: 12px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+
+.desk-orch-node {
+  position: relative;
+}
+
+.desk-orch-branch > .desk-orch-node::before {
+  content: '';
+  position: absolute;
+  left: -8px;
+  top: 16px;
+  width: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.desk-orch-chip {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+
+.desk-orch-toggle {
+  cursor: pointer;
+  border-radius: 6px;
+  padding: 4px 6px;
+  white-space: nowrap;
+}
+
+.desk-orch-toggle:hover {
+  background: var(--surface-active);
+}
+
+.desk-orch-toggle[aria-pressed="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
 .desk-sidebar-scroll {
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;

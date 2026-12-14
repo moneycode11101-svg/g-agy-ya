@@ -13,7 +13,7 @@ export function claudeCompactSettings(cfg: Readonly<ClaudePluginConfig>): Flags 
   const valid = typeof value === 'number' && Number.isInteger(value) && value >= 100_000 && value <= 1_000_000;
   return {
     autoCompactEnabled: cfg.autoCompactEnabled !== false,
-    precomputeCompactionEnabled: cfg.precomputeCompactionEnabled !== false,
+    precomputeCompactionEnabled: cfg.autoCompactEnabled !== false && cfg.precomputeCompactionEnabled !== false,
     idleCompaction: cfg.idleCompaction !== false,
     ...(valid ? { autoCompactWindow: value } : {}),
     autoContinueAtUsageLimit: false, // The host owns the single cancellable 5h timer.
@@ -37,18 +37,17 @@ export class ClaudeCompactSettings {
 
   get metrics() {
     return {
-      isAutoCompactEnabled: this.flags.autoCompactEnabled,
-      precomputeCompactionEnabled: this.flags.precomputeCompactionEnabled,
-      idleCompactionEnabled: this.flags.idleCompaction,
       ...this.summary,
+      isAutoCompactEnabled: this.flags.autoCompactEnabled && this.summary.isAutoCompactEnabled !== false,
+      precomputeCompactionEnabled: this.flags.precomputeCompactionEnabled && this.summary.isAutoCompactEnabled !== false,
+      idleCompactionEnabled: this.flags.idleCompaction,
     };
   }
 
   async apply(query: Query, cfg: Readonly<ClaudePluginConfig>): Promise<void> {
     const flags = claudeCompactSettings(cfg);
     if (this.applied && JSON.stringify(this.flags) === JSON.stringify(flags)) return;
-    this.applied = true;
-    this.flags = flags;
+    this.applied = false;
     this.summary = {};
     const version = ++this.version;
     // Serialize writes, coalescing rapid edits. Never let an out-of-order
@@ -56,9 +55,12 @@ export class ClaudeCompactSettings {
     this.pending = this.pending.then(async () => {
       if (version !== this.version) return;
       try {
-        await query.applyFlagSettings?.({ ...flags, autoCompactWindow: flags.autoCompactWindow ?? null });
+        if (typeof query.applyFlagSettings !== 'function') return;
+        await query.applyFlagSettings({ ...flags, autoCompactWindow: flags.autoCompactWindow ?? null });
+        this.flags = flags;
+        this.applied = version === this.version;
       } catch {
-        // Older CLIs may support inline settings but not apply_flag_settings.
+        // The SDK retains its previous layer on rejection; allow a later retry.
       }
     });
     await this.pending;

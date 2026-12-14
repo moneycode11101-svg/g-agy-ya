@@ -14,7 +14,6 @@ import {
   AGENT_BUS,
   agentRpc,
   safeTruncateUtf16,
-  type AgentLoadedSession,
   type AgentModelsBusPayload,
   type AgentQuotaBusPayload,
   type ClientAgentAdapterDescriptor,
@@ -24,9 +23,63 @@ import { loadSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
 import { ORCHESTRATOR_PLUGIN_ID, ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
 import { ChatPaneView } from './ChatPaneView';
 import { bindSessionTabs } from './SessionTabs';
-import { useChatSessionStore, type ChatTabState } from './chatStore';
+import { useChatSessionStore, type ChatSessionStoreState, type ChatTabState } from './chatStore';
 import { PANE_CHAT_MANIFEST, type PaneChatConfig } from './manifest';
 import { resolveConcreteModelSelection } from './modelCatalog';
+
+export interface ChatActivityEntry {
+  readonly running: boolean;
+  readonly compacting: boolean;
+  readonly permissionPending: boolean;
+  readonly questionPending: boolean;
+  readonly authPending: boolean;
+}
+
+export interface ChatActivityService {
+  getSnapshot(): Readonly<Record<string, ChatActivityEntry>>;
+  subscribe(listener: () => void): () => void;
+}
+
+type ActivityMaps = Pick<ChatSessionStoreState,
+  'runningSessions' | 'compactingSessions' | 'permissionPrompts' | 'questionPrompts' | 'authPrompts'
+>;
+
+function sameActivity(a: ActivityMaps, b: ActivityMaps) {
+  return a.runningSessions === b.runningSessions && a.compactingSessions === b.compactingSessions &&
+    a.permissionPrompts === b.permissionPrompts && a.questionPrompts === b.questionPrompts &&
+    a.authPrompts === b.authPrompts;
+}
+
+function createActivityService(): ChatActivityService {
+  let cached: ActivityMaps | undefined;
+  let snapshot: Readonly<Record<string, ChatActivityEntry>> = {};
+  return {
+    getSnapshot() {
+      const state = useChatSessionStore.getState();
+      if (cached && sameActivity(cached, state)) return snapshot;
+      const { runningSessions, compactingSessions, permissionPrompts, questionPrompts, authPrompts } = state;
+      cached = { runningSessions, compactingSessions, permissionPrompts, questionPrompts, authPrompts };
+      const ids = new Set(Object.values(cached).flatMap(map => Object.keys(map)));
+      const next: Record<string, ChatActivityEntry> = {};
+      for (const sid of ids) {
+        next[sid] = Object.freeze({
+          running: Boolean(state.runningSessions[sid]),
+          compacting: Boolean(state.compactingSessions[sid]),
+          permissionPending: Boolean(state.permissionPrompts[sid]),
+          questionPending: Boolean(state.questionPrompts[sid]),
+          authPending: Boolean(state.authPrompts[sid]),
+        });
+      }
+      snapshot = Object.freeze(next);
+      return snapshot;
+    },
+    subscribe(listener) {
+      return useChatSessionStore.subscribe((state, prev) => {
+        if (!sameActivity(state, prev)) listener();
+      });
+    },
+  };
+}
 
 function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -259,6 +312,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
     });
 
     // Provide lightweight telemetry service for decoupled widgets (`hud-token-bar`, etc.)
+    ctx.services.provide('chat:activity', createActivityService());
     ctx.services.provide('chat:telemetry', {
       useChatSessionStore,
       refreshQuota: (force?: boolean, adapterId?: string) =>
@@ -362,6 +416,10 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         const adapterId = tab.state?.adapterId || 'agent-agy';
         try {
           await ctx.rpc.invoke(agentRpc(adapterId, 'sessions.unwatch'), { tabSessionId: sid });
+        } catch {
+          // A failed watcher cleanup must not prevent process termination.
+        }
+        try {
           await ctx.rpc.invoke(agentRpc(adapterId, 'sessions.close'), { tabSessionId: sid }).catch(async () => {
             await ctx.rpc.invoke(agentRpc(adapterId, 'prompt.cancel'), { tabSessionId: sid });
           });
@@ -425,6 +483,15 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
     });
 
     ctx.commands.register({
+      id: 'pane-chat:sync-session',
+      title: '대화 세션 동기화',
+      run: (args) => {
+        const sid = (args as { sessionId?: unknown } | undefined)?.sessionId;
+        if (typeof sid === 'string' && sid) useChatSessionStore.getState().requestSessionSync(sid);
+      },
+    });
+
+    ctx.commands.register({
       id: 'pane-chat:open-session',
       title: '기존 대화 세션 열기',
       run: async (args) => {
@@ -435,14 +502,15 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
 
         const layout = useLayoutStore.getState();
         for (const grp of Object.values(layout.groups)) {
-          const existing = grp.tabs.find(
-            (t) =>
-              t.paneType === 'chat' &&
-              ((t.state as ChatTabState).externalSessionId === summary.conversationId ||
-                (t.state as ChatTabState).agyConversationId === summary.conversationId)
-          );
+          const existing = grp.tabs.find((t) => {
+            if (t.paneType !== 'chat') return false;
+            const state = t.state as ChatTabState;
+            return (state.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY) === adapterId &&
+              (state.externalSessionId ?? state.agyConversationId) === summary.conversationId;
+          });
           if (existing) {
             layout.setActiveTab(grp.id, existing.id);
+            useChatSessionStore.getState().requestSessionSync((existing.state as ChatTabState).sessionId);
             return;
           }
         }
@@ -486,18 +554,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
               break;
             }
           }
-          if (sessionId) {
-            try {
-              const loaded = await ctx.rpc.invoke<AgentLoadedSession>(agentRpc(adapterId, 'sessions.load'), {
-                conversationId: summary.conversationId,
-              });
-              if (loaded) {
-                useChatSessionStore.getState().hydrateSession(sessionId, loaded.messages, loaded.metrics);
-              }
-            } catch {
-              // ignore
-            }
-          }
+          if (sessionId) useChatSessionStore.getState().requestSessionSync(sessionId);
         }
       },
     });

@@ -25,7 +25,7 @@ export function CompactionDetails({ hud }: { hud: CompactionHud }) {
         {hud.threshold != null && ` · 기준 ${fmtKo(hud.threshold)}토큰`}
         {hud.remaining != null && ` (잔여 ${hud.remaining.toLocaleString('ko-KR')})`}
       </span>
-      <span>선제 압축 {flagLabel(hud.precompute)}</span>
+      {hud.precompute != null && <span>선제 압축 {flagLabel(hud.precompute)}</span>}
       <span>유휴 압축 {flagLabel(hud.idle)}</span>
     </div>
   );
@@ -43,7 +43,7 @@ function ResumeAction({ ctx, adapterId, sessionId, at }: {
     setFailed(false);
     try {
       const { method, payload } = resumeCancellation(adapterId, sessionId, at);
-      await ctx.rpc.invoke(method, payload);
+      if (await ctx.rpc.invoke(method, payload) === false) setFailed(true);
     } catch {
       setFailed(true);
     } finally {
@@ -86,7 +86,7 @@ export function CompactionNotice({ hud, ctx, adapterId, sessionId, compacting }:
         </span>
       )}
       {hud.resumeAt != null && (
-        <ResumeAction key={`${sessionId}:${hud.resumeAt}`} ctx={ctx} adapterId={adapterId} sessionId={sessionId} at={hud.resumeAt} />
+        <ResumeAction key={`${adapterId}:${sessionId}:${hud.resumeAt}`} ctx={ctx} adapterId={adapterId} sessionId={sessionId} at={hud.resumeAt} />
       )}
     </div>
   );

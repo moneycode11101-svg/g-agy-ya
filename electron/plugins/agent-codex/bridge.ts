@@ -305,8 +305,8 @@ interface CodexAutomaticTurns {
   disposed?: boolean;
   retryAtMs?: number;
   overflow?: boolean;
-  retiredTurnId?: string;
-  lastForegroundTurnId?: string;
+  retiredTurns: Set<string>;
+  writerUnconfirmed?: boolean;
   limitResetMs?: number;
 }
 
@@ -323,7 +323,8 @@ interface ActiveThreadState {
   turnStarted: boolean;
   isCompacting: boolean;
   interrupting: boolean;
-  overloadRetries: number;
+  interruptedTurnId?: string;
+  startTicket?: symbol;
   usageLimitTracker: CodexUsageLimitTracker;
   emittedFinalTexts: Set<string>;
   activeToolIds: Set<string>;
@@ -396,7 +397,9 @@ export class CodexPluginBridge {
   private readonly tabToThread = new Map<string, ActiveThreadState>();
   private readonly threadToTab = new Map<string, string>();
   private readonly evictedThreads = new Map<string, EvictedCodexThreadState>();
-  private readonly tabCloseGen = new Map<string, number>();
+  private readonly resumeTargets = new Map<string, { threadId: string; cwd: string; profile: string }>();
+  private readonly dispatching = new Map<string, symbol>();
+  private readonly resuming = new Set<string>();
   private readonly closedThreadWaiters = new Map<string, Array<() => void>>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
@@ -556,26 +559,39 @@ export class CodexPluginBridge {
       for (const state of this.tabToThread.values()) {
         this.disposeAutomation(state);
         this.clearThreadIdleTimer(state);
+        this.clearPendingInteractionsForTab(state.tabSessionId);
+        if (state.activeTurnId || state.pendingTurnStart) {
+          this.emit({ type: 'done', adapterId: ADAPTER_ID, tabSessionId: state.tabSessionId,
+            exitCode: 1, error: 'Codex 프로필이 변경되어 현재 요청을 중단했습니다. 원래 프로필에서 이어가세요.' });
+        }
       }
       this.tabToThread.clear();
       this.threadToTab.clear();
       this.evictedThreads.clear();
-      this.client.dispose();
+      const previousClient = this.client;
+      this.client = null;
+      previousClient.dispose();
     }
     this.nativeCompactThreshold = undefined;
     this.clientConfigKey = key;
     this.cachedSummarySetting = null;
     this.cachedDefaultModel = null;
+    let client: CodexAppServerClient;
     const clientOpts: CodexRpcClientFactoryOpts = {
       cliPath: cfg.cliPath || undefined,
       codexHome: cfg.codexHome || undefined,
-      onNotification: (method, params) => this.handleNotification(method, params),
-      onServerRequest: (method, params, reqId, signal) =>
-        this.handleServerRequest(method, params, reqId, signal),
+      onNotification: (method, params) => {
+        if (this.client === client) this.handleNotification(method, params);
+      },
+      onServerRequest: (method, params, reqId, signal) => this.client === client
+        ? this.handleServerRequest(method, params, reqId, signal)
+        : Promise.reject(new Error('Codex 세션이 종료되었습니다.')),
       onUnexpectedClose: (reason) => {
+        if (this.client !== client) return;
         for (const state of [...this.tabToThread.values()]) {
           this.clearThreadIdleTimer(state);
           this.disposeAutomation(state);
+          this.clearPendingInteractionsForTab(state.tabSessionId);
           this.saveEvictedThread(state);
           if (state.activeTurnId || state.pendingTurnStart) {
             state.activeTurnId = null;
@@ -601,8 +617,9 @@ export class CodexPluginBridge {
         this.threadToTab.clear();
       },
     };
-    this.client = this.createClient ? this.createClient(clientOpts) : new CodexAppServerClient(clientOpts);
-    return this.client;
+    client = this.createClient ? this.createClient(clientOpts) : new CodexAppServerClient(clientOpts);
+    this.client = client;
+    return client;
   }
 
   detectVersion(): string {
@@ -891,6 +908,7 @@ export class CodexPluginBridge {
     const state: ActiveThreadState = {
       ...base,
       auto: {
+        retiredTurns: new Set(),
         idle: new IdleCompactionScheduler({
           delayMs: this.idleCompactionDelayMs,
           canRun: () => this.canAutomate(state) && this.idleEnabled(state),
@@ -918,7 +936,7 @@ export class CodexPluginBridge {
     return this.tabToThread.get(state.tabSessionId) === state && this.threadToTab.get(state.threadId) === state.tabSessionId &&
       !!state.auto.params && !!this.client?.isAlive &&
       this.clientConfigKey === `${cfg.cliPath || ''}\0${cfg.codexHome || ''}` &&
-      !state.auto.disposed && !state.auto.compact && !state.interrupting && !state.activeTurnId &&
+      !state.auto.disposed && !state.auto.writerUnconfirmed && !state.auto.compact && !state.interrupting && !state.activeTurnId &&
       !state.pendingTurnStart && !state.turnStarted && !state.isCompacting && !this.hasPendingInteraction(state.tabSessionId);
   }
 
@@ -951,6 +969,23 @@ export class CodexPluginBridge {
     this.emit({ type: 'metrics', adapterId: ADAPTER_ID, tabSessionId: state.tabSessionId, metrics: auto.metrics });
   }
 
+  private retireTurn(state: ActiveThreadState, id?: string | null): void {
+    if (!id) return;
+    const recent = state.auto.retiredTurns;
+    recent.add(id);
+    if (recent.size > 32) recent.delete(recent.values().next().value!);
+  }
+
+  private blockUnconfirmedWriter(state: ActiveThreadState): void {
+    if (state.auto.disposed || state.auto.writerUnconfirmed) return;
+    state.auto.writerUnconfirmed = true;
+    state.auto.recovery.cancel();
+    state.auto.idle.cancel();
+    state.auto.limit.cancel();
+    this.emit({ type: 'notice', tabSessionId: state.tabSessionId, adapterId: ADAPTER_ID, level: 'warn',
+      text: 'Codex의 이전 요청 종료를 확인하지 못했습니다. 중복 전송을 막았습니다. 기존 대화를 다시 열어 주세요.' });
+  }
+
   private async startCompact(state: ActiveThreadState, signal: AbortSignal, idle: boolean): Promise<CompactResult> {
     if (!this.client || signal.aborted || !this.canAutomate(state)) return { success: false };
     const auto = state.auto;
@@ -968,7 +1003,8 @@ export class CodexPluginBridge {
       return await attempt.result;
     } finally {
       if (auto.compact === attempt) {
-        auto.retiredTurnId = attempt.id;
+        this.retireTurn(state, attempt.id);
+        if (attempt.unconfirmedWriter) this.blockUnconfirmedWriter(state);
         auto.compact = undefined;
       }
       if (!auto.disposed) {
@@ -1103,7 +1139,7 @@ export class CodexPluginBridge {
 
   private scheduleThreadIdleReap(state: ActiveThreadState): void {
     this.clearThreadIdleTimer(state);
-    if (this.idleTtlMs <= 0 || state.activeTurnId || state.pendingTurnStart || state.turnStarted) {
+    if (this.idleTtlMs <= 0 || state.auto.writerUnconfirmed || state.activeTurnId || state.pendingTurnStart || state.turnStarted) {
       return;
     }
     state.idleTimer = setTimeout(() => {
@@ -1114,7 +1150,7 @@ export class CodexPluginBridge {
       }
       // The default 10m reap must not silently erase the 54m idle job or a reset timer.
       const { idle, recovery, limit, compact } = state.auto;
-      if (this.hasPendingInteraction(state.tabSessionId) || compact || idle.scheduledAt != null ||
+      if (this.dispatching.has(state.tabSessionId) || this.hasPendingInteraction(state.tabSessionId) || compact || idle.scheduledAt != null ||
           limit.scheduledAt != null || recovery.state === 'waiting' || recovery.state === 'compacting') {
         this.scheduleThreadIdleReap(state);
         return;
@@ -1126,7 +1162,8 @@ export class CodexPluginBridge {
 
   async closeSession(tabSessionId: string, opts?: { preserveSession?: boolean }): Promise<void> {
     if (!opts?.preserveSession) {
-      this.tabCloseGen.set(tabSessionId, (this.tabCloseGen.get(tabSessionId) ?? 0) + 1);
+      this.dispatching.delete(tabSessionId);
+      this.resumeTargets.delete(tabSessionId);
       this.evictedThreads.delete(tabSessionId);
     }
     this.clearPendingInteractionsForTab(tabSessionId);
@@ -1158,13 +1195,14 @@ export class CodexPluginBridge {
 
     const client = this.client;
     if (!client || !client.isAlive) return;
-    if (activeTurnId) {
+    if (activeTurnId && state.interruptedTurnId !== activeTurnId) {
       try {
         await client.request('turn/interrupt', { threadId: state.threadId, turnId: activeTurnId }, 2_500);
       } catch {
         // Best-effort interrupt before unsubscribe
       }
     }
+    if (this.client !== client || this.threadToTab.has(state.threadId) || this.resuming.has(state.threadId)) return;
     try {
       await client.request('thread/unsubscribe', { threadId: state.threadId }, 5_000);
     } catch {
@@ -1173,6 +1211,7 @@ export class CodexPluginBridge {
   }
 
   async cancelTurn(tabSessionId: string): Promise<void> {
+    this.dispatching.delete(tabSessionId);
     const state = this.tabToThread.get(tabSessionId);
     if (!state) return;
     state.auto.idle.cancel();
@@ -1183,12 +1222,14 @@ export class CodexPluginBridge {
       return;
     }
     state.interrupting = true;
+    if (state.interruptedTurnId === state.activeTurnId) return;
+    state.interruptedTurnId = state.activeTurnId;
     const turnKey = `${tabSessionId}::${state.activeTurnId}`;
     this.textCoalescer.flushTurn(turnKey);
     this.thinkingCoalescer.flushTurn(turnKey);
     try {
-      const client = this.getClient();
-      if (client.isAlive) {
+      const client = this.client;
+      if (client?.isAlive) {
         await client.request('turn/interrupt', { threadId: state.threadId, turnId: state.activeTurnId }, 10_000);
       }
     } catch {
@@ -1197,22 +1238,66 @@ export class CodexPluginBridge {
   }
 
   async sendPrompt(req: AgentSendPromptRequest): Promise<AgentSendPromptResult> {
+    const tab = req.tabSessionId;
+    if (this.dispatching.has(tab)) return { ok: false, error: 'Codex에서 이전 요청을 전송 중입니다.' };
+    const ticket = Symbol();
+    this.dispatching.set(tab, ticket);
+    try {
+      return await this.dispatchPrompt(req, ticket);
+    } finally {
+      if (this.dispatching.get(tab) === ticket) this.dispatching.delete(tab);
+    }
+  }
+
+  private async dispatchPrompt(req: AgentSendPromptRequest, ticket: symbol): Promise<AgentSendPromptResult> {
     const cfg = this.getConfig();
+    const profile = `${cfg.cliPath || ''}\0${cfg.codexHome || ''}`;
+    const remembered = this.resumeTargets.get(req.tabSessionId);
+    const explicitId = req.externalSessionId?.trim() || req.agyConversationId?.trim();
+    const requestedThreadId = explicitId || remembered?.threadId;
+    if (remembered && remembered.threadId === requestedThreadId && remembered.profile !== profile) {
+      return { ok: false, error: 'Codex 프로필이 바뀌었습니다. 기존 계정에서 대화를 다시 열어 주세요.' };
+    }
+    const current = () => this.dispatching.get(req.tabSessionId) === ticket;
     // Cancel before the first await: the reset deadline may already be queued.
     const previous = this.tabToThread.get(req.tabSessionId);
     if (previous) {
       const auto = previous.auto;
+      if (previous.interrupting || auto.writerUnconfirmed) {
+        return { ok: false, error: '이전 Codex 요청이 종료된 것을 확인한 후 다시 시도해 주세요.' };
+      }
+      if (requestedThreadId && requestedThreadId !== previous.threadId &&
+          (previous.activeTurnId || previous.pendingTurnStart || auto.compact)) {
+        return auto.compact && req.deliveryMode !== 'steer'
+          ? { ok: false, error: '이전 Codex 압축이 끝난 뒤 대화를 변경해 주세요.' }
+          : { ok: false, steerRefused: 'turn_conflict' };
+      }
       auto.idle.onUserInput();
       auto.recovery.onUserInput();
       auto.limit.onUserInput();
       if (auto.compact) {
         // Never steer a compaction or submit text to a writer still terminating.
-        if (!(await auto.compact.waitForStop())) return { ok: false, steerRefused: 'not_steerable' };
-        if (auto.disposed) return { ok: false, error: '세션이 종료되었습니다.' };
+        if (!(await auto.compact.waitForStop())) {
+          return { ok: false, error: 'Codex 압축 종료를 기다리고 있습니다. 잠시 후 다시 보내 주세요.' };
+        }
+        if (auto.disposed || !current()) return { ok: false, error: '세션이 종료되었습니다.' };
       }
     }
     const cwdExists = Boolean(req.cwd && fs.existsSync(req.cwd));
     const cwd = cwdExists ? req.cwd : os.homedir();
+    if (!cwdExists && req.cwd && explicitId && !previous?.activeTurnId && !previous?.pendingTurnStart &&
+        req.deliveryMode !== 'steer' && remembered?.threadId !== explicitId) {
+      this.resumeTargets.set(req.tabSessionId, { threadId: explicitId, cwd: req.cwd, profile });
+    }
+    if ((!explicitId && remembered && remembered.cwd !== cwd) || (requestedThreadId && req.cwd && !cwdExists)) {
+      return { ok: false, error: 'Codex 세션의 원래 작업 폴더를 확인할 수 없습니다.' };
+    }
+    if (previous && (previous.activeTurnId || previous.pendingTurnStart) && previous.cwd !== cwd) {
+      return { ok: false, error: '현재 Codex 턴과 작업 폴더가 다릅니다.' };
+    }
+    if (requestedThreadId && req.deliveryMode !== 'steer') {
+      this.resumeTargets.set(req.tabSessionId, { threadId: requestedThreadId, cwd, profile });
+    }
     if (req.cwd && !cwdExists) {
       this.emit({
         type: 'notice',
@@ -1229,6 +1314,7 @@ export class CodexPluginBridge {
     try {
       const client = this.getClient();
       await client.ensureStarted();
+      if (!current() || this.client !== client) return { ok: false, error: '세션이 종료되었습니다.' };
 
       // Read reasoning summary & default model once (never hardcode "detailed" — Bedrock rejects it)
       if (this.cachedSummarySetting === null) {
@@ -1236,6 +1322,7 @@ export class CodexPluginBridge {
           const conf = (await client.request('config/read', { includeLayers: false }, 10_000)) as {
             config?: { model_reasoning_summary?: string; model?: string; model_auto_compact_token_limit?: number; modelAutoCompactTokenLimit?: number };
           };
+          if (this.client !== client) return { ok: false, error: 'Codex 프로필이 변경되었습니다.' };
           this.cachedSummarySetting = conf?.config?.model_reasoning_summary || 'auto';
           const limit = conf?.config?.model_auto_compact_token_limit ?? conf?.config?.modelAutoCompactTokenLimit;
           if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0) this.nativeCompactThreshold = limit;
@@ -1243,13 +1330,17 @@ export class CodexPluginBridge {
             this.cachedDefaultModel = conf.config.model;
           }
         } catch {
-          this.cachedSummarySetting = 'auto';
+          if (this.client === client) this.cachedSummarySetting = 'auto';
         }
       }
 
-      const requestedThreadId = req.externalSessionId ?? req.agyConversationId ?? null;
-      const startCloseGen = this.tabCloseGen.get(req.tabSessionId) ?? 0;
+      if (!current() || this.client !== client || this.clientConfigKey !== profile) {
+        return { ok: false, error: 'Codex 요청이 취소되었습니다.' };
+      }
       let state = this.tabToThread.get(req.tabSessionId);
+      if (state?.interrupting || state?.auto.compact || state?.auto.writerUnconfirmed) {
+        return { ok: false, error: '이전 Codex 요청이 끝난 뒤 다시 시도해 주세요.' };
+      }
       if (state) {
         this.clearThreadIdleTimer(state);
       }
@@ -1324,14 +1415,21 @@ export class CodexPluginBridge {
           (state ? state.threadId : evicted && evicted.cwd === cwd ? evicted.threadId : null);
         const carryover =
           evicted && resumeTargetId && evicted.threadId === resumeTargetId ? evicted : null;
-        this.evictedThreads.delete(req.tabSessionId);
-
         let threadId: string;
         let resolvedModel = effectiveModel;
         if (resumeTargetId) {
-          const resumed = await this.resumeThreadWithRecovery(client, resumeTargetId, threadParams);
-          threadId = resumed.threadId;
-          if (resumed.model && effectiveModel === 'default') resolvedModel = resumed.model;
+          const owner = this.threadToTab.get(resumeTargetId);
+          if ((owner && owner !== req.tabSessionId) || this.resuming.has(resumeTargetId)) {
+            return { ok: false, error: '다른 탭에서 이미 이 Codex 대화를 사용 중입니다.' };
+          }
+          this.resuming.add(resumeTargetId);
+          try {
+            const resumed = await this.resumeThreadWithRecovery(client, resumeTargetId, threadParams, current);
+            threadId = resumed.threadId;
+            if (resumed.model && effectiveModel === 'default') resolvedModel = resumed.model;
+          } finally {
+            this.resuming.delete(resumeTargetId);
+          }
         } else {
           const started = (await client.request('thread/start', threadParams, 60_000)) as {
             thread?: { id?: string };
@@ -1345,11 +1443,15 @@ export class CodexPluginBridge {
         }
 
         // Guard against closeSession() racing with thread/start or thread/resume.
-        if ((this.tabCloseGen.get(req.tabSessionId) ?? 0) !== startCloseGen) {
-          void client.request('thread/unsubscribe', { threadId }, 5_000).catch(() => {});
+        if (!current() || client !== this.client) {
+          if (!this.threadToTab.has(threadId)) void client.request('thread/unsubscribe', { threadId }, 5_000).catch(() => {});
           return { ok: false, error: '세션이 종료되었습니다.' };
         }
-
+        const owner = this.threadToTab.get(threadId);
+        if (owner && owner !== req.tabSessionId) return { ok: false, error: '이미 다른 탭에서 사용 중인 Codex 세션입니다.' };
+        this.evictedThreads.delete(req.tabSessionId);
+        this.resumeTargets.set(req.tabSessionId, { threadId, cwd, profile });
+        state = this.tabToThread.get(req.tabSessionId);
         if (state && state.threadId === threadId) {
           state.cwd = cwd;
           state.mcpConfigKey = mcpConfigKey;
@@ -1381,7 +1483,6 @@ export class CodexPluginBridge {
             turnStarted: false,
             isCompacting: false,
             interrupting: false,
-            overloadRetries: 0,
             usageLimitTracker: new CodexUsageLimitTracker(),
             emittedFinalTexts: new Set(),
             activeToolIds: new Set(),
@@ -1467,12 +1568,11 @@ export class CodexPluginBridge {
     } catch (err) {
       const msg = this.formatFriendlyCodexError(err);
       const st = this.tabToThread.get(req.tabSessionId);
-      if (st) {
-        st.pendingTurnStart = false;
-        st.turnStarted = false;
-        if (!st.activeTurnId) {
-          this.scheduleThreadIdleReap(st);
-        }
+      if (!current()) return { ok: false, error: 'Codex 요청이 취소되었습니다.' };
+      if (st && !st.activeTurnId && !st.pendingTurnStart) this.scheduleThreadIdleReap(st);
+      if (requestedThreadId && !st?.activeTurnId) {
+        this.emit({ type: 'notice', tabSessionId: req.tabSessionId, adapterId: ADAPTER_ID,
+          level: 'warn', text: 'Codex 요청에 실패했습니다. 새 대화로 전환하지 않고 기존 세션 ID를 유지했습니다.' });
       }
       if (CODEX_AUTH_RE.test(msg)) {
         this.emitAuthRequired(req.tabSessionId);
@@ -1492,6 +1592,9 @@ export class CodexPluginBridge {
   private async startTurn(
     state: ActiveThreadState, client: CodexAppServerClient, turnParams: Record<string, unknown>
   ): Promise<AgentSendPromptResult> {
+    if (this.tabToThread.get(state.tabSessionId) !== state || state.auto.disposed || state.interrupting ||
+        state.activeTurnId || state.pendingTurnStart || state.auto.compact || state.auto.writerUnconfirmed ||
+        this.client !== client) return { ok: false, error: 'Codex 요청을 시작할 수 없습니다. 현재 대화를 확인해 주세요.' };
     state.auto.overflow = false;
     state.auto.retryAtMs = undefined;
     // Register pendingTurnStart BEFORE turn/start RPC to eliminate turn/started arrival race!
@@ -1502,61 +1605,87 @@ export class CodexPluginBridge {
     state.turnStartedAt = Date.now();
     state.pendingToolNames = [];
     state.interrupting = false;
-    state.overloadRetries = 0;
+    state.interruptedTurnId = undefined;
+    const ticket = Symbol();
+    state.startTicket = ticket;
     state.emittedFinalTexts.clear();
     state.activeToolIds.clear();
     state.latestErrorText = null;
 
-    const turnRes = (await client.request('turn/start', turnParams, 120_000)) as {
-      turn?: { id?: string };
-    };
-    if (turnRes?.turn?.id && state.pendingTurnStart && !state.activeTurnId) {
-      state.activeTurnId = turnRes.turn.id;
-    }
-    return { ok: true, turnId: turnRes?.turn?.id || state.activeTurnId || undefined };
-  }
-
-  private async resumeThreadWithRecovery(
-    client: CodexAppServerClient,
-    threadId: string,
-    baseParams: Record<string, unknown>
-  ): Promise<{ threadId: string; model?: string }> {
-    const callResume = () =>
-      client.request<{ thread?: { id?: string }; model?: string }>(
-        'thread/resume',
-        { ...baseParams, threadId, excludeTurns: true },
-        60_000
-      );
-
     try {
-      const res = await callResume();
-      return { threadId: res?.thread?.id || threadId, model: res?.model };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      // Auto-recover archived thread (`session <id> is archived` / `codex unarchive`)
-      if (msg.includes('is archived') || msg.includes('codex unarchive')) {
-        await client.request('thread/unarchive', { threadId }, 15_000);
-        const res = await callResume();
-        return { threadId: res?.thread?.id || threadId, model: res?.model };
+      const res = await client.request<{ turn?: { id?: string } }>('turn/start', turnParams, 120_000);
+      const id = res?.turn?.id;
+      if (state.startTicket !== ticket) return { ok: true, turnId: id };
+      if (state.auto.disposed || this.client !== client || this.tabToThread.get(state.tabSessionId) !== state) {
+        if (id && client.isAlive && state.interruptedTurnId !== id && !this.threadToTab.has(state.threadId)) {
+          void client.request('turn/interrupt', { threadId: state.threadId, turnId: id }, 5000).catch(() => {});
+        }
+        return { ok: false, error: 'Codex 세션이 종료되었습니다.' };
       }
-      // Auto-recover closing thread (`thread <id> is closing`)
-      if (msg.includes('is closing')) {
-        await this.waitForThreadClosed(threadId, 5000);
-        const res = await callResume();
-        return { threadId: res?.thread?.id || threadId, model: res?.model };
+      if ((!id && !state.activeTurnId) || (id && state.activeTurnId && id !== state.activeTurnId)) {
+        this.blockUnconfirmedWriter(state);
+        throw new Error('Codex가 현재 턴 ID를 확인하지 못했습니다.');
+      }
+      if (id) {
+        state.activeTurnId = id;
+        state.auto.retiredTurns.delete(id);
+      }
+      if (state.interrupting) void this.cancelTurn(state.tabSessionId);
+      return { ok: true, turnId: state.activeTurnId || undefined };
+    } catch (err) {
+      if (!state.auto.disposed && state.startTicket === ticket && !state.activeTurnId) {
+        state.pendingTurnStart = false;
+        state.interrupting = false;
+        state.startTicket = undefined;
+        if (!(err instanceof CodexRpcError)) this.blockUnconfirmedWriter(state);
       }
       throw err;
     }
   }
 
+  private async resumeThreadWithRecovery(
+    client: CodexAppServerClient,
+    threadId: string,
+    baseParams: Record<string, unknown>,
+    current: () => boolean,
+  ): Promise<{ threadId: string; model?: string }> {
+    const callResume = async () => {
+      if (!current() || this.client !== client) throw new Error('Codex 재개 요청이 취소되었습니다.');
+      const res = await client.request<{ thread?: { id?: string }; model?: string }>(
+        'thread/resume', { ...baseParams, threadId, excludeTurns: true }, 60_000,
+      );
+      if (res?.thread?.id !== threadId) throw new Error('Codex가 기존 스레드 ID를 확인하지 못해 전송을 중단했습니다.');
+      return { threadId, model: res.model };
+    };
+    try {
+      return await callResume();
+    } catch (err) {
+      if (!current() || this.client !== client) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('is archived') || msg.includes('codex unarchive')) {
+        await client.request('thread/unarchive', { threadId }, 15_000);
+      } else if (msg.includes('is closing')) {
+        await this.waitForThreadClosed(threadId, 5000);
+      } else {
+        throw err;
+      }
+      return callResume();
+    }
+  }
+
   private waitForThreadClosed(threadId: string, timeoutMs: number): Promise<void> {
     return new Promise((resolve) => {
-      const timer = setTimeout(resolve, timeoutMs);
       const list = this.closedThreadWaiters.get(threadId) || [];
-      list.push(() => {
+      const done = () => {
         clearTimeout(timer);
+        if (this.closedThreadWaiters.get(threadId) === list) {
+          list.splice(list.indexOf(done), 1);
+          if (!list.length) this.closedThreadWaiters.delete(threadId);
+        }
         resolve();
-      });
+      };
+      const timer = setTimeout(done, timeoutMs);
+      list.push(done);
       this.closedThreadWaiters.set(threadId, list);
     });
   }
@@ -1619,12 +1748,18 @@ export class CodexPluginBridge {
         const tabId = this.threadToTab.get(tid);
         if (tabId) {
           const st = this.tabToThread.get(tabId);
-          if (st && st.threadId === tid && !st.activeTurnId && !st.pendingTurnStart && !st.turnStarted) {
+          if (st && st.threadId === tid) {
             this.clearThreadIdleTimer(st);
             this.disposeAutomation(st);
             this.saveEvictedThread(st);
             this.threadToTab.delete(tid);
             this.tabToThread.delete(tabId);
+            this.clearPendingInteractionsForTab(tabId);
+            if (st.activeTurnId || st.pendingTurnStart || st.turnStarted) {
+              this.emit({ type: 'turn_state', adapterId: ADAPTER_ID, tabSessionId: tabId, phase: 'idle' });
+              this.emit({ type: 'done', adapterId: ADAPTER_ID, tabSessionId: tabId, exitCode: 1,
+                error: 'Codex 스레드가 응답 중 종료되었습니다. 기존 대화 ID를 유지합니다.' });
+            }
           }
         }
       }
@@ -1636,13 +1771,15 @@ export class CodexPluginBridge {
 
     const auto = state.auto;
     const eventId = (params.turn as { id?: string } | undefined)?.id || params.turnId;
-    if (eventId && eventId === auto.retiredTurnId) return;
+    if (auto.writerUnconfirmed || (typeof eventId === 'string' && auto.retiredTurns.has(eventId))) return;
     if (auto.compact) {
-      if (eventId && eventId === auto.lastForegroundTurnId) return;
-      if (auto.compact.handle(method, params)) return;
-      // Stale foreground usage during a compact must not contaminate the next attempt's baseline.
-      if (method === 'thread/tokenUsage/updated' && eventId !== auto.compact.id) return;
+      auto.compact.handle(method, params);
+      if (method === 'thread/tokenUsage/updated' && auto.compact.id && eventId === auto.compact.id) {
+        this.handleTokenUsageUpdate(state, params);
+      }
+      return;
     }
+    if (eventId && state.activeTurnId && eventId !== state.activeTurnId) return;
 
     if (method === 'thread/status/changed') {
       const statusVal = params.status;
@@ -1666,17 +1803,16 @@ export class CodexPluginBridge {
       return;
     }
 
+    if (!state.activeTurnId && method !== 'turn/started') return;
     const turnId = String(params.turnId || state.activeTurnId || 'turn');
     const turnKey = `${state.tabSessionId}::${turnId}`;
 
     if (method === 'turn/started') {
+      if (!state.pendingTurnStart || typeof eventId !== 'string' || !eventId) return;
       auto.idle.cancel();
       if (auto.limit.scheduledAt != null) auto.limit.cancel();
       if (auto.recovery.state === 'waiting') auto.recovery.cancel();
-      const turn = params.turn as Record<string, unknown> | undefined;
-      if (typeof turn?.id === 'string' && turn.id) {
-        state.activeTurnId = turn.id;
-      }
+      state.activeTurnId = eventId;
       state.pendingTurnStart = false;
       state.turnStarted = true;
       state.isCompacting = false;
@@ -1799,8 +1935,13 @@ export class CodexPluginBridge {
       const itemId = String(item.id || '');
 
       if (iType === 'contextCompaction') {
-        if (turnId !== 'turn') auto.idle.markCompacted(turnId);
         state.isCompacting = false;
+        if (item.error || item.status === 'failed' || item.status === 'interrupted') {
+          this.emit({ type: 'notice', tabSessionId: state.tabSessionId, adapterId: ADAPTER_ID,
+            level: 'warn', text: 'Codex 압축에 실패했습니다. 기존 세션을 유지합니다.' });
+          return;
+        }
+        if (turnId !== 'turn') auto.idle.markCompacted(turnId);
         this.emit({
           type: 'turn_state',
           adapterId: ADAPTER_ID,
@@ -1925,40 +2066,8 @@ export class CodexPluginBridge {
       const status = String(turn?.status || 'completed');
       const errObj = turn?.error as Record<string, unknown> | undefined;
       const codexErrInfo = errObj?.codexErrorInfo;
-      const completedTurnId =
-        (typeof turn?.id === 'string' && turn.id) ||
-        (typeof params.turnId === 'string' && params.turnId) ||
-        state.activeTurnId;
-
-      if (completedTurnId && state.activeTurnId && completedTurnId !== state.activeTurnId) return;
-      if (!state.activeTurnId && !state.turnStarted && !state.pendingTurnStart) return;
-      // Auto-retry serverOverloaded with exponential backoff (t3code resilience)
-      if (status === 'failed' && codexErrInfo === 'serverOverloaded' && state.overloadRetries < 3) {
-        state.overloadRetries += 1;
-        state.turnStarted = false;
-        const delayMs = Math.min(30_000, 2000 * 2 ** (state.overloadRetries - 1));
-        this.emit({
-          type: 'turn_state',
-          adapterId: ADAPTER_ID,
-          tabSessionId: state.tabSessionId,
-          phase: 'retrying',
-          turnId: completedTurnId || undefined,
-          retryAtMs: Date.now() + delayMs,
-        });
-        this.emit({
-          type: 'focus_update',
-          adapterId: ADAPTER_ID,
-          tabSessionId: state.tabSessionId,
-          focus: `서버 과부하 재시도 대기 (${state.overloadRetries}/3)…`,
-        });
-        // Never await inside notification loop -> fire-and-forget timer
-        setTimeout(() => {
-          const client = this.getClient();
-          if (!client.isAlive) return;
-          void client.request('turn/start', { threadId: state.threadId, input: [] }, 120_000).catch(() => {});
-        }, delayMs);
-        return;
-      }
+      if (!state.activeTurnId || eventId !== state.activeTurnId) return;
+      const completedTurnId = state.activeTurnId;
 
       this.textCoalescer.flushTurn(turnKey);
       this.thinkingCoalescer.flushTurn(turnKey);
@@ -1982,7 +2091,8 @@ export class CodexPluginBridge {
       state.turnStarted = false;
       state.isCompacting = false;
 
-      auto.lastForegroundTurnId = completedTurnId ?? undefined;
+      state.startTicket = undefined;
+      this.retireTurn(state, completedTurnId);
       const fiveHourResetMs = state.usageLimitTracker.fiveHourResetAtMs;
       const limitResolved = state.usageLimitTracker.resolveTurnCompleted(completedTurnId, status, errObj);
       const isFailed = status === 'failed' || limitResolved.isUsageLimit;
@@ -2049,12 +2159,6 @@ export class CodexPluginBridge {
       outputTokens: Number(total?.outputTokens || 0),
       totalTokens: Number(total?.totalTokens || 0),
     };
-
-    // Guard against stale late updates for inactive turns: only update baseline
-    if (params.turnId && state.activeTurnId && String(params.turnId) !== state.activeTurnId) {
-      state.tokenBaseline = curTotal;
-      return;
-    }
 
     const prev = state.tokenBaseline;
     const deltaInput =
@@ -2423,7 +2527,7 @@ export class CodexPluginBridge {
   releaseIdleClientIfUnused(): boolean {
     if (!this.client || !this.client.isAlive) return false;
     if (
-      this.tabToThread.size > 0 ||
+      this.tabToThread.size > 0 || this.dispatching.size > 0 || this.resuming.size > 0 ||
       this.pendingPermissions.size > 0 ||
       this.pendingQuestions.size > 0 ||
       this.activeLoginPromise !== null
@@ -2448,7 +2552,9 @@ export class CodexPluginBridge {
     this.tabToThread.clear();
     this.threadToTab.clear();
     this.evictedThreads.clear();
-    this.tabCloseGen.clear();
+    this.resumeTargets.clear();
+    this.dispatching.clear();
+    this.resuming.clear();
     this.client?.dispose();
     this.client = null;
     this.textCoalescer.dispose();

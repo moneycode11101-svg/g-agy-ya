@@ -109,6 +109,7 @@ export function createHostKernel(opts: {
   });
 
   const disposers: Disposer[] = [];
+  let lastSuccessfulWorkspaceJson: string | undefined;
 
   // 1) Attach fixed IPC bridge channels
   disposers.push(rpc.attachToIpc());
@@ -261,10 +262,13 @@ export function createHostKernel(opts: {
     rpc.onNotify<PersistedLayoutWorkspace>('kernel', 'kernel:workspace:save', (workspace) => {
       try {
         if (!workspace || workspace.schemaVersion !== 4) return;
+        const serialized = JSON.stringify(workspace, null, 2) + '\n';
+        if (serialized === lastSuccessfulWorkspaceJson) return;
         fs.mkdirSync(path.dirname(WORKSPACE_BACKUP_PATH), { recursive: true });
         const tmp = `${WORKSPACE_BACKUP_PATH}.tmp.${process.pid}`;
-        fs.writeFileSync(tmp, JSON.stringify(workspace, null, 2) + '\n', 'utf8');
+        fs.writeFileSync(tmp, serialized, 'utf8');
         fs.renameSync(tmp, WORKSPACE_BACKUP_PATH);
+        lastSuccessfulWorkspaceJson = serialized;
       } catch {
         // non-fatal backup write failure
       }

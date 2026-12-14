@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { AccountQuotaSnapshot } from '../../../src/shared/types';
 import type { AgyPluginConfig } from '../../../src/plugins/agent-agy/types';
 import type { LimitRejection } from '../agent-core/limitAutoResume';
@@ -11,13 +14,22 @@ export function resolveAgyIdleSettings(config: Partial<AgyPluginConfig>) {
   };
 }
 
-/** ACP AvailableCommand.input is optional. An argument-less slash command is not a prompt. */
-export function supportsCompactInstructions(commands: unknown[]): boolean {
-  return commands.some((item) => {
-    const command = asObject(item);
-    const hint = asObject(command.input).hint;
-    return /^\/?compact$/i.test(String(command.name ?? '')) && typeof hint === 'string' && !!hint.trim();
-  });
+export function isAgyAppOnlySession(sessionId: string, home = os.homedir()): boolean {
+  if (!/^[a-zA-Z0-9_-]{1,240}$/.test(sessionId)) return false;
+  const db = (app: string) => path.join(home, '.gemini', app, 'conversations', sessionId + '.db');
+  try {
+    return fs.lstatSync(db('antigravity'), { throwIfNoEntry: false })?.isFile() === true &&
+      fs.lstatSync(db('antigravity-cli'), { throwIfNoEntry: false }) === undefined;
+  } catch {
+    return false;
+  }
+}
+
+export function isTransientResumeError(error: unknown): boolean {
+  const data = asObject(error);
+  const message = [data.code, data.message, asObject(data.data).code, asObject(data.data).message,
+    typeof error === 'string' ? error : ''].join(' ');
+  return /\b(?:SQLITE_(?:BUSY|LOCKED)\w*|EBUSY|EAGAIN|(?:database|session|conversation|resource)(?: is)? (?:locked|busy|closing|shutting down)|lock timeout)\b/i.test(message);
 }
 
 function asObject(value: unknown): Record<string, unknown> {

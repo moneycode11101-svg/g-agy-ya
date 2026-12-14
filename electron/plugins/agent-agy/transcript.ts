@@ -135,7 +135,7 @@ function loadFtsProjectNames(): Map<string, string> {
         AND cs.project_id != 'default-cli-project'
       GROUP BY cs.project_id;
     `;
-    const out = execFileSync('sqlite3', ['-json', APP_DB_PATH, sql], {
+    const out = execFileSync('sqlite3', ['-readonly', '-json', APP_DB_PATH, sql], {
       encoding: 'utf8',
       timeout: 1500,
     }).trim();
@@ -154,7 +154,12 @@ function loadFtsProjectNames(): Map<string, string> {
   return map;
 }
 
-export function registerOwnSession(entry: { conversationId: string; title?: string; cwd?: string }): void {
+export function registerOwnSession(entry: {
+  conversationId: string;
+  title?: string;
+  explicitTitle?: boolean;
+  cwd?: string;
+}): void {
   try {
     let list: Array<{ conversationId: string; title: string; cwd?: string; updatedAt: number }> = [];
     if (fs.existsSync(OWN_SESSIONS_PATH)) {
@@ -163,20 +168,26 @@ export function registerOwnSession(entry: { conversationId: string; title?: stri
     }
     const idx = list.findIndex((x) => x.conversationId === entry.conversationId);
     const now = Date.now();
+    const fallback = entry.conversationId.slice(0, 8);
+    const title = entry.title?.trim();
     if (idx >= 0) {
       const prev = list[idx];
+      const isValid = (value?: string): value is string => !!value && value !== fallback && value !== '새 채팅';
+      // Resume prompts are provisional, not rename requests.
+      const rename = isValid(title) && (entry.explicitTitle === true || !isValid(prev.title?.trim()));
       const updated = {
         ...prev,
-        title: prev.title || entry.title || entry.conversationId.slice(0, 8),
+        title: rename ? title : prev.title || fallback,
         cwd: entry.cwd || prev.cwd,
         updatedAt: now,
       };
+      if (idx === 0 && updated.title === prev.title && updated.cwd === prev.cwd && now - prev.updatedAt < 30_000) return;
       list.splice(idx, 1);
       list.unshift(updated);
     } else {
       list.unshift({
         conversationId: entry.conversationId,
-        title: entry.title || entry.conversationId.slice(0, 8),
+        title: title || fallback,
         cwd: entry.cwd,
         updatedAt: now,
       });
@@ -281,16 +292,85 @@ export function inspectTranscriptCompactionState(conversationId: string): Transc
   return inspectTranscriptStepsCompactionState(steps);
 }
 
-export function resolveTranscriptPath(conversationId: string): string | null {
-  if (!conversationId) return null;
-  for (const { root } of BRAIN_ROOTS) {
-    const dir = path.join(root, conversationId, '.system_generated', 'logs');
-    const full = path.join(dir, 'transcript_full.jsonl');
-    const compact = path.join(dir, 'transcript.jsonl');
-    if (fs.existsSync(full)) return full;
-    if (fs.existsSync(compact)) return compact;
+function transcriptDirs(conversationId: string): string[] {
+  if (!conversationId || /[\\/]/.test(conversationId) || conversationId === '.' || conversationId === '..') return [];
+  return BRAIN_ROOTS.map(({ root }) => path.join(root, conversationId, '.system_generated', 'logs'));
+}
+
+function parseStep(line: string): RawStep | undefined {
+  if (!line.trim()) return;
+  try {
+    const step = JSON.parse(line);
+    if (step && typeof step === 'object' && !Array.isArray(step)) return step;
+  } catch {
+    // A writer may still be appending the final JSONL record.
   }
-  return null;
+}
+
+function lastCompleteStep(filePath: string, size: number): RawStep | undefined {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    // Extend only for a tool result or partial record larger than the initial tail.
+    for (let length = 32 * 1024; ; length *= 2) {
+      const tail = Buffer.alloc(Math.min(size, length));
+      const offset = size - tail.length;
+      const n = fs.readSync(fd, tail, 0, tail.length, offset);
+      const lines = tail.toString('utf8', 0, n).split('\n');
+      for (let i = lines.length - 1; i >= (offset ? 1 : 0); i--) {
+        const step = parseStep(lines[i]);
+        if (step) return step;
+      }
+      if (!offset) return;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+interface TranscriptCandidate {
+  filePath: string;
+  full: boolean;
+  size: number;
+  mtimeMs: number;
+  timestamp: number;
+  step: number;
+  revision: string;
+}
+
+function resolveTranscript(conversationId: string): TranscriptCandidate | undefined {
+  const candidates: TranscriptCandidate[] = [];
+  for (const dir of transcriptDirs(conversationId)) {
+    for (const full of [true, false]) {
+      const filePath = path.join(dir, full ? 'transcript_full.jsonl' : 'transcript.jsonl');
+      try {
+        const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+        if (!stat?.isFile() || !stat.size) continue;
+        const { size, mtimeMs } = stat;
+        const last = lastCompleteStep(filePath, size);
+        if (!last) continue;
+        candidates.push({
+          filePath, full, size, mtimeMs,
+          timestamp: Date.parse(last.created_at || ''),
+          step: Number(last.step_index),
+          revision: `${filePath}:${Math.floor(mtimeMs)}:${size}`,
+        });
+      } catch {
+        // A missing or rotating file must not hide the other root.
+      }
+    }
+  }
+  // Compare record metadata only when available across the competing files.
+  let pool = candidates;
+  for (const key of ['timestamp', 'step', 'mtimeMs'] as const) {
+    if (pool.length < 2 || !pool.every((c) => Number.isFinite(c[key]))) continue;
+    const max = Math.max(...pool.map((c) => c[key]));
+    pool = pool.filter((c) => c[key] === max);
+  }
+  return pool.sort((a, b) => Number(b.full) - Number(a.full) || b.mtimeMs - a.mtimeMs || b.size - a.size)[0];
+}
+
+export function resolveTranscriptPath(conversationId: string): string | null {
+  return resolveTranscript(conversationId)?.filePath ?? null;
 }
 
 function safeReadSteps(filePath: string): RawStep[] {
@@ -302,13 +382,8 @@ function safeReadSteps(filePath: string): RawStep[] {
   }
   const out: RawStep[] = [];
   for (const line of raw.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      out.push(JSON.parse(trimmed) as RawStep);
-    } catch {
-      // ignore partial line mid-write
-    }
+    const step = parseStep(line);
+    if (step) out.push(step);
   }
   return out;
 }
@@ -380,21 +455,18 @@ export function analyzeSingleSession(
   conversationId: string,
   quotaSnapshot?: AccountQuotaSnapshot
 ): SessionMetrics | null {
-  const transcriptPath = resolveTranscriptPath(conversationId);
-  if (!transcriptPath) return null;
+  const candidate = resolveTranscript(conversationId);
+  return candidate ? analyzeResolvedSession(conversationId, candidate, quotaSnapshot) : null;
+}
 
+function analyzeResolvedSession(
+  conversationId: string,
+  candidate: TranscriptCandidate,
+  quotaSnapshot?: AccountQuotaSnapshot,
+  loadedSteps?: RawStep[]
+): SessionMetrics {
+  const { filePath: transcriptPath, mtimeMs: fileMtimeMs, size: fileSize } = candidate;
   const quota = quotaSnapshot || { buckets: [], updatedAt: null };
-
-  let fileMtimeMs = 0;
-  let fileSize = 0;
-  try {
-    const st = fs.statSync(transcriptPath);
-    fileMtimeMs = st.mtimeMs;
-    fileSize = st.size;
-  } catch {
-    fileMtimeMs = 0;
-    fileSize = 0;
-  }
 
   let timingsMtimeMs = 0;
   try {
@@ -418,7 +490,7 @@ export function analyzeSingleSession(
     };
   }
 
-  const steps = safeReadSteps(transcriptPath);
+  const steps = loadedSteps ?? safeReadSteps(transcriptPath);
   const timings = loadTimings(conversationId);
 
   const plannerIndices: number[] = [];
@@ -670,10 +742,22 @@ export function analyzeSingleSession(
 }
 
 export function loadTranscriptMessages(conversationId: string): ChatMessage[] {
-  const transcriptPath = resolveTranscriptPath(conversationId);
-  if (!transcriptPath) return [];
+  const filePath = resolveTranscriptPath(conversationId);
+  return filePath ? messagesFromSteps(safeReadSteps(filePath)) : [];
+}
 
-  const steps = safeReadSteps(transcriptPath);
+export function loadTranscriptMessagesWithMeta(conversationId: string, quota?: AccountQuotaSnapshot) {
+  const candidate = resolveTranscript(conversationId);
+  if (!candidate) return { messages: [], metrics: null, revision: '' };
+  const steps = safeReadSteps(candidate.filePath);
+  return {
+    messages: messagesFromSteps(steps),
+    metrics: analyzeResolvedSession(conversationId, candidate, quota, steps),
+    revision: candidate.revision,
+  };
+}
+
+function messagesFromSteps(steps: RawStep[]): ChatMessage[] {
   const messages: ChatMessage[] = [];
 
   for (let i = 0; i < steps.length; i++) {
@@ -873,7 +957,7 @@ export function listRecentSessions(limit = 40): SessionSummary[] {
         ORDER BY last_modified_time DESC
         LIMIT ${Math.max(1, Math.min(100, limit))};
       `;
-      const out = execFileSync('sqlite3', ['-json', APP_DB_PATH, sql], {
+      const out = execFileSync('sqlite3', ['-readonly', '-json', APP_DB_PATH, sql], {
         encoding: 'utf8',
         timeout: 2500,
       }).trim();
@@ -997,46 +1081,92 @@ export function listRecentSessions(limit = 40): SessionSummary[] {
     .slice(0, limit);
 }
 
+type RevisionListener = (revision: string) => void;
+const watches = new Map<string, { listeners: Set<RevisionListener>; stop: () => void }>();
+
+// Share directory handles between the bridge's metrics and the host's revision events.
+export function watchTranscriptRevision(conversationId: string, listener: RevisionListener): () => void {
+  let watch = watches.get(conversationId);
+  if (!watch) {
+    const listeners = new Set<RevisionListener>();
+    const dirs = transcriptDirs(conversationId);
+    const handles: fs.FSWatcher[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
+    let revision = resolveTranscript(conversationId)?.revision;
+    const trigger = () => {
+      if (closed) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const next = resolveTranscript(conversationId)?.revision;
+        if (next && next !== revision) {
+          revision = next;
+          for (const cb of listeners) cb(next);
+        }
+      }, 350);
+    };
+
+    function retryBind() {
+      if (closed || retry) return;
+      retry = setTimeout(() => {
+        retry = undefined;
+        bind();
+        trigger();
+      }, 2_000);
+    }
+
+    function bind() {
+      if (closed) return;
+      for (const handle of handles.splice(0)) handle.close();
+      for (const dir of dirs) {
+        // Watch the nearest existing ancestor until this session creates logs/.
+        let target = dir;
+        while (!fs.existsSync(target) && path.dirname(target) !== target) target = path.dirname(target);
+        const child = path.relative(target, dir).split(path.sep)[0];
+        try {
+          const handle = fs.watch(target, (event, name) => {
+            if (closed) return;
+            if (name && (child ? name !== child : !name.includes('transcript')) && fs.existsSync(target)) return;
+            if (child || (event === 'rename' && !fs.existsSync(target))) bind();
+            trigger();
+          });
+          handle.on('error', retryBind);
+          handles.push(handle);
+        } catch {
+          retryBind();
+        }
+      }
+    }
+    bind();
+    trigger();
+    watch = {
+      listeners,
+      stop: () => {
+        closed = true;
+        clearTimeout(retry);
+        clearTimeout(timer);
+        for (const handle of handles) handle.close();
+      },
+    };
+    watches.set(conversationId, watch);
+  }
+  watch.listeners.add(listener);
+  return () => {
+    if (watch.listeners.delete(listener) && !watch.listeners.size) {
+      watch.stop();
+      watches.delete(conversationId);
+    }
+  };
+}
+
 export function watchSingleSession(
   conversationId: string,
   getQuotaSnapshot: () => AccountQuotaSnapshot,
-  onChange: (metrics: SessionMetrics) => void
+  onChange: (metrics: SessionMetrics, revision: string) => void
 ): () => void {
-  const transcriptPath = resolveTranscriptPath(conversationId);
-  if (!transcriptPath) return () => {};
-
-  const watchDir = path.dirname(transcriptPath);
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let closed = false;
-
-  const trigger = () => {
-    if (closed) return;
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => {
-      if (closed) return;
-      const m = analyzeSingleSession(conversationId, getQuotaSnapshot());
-      if (m) onChange(m);
-    }, 100);
-  };
-
-  let watcher: fs.FSWatcher | null = null;
-  try {
-    watcher = fs.watch(watchDir, (_eventType, filename) => {
-      if (!filename || filename.includes('transcript')) {
-        trigger();
-      }
-    });
-  } catch {
-    watcher = null;
-  }
-
-  return () => {
-    closed = true;
-    if (timer) clearTimeout(timer);
-    try {
-      watcher?.close();
-    } catch {
-      // ignore
-    }
-  };
+  return watchTranscriptRevision(conversationId, (revision) => {
+    const metrics = analyzeSingleSession(conversationId, getQuotaSnapshot());
+    if (metrics) onChange(metrics, revision);
+  });
 }

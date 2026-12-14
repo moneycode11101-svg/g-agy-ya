@@ -144,16 +144,24 @@ function readHeadAndTailSummary(filePath: string): {
 export function findClaudeTranscriptPath(sessionId: string, configDir?: string): string | null {
   if (!sessionId) return null;
   const projectsRoot = path.join(resolveClaudeConfigDir(configDir), 'projects');
-  if (!fs.existsSync(projectsRoot)) return null;
+  let newest: { filePath: string; mtimeMs: number } | undefined;
   try {
     for (const proj of fs.readdirSync(projectsRoot)) {
-      const candidate = path.join(projectsRoot, proj, `${sessionId}.jsonl`);
-      if (fs.existsSync(candidate)) return candidate;
+      if (proj.startsWith('.')) continue;
+      const filePath = path.join(projectsRoot, proj, `${sessionId}.jsonl`);
+      try {
+        const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+        if (stat?.isFile() && stat.size >= 20 && (!newest || stat.mtimeMs > newest.mtimeMs)) {
+          newest = { filePath, mtimeMs: stat.mtimeMs };
+        }
+      } catch {
+        // Another project may still have a readable copy.
+      }
     }
   } catch {
     // ignore
   }
-  return null;
+  return newest?.filePath ?? null;
 }
 
 export function listRecentClaudeSessions(limit = 30, configDir?: string): SessionSummary[] {
@@ -240,15 +248,18 @@ export function loadClaudeTranscript(
   sessionId: string,
   quotaSnapshot?: AccountQuotaSnapshot,
   configDir?: string
-): { messages: ChatMessage[]; metrics: SessionMetrics | null } {
+): { messages: ChatMessage[]; metrics: SessionMetrics | null; revision: string } {
   const filePath = findClaudeTranscriptPath(sessionId, configDir);
-  if (!filePath) return { messages: [], metrics: null };
+  if (!filePath) return { messages: [], metrics: null, revision: '' };
 
   let raw = '';
+  let revision: string;
   try {
+    const { mtimeMs, size } = fs.statSync(filePath);
+    revision = `${filePath}:${Math.floor(mtimeMs)}:${size}`;
     raw = fs.readFileSync(filePath, 'utf8');
   } catch {
-    return { messages: [], metrics: null };
+    return { messages: [], metrics: null, revision: '' };
   }
 
   const messages: ChatMessage[] = [];
@@ -275,7 +286,7 @@ export function loadClaudeTranscript(
       continue;
     }
 
-    if (obj.isSidechain === true) continue;
+    if (!obj || typeof obj !== 'object' || obj.isSidechain === true) continue;
     const ts = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : Date.now();
     const safeTs = Number.isNaN(ts) ? Date.now() : ts;
 
@@ -436,5 +447,5 @@ export function loadClaudeTranscript(
     quotaUpdatedAt: quota.updatedAt,
   };
 
-  return { messages: messages.slice(-80), metrics };
+  return { messages: messages.slice(-80), metrics, revision };
 }

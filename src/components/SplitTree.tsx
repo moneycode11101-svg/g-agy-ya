@@ -37,6 +37,7 @@ export const SplitTree: React.FC<SplitTreeProps> = ({ node }) => {
       setSplitRatio(node.id, ratio);
     };
     const onUp = () => {
+      useLayoutStore.getState().flushPersist();
       setDragging(false);
       setDraggingOverlay(false);
       window.removeEventListener('mousemove', onMove);

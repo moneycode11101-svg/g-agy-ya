@@ -21,7 +21,6 @@ export interface AgyPluginConfig extends Record<string, unknown> {
   idleCompactionEnabled?: boolean;
   idleCompactionMinTokens?: number;
   idleCompactionMinutes?: number;
-  precomputeRolloverEnabled?: boolean;
   contextRecoveryEnabled?: boolean;
   limitAutoResumeEnabled?: boolean;
 }

@@ -9,6 +9,7 @@ import {
   FolderOpen,
   FolderPlus,
   MessageSquare,
+  Network,
   Pencil,
   Plus,
   RefreshCw,
@@ -34,6 +35,14 @@ import { fmtAgo } from '../../utils/formatKo';
 import { AGY_BUS } from '../agent-agy/types';
 import type { ChatTabState } from '../pane-chat/chatStore';
 import { SIDEBAR_CONVERSATION_MIME, type MentionedConversation } from '../pane-chat/composerMentions';
+import type { OrchestratorActivityService } from '../agent-orchestrator/client';
+import {
+  buildOrchestrationHierarchy,
+  conversationKey,
+  shouldExpandHierarchyNode,
+  type ChatActivityEntry,
+  type HierarchyNode,
+} from './orchestrationHierarchy';
 import type { SidebarWorkspaceConfig } from './manifest';
 import type { ProjectModalRequest } from './ProjectEditorModal';
 import {
@@ -89,6 +98,32 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
 
   const [recentSessions, setRecentSessions] = useState<SessionSummary[]>([]);
+  const orchestration = cfg.viewMode === 'orchestration';
+  const leadOnly = cfg.leadOnly ?? false;
+  const autoExpandAttention = cfg.autoExpandAttention ?? true;
+  const snapshot = useActivity<ReturnType<OrchestratorActivityService['getSnapshot']>>(
+    ctx.services, 'orchestrator:activity', null
+  );
+  const chat = useActivity(ctx.services, 'chat:activity', EMPTY_CHAT);
+  const hierarchy = useMemo(() => {
+    const tabs = Object.values(groups).flatMap(group =>
+      group.tabs.filter(tab => tab.paneType === 'chat').map(tab => ({
+        groupId: group.id, tabId: tab.id, title: tab.title, state: tab.state as ChatTabState,
+      }))
+    );
+    return buildOrchestrationHierarchy(
+      recentSessions, tabs, snapshot?.tasks ?? [], chat, snapshot?.enabled ? snapshot.mode : undefined
+    );
+  }, [groups, recentSessions, snapshot, chat]);
+  const { counts } = hierarchy;
+  const openBoard = () => {
+    const service = ctx.services.get<OrchestratorActivityService>('orchestrator:activity');
+    if (service) service.openOrchestratorPage();
+    else void ctx.commands.execute('agent-orchestrator:open-page').catch(() => {
+      ctx.ui.toast('멀티모델 협업 플러그인을 켜 주세요.', 'warn');
+    });
+  };
+
   const [sharedProjects, setSharedProjects] = useState<WorkspaceProjectRecord[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
@@ -112,7 +147,9 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     }
   }, [ctx.rpc]);
 
+  const refreshReqIdRef = useRef(0);
   const refreshSessions = useCallback(async () => {
+    const requestId = ++refreshReqIdRef.current;
     setLoadingSessions(true);
     try {
       const descriptors = ctx.services
@@ -146,11 +183,11 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         }
       }
       merged.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      setRecentSessions(merged.slice(0, sessionLimit));
+      if (requestId === refreshReqIdRef.current) setRecentSessions(merged.slice(0, sessionLimit));
     } catch {
       // keep UI intact if adapters are temporarily unavailable
     } finally {
-      setLoadingSessions(false);
+      if (requestId === refreshReqIdRef.current) setLoadingSessions(false);
     }
   }, [ctx.rpc, ctx.services, sessionLimit]);
 
@@ -180,16 +217,14 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         void refreshSessions();
       }
     );
-    const unsubAgent = ctx.bus.subscribe<AgentEvent>(AGENT_BUS.EVENT, (env) => {
-      if (env.payload?.type === 'done') {
-        void refreshSessions();
-      }
-    });
-    const unsubAgy = ctx.bus.subscribe<AgentEvent>(AGY_BUS.EVENT, (env) => {
-      if (env.payload?.type === 'done') {
-        void refreshSessions();
-      }
-    });
+    let doneTimer: number | undefined;
+    const onDone = ({ payload }: { payload: AgentEvent }) => {
+      if (payload?.type !== 'done') return;
+      window.clearTimeout(doneTimer);
+      doneTimer = window.setTimeout(() => void refreshSessions(), 150);
+    };
+    const unsubAgent = ctx.bus.subscribe<AgentEvent>(AGENT_BUS.EVENT, onDone);
+    const unsubAgy = ctx.bus.subscribe<AgentEvent>(AGY_BUS.EVENT, onDone);
     const unsubServices = ctx.services.whenAvailable<ClientAgentAdapterDescriptor>(
       'agent-adapter',
       () => {
@@ -204,6 +239,8 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
       void unsubAgent();
       void unsubAgy();
       unsubServices();
+      window.clearTimeout(doneTimer);
+      refreshReqIdRef.current++;
     };
   }, [ctx.bus, ctx.services, refreshAll, refreshProjects, refreshSessions]);
 
@@ -456,6 +493,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     const activeAdapter = activeChatState?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
     const isSelected = activeConvId === sess.conversationId && activeAdapter === sessAdapter;
     const badge = adapterBadgeMeta(sessAdapter);
+    const workers = hierarchy.byConversation.get(conversationKey(sessAdapter, sess.conversationId));
     const mentionPayload: MentionedConversation = {
       conversationId: sess.conversationId,
       title: sess.title,
@@ -549,6 +587,11 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
           <span className="truncate text-[12.5px]">{sess.title}</span>
         </button>
 
+        {workers && (workers.attentionCount > 0 || workers.runningCount > 0) && (
+          <span className="desk-orch-chip" style={{ color: workers.attentionCount ? 'var(--warn)' : 'var(--accent)' }}>
+            {workers.attentionCount ? '승인 ' + workers.attentionCount : '⚡' + workers.runningCount}
+          </span>
+        )}
         <div className="grid items-center justify-items-end shrink-0">
           <span
             className="col-start-1 row-start-1 text-[10.5px] num group-hover:invisible group-focus-within:invisible"
@@ -647,6 +690,38 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             )}
           </div>
         </div>
+        <div className="mt-2 flex rounded-lg bg-[var(--surface-active)] p-0.5 text-[12px]">
+          {(['projects', 'orchestration'] as const).map(viewMode => (
+            <button
+              key={viewMode}
+              type="button"
+              aria-pressed={(cfg.viewMode ?? 'projects') === viewMode}
+              onClick={() => void ctx.config.set({ viewMode })}
+              className="flex flex-1 items-center justify-center gap-1 h-7 rounded-md cursor-pointer text-[var(--muted)] hover:text-[var(--fg)] aria-pressed:bg-[var(--card)] aria-pressed:text-[var(--fg)] aria-pressed:shadow-sm"
+            >
+              {viewMode === 'projects' ? '프로젝트' : (
+                <>
+                  오케 계층
+                  {counts.runningCount > 0 && <span className="text-[10px] text-[var(--accent)]" title="실행 중">∙ {counts.runningCount}</span>}
+                  {counts.attentionCount > 0 && <span className="desk-orch-chip text-[var(--warn)]" title="승인 필요">{counts.attentionCount}</span>}
+                  {counts.failedCount > 0 && <span className="desk-orch-chip text-[var(--danger)]" title="실패">{counts.failedCount}</span>}
+                </>
+              )}
+            </button>
+          ))}
+        </div>
+        {orchestration && (
+          <div className="mt-1.5 flex items-center gap-1 text-[11px] text-[var(--muted)]">
+            <button type="button" aria-pressed={leadOnly} className="desk-orch-toggle"
+              onClick={() => void ctx.config.set({ leadOnly: !leadOnly })}>리드만</button>
+            <button type="button" aria-pressed={autoExpandAttention} className="desk-orch-toggle"
+              onClick={() => void ctx.config.set({ autoExpandAttention: !autoExpandAttention })}>막힘 자동펼침</button>
+            <button type="button" onClick={openBoard} title="오케 보드 열기 (⌘⇧O)" aria-label="오케 보드 열기"
+              className="ml-auto rounded-md p-1.5 cursor-pointer hover:bg-[var(--surface-active)] hover:text-[var(--fg)]">
+              <Network size={14} />
+            </button>
+          </div>
+        )}
         {filterOpen && (
           <div
             className="mt-2 flex items-center gap-1.5 h-7.5 px-2 py-1 rounded-lg border text-[12px]"
@@ -686,6 +761,27 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         )}
       </div>
 
+      {orchestration ? (
+        <HierarchyTree
+          hierarchy={hierarchy}
+          leadOnly={leadOnly}
+          autoExpandAttention={autoExpandAttention}
+          activeTabId={activeTab?.id}
+          query={filterQuery}
+          openBoard={openBoard}
+          onOpen={({ tab, summary, task }) => {
+            if (tab) {
+              ctx.workspace.focusTab(tab.groupId, tab.tabId);
+              void ctx.commands.execute('pane-chat:sync-session', { sessionId: tab.state.sessionId });
+              if (!task) {
+                void refreshSessions();
+                void ctx.services.get<OrchestratorActivityService>('orchestrator:activity')?.refresh();
+              }
+            } else if (!task && summary) openSession(summary);
+            else openBoard();
+          }}
+        />
+      ) : <>
       <div>
         <div className="flex items-center justify-between px-2 h-7 text-[11px] font-semibold tracking-[0.01em] uppercase text-[var(--muted)]">
           <span>프로젝트 <span className="num">{projectGroups.length}</span></span>
@@ -940,6 +1036,165 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
           )}
         </div>
       )}
+      </>}
     </div>
   );
 };
+
+const EMPTY_CHAT: Readonly<Record<string, ChatActivityEntry>> = {};
+
+interface ActivityService<T> {
+  getSnapshot(): T;
+  subscribe(listener: () => void): () => void;
+}
+
+function useActivity<T>(
+  services: SidebarWorkspaceViewProps['ctx']['services'],
+  token: string,
+  fallback: T,
+) {
+  const subscribe = useCallback((notify: () => void) =>
+    services.whenAvailable<ActivityService<T>>(token, service => {
+      const unsubscribe = service.subscribe(notify);
+      notify();
+      return () => {
+        unsubscribe();
+        notify();
+      };
+    }), [services, token]);
+  return React.useSyncExternalStore(subscribe, () =>
+    services.get<ActivityService<T>>(token)?.getSnapshot() ?? fallback
+  );
+}
+
+const roleLabels = {
+  planner: '기획', coder: '구현', reviewer: '리뷰', researcher: '탐색', fast: '빠름', general: '워커',
+};
+const statusLabels = {
+  attention: '승인 필요', failed: '실패', running: '실행 중', queued: '대기',
+  completed: '완료', cancelled: '취소', idle: '유휴',
+};
+const statusColors = {
+  attention: 'var(--warn)', failed: 'var(--danger)', running: 'var(--accent)',
+  queued: 'var(--muted)', completed: 'var(--ok)', cancelled: 'var(--muted)', idle: 'var(--muted)',
+};
+
+function nodeProgress(node: HierarchyNode, now: number) {
+  if (node.ownStatus === 'attention') return statusLabels.attention;
+  if (node.attentionCount) return '막힘 ' + node.attentionCount;
+  if (node.ownStatus === 'failed') return statusLabels.failed;
+  if (node.failedCount) return '실패 ' + node.failedCount;
+  if (node.totalTasks) return node.doneCount + '/' + node.totalTasks;
+  if (node.task && node.status === 'running') {
+    const seconds = Math.max(0, Math.floor((now - (node.task.startedAtMs ?? node.task.createdAtMs)) / 1000));
+    return seconds < 60 ? seconds + '초' : Math.floor(seconds / 60) + '분';
+  }
+  return statusLabels[node.status];
+}
+
+interface HierarchyTreeProps {
+  hierarchy: ReturnType<typeof buildOrchestrationHierarchy>;
+  leadOnly: boolean;
+  autoExpandAttention: boolean;
+  activeTabId?: string;
+  query: string;
+  openBoard: () => void;
+  onOpen: (node: HierarchyNode) => void;
+}
+
+function HierarchyTree({
+  hierarchy, leadOnly, autoExpandAttention, activeTabId, query, openBoard, onOpen,
+}: HierarchyTreeProps) {
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [now, setNow] = useState(Date.now);
+  const ticking = !leadOnly && hierarchy.counts.runningCount > 0;
+  useEffect(() => {
+    if (!ticking) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [ticking]);
+
+  const search = query.trim().normalize('NFC').toLowerCase();
+  function renderNode(node: HierarchyNode): React.ReactElement | null {
+    const { task, status, key, title, attentionCount } = node;
+    const branch = node.children.length > 0;
+    const isOpen = shouldExpandHierarchyNode({
+      leadOnly, autoExpandAttention, attentionCount, manuallyExpanded: expanded[key] || !!search,
+    });
+    const children = branch && isOpen ? node.children.map(renderNode).filter(Boolean) : [];
+    if (search && !children.length && !title.normalize('NFC').toLowerCase().includes(search)) return null;
+
+    const locked = !!search || (autoExpandAttention && attentionCount > 0);
+    const selected = !!node.tab && node.tab.tabId === activeTabId;
+    const provider = adapterBadgeMeta(task?.adapterId);
+    const role = !task ? '리드' : branch ? '오케' : roleLabels[task.role];
+    return (
+      <div key={key} className="desk-orch-node">
+        <div
+          className="flex h-8 items-center rounded-lg pr-2 text-[var(--fg-soft)] hover:bg-[var(--surface-active)]"
+          style={selected ? { background: 'var(--sidebar-row-active, var(--surface-active))' } : undefined}
+        >
+          {branch && !leadOnly ? (
+            <button
+              type="button"
+              aria-expanded={isOpen}
+              aria-label={title + (isOpen ? ' 접기' : ' 펼치기')}
+              disabled={locked}
+              title={locked ? '검색 또는 막힘 자동펼침 적용 중' : undefined}
+              className="grid h-6 w-6 shrink-0 place-items-center cursor-pointer disabled:cursor-default"
+              onClick={() => setExpanded(prev => ({ ...prev, [key]: !prev[key] }))}
+            >
+              {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            </button>
+          ) : <span className="w-2 shrink-0" />}
+          <button
+            type="button"
+            aria-current={selected || undefined}
+            onClick={() => onOpen(node)}
+            title={title + ' · ' + statusLabels[status] + (task ? ' · ' + provider.label : '')}
+            className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] cursor-pointer"
+          >
+            <span
+              className={'h-1.5 w-1.5 shrink-0 rounded-full' + (status === 'running' ? ' motion-safe:animate-pulse' : '')}
+              style={{ background: task ? provider.color : statusColors[status] }}
+              title={task ? provider.label : statusLabels[status]}
+            />
+            <span className="desk-orch-chip text-[var(--muted)]">{role}</span>
+            <span className="truncate flex-1">{title}</span>
+            <span className={branch ? 'desk-orch-chip' : 'num shrink-0 text-[10.5px]'} style={{ color: statusColors[status] }}>
+              {nodeProgress(node, now)}
+            </span>
+          </button>
+        </div>
+        {children.length > 0 && <div className="desk-orch-branch">{children}</div>}
+      </div>
+    );
+  }
+
+  const leads = hierarchy.leads.map(renderNode).filter(Boolean);
+  const orphans = leadOnly ? [] : hierarchy.orphans.map(renderNode).filter(Boolean);
+  return (
+    <div className="pt-1.5 text-[12px] text-[var(--muted)]">
+      {leads}
+      {orphans.length > 0 && (
+        <>
+          <div className="px-2 pt-2 pb-1 text-[11px] font-semibold">미연결 작업</div>
+          {orphans}
+        </>
+      )}
+      {!leads.length && !orphans.length && (search || hierarchy.counts.totalTasks > 0) && (
+        <div className="px-2 py-3">{search ? '일치하는 대화나 작업이 없습니다.' : '열린 리드가 없습니다.'}</div>
+      )}
+      {!search && !hierarchy.counts.totalTasks && (
+        <div className="px-2 py-3 leading-relaxed">
+          멀티모델 협업(효율/성능)으로 대화를 시작하면 리드·워커 계층이 실시간으로 표시됩니다.
+          <button type="button" onClick={openBoard}
+            className="mt-2 flex items-center gap-1.5 cursor-pointer text-[var(--accent)] hover:underline">
+            <Network size={13} />멀티모델 협업 열기
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

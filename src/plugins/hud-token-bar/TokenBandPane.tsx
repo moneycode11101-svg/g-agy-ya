@@ -30,6 +30,7 @@ import {
   getProviderMeta,
   inferBucketWindow,
   inferDefaultContextWindow,
+  resolveTokenBarCacheStatus,
 } from './quotaModel';
 
 interface OpenChatSessionRow {
@@ -45,6 +46,7 @@ interface OpenChatSessionRow {
   ctxWin: number;
   usedPct: number;
   hitPct: number;
+  justCompacted: boolean;
   cacheBroken: boolean;
   cumTokens: number;
   tokPerSec: number | null;
@@ -107,7 +109,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
               : 0;
         const invocations = metrics?.invocations ?? 0;
         const hitPct = Math.round(metrics?.lastCacheHitPct ?? 0);
-        const cacheBroken = invocations > 1 && ctxTokens > 5000 && hitPct < 20;
+        const { justCompacted, cacheBroken } = resolveTokenBarCacheStatus(metrics);
 
         rows.push({
           groupId,
@@ -122,6 +124,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
           ctxWin,
           usedPct,
           hitPct,
+          justCompacted,
           cacheBroken,
           cumTokens: metrics?.sessionCumulative ?? 0,
           tokPerSec: metrics?.tokPerSec ?? null,
@@ -573,7 +576,8 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
                       <div className="flex items-center gap-4 shrink-0 text-[11.5px] num">
                         <div className="text-right hidden @[520px]:block">
                           <div style={{ color: row.cacheBroken ? 'var(--danger)' : 'var(--fg-soft)', fontWeight: row.cacheBroken ? 600 : 500 }}>
-                            {row.invocations === 0 ? '대기' : row.cacheBroken ? `캐시 깨짐 ${row.hitPct}%` : `캐시 ${row.hitPct}%`}
+                            {row.justCompacted ? '압축됨' : row.invocations === 0 ? '대기'
+                              : row.cacheBroken ? `캐시 깨짐 ${row.hitPct}%` : `캐시 ${row.hitPct}%`}
                           </div>
                           <div className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
                             {row.tokPerSec != null ? `${Math.round(row.tokPerSec)} tok/s` : `누적 ${fmtKo(row.cumTokens)}`}

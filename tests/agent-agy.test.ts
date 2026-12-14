@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { CONTEXT_CONTINUE_MESSAGE } from '../electron/plugins/agent-core/contextRecovery';
+import { isAgyAppOnlySession } from '../electron/plugins/agent-agy/maintenance';
 
 import {
   AgyProcessLineage,
@@ -1252,6 +1253,9 @@ function writeFakeCompactAgyBinary(
     failCompact?: boolean;
     echoChatterOnCompact?: boolean;
     rejectCompactOnCancel?: boolean;
+    resume?: 'missing' | 'mismatch' | 'locked' | 'locked-once';
+    advertiseCompactInput?: boolean;
+    holdCancellation?: boolean;
   } = {}
 ): { binPath: string; logPath: string } {
   const binPath = path.join(dir, 'fake-compact-agy.mjs');
@@ -1277,6 +1281,8 @@ if (args[0] === 'acp') {
   const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
   let sessionCount = 0;
   let pendingCompact = null;
+  let resumeCount = 0;
+  const resumeMode = ${JSON.stringify(opts.resume ?? 'success')};
   // Each simulated session reports its own pre-checkpoint usage, not a fixed 418K.
   const promptTokens = new Map();
 
@@ -1289,13 +1295,16 @@ if (args[0] === 'acp') {
       const p = pendingCompact;
       pendingCompact = null;
       clearTimeout(p.timer);
-      setTimeout(() => {
+      const acknowledge = () => {
+        if (${Boolean(opts.holdCancellation)} && !fs.existsSync(logPath + '.release')) return setTimeout(acknowledge, 10);
+        log({ event: 'cancel_ack', id: p.id });
         send({
           jsonrpc: '2.0',
           id: p.id,
           error: { code: -32800, message: 'request cancelled' },
         });
-      }, 25);
+      };
+      setTimeout(acknowledge, 25);
       return;
     }
 
@@ -1316,12 +1325,26 @@ if (args[0] === 'acp') {
 
     if (msg.method === 'session/new') {
       sessionCount += 1;
-      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'compact-sess-' + sessionCount } });
+      const sessionId = 'compact-sess-' + sessionCount;
+      if (${Boolean(opts.advertiseCompactInput)}) {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: 'compact', description: 'Compact', input: { hint: 'focus' } }],
+        } } });
+      }
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId } });
       return;
     }
 
     if (msg.method === 'session/resume') {
-      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params?.sessionId || 'compact-sess-1' } });
+      resumeCount++;
+      if (resumeMode === 'missing' || resumeMode === 'locked' || (resumeMode === 'locked-once' && resumeCount === 1)) {
+        const message = resumeMode === 'missing' ? 'conversation not found' : 'SQLITE_BUSY: database is locked';
+        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message } });
+        return;
+      }
+      const sessionId = resumeMode === 'mismatch' ? 'unexpected-replacement' : msg.params.sessionId;
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId } });
       return;
     }
 
@@ -1333,6 +1356,11 @@ if (args[0] === 'acp') {
     if (msg.method === 'session/prompt') {
       const sid = msg.params.sessionId;
       const text = msg.params.prompt?.[0]?.text || '';
+
+      if (text === 'MOCK_INVALIDATED') {
+        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'Session not found: ' + sid } });
+        return;
+      }
 
       if (text === 'MOCK_OVERFLOW' || text === 'MOCK_FIVE_HOUR') {
         const error = text === 'MOCK_OVERFLOW'
@@ -2487,9 +2515,12 @@ describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
 
 
 describe('Modern AGY maintenance with fake ACP', () => {
-  function setup(t: import('node:test').TestContext, config: Record<string, unknown> = {}, compactDelayMs = 20) {
+  function setup(t: import('node:test').TestContext, config: Record<string, unknown> = {}, compactDelayMs = 20,
+    fixture: NonNullable<Parameters<typeof writeFakeCompactAgyBinary>[1]> & {
+      idleTtlMs?: number; disk?: TranscriptCheckpointInfo; onInspect?: () => void;
+    } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-maintenance-'));
-    const { binPath, logPath } = writeFakeCompactAgyBinary(dir, { compactDelayMs, rejectCompactOnCancel: true });
+    const { binPath, logPath } = writeFakeCompactAgyBinary(dir, { compactDelayMs, rejectCompactOnCancel: true, ...fixture });
     const events: AgyEvent[] = [];
     const model = 'gemini-4-neon-xhigh';
     const tabSessionId = 'tab-maintenance';
@@ -2501,32 +2532,36 @@ describe('Modern AGY maintenance with fake ACP', () => {
       emit: ev => events.push(ev),
       quota: { getCachedSnapshot: () => ({ buckets: [], updatedAt: null }) } as unknown as AgyQuotaService,
       resolveBinary: () => binPath,
-      inspectTranscript: () => null,
+      inspectTranscript: () => { fixture.onInspect?.(); return fixture.disk ?? null; },
       analyzeSession: () => null,
       persistSideEffects: false,
-      idleTtlMs: 0,
+      idleTtlMs: fixture.idleTtlMs ?? 0,
+      isAppOnlySession: id => isAgyAppOnlySession(id, dir),
       recoveryDelayMs: 1,
     });
     t.after(() => {
       bridge.dispose();
       fs.rmSync(dir, { recursive: true, force: true });
     });
+    const request = (prompt: string, externalSessionId?: string, addDirs?: string[]) => bridge.sendPrompt({
+      tabSessionId, agyConversationId: null, externalSessionId, prompt, cwd: dir, model, effort: '', mode: 'turbo', addDirs,
+    });
     const send = async (prompt: string) => {
-      const res = await bridge.sendPrompt({
-        tabSessionId, agyConversationId: null, prompt, cwd: dir, model, effort: '', mode: 'turbo',
-      });
+      const res = await request(prompt);
       assert.equal(res.ok, true, res.error);
     };
-    const calls = () => !fs.existsSync(logPath) ? [] : fs.readFileSync(logPath, 'utf8')
-      .split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line).msg);
+    const records = () => !fs.existsSync(logPath) ? [] : fs.readFileSync(logPath, 'utf8')
+      .split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line));
+    const calls = () => records().filter(r => r.event === 'rpc_in').map(r => r.msg);
     const prompts = () => calls().filter(call => call.method === 'session/prompt');
     const metrics = () => events.filter((e): e is Extract<AgyEvent, { type: 'metrics' }> => e.type === 'metrics')
       .at(-1)?.metrics;
-    return { bridge, events, tabSessionId, send, calls, prompts, metrics };
+    const releaseCancel = () => fs.writeFileSync(logPath + '.release', '');
+    return { bridge, events, tabSessionId, send, calls, prompts, metrics, request, dir, records, releaseCancel };
   }
 
   it('finishes the visible turn first, cancels one background compact and delivers the next prompt once', async t => {
-    const { events, send, calls, prompts, metrics } = setup(t, {}, 15_000);
+    const { events, send, calls, prompts, metrics, records } = setup(t, {}, 15_000);
     await send('HEAVY_418000');
     await waitFor(() => prompts()[1]);
     assert.equal(metrics()?.compactRecoveryState, 'post_turn_compacting');
@@ -2537,6 +2572,11 @@ describe('Modern AGY maintenance with fake ACP', () => {
     const ordered = calls().filter(c => c.method === 'session/prompt' || c.method === 'session/cancel')
       .map(c => c.method === 'session/cancel' ? 'cancel' : c.params.prompt[0].text);
     assert.deepEqual(ordered, ['HEAVY_418000', '/compact', 'cancel', 'typed during background']);
+    const wire = records();
+    const ack = wire.findIndex(r => r.event === 'cancel_ack' && r.id === prompts()[1].id);
+    assert.ok(ack >= 0 && ack < wire.findIndex(r => r.msg?.id === prompts()[2].id));
+    assert.deepEqual(prompts()[2].params.prompt, [{ type: 'text', text: 'typed during background' }]);
+    assert.equal(new Set(prompts().map(c => c.params.sessionId)).size, 1);
     assert.equal(events.some(e => e.type === 'turn_state' && ['compacting', 'compacted'].includes(e.phase)), false);
     assert.equal(events.filter(e => e.type === 'done').length, 2);
   });
@@ -2548,7 +2588,7 @@ describe('Modern AGY maintenance with fake ACP', () => {
     const sent = prompts();
     assert.equal(new Set(sent.map(c => c.params.sessionId)).size, 1);
     assert.equal(sent[1].params.prompt[0].text, '/compact');
-    assert.equal(sent[2].params.prompt[0].text, CONTEXT_CONTINUE_MESSAGE);
+    assert.deepEqual(sent[2].params.prompt, [{ type: 'text', text: CONTEXT_CONTINUE_MESSAGE }]);
     await waitFor(() => events.find(e => e.type === 'done' && e.exitCode === 0));
     await send('MOCK_FIVE_HOUR');
     const at = await waitFor(() => metrics()?.limitAutoResumeAt || undefined);
@@ -2586,14 +2626,283 @@ describe('Modern AGY maintenance with fake ACP', () => {
     assert.equal(metrics()?.limitAutoResumeAt, null);
   });
 
-  it('prepares an opt-in empty ACP session at 80% and swaps without a speculative prompt', async t => {
-    const { events, send, calls, prompts } = setup(t, { precomputeRolloverEnabled: true });
+  it('ignores legacy rollover at 80% and compacts in place without adding a restore block', async t => {
+    const { events, send, calls, prompts, metrics } = setup(t, { precomputeRolloverEnabled: true });
+    assert.equal(AGENT_AGY_MANIFEST.configSchema?.some(f => f.key === 'precomputeRolloverEnabled'), false);
     await send('HEAVY_330000');
-    await waitFor(() => calls().find(c => c.method === 'session/set_mode' && c.params.sessionId === 'compact-sess-2'));
+    await waitFor(() => events.find(e => e.type === 'done'));
     assert.equal(prompts().length, 1);
+    assert.equal(calls().filter(c => c.method === 'session/new').length, 1);
     await send('HEAVY_410000');
-    await waitFor(() => events.find(e => e.type === 'session_init' && e.agyConversationId === 'compact-sess-2'));
-    assert.deepEqual(prompts().map(c => c.params.prompt[0].text), ['HEAVY_330000', 'HEAVY_410000']);
+    await waitFor(() => metrics()?.compactRecoveryState === 'idle' && prompts().length === 3 ? true : undefined);
+    await send('했다');
+    await waitFor(() => events.filter(e => e.type === 'done')[2]);
+    assert.deepEqual(prompts().map(c => c.params.prompt),
+      ['HEAVY_330000', 'HEAVY_410000', '/compact', '했다'].map(text => [{ type: 'text', text }]));
+    assert.ok(prompts().every(c => c.params.sessionId === 'compact-sess-1'));
+    assert.equal(calls().filter(c => c.method === 'session/new').length, 1);
+    assert.equal(calls().some(c => c.method === 'session/close'), false);
+    assert.equal(events.some(e => e.type === 'session_init' && e.agyConversationId !== 'compact-sess-1'), false);
+  });
+
+  it('keeps each short reply byte-for-byte after native manual compaction on a resumed session', async t => {
+    const { request, send, calls, events, prompts } = setup(t);
+    assert.equal((await request('대화 이력을 유지하고 회귀 테스트를 실행해 줘', 'eb50ea26')).ok, true);
+    await waitFor(() => events.find(e => e.type === 'done'));
+    await send('/compact');
+    await waitFor(() => events.filter(e => e.type === 'done')[1]);
+    assert.ok(events.some(e => e.type === 'text_delta' && e.delta.includes('컨텍스트가 압축되었습니다')));
+    await send('ㅇ');
+    await waitFor(() => events.filter(e => e.type === 'done')[2]);
+    await send('했다');
+    await waitFor(() => events.filter(e => e.type === 'done')[3]);
+    assert.deepEqual(prompts().slice(1).map(c => c.params.prompt),
+      ['/compact', 'ㅇ', '했다'].map(text => [{ type: 'text', text }]));
+    assert.ok(prompts().every(c => c.params.sessionId === 'eb50ea26'));
+    assert.equal(calls().some(c => c.method === 'session/new'), false);
+  });
+
+  it('sends only native /compact even when ACP advertises optional input', async t => {
+    const { events, send, prompts } = setup(t, { nonBlockingPostTurnCompact: false }, 20, { advertiseCompactInput: true });
+    await send('HEAVY_418000');
+    await waitFor(() => events.find(e => e.type === 'done'));
+    assert.ok(events.some(e => e.type === 'commands_update' && e.commands.some(c => c.name === 'compact')));
+    await send('/compact focus on tests');
+    await waitFor(() => events.filter(e => e.type === 'done')[1]);
+    await send('ㅇ');
+    await waitFor(() => events.filter(e => e.type === 'done')[2]);
+    assert.deepEqual(prompts().map(c => c.params.prompt),
+      ['HEAVY_418000', '/compact', '/compact', 'ㅇ'].map(text => [{ type: 'text', text }]));
+  });
+
+  for (const resume of ['missing', 'mismatch', 'locked'] as const) {
+    it('protects the requested session on resume failure: ' + resume, async t => {
+      const { events, request, calls, prompts, tabSessionId } = setup(t, {}, 20, { resume });
+      const result = await request('했다', '0116639a');
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? '', /[가-힣]/);
+      assert.ok(events.some(e => e.type === 'notice' && e.tabSessionId === tabSessionId &&
+        (e.level === 'warn' || e.level === 'error') && /[가-힣]/.test(e.text)));
+      assert.equal(events.some(e => e.type === 'session_init' || (e.type === 'done' && e.sessionInvalidated)), false);
+      assert.deepEqual(calls().filter(c => c.method === 'session/resume').map(c => c.params.sessionId),
+        Array(resume === 'locked' ? 2 : 1).fill('0116639a'));
+      if (resume === 'missing') {
+        assert.equal((await request('ㅇ')).ok, false);
+        assert.deepEqual(calls().filter(c => c.method === 'session/resume').map(c => c.params.sessionId),
+          ['0116639a', '0116639a']);
+      }
+      assert.equal(calls().some(c => c.method === 'session/new'), false);
+      assert.equal(prompts().length, 0);
+    });
+  }
+
+  it('retries a transient lock only once and delivers the exact message to the requested session', async t => {
+    const { events, calls, request, prompts } = setup(t, {}, 20, { resume: 'locked-once' });
+    assert.equal((await request('ㅇ', '0116639a')).ok, true);
+    await waitFor(() => events.find(e => e.type === 'done'));
+    assert.deepEqual(calls().filter(c => c.method === 'session/resume').map(c => c.params.sessionId),
+      ['0116639a', '0116639a']);
+    assert.equal(calls().some(c => c.method === 'session/new'), false);
+    assert.deepEqual(prompts().map(c => c.params), [{ sessionId: '0116639a', prompt: [{ type: 'text', text: 'ㅇ' }] }]);
+  });
+
+  it('retains the original ID after the active ACP writer is invalidated', async t => {
+    const { request, send, calls, events, prompts } = setup(t);
+    assert.equal((await request('MOCK_INVALIDATED', '0116639a')).ok, true);
+    const done = await waitFor(() => events.find(e => e.type === 'done'));
+    assert.equal(done.errorClass, 'session_invalidated');
+    assert.notEqual(done.sessionInvalidated, true);
+    assert.ok(events.some(e => e.type === 'notice' && e.level !== 'info'));
+    await send('retry intentionally');
+    await waitFor(() => events.filter(e => e.type === 'done')[1]);
+    assert.deepEqual(calls().filter(c => c.method === 'session/resume').map(c => c.params.sessionId),
+      ['0116639a', '0116639a']);
+    assert.deepEqual(prompts().map(c => c.params.sessionId), ['0116639a', '0116639a']);
+    assert.equal(calls().some(c => c.method === 'session/new'), false);
+  });
+
+  it('rejects a second sender while the first tab is acquiring the same session', async t => {
+    const { request, calls, events, prompts, bridge, dir } = setup(t);
+    const pending = request('first', '0116639a');
+    const second = () => bridge.sendPrompt({
+      tabSessionId: 'second-tab', externalSessionId: '0116639a', agyConversationId: null,
+      prompt: 'must not leak', cwd: dir, model: 'gemini-4-neon-xhigh', effort: '', mode: 'turbo',
+    });
+    assert.equal((await second()).ok, false);
+    assert.equal((await pending).ok, true);
+    await waitFor(() => events.find(e => e.type === 'done'));
+    assert.equal((await second()).ok, false);
+    assert.equal(calls().filter(c => c.method === 'session/resume').length, 1);
+    assert.deepEqual(prompts().map(c => c.params.prompt[0].text), ['first']);
+  });
+
+  for (const action of ['close', 'cancel']) {
+    it('does not retry, create or send after ' + action + ' during resume backoff', async t => {
+      const { request, calls, bridge, tabSessionId, events } = setup(t, {}, 20, { resume: 'locked-once' });
+      const pending = request('ㅇ', '0116639a');
+      await waitFor(() => calls().find(c => c.method === 'session/resume'));
+      if (action === 'close') await bridge.closeSession(tabSessionId);
+      else bridge.cancelTurn(tabSessionId);
+      assert.equal((await pending).ok, false);
+      assert.equal(calls().filter(c => c.method === 'session/resume').length, 1);
+      assert.equal(calls().some(c => c.method === 'session/new' || c.method === 'session/prompt'), false);
+      assert.equal(events.some(e => e.type === 'session_init'), false);
+    });
+  }
+
+  it('does not silently revert to session A after legacy agyConversationId switches to missing session B', async t => {
+    const { request, calls, prompts, bridge, tabSessionId, dir, events, send } = setup(t, {}, 20, { resume: 'missing' });
+    await send('session A');
+    await waitFor(() => events.find(e => e.type === 'done'));
+    const result = await bridge.sendPrompt({
+      tabSessionId, agyConversationId: 'session-B', prompt: 'session B', cwd: dir,
+      model: 'gemini-4-neon-xhigh', effort: '', mode: 'turbo',
+    });
+    assert.equal(result.ok, false);
+    assert.equal((await request('ㅇ')).ok, false);
+    assert.deepEqual(calls().filter(c => c.method === 'session/resume').map(c => c.params.sessionId),
+      ['session-B', 'session-B']);
+    assert.deepEqual(prompts().map(c => c.params.prompt[0].text), ['session A']);
+    assert.equal(calls().filter(c => c.method === 'session/new').length, 1);
+  });
+
+  it('keeps the strict sandbox session when only additional directories change', async t => {
+    const { calls, prompts, bridge, tabSessionId, dir, events } = setup(t);
+    const extra = path.join(dir, 'sandbox-extra');
+    fs.mkdirSync(extra);
+    const strict = (prompt: string, addDirs: string[]) => bridge.sendPrompt({
+      tabSessionId, agyConversationId: null, prompt, cwd: dir, addDirs,
+      model: 'gemini-4-neon-xhigh', effort: '', mode: 'strict',
+    });
+    assert.equal((await strict('sandbox', [])).ok, true);
+    await waitFor(() => events.find(e => e.type === 'done'));
+    assert.equal((await strict('same conversation', [extra])).ok, true);
+    await waitFor(() => events.filter(e => e.type === 'done')[1]);
+    assert.equal(calls().filter(c => c.method === 'session/new').length, 1);
+    const resumes = calls().filter(c => c.method === 'session/resume');
+    assert.equal(resumes.length, 1);
+    assert.deepEqual(resumes[0].params.additionalDirectories, [extra]);
+    assert.deepEqual(prompts().map(c => c.params.sessionId), ['compact-sess-1', 'compact-sess-1']);
+  });
+
+  it('blocks steering between the pre-turn compact RPC reply and checkpoint confirmation', async t => {
+    const disk = {
+      checkpointCount: 1, plannerCount: 3, compactedAfterLastPlanner: false,
+      lastCheckpointOutputTokens: 4000, estimatedPostCheckpointContext: 20_000,
+      lastPlannerContext: 410_000, firstPlannerContext: 12_000, lastModel: 'gemini-4-neon-xhigh',
+    };
+    let checking = false;
+    const { send, events, bridge, tabSessionId, dir, prompts } = setup(t, {}, 20, {
+      disk,
+      onInspect: () => {
+        if (prompts().length === 1) checking = true;
+      },
+    });
+    await send('original');
+    await waitFor(() => checking ? true : undefined);
+    const result = await bridge.sendPrompt({
+      tabSessionId, agyConversationId: null, prompt: 'out-of-order steer', cwd: dir,
+      model: 'gemini-4-neon-xhigh', effort: '', mode: 'turbo', deliveryMode: 'steer',
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.steerRefused, 'not_steerable');
+    assert.deepEqual(prompts().map(c => c.params.prompt[0].text), ['/compact']);
+    disk.checkpointCount++;
+    disk.compactedAfterLastPlanner = true;
+    await waitFor(() => events.find(e => e.type === 'done'));
+    assert.deepEqual(prompts().map(c => c.params.prompt[0].text), ['/compact', 'original']);
+  });
+
+  it('does not treat an unchanged old checkpoint as a successful manual compact', async t => {
+    const { send, events, prompts } = setup(t, {}, 20, { disk: {
+      checkpointCount: 2, plannerCount: 3, compactedAfterLastPlanner: true,
+      lastCheckpointOutputTokens: 4000, estimatedPostCheckpointContext: 20_000,
+      lastPlannerContext: 415_000, firstPlannerContext: 12_000, lastModel: 'gemini-4-neon-xhigh',
+    } });
+    await send('/compact');
+    await waitFor(() => events.find(e => e.type === 'done'));
+    assert.equal(events.some(e => e.type === 'turn_state' && e.phase === 'compacted'), false);
+    assert.equal(events.some(e => e.type === 'text_delta' && e.delta.includes('컨텍스트가 압축되었습니다')), false);
+    assert.ok(events.some(e => e.type === 'notice' && e.level !== 'info'));
+    await send('했다');
+    await waitFor(() => events.filter(e => e.type === 'done')[1]);
+    assert.deepEqual(prompts().map(c => c.params.prompt), ['/compact', '했다'].map(text => [{ type: 'text', text }]));
+  });
+
+  it('rejects an App-only session before connecting ACP or mutating the desktop file', async t => {
+    const { request, dir, calls, events } = setup(t);
+    const app = path.join(dir, '.gemini', 'antigravity', 'conversations');
+    fs.mkdirSync(app, { recursive: true });
+    const db = path.join(app, '0116639a.db');
+    fs.writeFileSync(db, 'fixture');
+    const result = await request('ㅇ', '0116639a');
+    assert.equal(result.ok, false);
+    assert.match(result.error ?? '', /데스크톱 앱/);
+    const again = await request('했다');
+    assert.equal(again.ok, false);
+    assert.match(again.error ?? '', /데스크톱 앱/);
+    assert.ok(events.some(e => e.type === 'notice' && e.level !== 'info' && /데스크톱 앱/.test(e.text)));
+    assert.equal(events.some(e => e.type === 'session_init'), false);
+    assert.deepEqual(calls(), []);
+    assert.equal(fs.readFileSync(db, 'utf8'), 'fixture');
+    assert.deepEqual(fs.readdirSync(app), ['0116639a.db']);
+  });
+
+  for (const cause of ['idle eviction', 'configuration change']) {
+    it('preserves the previous ID on repeated implicit resume failures after ' + cause, async t => {
+      const evict = cause === 'idle eviction';
+      const { bridge, events, request, calls, prompts, send, dir } = setup(t, {}, 20,
+        { resume: 'missing', idleTtlMs: evict ? 50 : 0 });
+      await send('initial goal');
+      await waitFor(() => events.find(e => e.type === 'done'));
+      if (evict) await waitFor(() => bridge.getActiveBindingCount() === 0 ? true : undefined);
+      const extra = path.join(dir, 'additional');
+      fs.mkdirSync(extra);
+      for (const reply of ['ㅇ', '했다']) {
+        const result = await request(reply, undefined, evict ? undefined : [extra]);
+        assert.equal(result.ok, false);
+      }
+      assert.equal(calls().filter(c => c.method === 'session/new').length, 1);
+      assert.deepEqual(calls().filter(c => c.method === 'session/resume').map(c => c.params.sessionId),
+        ['compact-sess-1', 'compact-sess-1']);
+      assert.equal(prompts().length, 1);
+      assert.equal(events.some(e => e.type === 'session_init' && e.agyConversationId !== 'compact-sess-1'), false);
+    });
+  }
+
+  it('blocks overlap when the cancelled compact RPC has not settled by the drain deadline', async t => {
+    const { request, send, prompts, calls, records, events, releaseCancel } = setup(t, {}, 15_000, { holdCancellation: true });
+    await send('HEAVY_418000');
+    await waitFor(() => prompts()[1]);
+    const result = await request('must not overlap');
+    assert.equal(result.ok, false);
+    assert.ok(result.error);
+    assert.equal((await request('still draining')).ok, false);
+    assert.equal(records().some(r => r.event === 'cancel_ack'), false);
+    assert.deepEqual(prompts().map(c => c.params.prompt[0].text), ['HEAVY_418000', '/compact']);
+    assert.equal(calls().filter(c => c.method === 'session/cancel').length, 1);
+    assert.equal(calls().filter(c => c.method === 'session/new').length, 1);
+    releaseCancel();
+    await waitFor(() => records().find(r => r.event === 'cancel_ack'));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await send('safe retry');
+    await waitFor(() => events.filter(e => e.type === 'done')[1]);
+    assert.deepEqual(prompts().map(c => c.params.prompt[0].text), ['HEAVY_418000', '/compact', 'safe retry']);
+    assert.ok(prompts().every(c => c.params.sessionId === 'compact-sess-1'));
+  });
+
+  it('lets scheduled idle compaction finish before a shorter daemon TTL, then resumes the same ID', async t => {
+    const { send, events, calls, prompts } = setup(t, { idleCompactionMinutes: 0.002 }, 30, { idleTtlMs: 40 });
+    await send('HEAVY_220000');
+    await waitFor(() => calls().find(c => c.method === 'session/close'));
+    const requests = calls().filter(c => c.method === 'session/prompt' || c.method === 'session/close');
+    assert.deepEqual(requests.map(c => c.params.prompt?.[0].text ?? c.method), ['HEAVY_220000', '/compact', 'session/close']);
+    assert.ok(events.some(e => e.type === 'usage_delta' && e.used < 40_000));
+    await send('했다');
+    await waitFor(() => events.filter(e => e.type === 'done')[1]);
+    assert.equal(calls().filter(c => c.method === 'session/new').length, 1);
+    assert.deepEqual(calls().filter(c => c.method === 'session/resume').map(c => c.params.sessionId), ['compact-sess-1']);
+    assert.deepEqual(prompts().at(-1).params.prompt, [{ type: 'text', text: '했다' }]);
   });
 
   it('executes an idle compact without a second visible turn', async t => {

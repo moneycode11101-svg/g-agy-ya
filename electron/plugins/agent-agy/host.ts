@@ -20,7 +20,8 @@ import { AgyPluginBridge } from './bridge';
 import { ensureBundledAgyPluginsInstalled } from './bundledPlugins';
 import { AgyQuotaService } from './quota';
 import { AgyRuntimeAssetProvider } from './runtimeAssets';
-import { analyzeSingleSession, listRecentSessions, loadTranscriptMessages } from './transcript';
+import { createTaskLogMonitor } from './taskLogHealth';
+import { listRecentSessions, loadTranscriptMessagesWithMeta, watchTranscriptRevision } from './transcript';
 
 export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
   activate(ctx: DeskHostContext<AgyPluginConfig>) {
@@ -32,6 +33,24 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
 
     const quota = new AgyQuotaService();
 
+    const taskLogs = createTaskLogMonitor((alert) => ctx.bus.publish('agent-agy:ssd-alert', alert));
+    const tracked = new Map<string, { conversationId: string; stop: () => void }>();
+    function trackSession(tabSessionId: string, conversationId?: string) {
+      const previous = tracked.get(tabSessionId);
+      if (previous?.conversationId === conversationId) return;
+      previous?.stop();
+      tracked.delete(tabSessionId);
+      if (conversationId) {
+        const stop = watchTranscriptRevision(conversationId, (revision) => {
+          ctx.bus.publish('agent:transcript-updated', {
+            adapterId: 'agent-agy', conversationId, tabSessionId, revision,
+          });
+        });
+        tracked.set(tabSessionId, { conversationId, stop });
+      }
+      taskLogs.setSessions(Array.from(tracked.values(), (entry) => entry.conversationId));
+    }
+
     const bridge = new AgyPluginBridge({
       getConfig: () => ctx.config.get(),
       quota,
@@ -41,11 +60,12 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
         ctx.bus.publish(AGENT_BUS.MODELS_UPDATED, { adapterId: 'agent-agy', models });
       },
       emit: (ev) => {
+        if (ev.type === 'session_init') trackSession(ev.tabSessionId, ev.agyConversationId);
         const tagged = { ...ev, adapterId: 'agent-agy' };
         ctx.bus.publish(AGY_BUS.EVENT, tagged);
         ctx.bus.publish(AGENT_BUS.EVENT, tagged);
         if (ev.type === 'done' && !ev.error) {
-          // Respect the 30s throttle instead of forcing `agy -p=/usage` on every single turn.
+          // Respect the 120s throttle and failure backoff instead of forcing `agy -p=/usage` on every single turn.
           void quota.fetchLiveQuota(false);
         }
       },
@@ -64,6 +84,9 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
     });
 
     ctx.scope.onDispose(() => {
+      taskLogs.dispose();
+      for (const entry of tracked.values()) entry.stop();
+      tracked.clear();
       bridge.dispose();
       quota.dispose();
     }, 'agent-agy:dispose-services');
@@ -84,6 +107,19 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
 
     // Register Layer 2 RuntimeAssetProvider with Host Kernel Introspection Hub
     ctx.host.registerRuntimeAssetProvider(assetProvider);
+
+    function watchSession(tabSessionId: string, conversationId: string) {
+      trackSession(tabSessionId, conversationId);
+      return bridge.watchSession(tabSessionId, conversationId);
+    }
+    function unwatchSession(tabSessionId: string) {
+      trackSession(tabSessionId);
+      bridge.unwatchSession(tabSessionId);
+    }
+    function closeSession(tabSessionId: string) {
+      trackSession(tabSessionId);
+      return bridge.closeSession(tabSessionId);
+    }
 
     const adapterService: AgentAdapterHostService = {
       id: 'agent-agy',
@@ -148,14 +184,11 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
       cancelCliLogin: () => bridge.cancelCliLogin(),
       respondPermission: (tabSessionId, requestId, optionId) =>
         bridge.respondPermission(tabSessionId, requestId, optionId),
-      watchSession: (tabSessionId, conversationId) => bridge.watchSession(tabSessionId, conversationId),
-      unwatchSession: (tabSessionId) => bridge.unwatchSession(tabSessionId),
-      closeSession: (tabSessionId) => bridge.closeSession(tabSessionId),
+      watchSession,
+      unwatchSession,
+      closeSession,
       listSessions: (limit = 40) => listRecentSessions(limit),
-      loadSession: (conversationId) => ({
-        messages: loadTranscriptMessages(conversationId),
-        metrics: analyzeSingleSession(conversationId, quota.getCachedSnapshot()),
-      }),
+      loadSession: (conversationId) => loadTranscriptMessagesWithMeta(conversationId, quota.getCachedSnapshot()),
       getQuota: async (force = false) => {
         if (force) return quota.fetchLiveQuota(true);
         const cached = quota.getCachedSnapshot();
@@ -197,13 +230,13 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
     );
     ctx.rpc.handle<{ tabSessionId: string; conversationId: string }>(
       AGY_RPC.SESSIONS_WATCH,
-      (payload) => bridge.watchSession(payload.tabSessionId, payload.conversationId)
+      (payload) => watchSession(payload.tabSessionId, payload.conversationId)
     );
     ctx.rpc.handle<{ tabSessionId: string }, void>(AGY_RPC.SESSIONS_UNWATCH, (payload) => {
-      bridge.unwatchSession(payload.tabSessionId);
+      unwatchSession(payload.tabSessionId);
     });
     ctx.rpc.handle<{ tabSessionId: string }, void>(AGY_RPC.SESSIONS_CLOSE, (payload) =>
-      bridge.closeSession(payload.tabSessionId)
+      closeSession(payload.tabSessionId)
     );
     ctx.rpc.handle<AgentSendPromptRequest, AgentSendPromptResult>(
       AGY_RPC.PROMPT_SEND,

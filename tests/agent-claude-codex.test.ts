@@ -1899,6 +1899,472 @@ describe('Modern Claude and Codex bridge maintenance', () => {
     }
   }
 
+  function claudeSession() {
+    const events: AgentEvent[] = [];
+    const { sdk, runs } = createMockClaudeSdk();
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => claudeConfig, quota: makeFakeClaudeQuota(),
+      sdkLoader: async () => sdk, emit: e => events.push(e), recoveryDelayMs: 1,
+    });
+    return { bridge, runs, events };
+  }
+
+  for (const provider of ['Claude', 'Codex'] as const) {
+    it(provider + ': missing cwd retains the resume target even before the first successful bind', async t => {
+      const claude = provider === 'Claude' ? claudeSession() : null;
+      const codex = provider === 'Codex' ? createMockCodexBridge([]) : null;
+      const bridge = claude?.bridge ?? codex!.bridge;
+      t.after(() => bridge.dispose());
+      codex?.harness.setHandler('thread/resume', p => ({ thread: { id: p.threadId } }));
+      const cwd = path.join(process.cwd(), 'nonexistent-cwd-for-session-fixture');
+      assert.equal(fs.existsSync(cwd), false);
+      const externalSessionId = 'known-source';
+      assert.equal((await bridge.sendPrompt(makeBaseReq({ cwd, externalSessionId }))).ok, false);
+      assert.equal((await bridge.sendPrompt(makeBaseReq({ cwd }))).ok, false);
+      assert.equal(claude?.runs.length ?? codex!.harness.requests.filter(r => r.method === 'turn/start').length, 0);
+      assert.ok((await bridge.sendPrompt(makeBaseReq({ externalSessionId }))).ok);
+      if (claude) {
+        assert.deepEqual(claude.runs.map(r => r.options.resume), [externalSessionId]);
+      } else {
+        const methods = codex!.harness.requests.filter(r => /^thread\/(start|resume)$/.test(r.method));
+        assert.deepEqual(methods.map(r => [r.method, r.params.threadId]), [['thread/resume', externalSessionId]]);
+      }
+    });
+  }
+
+  it('Claude permits only one tab to acquire the same session during startup', async t => {
+    const { bridge, runs } = claudeSession();
+    t.after(() => bridge.dispose());
+    const results = await Promise.all(['tab-a', 'tab-b'].map(tabSessionId =>
+      bridge.sendPrompt(makeBaseReq({ externalSessionId: 'one-writer', tabSessionId }))));
+    await flush();
+    assert.equal(results.filter(r => r.ok).length, 1);
+    assert.deepEqual(runs.map(r => r.options.resume), ['one-writer']);
+    assert.equal(runs[0].pushedInputs.length, 1);
+  });
+
+  it('Claude warns and refuses an unsolicited fresh_session reset instead of adopting the replacement ID', async t => {
+    const { bridge, runs, events } = claudeSession();
+    t.after(() => bridge.dispose());
+    assert.ok((await bridge.sendPrompt(makeBaseReq({ externalSessionId: 'saved' }))).ok);
+    runs[0].emitSdkMessage({ type: 'conversation_reset', trigger: 'fresh_session',
+      session_id: 'replacement', new_conversation_id: 'replacement' });
+    await flush();
+    assert.ok(events.some(e => e.type === 'notice' && ['warn', 'error'].includes(e.level)));
+    assert.ok(!events.some(e => e.type === 'session_init' && e.agyConversationId !== 'saved'));
+    assert.ok(!events.some(e => e.type === 'done' && e.sessionInvalidated));
+    assert.equal(runs[0].closed, true);
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    assert.deepEqual(runs.map(r => r.options.resume), ['saved', 'saved']);
+  });
+
+  it('Claude surfaces lost transcript writes after a successful result without resending the input', async t => {
+    const { bridge, runs, events } = claudeSession();
+    t.after(() => bridge.dispose());
+    assert.ok((await bridge.sendPrompt(makeBaseReq({ externalSessionId: 'at-risk' }))).ok);
+    runs[0].emitSdkMessage({ type: 'result', subtype: 'success', is_error: false });
+    runs[0].emitSdkMessage({ type: 'system', subtype: 'session_writes_lost', error_code: 'ENOSPC',
+      lost: ['transcript'], transcript_session_ids: ['at-risk'], session_id: 'at-risk' });
+    await flush();
+    assert.ok(events.some(e => e.type === 'notice' && ['warn', 'error'].includes(e.level)));
+    assert.deepEqual(events.filter(e => e.type === 'done').map(e => e.exitCode), [0]);
+    assert.equal(runs.length, 1);
+    assert.deepEqual(runs[0].pushedInputs.map(inputText), ['hello']);
+  });
+
+  it('Claude cannot reuse a cancelled SDK writer that is still awaiting initialization', async t => {
+    const { sdk, runs } = createMockClaudeSdk();
+    const query = sdk.query;
+    let fail!: (error: Error) => void;
+    sdk.query = options => {
+      const stream = query(options);
+      if (runs.length === 1) stream.initializationResult = () => new Promise((_, reject) => { fail = reject; });
+      return stream;
+    };
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => claudeConfig, quota: makeFakeClaudeQuota(),
+      sdkLoader: async () => sdk, emit: () => {},
+    });
+    t.after(() => bridge.dispose());
+    const pending = bridge.sendPrompt(makeBaseReq({ externalSessionId: 'prior' }));
+    await until(() => !!fail);
+    await bridge.cancelTurn('tab-1');
+    const following = bridge.sendPrompt(makeBaseReq({ prompt: 'after cancel' }));
+    fail(new Error('mock init rejected'));
+    assert.equal((await pending).ok, false);
+    const result = await following;
+    await flush();
+    assert.deepEqual(runs[0].pushedInputs, []);
+    assert.equal(runs[0].closed, true);
+    if (!result.ok) assert.ok((await bridge.sendPrompt(makeBaseReq({ prompt: 'after cancel' }))).ok);
+    await flush();
+    assert.deepEqual(runs.map(r => r.options.resume), ['prior', 'prior']);
+    assert.deepEqual(runs[1].pushedInputs.map(inputText), ['after cancel']);
+    assert.equal(bridge.getActiveWorkerCount(), 1);
+  });
+
+  for (const fault of ['stderr', 'result', 'startup', 'init'] as const) {
+    it('Claude preserves the requested session across resume failure: ' + fault, async t => {
+      const { bridge, runs, events } = claudeSession();
+      t.after(() => bridge.dispose());
+      const externalSessionId = 'retained-sid';
+      assert.ok((await bridge.sendPrompt(makeBaseReq({ externalSessionId }))).ok);
+      const run = runs[0];
+      assert.equal(run.options.resume, externalSessionId);
+      if (fault === 'stderr') {
+        (run.options.stderr as (s: string) => void)('No conversation found with session ID: retained-sid');
+        run.failStream(new Error('SDK exited'));
+      } else if (fault === 'result') {
+        run.emitSdkMessage({ type: 'result', is_error: true, subtype: 'error_during_execution',
+          errors: ['resume_target_not_found'] });
+      } else if (fault === 'startup') {
+        run.emitSdkMessage({ type: 'result', is_error: true, subtype: 'error_during_execution',
+          startup_failure_reason: 'resume_target_not_found', errors: [] });
+      } else {
+        run.emitSdkMessage({ type: 'system', subtype: 'init', session_id: 'unexpected-sid' });
+      }
+      await flush();
+      const done = events.filter(e => e.type === 'done');
+      assert.equal(done.length, 1);
+      assert.equal(done[0].exitCode, 1);
+      assert.notEqual(done[0].sessionInvalidated, true);
+      assert.ok(events.some(e => e.type === 'notice' && ['warn', 'error'].includes(e.level)));
+      assert.ok(!events.some(e => e.type === 'session_init' && e.agyConversationId !== externalSessionId));
+      assert.equal(bridge.getActiveWorkerCount(), 0);
+      assert.ok((await bridge.sendPrompt(makeBaseReq({ prompt: 'ㅇ' }))).ok);
+      await flush();
+      assert.deepEqual(runs.map(r => r.options.resume), [externalSessionId, externalSessionId]);
+      assert.deepEqual(runs[1].pushedInputs.map(inputText), ['ㅇ']);
+    });
+  }
+
+  it('Claude blocks a steer while the SDK is compacting and admits a clean follow-up afterwards', async t => {
+    const { bridge, runs } = claudeSession();
+    t.after(() => bridge.dispose());
+    const first = await bridge.sendPrompt(makeBaseReq());
+    assert.ok(first.ok && first.turnId);
+    const run = runs[0];
+    run.emitSdkMessage({ type: 'system', subtype: 'status', status: 'compacting' });
+    await flush();
+    const result = await bridge.sendPrompt(makeBaseReq({ deliveryMode: 'steer', expectedTurnId: first.turnId }));
+    assert.equal(result.ok, false);
+    run.emitSdkMessage({ type: 'system', subtype: 'status', status: null, compact_result: 'success' });
+    run.emitSdkMessage({ type: 'result', is_error: false, subtype: 'success' });
+    await flush();
+    assert.ok((await bridge.sendPrompt(makeBaseReq({ prompt: '했다' }))).ok);
+    await flush();
+    assert.equal(runs.length, 1);
+    assert.deepEqual(run.pushedInputs.map(inputText), ['hello', '했다']);
+  });
+
+  it('Claude refuses a new human turn during SDK idle compaction without losing the previous session', async t => {
+    const { bridge, runs, events } = claudeSession();
+    t.after(() => bridge.dispose());
+    assert.ok((await bridge.sendPrompt(makeBaseReq({ externalSessionId: 'idle-sid' }))).ok);
+    const run = runs[0];
+    run.emitSdkMessage({ type: 'result', subtype: 'success', is_error: false });
+    run.emitSdkMessage({ type: 'system', subtype: 'status', status: 'compacting' });
+    await flush();
+    assert.equal(latest(events)?.compactRecoveryState, 'idle_compacting');
+    const blocked = await bridge.sendPrompt(makeBaseReq({ prompt: 'not yet' }));
+    assert.equal(blocked.ok, false);
+    assert.ok(blocked.error);
+    run.emitSdkMessage({ type: 'system', subtype: 'status', status: null, compact_result: 'success' });
+    await flush();
+    assert.ok((await bridge.sendPrompt(makeBaseReq({ prompt: 'ready' }))).ok);
+    await flush();
+    assert.equal(runs.length, 1);
+    assert.deepEqual(run.pushedInputs.map(inputText), ['hello', 'ready']);
+    assert.ok(run.pushedInputs.every(msg => msg.session_id === 'idle-sid'));
+  });
+
+  it('Claude rejects cross-session steering and retains its active writer', async t => {
+    const { bridge, runs } = claudeSession();
+    t.after(() => bridge.dispose());
+    const first = await bridge.sendPrompt(makeBaseReq({ externalSessionId: 'source' }));
+    assert.ok(first.ok && first.turnId);
+    const result = await bridge.sendPrompt(makeBaseReq({
+      externalSessionId: 'other', deliveryMode: 'steer', expectedTurnId: first.turnId,
+    }));
+    assert.equal(result.ok, false);
+    assert.equal(bridge.getActiveTurnId('tab-1'), first.turnId);
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].closed, false);
+    assert.deepEqual(runs[0].pushedInputs.map(inputText), ['hello']);
+  });
+
+  it('Claude close during SDK load cancels the pending resume and never opens a stale second writer', async t => {
+    const { sdk, runs } = createMockClaudeSdk();
+    let release!: () => void;
+    const loading = new Promise<typeof sdk>(resolve => { release = () => resolve(sdk); });
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => claudeConfig, quota: makeFakeClaudeQuota(),
+      sdkLoader: () => loading, emit: () => {},
+    });
+    t.after(() => bridge.dispose());
+    const pending = bridge.sendPrompt(makeBaseReq({ externalSessionId: 'closed' }));
+    await flush();
+    bridge.closeSession('tab-1');
+    const current = bridge.sendPrompt(makeBaseReq({ externalSessionId: 'current' }));
+    release();
+    assert.equal((await pending).ok, false);
+    assert.ok((await current).ok);
+    assert.deepEqual(runs.map(r => r.options.resume), ['current']);
+    assert.equal(bridge.getActiveWorkerCount(), 1);
+  });
+
+  it('Codex cannot steer cross-thread input into the currently active thread', async t => {
+    const { bridge, harness } = createMockCodexBridge([]);
+    t.after(() => bridge.dispose());
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    harness.notify('turn/started', { threadId: 'thr-100', turn: { id: 'turn-100' } });
+    const result = await bridge.sendPrompt(makeBaseReq({
+      externalSessionId: 'other-thread', deliveryMode: 'steer', expectedTurnId: 'turn-100',
+    }));
+    assert.equal(result.ok, false);
+    assert.ok(!harness.requests.some(r => r.method === 'turn/steer' || r.method === 'thread/resume'));
+    assert.equal(bridge.getActiveTurnId('tab-1'), 'turn-100');
+  });
+
+  it('Codex never unsubscribes a thread another tab acquired while close waited for interrupt', async t => {
+    const { bridge, harness } = createMockCodexBridge([]);
+    t.after(() => bridge.dispose());
+    const threadId = 'thr-100';
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    harness.notify('turn/started', { threadId, turn: { id: 'turn-100' } });
+    let release!: () => void;
+    harness.setHandler('turn/interrupt', () => new Promise(resolve => { release = () => resolve({}); }));
+    const closing = bridge.closeSession('tab-1');
+    await until(() => harness.requests.some(r => r.method === 'turn/interrupt'));
+    harness.setHandler('thread/resume', () => ({ thread: { id: threadId } }));
+    harness.setHandler('turn/start', () => ({ turn: { id: 'new-owner' } }));
+    const reopened = await bridge.sendPrompt(makeBaseReq({ tabSessionId: 'tab-2', externalSessionId: threadId }));
+    release();
+    await closing;
+    assert.ok(reopened.ok);
+    assert.ok(!harness.requests.some(r => r.method === 'thread/unsubscribe' && r.params.threadId === threadId));
+    harness.notify('turn/started', { threadId, turn: { id: 'new-owner' } });
+    assert.equal(bridge.getActiveTurnId('tab-2'), 'new-owner');
+  });
+
+  it('Codex does not reattach a closed tab when thread/resume resolves late', async t => {
+    const events: AgentEvent[] = [];
+    const { bridge, harness } = createMockCodexBridge(events);
+    t.after(() => bridge.dispose());
+    let release!: () => void;
+    harness.setHandler('thread/resume', p => new Promise(resolve => {
+      release = () => resolve({ thread: { id: p.threadId } });
+    }));
+    const pending = bridge.sendPrompt(makeBaseReq({ externalSessionId: 'orphan' }));
+    await until(() => harness.requests.some(r => r.method === 'thread/resume'));
+    await bridge.closeSession('tab-1');
+    release();
+    assert.equal((await pending).ok, false);
+    assert.ok(!harness.requests.some(r => r.method === 'turn/start'));
+    assert.ok(!events.some(e => e.type === 'session_init'));
+    assert.equal(bridge.getActiveThreadCount(), 0);
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    assert.equal(harness.requests.filter(r => r.method === 'thread/start').length, 1);
+  });
+
+  it('Claude requires the current manual compact boundary, never stale, auto or status-only completion', async t => {
+    const { bridge, runs, events } = claudeSession();
+    t.after(() => bridge.dispose());
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    const run = runs[0];
+    run.emitSdkMessage({ type: 'result', is_error: true, terminal_reason: 'prompt_too_long' });
+    for (const n of [1, 2]) {
+      await until(() => run.pushedInputs.length > n);
+      const id = run.pushedInputs[n].uuid;
+      assert.equal(inputText(run.pushedInputs[n]), '/compact');
+      run.emitSdkMessage({ type: 'system', subtype: 'status', status: 'compacting' });
+      if (n === 2) run.emitSdkMessage({ type: 'system', subtype: 'compact_boundary',
+        compact_metadata: { trigger: 'auto', pre_tokens: 200_000, post_tokens: 20_000 } });
+      run.emitSdkMessage({ type: 'system', subtype: 'status', status: null, compact_result: 'success' });
+      run.emitSdkMessage({ type: 'result', is_error: false, subtype: 'success',
+        user_message_uuid: run.pushedInputs[n - 1].uuid });
+      await flush();
+      assert.equal(bridge.getActiveTurnId('tab-1'), id);
+      run.emitSdkMessage({ type: 'result', is_error: false, subtype: 'success', user_message_uuid: id });
+    }
+    await until(() => events.some(e => e.type === 'done'));
+    assert.deepEqual(run.pushedInputs.map(inputText), ['hello', '/compact', '/compact']);
+    assert.deepEqual(events.filter(e => e.type === 'done').map(e => e.exitCode), [1]);
+  });
+
+  it('Claude does not invalidate a session on a RED-978 diagnostic from /compact', async t => {
+    const { bridge, runs, events } = claudeSession();
+    t.after(() => bridge.dispose());
+    assert.ok((await bridge.sendPrompt(makeBaseReq({ externalSessionId: 'manual-sid', prompt: '/compact' }))).ok);
+    const run = runs[0];
+    run.emitSdkMessage({
+      type: 'result', subtype: 'error_during_execution', is_error: true,
+      errors: ['diagnostics.previous_message_id must starts with `msg_`'],
+    });
+    await flush();
+    assert.deepEqual(events.filter(e => e.type === 'done').map(e => e.exitCode), [1]);
+    assert.ok(!events.some(e => e.type === 'done' && e.sessionInvalidated));
+    assert.ok(events.some(e => e.type === 'notice' && e.level === 'warn'));
+    assert.ok((await bridge.sendPrompt(makeBaseReq({ prompt: 'hi' }))).ok);
+    await flush();
+    assert.deepEqual(runs.map(r => r.options.resume), ['manual-sid', 'manual-sid']);
+    assert.deepEqual(runs[1].pushedInputs.map(inputText), ['hi']);
+  });
+
+  it('Claude cancellation retires the compact writer but resumes the same session', async t => {
+    const { bridge, runs } = claudeSession();
+    t.after(() => bridge.dispose());
+    assert.ok((await bridge.sendPrompt(makeBaseReq({ externalSessionId: 'same-sid' }))).ok);
+    const run = runs[0];
+    run.emitSdkMessage({ type: 'result', is_error: true, terminal_reason: 'prompt_too_long' });
+    await until(() => run.pushedInputs.length === 2);
+    assert.equal(inputText(run.pushedInputs[1]), '/compact');
+    await bridge.cancelTurn('tab-1');
+    assert.equal(run.closed, true);
+    assert.ok((await bridge.sendPrompt(makeBaseReq({ prompt: 'retry' }))).ok);
+    run.emitSdkMessage({ type: 'result', is_error: false, subtype: 'success' });
+    await flush();
+    assert.equal(runs[1].options.resume, 'same-sid');
+    assert.deepEqual(runs[1].pushedInputs.map(inputText), ['retry']);
+    assert.equal(bridge.getActiveTurnId('tab-1'), runs[1].pushedInputs[0].uuid);
+  });
+
+  for (const fault of ['rejected', 'mismatched', 'missing'] as const) {
+    it('Codex fails closed and retains the requested thread after ' + fault + ' resume', async t => {
+      const events: AgentEvent[] = [];
+      const { bridge, harness } = createMockCodexBridge(events);
+      t.after(() => bridge.dispose());
+      const externalSessionId = 'retained-thread';
+      const calls = (method: string) => harness.requests.filter(r => r.method === method);
+      harness.setHandler('thread/resume', () => {
+        if (fault === 'rejected') throw new Error('resume_target_not_found');
+        return fault === 'mismatched' ? { thread: { id: 'wrong-thread' } } : {};
+      });
+      const res = await bridge.sendPrompt(makeBaseReq({ externalSessionId }));
+      assert.equal(res.ok, false);
+      assert.ok(res.error);
+      assert.equal(calls('thread/start').length, 0);
+      assert.equal(calls('turn/start').length, 0);
+      assert.ok(!events.some(e => e.type === 'session_init'));
+      assert.equal(bridge.getActiveThreadCount(), 0);
+      harness.setHandler('thread/resume', p => ({ thread: { id: p.threadId } }));
+      assert.ok((await bridge.sendPrompt(makeBaseReq({ prompt: 'ㅇ' }))).ok);
+      assert.deepEqual(calls('thread/resume').map(r => r.params.threadId), [externalSessionId, externalSessionId]);
+      assert.equal(calls('thread/start').length, 0);
+      assert.deepEqual(calls('turn/start').map(r => r.params.threadId), [externalSessionId]);
+    });
+  }
+
+  it('Codex interrupts exactly once if cancelled before the turn/start ACK and refuses overlapping turns', async t => {
+    const { bridge, harness } = createMockCodexBridge([]);
+    t.after(() => bridge.dispose());
+    const threadId = 'thr-100', turnId = 'pending-turn';
+    const rpc = (name: string) => harness.requests.filter(r => r.method === name);
+    let release!: () => void;
+    harness.setHandler('turn/start', () => new Promise(resolve => {
+      release = () => resolve({ turn: { id: turnId } });
+    }));
+    const pending = bridge.sendPrompt(makeBaseReq());
+    await until(() => rpc('turn/start').length === 1);
+    await bridge.cancelTurn('tab-1');
+    assert.equal(rpc('turn/interrupt').length, 0);
+    release();
+    await pending;
+    await flush();
+    assert.deepEqual(rpc('turn/interrupt').map(r => r.params), [{ threadId, turnId }]);
+    harness.notify('turn/started', { threadId, turn: { id: turnId } });
+    await bridge.cancelTurn('tab-1');
+    assert.equal(rpc('turn/interrupt').length, 1);
+    harness.setHandler('turn/start', () => ({ turn: { id: 'next' } }));
+    assert.equal((await bridge.sendPrompt(makeBaseReq({ deliveryMode: 'steer', expectedTurnId: turnId }))).ok, false);
+    assert.equal((await bridge.sendPrompt(makeBaseReq())).ok, false);
+    assert.equal(rpc('turn/steer').length, 0);
+    assert.equal(rpc('turn/start').length, 1);
+    harness.notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } });
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    harness.notify('turn/started', { threadId, turn: { id: 'next' } });
+    harness.notify('turn/started', { threadId, turn: { id: turnId } });
+    harness.notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } });
+    assert.equal(bridge.getActiveTurnId('tab-1'), 'next');
+    assert.equal(rpc('thread/start').length, 1);
+  });
+
+  it('Codex waits for the interrupted compact writer before forwarding a user prompt once', async t => {
+    const events: AgentEvent[] = [];
+    const { bridge, harness } = createMockCodexBridge(events, { recoveryDelayMs: 1 });
+    t.after(() => bridge.dispose());
+    const threadId = 'thr-100';
+    const rpc = (method: string) => harness.requests.filter(r => r.method === method);
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    harness.notify('turn/started', { threadId, turn: { id: 'turn-100' } });
+    harness.notify('turn/completed', { threadId, turn: {
+      id: 'turn-100', status: 'failed', error: { message: 'context_length_exceeded' },
+    } });
+    await until(() => rpc('thread/compact/start').length === 1);
+    harness.setHandler('turn/start', () => ({ turn: { id: 'next' } }));
+    const pending = bridge.sendPrompt(makeBaseReq({ prompt: 'user input' }));
+    harness.notify('turn/started', { threadId, turn: { id: 'compact' } });
+    await flush();
+    assert.deepEqual(rpc('turn/interrupt').map(r => r.params), [{ threadId, turnId: 'compact' }]);
+    harness.notify('turn/completed', { threadId, turn: { id: 'unrelated', status: 'completed' } });
+    await flush();
+    assert.equal(rpc('turn/start').length, 1);
+    harness.notify('turn/completed', { threadId, turn: { id: 'compact', status: 'interrupted' } });
+    assert.ok((await pending).ok);
+    harness.notify('turn/started', { threadId, turn: { id: 'next' } });
+    harness.notify('turn/started', { threadId, turn: { id: 'compact' } });
+    harness.notify('turn/completed', { threadId, turn: { id: 'compact', status: 'completed' } });
+    await flush();
+    assert.equal(bridge.getActiveTurnId('tab-1'), 'next');
+    assert.equal(rpc('turn/start').length, 2);
+    assert.deepEqual(rpc('turn/start')[1].params.input, [{ type: 'text', text: 'user input' }]);
+    assert.equal(rpc('thread/compact/start').length, 1);
+  });
+
+  it('Codex close invalidates any queued overload retry', async t => {
+    const { bridge, harness } = createMockCodexBridge([]);
+    t.after(() => bridge.dispose());
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    const threadId = 'thr-100', id = 'turn-100';
+    harness.notify('turn/started', { threadId, turn: { id } });
+    harness.notify('turn/completed', { threadId, turn: {
+      id, status: 'failed', error: { codexErrorInfo: 'serverOverloaded', message: 'overloaded' },
+    } });
+    await bridge.closeSession('tab-1');
+    t.mock.timers.tick(31_000);
+    await flush();
+    assert.equal(harness.requests.filter(r => r.method === 'turn/start').length, 1);
+  });
+
+  it('Claude retries failed live settings and never lets a stale SDK summary revive disabled precomputation', async t => {
+    const events: AgentEvent[] = [];
+    const writes: Record<string, unknown>[] = [];
+    const { sdk } = createMockClaudeSdk({
+      async applyFlagSettings(flags: Record<string, unknown>) {
+        writes.push(flags);
+        if (writes.length === 2) throw new Error('rejected settings');
+      },
+      async getContextUsage() { return { isAutoCompactEnabled: true }; },
+    });
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => claudeConfig, quota: makeFakeClaudeQuota(),
+      sdkLoader: async () => sdk, emit: ev => events.push(ev),
+    });
+    t.after(() => bridge.dispose());
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    await flush();
+    const disabled = { ...claudeConfig, autoCompactEnabled: false, precomputeCompactionEnabled: true };
+    bridge.applyConfig(disabled);
+    await flush();
+    assert.equal(latest(events)?.isAutoCompactEnabled, true);
+    bridge.applyConfig(disabled);
+    await flush();
+    assert.deepEqual(writes.map(flags => flags.precomputeCompactionEnabled), [true, false, false]);
+    assert.equal(latest(events)?.isAutoCompactEnabled, false);
+    assert.equal(latest(events)?.precomputeCompactionEnabled, false);
+  });
+
   it('Claude applies live flags and uses the summary threshold, not the configured window', async t => {
     const applied: Record<string, unknown>[] = [];
     const summaries: unknown[] = [];

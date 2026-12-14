@@ -27,9 +27,11 @@ export function resolveCompactionHud(
     (agy ? (valid && config?.autoCompactEnabled !== false) : optionalFlag(config?.autoCompactEnabled)) ??
     (valid ? true : undefined);
   const threshold = auto && valid ? raw : undefined;
-  const precompute = metrics?.precomputeCompactionEnabled ??
-    optionalFlag(agy ? config?.precomputeRolloverEnabled : config?.precomputeCompactionEnabled);
-  const idle = metrics?.idleCompactionEnabled ?? optionalFlag(claude ? config?.idleCompaction : config?.idleCompactionEnabled);
+  const precompute = claude
+    ? auto !== false && (metrics?.precomputeCompactionEnabled ?? optionalFlag(config?.precomputeCompactionEnabled))
+    : undefined;
+  const idle = agy && !auto ? false
+    : metrics?.idleCompactionEnabled ?? optionalFlag(claude ? config?.idleCompaction : config?.idleCompactionEnabled);
   const state = metrics?.compactRecoveryState;
   const activity = state === 'waiting' || state === 'compacting' ? '문맥 복구 중…'
     : state === 'idle_compacting' ? '유휴 압축 중…'

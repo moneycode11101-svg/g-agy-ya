@@ -79,6 +79,8 @@ export function buildClaudeMcpServersConfig(
 const ADAPTER_ID = 'agent-claude';
 export const DEFAULT_CLAUDE_IDLE_TTL_MS = 10 * 60_000;
 const MAX_EVICTED_SESSION_CACHE = 64;
+const CLAUDE_MISSING_SESSION = /No conversation found with session ID|resume_target_not_found|worktree_resume_refused|session_held_by_background/i;
+const CLAUDE_KEEP_SESSION = 'Claude가 이전 대화를 열지 못했습니다. 기존 세션 ID를 유지했습니다. 같은 계정과 작업 폴더에서 다시 시도해 주세요.';
 const CLAUDE_AUTH_RE = /not logged in|please run.*login|authentication|unauthenticated|unauthorized|invalid api key|oauth.*expired|login required/i;
 const CLAUDE_AUTH_METHODS = [
   { id: 'claudeai', label: 'Claude 계정으로 CLI 로그인', description: '브라우저에서 Anthropic 구독 계정 로그인' },
@@ -205,6 +207,7 @@ class AsyncMessageQueue<T> implements AsyncIterable<T> {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.items.length = 0;
     while (this.waiters.length > 0) {
       const w = this.waiters.shift()!;
       w({ value: undefined as unknown as T, done: true });
@@ -281,6 +284,10 @@ interface ClaudeWorkerSession {
     settle: (result: CompactResult) => void;
   };
   cancelled: boolean;
+  manualCompact: boolean;
+  requestedReset: boolean;
+  automatic: boolean;
+  profile: string;
   overflowReported: boolean;
   recoveryError?: string;
   compactedTokens?: number;
@@ -345,6 +352,8 @@ export class ClaudePluginBridge {
   private readonly idleTtlMs: number;
   private readonly workers = new Map<string, ClaudeWorkerSession>();
   private readonly evictedSessions = new Map<string, EvictedClaudeSessionState>();
+  private readonly resumeTargets = new Map<string, { sessionId: string; cwd: string; profile: string }>();
+  private readonly dispatching = new Map<string, symbol>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private readonly textCoalescer: TextDeltaCoalescer;
@@ -460,6 +469,7 @@ export class ClaudePluginBridge {
 
   private canAutomate(w: ClaudeWorkerSession): boolean {
     return this.workers.get(w.tabSessionId) === w && !w.closed && !w.cancelled &&
+      w.profile === (this.getConfig().configDir || '') && !this.dispatching.has(w.tabSessionId) &&
       !w.inTurn && !w.isCompacting && !w.unstartedMessageUuids.size && !this.hasPendingInteraction(w.tabSessionId);
   }
 
@@ -467,6 +477,7 @@ export class ClaudePluginBridge {
     // No done while recovering: the orchestrator would settle the job twice.
     w.inTurn = false;
     w.activeTurnUuid = null;
+    w.manualCompact = false;
     w.isCompacting = false;
     w.unstartedMessageUuids.clear();
     this.scheduleWorkerIdleReap(w);
@@ -592,7 +603,7 @@ export class ClaudePluginBridge {
       proc.on('close', (code) => {
         if (code === 0) {
           this.cachedModels = null;
-          for (const sid of [...this.workers.keys()]) this.closeWorker(sid);
+          for (const sid of [...this.workers.keys()]) this.closeWorker(sid, { preserveSession: true });
           void this.quota.fetchLiveQuota(true);
           this.emit({ type: 'auth_cleared', adapterId: ADAPTER_ID, tabSessionId: '' });
           finish({ ok: true });
@@ -837,7 +848,7 @@ export class ClaudePluginBridge {
       if (worker.closed || worker.inTurn || this.workers.get(worker.tabSessionId) !== worker) {
         return;
       }
-      if (this.hasPendingInteraction(worker.tabSessionId) || worker.isCompacting ||
+      if (this.dispatching.has(worker.tabSessionId) || this.hasPendingInteraction(worker.tabSessionId) || worker.isCompacting ||
           worker.limitResume.scheduledAt !== null || worker.recovery.state === 'waiting') {
         this.scheduleWorkerIdleReap(worker);
         return;
@@ -872,14 +883,20 @@ export class ClaudePluginBridge {
 
   async cancelTurn(tabSessionId: string): Promise<void> {
     const w = this.workers.get(tabSessionId);
+    const starting = this.dispatching.delete(tabSessionId);
     if (!w || w.closed) return;
+    if (starting && !w.inTurn && !w.isCompacting) {
+      this.closeWorker(tabSessionId, { preserveSession: true });
+      return;
+    }
+    const cancellingTurn = w.currentTurnId;
     w.cancelled = true;
     w.rejectedUntil = null;
     w.recovery.cancel();
     w.limitResume.cancel();
     if (!w.inTurn && !w.isCompacting) return;
-    if (w.compactAttempt) {
-      this.finishTurn(w, 1, '컨텍스트 복구가 취소되었습니다.');
+    if (w.compactAttempt || w.isCompacting || w.manualCompact) {
+      this.finishTurn(w, 1, '컨텍스트 압축이 취소되었습니다. 기존 세션을 유지합니다.');
       this.closeWorker(tabSessionId, { preserveSession: true });
       return;
     }
@@ -888,6 +905,7 @@ export class ClaudePluginBridge {
     this.thinkingCoalescer.flushTurn(w.currentTurnId);
     const hadAwaitingSteer = w.awaitingQueuedSteerResult;
     await this.withdrawUnstartedMessages(w);
+    if (w.closed || w.currentTurnId !== cancellingTurn || !w.inTurn) return;
     if (hadAwaitingSteer && w.inTurn && w.awaitingQueuedSteerResult && w.unstartedMessageUuids.size === 0) {
       w.awaitingQueuedSteerResult = false;
       this.finishTurn(w, 0);
@@ -897,31 +915,41 @@ export class ClaudePluginBridge {
     try {
       await Promise.race([
         w.queryRuntime?.interrupt?.(),
-        new Promise((r) => {
-          interruptTimer = setTimeout(r, 4000);
+        new Promise((_, reject) => {
+          interruptTimer = setTimeout(() => reject(new Error('Claude interrupt timeout')), 4000);
         }),
       ]);
     } catch {
-      this.closeWorker(tabSessionId);
+      if (!w.closed && w.currentTurnId === cancellingTurn && w.inTurn) {
+        this.finishTurn(w, 1, 'Claude 중단 요청이 실패해 기존 세션을 보존했습니다.');
+        this.closeWorker(tabSessionId, { preserveSession: true });
+      }
     } finally {
       if (interruptTimer) clearTimeout(interruptTimer);
-      await this.withdrawUnstartedMessages(w);
+      if (!w.closed && w.currentTurnId === cancellingTurn) await this.withdrawUnstartedMessages(w);
     }
   }
 
   async sendPrompt(req: AgentSendPromptRequest): Promise<AgentSendPromptResult> {
+    const tab = req.tabSessionId;
+    if (this.dispatching.has(tab)) {
+      if (req.deliveryMode === 'steer' && this.workers.get(tab)?.inTurn) return { ok: false, steerRefused: 'not_steerable' };
+      return { ok: false, error: 'Claude에서 이전 요청을 전송 중입니다. 잠시 후 다시 보내 주세요.' };
+    }
+    const ticket = Symbol();
+    this.dispatching.set(tab, ticket);
+    try {
+      return await this.dispatchPrompt(req, ticket);
+    } finally {
+      if (this.dispatching.get(tab) === ticket) this.dispatching.delete(tab);
+    }
+  }
+
+  private async dispatchPrompt(req: AgentSendPromptRequest, ticket: symbol): Promise<AgentSendPromptResult> {
     suppressClaudeShadowedWarning();
     const cfg = this.getConfig();
     const cwdExists = Boolean(req.cwd && fs.existsSync(req.cwd));
     const cwd = cwdExists ? req.cwd : os.homedir();
-    if (req.cwd && !cwdExists) {
-      this.emit({
-        type: 'notice',
-        tabSessionId: req.tabSessionId,
-        level: 'warn',
-        text: `작업 폴더가 존재하지 않아 홈 폴더(${cwd})로 대체되었습니다: ${req.cwd}`,
-      });
-    }
     const effectiveModel =
       req.model && req.model !== 'default'
         ? req.model
@@ -942,7 +970,37 @@ export class ClaudePluginBridge {
     const effectiveEffort = modelSupportsEffort ? rawEffort : '';
     const effectiveMode: ChatMode = req.mode || cfg.localPermission || 'auto';
     const permMode = mapChatModeToClaudePermissionMode(effectiveMode);
-    const requestedSessionId = req.externalSessionId ?? req.agyConversationId ?? null;
+    const remembered = this.resumeTargets.get(req.tabSessionId);
+    const explicitId = req.externalSessionId?.trim() || req.agyConversationId?.trim();
+    const profile = cfg.configDir || '';
+    if (remembered && remembered.profile !== profile && (!explicitId || explicitId === remembered.sessionId)) {
+      return { ok: false, error: 'Claude 프로필이 바뀌었습니다. 기존 계정에서 다시 열어 주세요.' };
+    }
+    const current = this.workers.get(req.tabSessionId);
+    if (!cwdExists && req.cwd && explicitId && !current?.inTurn && !current?.isCompacting &&
+        req.deliveryMode !== 'steer' && remembered?.sessionId !== explicitId) {
+      this.resumeTargets.set(req.tabSessionId, { sessionId: explicitId, cwd: req.cwd, profile });
+    }
+    if ((!explicitId && remembered && remembered.cwd !== cwd) || (req.cwd && !cwdExists && (remembered || explicitId))) {
+      return { ok: false, error: 'Claude 세션의 작업 폴더를 확인할 수 없습니다. 원래 폴더에서 다시 시도해 주세요.' };
+    }
+    if (req.cwd && !cwdExists) {
+      this.emit({ type: 'notice', tabSessionId: req.tabSessionId, level: 'warn',
+        text: `작업 폴더가 존재하지 않아 홈 폴더(${cwd})로 대체되었습니다: ${req.cwd}` });
+    }
+    const requestedSessionId = explicitId || remembered?.sessionId || null;
+    if (requestedSessionId && !current?.inTurn && !current?.isCompacting && req.deliveryMode !== 'steer') {
+      if (!remembered || remembered.sessionId !== requestedSessionId) {
+        this.resumeTargets.set(req.tabSessionId, { sessionId: requestedSessionId, cwd, profile });
+      }
+      for (const [tab, target] of this.resumeTargets) {
+        if (tab === req.tabSessionId) continue;
+        if (this.workers.get(tab)?.sessionId === requestedSessionId ||
+            (this.dispatching.has(tab) && target.sessionId === requestedSessionId)) {
+          return { ok: false, error: '이미 다른 탭에서 사용 중인 Claude 세션입니다.' };
+        }
+      }
+    }
     const mcpConfigKey =
       req.mcpServers && req.mcpServers.length > 0 ? hashConfigPart(JSON.stringify(req.mcpServers)) : '';
     const systemPromptHash = req.systemPromptAppend?.trim() ? hashConfigPart(req.systemPromptAppend) : '';
@@ -965,22 +1023,24 @@ export class ClaudePluginBridge {
       systemPromptHash,
     });
 
-    let worker = this.workers.get(req.tabSessionId);
+    let worker = current;
     const replacingRecovery = Boolean(worker?.recoveryError);
     if (req.deliveryMode === 'steer' && req.expectedTurnId && req.expectedTurnId !== worker?.activeTurnUuid) {
       return { ok: false, steerRefused: 'turn_conflict' };
     }
     if (worker && !worker.closed) {
+      if (worker.inTurn && (worker.cwd !== cwd || (requestedSessionId && worker.sessionId !== requestedSessionId))) {
+        return { ok: false, steerRefused: 'turn_conflict' };
+      }
+      if (worker.isCompacting || worker.compactAttempt || worker.manualCompact || (worker.cancelled && worker.inTurn)) {
+        return worker.inTurn || req.deliveryMode === 'steer'
+          ? { ok: false, steerRefused: 'not_steerable' }
+          : { ok: false, error: 'Claude가 유휴 압축 중입니다. 압축이 끝나면 다시 보내 주세요.' };
+      }
       worker.rejectedUntil = null;
       worker.recoveryError = undefined;
       worker.limitResume.onUserInput();
       worker.recovery.onUserInput();
-      if (worker.compactAttempt) {
-        // Do not steer a human prompt into /compact. Abort its SDK generation
-        // so even an old CLI without UUIDs can't finish the next human turn.
-        this.closeWorker(req.tabSessionId, { preserveSession: true });
-        worker = undefined;
-      }
     }
     const sessionMatches =
       !requestedSessionId || !worker || worker.sessionId === requestedSessionId;
@@ -1032,6 +1092,7 @@ export class ClaudePluginBridge {
       }
     }
 
+    if (worker?.inTurn) return { ok: false, steerRefused: 'not_steerable' };
     // Explicit steer requested when no active turn is running: refuse without starting a fresh turn
     if (req.deliveryMode === 'steer' && !replacingRecovery) {
       return {
@@ -1066,7 +1127,10 @@ export class ClaudePluginBridge {
           worker.effort = effectiveEffort;
         }
       } catch {
-        // fallback to fresh worker if live mutation fails
+        if (worker.closed || this.workers.get(req.tabSessionId) !== worker) {
+          return { ok: false, error: 'Claude 세션이 전환되었습니다.' };
+        }
+        // On live mutation failure, reopen the same conversation only.
         const canCarry = !worker.closed && worker.cwd === cwd && Boolean(worker.sessionId);
         if (canCarry) {
           prevWorkerSessionId = worker.sessionId;
@@ -1091,9 +1155,9 @@ export class ClaudePluginBridge {
         (evicted && evicted.cwd === cwd ? evicted.sessionId : null);
       const carryoverMetrics =
         evicted && resumeSessionId && evicted.sessionId === resumeSessionId ? evicted : null;
-      this.evictedSessions.delete(req.tabSessionId);
-
+      if (resumeSessionId) this.resumeTargets.set(req.tabSessionId, { sessionId: resumeSessionId, cwd, profile });
       const opened = await this.openWorker({
+        ticket,
         tabSessionId: req.tabSessionId,
         cwd,
         addDirs: req.addDirs || [],
@@ -1109,6 +1173,10 @@ export class ClaudePluginBridge {
         carryoverMetrics,
       });
       if (!opened.ok) {
+        if (resumeSessionId && CLAUDE_MISSING_SESSION.test(opened.error)) {
+          this.emit({ type: 'notice', adapterId: ADAPTER_ID, tabSessionId: req.tabSessionId, level: 'warn', text: CLAUDE_KEEP_SESSION });
+          return { ok: false, error: CLAUDE_KEEP_SESSION };
+        }
         if (CLAUDE_AUTH_RE.test(opened.error)) {
           this.emitAuthRequired(req.tabSessionId);
           return { ok: false, authRequired: true, error: 'Claude Code CLI 로그인이 필요합니다.' };
@@ -1121,6 +1189,18 @@ export class ClaudePluginBridge {
       worker = opened.worker;
     }
 
+    if (worker.closed || this.workers.get(req.tabSessionId) !== worker || this.dispatching.get(req.tabSessionId) !== ticket) {
+      return { ok: false, error: 'Claude 세션이 종료되었거나 요청이 취소되었습니다.' };
+    }
+    if (worker.profile !== (this.getConfig().configDir || '')) {
+      this.closeWorker(req.tabSessionId, { preserveSession: true });
+      return { ok: false, error: 'Claude 프로필이 변경되어 전송을 중단했습니다.' };
+    }
+    if (worker.isCompacting || worker.inTurn) {
+      return { ok: false, error: 'Claude가 이전 작업을 처리 중입니다. 잠시 후 다시 보내 주세요.' };
+    }
+    this.evictedSessions.delete(req.tabSessionId);
+    this.resumeTargets.set(req.tabSessionId, { sessionId: worker.sessionId, cwd, profile });
     worker.delegated = Boolean(req.delegatedFrom);
     return this.enqueueTurn(worker, this.formatPrompt(req), crypto.randomUUID(), false);
   }
@@ -1133,6 +1213,9 @@ export class ClaudePluginBridge {
     // Prepare turn state (always fresh UUID per turn to avoid CLI dedup-skipping)
     this.clearWorkerIdleTimer(worker);
     worker.cancelled = false;
+    worker.manualCompact = /^\/compact(?:\s|$)/.test(finalText.trim());
+    worker.requestedReset = !automatic && /^\/(?:clear|reset|new)(?:\s|$)/.test(finalText.trim());
+    worker.automatic = automatic;
     worker.overflowReported = false;
     worker.rejectedUntil = null;
     worker.compactedTokens = undefined;
@@ -1193,6 +1276,7 @@ export class ClaudePluginBridge {
   }
 
   private async openWorker(opts: {
+    ticket: symbol;
     tabSessionId: string;
     cwd: string;
     addDirs: string[];
@@ -1233,6 +1317,10 @@ export class ClaudePluginBridge {
       activeTurnUuid: null,
       isCompacting: false,
       cancelled: false,
+      manualCompact: false,
+      requestedReset: false,
+      automatic: false,
+      profile: cfg.configDir || '',
       overflowReported: false,
       rejectedUntil: null,
       compactSettings: new ClaudeCompactSettings(cfg, () => this.publishMetrics(worker)),
@@ -1308,6 +1396,7 @@ export class ClaudePluginBridge {
 
     try {
       const sdk = await this.sdkLoader();
+      if (this.dispatching.get(opts.tabSessionId) !== opts.ticket) return { ok: false, error: '세션 시작이 취소되었습니다.' };
       const stderrLines: string[] = [];
 
       const validAddDirs = [
@@ -1681,6 +1770,20 @@ export class ClaudePluginBridge {
     });
   }
 
+  private rejectSession(worker: ClaudeWorkerSession, text: string, poisoned = false): void {
+    if (worker.closed || this.workers.get(worker.tabSessionId) !== worker) return;
+    const invalidate = poisoned && worker.inTurn && !worker.cancelled && !worker.delegated &&
+      !worker.automatic && !worker.manualCompact && !worker.isCompacting && !worker.recoveryError;
+    const reason = invalidate
+      ? 'Claude가 이전 메시지 ID(previous_message_id) 손상을 확인했습니다. 이 요청은 재전송하지 않았습니다. 다음 입력은 이전 내역 없는 새 대화에서 시작합니다.'
+      : text;
+    this.emit({ type: 'notice', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId, level: 'warn', text: reason });
+    this.finishTurn(worker, 1, reason, invalidate
+      ? { errorClass: 'session_invalidated', sessionInvalidated: true }
+      : { errorClass: 'provider_error' });
+    this.closeWorker(worker.tabSessionId, { preserveSession: !invalidate });
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private async consumeWorkerStream(worker: ClaudeWorkerSession, q: any, stderrLines: string[]): Promise<void> {
     try {
@@ -1689,58 +1792,24 @@ export class ClaudePluginBridge {
         this.handleSdkMessage(worker, msg as Record<string, unknown>);
       }
     } catch (err) {
-      if (!worker.closed && this.workers.get(worker.tabSessionId) === worker && worker.inTurn) {
+      if (!worker.closed && this.workers.get(worker.tabSessionId) === worker) {
         const rawErr = err instanceof Error ? err.message : String(err);
-        const tail = stderrLines.join('').trim();
-        const combined = `${rawErr}\n${tail}`;
-        if (CLAUDE_AUTH_RE.test(combined)) {
+        const combined = rawErr + '\n' + stderrLines.join('').trim();
+        if (CLAUDE_MISSING_SESSION.test(combined)) {
+          this.rejectSession(worker, CLAUDE_KEEP_SESSION);
+        } else if (CLAUDE_AUTH_RE.test(combined)) {
           this.finishTurn(worker, 1, undefined, { errorClass: 'auth_required' });
           this.emitAuthRequired(worker.tabSessionId);
-        } else if (isPoisonedPreviousMessageIdError([rawErr, tail])) {
-          this.emit({
-            type: 'notice',
-            adapterId: ADAPTER_ID,
-            tabSessionId: worker.tabSessionId,
-            level: 'warn',
-            text: '이전 Claude 세션이 손상된 메시지 ID(previous_message_id)로 거부되어 자동 초기화했습니다. 다음 턴은 새 세션으로 자동 복구됩니다.',
-          });
-          this.finishTurn(
-            worker,
-            1,
-            rawErr || tail.slice(-300) || '손상된 Claude 세션이 초기화되었습니다.',
-            { errorClass: 'session_invalidated', sessionInvalidated: true }
-          );
-          this.closeWorker(worker.tabSessionId);
+        } else if (isPoisonedPreviousMessageIdError([rawErr])) {
+          this.rejectSession(worker, CLAUDE_KEEP_SESSION, true);
         } else {
-          const isNoSession = tail.includes('No conversation found with session ID');
-          const friendly = isNoSession
-            ? '이전 Claude 세션을 찾을 수 없어 새 세션으로 시작해야 합니다.'
-            : rawErr || tail.slice(-300) || 'Claude Code 프로세스가 종료되었습니다.';
-          this.finishTurn(
-            worker,
-            1,
-            friendly,
-            isNoSession ? { errorClass: 'session_invalidated', sessionInvalidated: true } : undefined
-          );
-          if (isNoSession) {
-            this.closeWorker(worker.tabSessionId);
-          }
+          this.finishTurn(worker, 1, rawErr || 'Claude Code 프로세스가 종료되었습니다.');
         }
       }
     } finally {
-      this.clearWorkerIdleTimer(worker);
-      this.clearWorkerBashTails(worker);
-      worker.closed = true;
-      worker.recovery.dispose();
-      worker.limitResume.dispose();
-      worker.inputQueue.close();
-      if (this.workers.get(worker.tabSessionId) === worker) {
-        this.workers.delete(worker.tabSessionId);
-      }
-      if (worker.recoveryError) {
-        this.finishTurn(worker, 1, worker.recoveryError, { errorClass: 'context_overflow' });
-      } else if (worker.inTurn) {
-        this.finishTurn(worker, 0);
+      if (!worker.closed && this.workers.get(worker.tabSessionId) === worker) {
+        this.finishTurn(worker, 1, 'Claude 응답이 끝나기 전에 연결이 끊어졌습니다. 기존 세션 ID를 유지합니다.');
+        this.closeWorker(worker.tabSessionId, { preserveSession: true });
       }
     }
   }
@@ -1748,6 +1817,19 @@ export class ClaudePluginBridge {
   private handleSdkMessage(worker: ClaudeWorkerSession, msg: Record<string, unknown>): void {
     const type = String(msg.type || '');
     const isSubagent = msg.parent_tool_use_id != null;
+    if (isSubagent && (type === 'system' && ['init', 'status', 'compact_boundary', 'session_writes_lost'].includes(String(msg.subtype)) ||
+        type === 'command_lifecycle' || type === 'conversation_reset')) return;
+    if (type === 'conversation_reset' && (!worker.inTurn || !worker.requestedReset ||
+        (msg.trigger && msg.trigger !== 'clear') || (msg.user_message_uuid && msg.user_message_uuid !== worker.activeTurnUuid))) {
+      this.rejectSession(worker, 'Claude가 다른 대화로 초기화를 요청해 전송을 중단했습니다. 기존 대화 ID를 유지합니다.');
+      return;
+    }
+    if (!isSubagent && typeof msg.session_id === 'string' && msg.session_id && msg.session_id !== worker.sessionId) {
+      if ((type === 'system' && msg.subtype === 'init') || (type === 'result' && msg.startup_failure_reason)) {
+        this.rejectSession(worker, 'Claude가 다른 세션 ID를 반환해 전송을 중단했습니다. 기존 대화 ID를 유지합니다.');
+      }
+      return;
+    }
 
     if (type === 'command_lifecycle') {
       const state = String(msg.state || '');
@@ -1769,8 +1851,6 @@ export class ClaudePluginBridge {
     }
 
     if (type === 'system') {
-      if (worker.compactAttempt && typeof msg.session_id === 'string' && msg.session_id !== worker.sessionId) return;
-      if (isSubagent && (msg.subtype === 'status' || msg.subtype === 'compact_boundary')) return;
       this.handleSystemMessage(worker, msg);
       return;
     }
@@ -1829,9 +1909,13 @@ export class ClaudePluginBridge {
 
   private handleSystemMessage(worker: ClaudeWorkerSession, msg: Record<string, unknown>): void {
     const subtype = String(msg.subtype || '');
+    if (subtype === 'session_writes_lost' && Array.isArray(msg.lost) && msg.lost.includes('transcript') &&
+        Array.isArray(msg.transcript_session_ids) && msg.transcript_session_ids.includes(worker.sessionId)) {
+      this.rejectSession(worker, 'Claude가 대화 일부를 저장하지 못했습니다. 디스크 여유 공간과 저장된 내역을 먼저 확인해 주세요.');
+      return;
+    }
     if (subtype === 'init') {
-      const sid = typeof msg.session_id === 'string' && msg.session_id ? msg.session_id : worker.sessionId;
-      worker.sessionId = sid;
+      worker.hasCommittedTurn = true;
       if (typeof msg.permissionMode === 'string') {
         worker.currentPermissionMode = msg.permissionMode;
       }
@@ -1841,7 +1925,7 @@ export class ClaudePluginBridge {
         type: 'session_init',
         adapterId: ADAPTER_ID,
         tabSessionId: worker.tabSessionId,
-        agyConversationId: sid,
+        agyConversationId: worker.sessionId,
         model,
       });
       return;
@@ -1866,6 +1950,7 @@ export class ClaudePluginBridge {
         worker.isCompacting = true;
         worker.compactNotified = false;
         this.publishMetrics(worker);
+        if (!worker.inTurn) return;
         this.emit({
           type: 'turn_state',
           adapterId: ADAPTER_ID,
@@ -1895,8 +1980,8 @@ export class ClaudePluginBridge {
       const postTokens = typeof meta?.post_tokens === 'number' ? meta.post_tokens : undefined;
       worker.isCompacting = false;
       worker.streamUsage = null;
-      if (worker.compactAttempt && meta?.trigger !== 'auto') {
-        worker.compactAttempt.boundary = { preTokens, postTokens };
+      if (worker.compactAttempt) {
+        if (meta?.trigger === 'manual') worker.compactAttempt.boundary = { preTokens, postTokens };
       } else {
         this.emitCompacted(worker);
       }
@@ -2338,16 +2423,16 @@ export class ClaudePluginBridge {
       return;
     }
 
-    // A stale result between the failed turn and /compact must not generate
-    // a second done, cancel the timer, or settle the pending recovery.
-    if (!worker.inTurn && worker.recoveryError) return;
+    if (!worker.inTurn) return;
     const attempt = worker.compactAttempt;
+    const ids = Array.isArray(msg.user_message_uuids) && msg.user_message_uuids.length ? msg.user_message_uuids :
+      typeof msg.user_message_uuid === 'string' ? [msg.user_message_uuid] : [];
     if (attempt) {
-      const ids = Array.isArray(msg.user_message_uuids) && msg.user_message_uuids.length ? msg.user_message_uuids :
-        typeof msg.user_message_uuid === 'string' ? [msg.user_message_uuid] : [];
       if ((ids.length && !ids.includes(attempt.uuid)) || worker.activeTurnUuid !== attempt.uuid ||
-          (typeof msg.session_id === 'string' && msg.session_id !== worker.sessionId) ||
           (origin?.kind && origin.kind !== 'auto-continuation' && !ids.length)) return;
+    } else if (ids.length && !ids.some(id =>
+      (!worker.awaitingQueuedSteerResult && id === worker.activeTurnUuid) || worker.unstartedMessageUuids.has(id))) {
+      return;
     }
     // Mark the completing turn's UUID as started/completed so only still-unstarted `priority:"next"` steers remain.
     if (worker.awaitingQueuedSteerResult) {
@@ -2361,6 +2446,7 @@ export class ClaudePluginBridge {
       worker.unstartedMessageUuids.delete(worker.activeTurnUuid);
     }
 
+    for (const id of ids) worker.unstartedMessageUuids.delete(id);
     worker.hasCommittedTurn = true;
     this.textCoalescer.flushTurn(worker.currentTurnId);
     this.thinkingCoalescer.flushTurn(worker.currentTurnId);
@@ -2467,13 +2553,21 @@ export class ClaudePluginBridge {
 
     void worker.compactSettings.refresh(worker.queryRuntime);
     const terminalOverflow = msg.terminal_reason === 'prompt_too_long';
-    const isError = msg.is_error === true || terminalOverflow ||
+    const isError = msg.is_error === true || terminalOverflow || Boolean(msg.startup_failure_reason) ||
       (worker.rejectedUntil !== null && (msg.terminal_reason === 'blocking_limit' || msg.terminal_reason === 'five_hour_line_reached')) ||
       (typeof msg.subtype === 'string' && msg.subtype !== 'success');
     const resultText = typeof msg.result === 'string' ? msg.result.trim() : '';
     const rawErrors = Array.isArray(msg.errors) ? (msg.errors as unknown[]).map(String) : [];
     const errors = rawErrors.filter((e) => !e.startsWith('[ede_diagnostic]'));
 
+    if (isError && CLAUDE_MISSING_SESSION.test([msg.startup_failure_reason, resultText, ...rawErrors].join('\n'))) {
+      this.rejectSession(worker, CLAUDE_KEEP_SESSION);
+      return;
+    }
+    if (isError && isPoisonedPreviousMessageIdError(rawErrors)) {
+      this.rejectSession(worker, CLAUDE_KEEP_SESSION, true);
+      return;
+    }
     if (attempt) {
       worker.compactAttempt = undefined;
       if (worker.conflictingLimit || msg.api_error_status === 429 || msg.api_error_status === 401 ||
@@ -2483,7 +2577,7 @@ export class ClaudePluginBridge {
         this.finishTurn(worker, 1, errors[0] || resultText || 'Claude 사용량 또는 인증 제한으로 압축 복구를 중단했습니다.');
         return;
       }
-      const success = !isError && !worker.cancelled && attempt.status === 'success';
+      const success = !isError && !worker.cancelled && attempt.status === 'success' && !!attempt.boundary;
       if (worker.cancelled || worker.recovery.state === 'stopped') {
         this.finishTurn(worker, 1, worker.recoveryError || '컨텍스트 복구가 취소되었습니다.');
       } else {
@@ -2511,21 +2605,6 @@ export class ClaudePluginBridge {
       if (queuedHumanInput) {
         void this.withdrawUnstartedMessages(worker);
       }
-      if (isPoisonedPreviousMessageIdError([resultText, ...rawErrors])) {
-        this.emit({
-          type: 'notice',
-          adapterId: ADAPTER_ID,
-          tabSessionId: worker.tabSessionId,
-          level: 'warn',
-          text: '이전 Claude 세션이 손상된 메시지 ID(previous_message_id)로 거부되어 자동 초기화했습니다. 다음 턴은 새 세션으로 자동 복구됩니다.',
-        });
-        this.finishTurn(worker, 1, errText, {
-          errorClass: 'session_invalidated',
-          sessionInvalidated: true,
-        });
-        this.closeWorker(worker.tabSessionId);
-        return;
-      }
       const overflow = terminalOverflow || worker.overflowReported || isContextOverflow(errText) || isContextOverflow(resultText);
       const limitFailure = !msg.terminal_reason || msg.terminal_reason === 'blocking_limit' ||
         msg.terminal_reason === 'five_hour_line_reached' || msg.api_error_status === 429;
@@ -2538,7 +2617,7 @@ export class ClaudePluginBridge {
         return;
       }
       worker.limitResume.cancel();
-      if (overflow && !worker.delegated && !worker.cancelled && worker.inTurn &&
+      if (overflow && !worker.delegated && !worker.cancelled && !worker.manualCompact && worker.inTurn &&
           !queuedHumanInput && !worker.conflictingLimit && !worker.rejectedUntil &&
           this.getConfig().contextRecoveryEnabled !== false && this.getConfig().autoCompactEnabled !== false &&
           worker.compactSettings.metrics.isAutoCompactEnabled !== false) {
@@ -2596,6 +2675,7 @@ export class ClaudePluginBridge {
     worker.recoveryError = undefined;
     worker.inTurn = false;
     worker.activeTurnUuid = null;
+    worker.manualCompact = false;
     worker.isCompacting = false;
     worker.awaitingQueuedSteerResult = false;
     worker.needsSteerSeparator = false;
@@ -2625,12 +2705,14 @@ export class ClaudePluginBridge {
   }
 
   closeSession(tabSessionId: string): void {
+    this.dispatching.delete(tabSessionId);
     this.closeWorker(tabSessionId, { preserveSession: false });
   }
 
   closeWorker(tabSessionId: string, opts?: { preserveSession?: boolean }): void {
     const w = this.workers.get(tabSessionId);
     if (!opts?.preserveSession) {
+      this.resumeTargets.delete(tabSessionId);
       this.evictedSessions.delete(tabSessionId);
     }
     this.clearPendingInteractionsForTab(tabSessionId);
@@ -2664,6 +2746,8 @@ export class ClaudePluginBridge {
       this.closeWorker(sid);
     }
     this.evictedSessions.clear();
+    this.resumeTargets.clear();
+    this.dispatching.clear();
     for (const p of this.pendingPermissions.values()) p.resolve(null);
     this.pendingPermissions.clear();
     for (const q of this.pendingQuestions.values()) q.resolve(null);

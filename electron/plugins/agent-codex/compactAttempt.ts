@@ -11,10 +11,13 @@ export class CodexCompactAttempt {
   private resolve!: (result: CompactResult) => void;
   readonly result = new Promise<CompactResult>(resolve => { this.resolve = resolve; });
   private timer?: ReturnType<typeof setTimeout>;
+  private submitted = false;
+  private settled = false;
   private accepted = false;
   private marker = false;
   private complete = false;
   private interrupted = false;
+  private interruptSent = false;
   private postTokens?: number;
   private turnId?: string;
 
@@ -28,12 +31,13 @@ export class CodexCompactAttempt {
   ) {}
 
   get id(): string | undefined { return this.turnId; }
+  get unconfirmedWriter(): boolean { return this.submitted && (!this.complete || !this.accepted); }
 
   async waitForStop(): Promise<boolean> {
     let guard: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        this.result.then(() => true),
+        this.result.then(() => !this.unconfirmedWriter),
         new Promise<boolean>(resolve => { guard = setTimeout(() => resolve(false), 2000); }),
       ]);
     } finally {
@@ -42,7 +46,9 @@ export class CodexCompactAttempt {
   }
 
   start(): void {
+    if (this.submitted || this.settled) return;
     if (this.signal.aborted) return this.finish(false);
+    this.submitted = true;
     this.timer = setTimeout(() => {
       // An unresolved remote writer must not be overlapped by a second attempt.
       if (!this.signal.aborted) this.stopRetry(false);
@@ -51,13 +57,27 @@ export class CodexCompactAttempt {
     }, 120_000);
     this.timer.unref?.();
     this.signal.addEventListener('abort', this.interrupt, { once: true });
-    void this.client.request('thread/compact/start', { threadId: this.threadId }, 30_000).then(() => {
+    void this.client.request<{ turn?: { id?: string }; turnId?: string }>(
+      'thread/compact/start', { threadId: this.threadId }, 30_000,
+    ).then(ack => {
+      if (this.settled) return;
+      const id = ack?.turn?.id || ack?.turnId;
+      if (id && this.turnId && this.turnId !== id) {
+        this.complete = false;
+        this.finish(false);
+        this.stopRetry(false);
+        return;
+      }
+      if (id) this.turnId = id;
       this.accepted = true;
+      if (this.signal.aborted) this.interrupt();
       this.tryComplete();
     }, (err: unknown) => {
-      const unsupported = (err as {code?: number})?.code === -32601 ||
+      if (this.settled) return;
+      const code = (err as {code?: number})?.code;
+      const unsupported = code === -32601 ||
         /method not found|unknown method|unsupported method/i.test(String(err));
-      // Rejected submission may mean unsupported, unauthorized, throttled or busy.
+      if (!this.turnId && (typeof code === 'number' || unsupported)) this.submitted = false;
       if (!this.signal.aborted) this.stopRetry(unsupported);
       this.interrupt();
       this.finish(false);
@@ -65,7 +85,8 @@ export class CodexCompactAttempt {
   }
 
   private interrupt = (): void => {
-    if (!this.turnId || this.complete || this.interrupted || !this.client.isAlive) return;
+    if (this.settled || !this.accepted || !this.turnId || this.complete || this.interruptSent || !this.client.isAlive) return;
+    this.interruptSent = true;
     this.interrupted = true;
     void this.client.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, 5000).catch(() => {});
   };
@@ -76,7 +97,8 @@ export class CodexCompactAttempt {
   }
 
   private tryComplete(): void {
-    if (!this.accepted || !this.complete) return;
+    if (!this.complete || this.settled || !this.accepted) return;
+    if (this.signal.aborted) return this.finish(false);
     if (this.marker && !this.interrupted && this.preTokens > 0 && this.postTokens === undefined) {
       // Some transports flush usage just after the terminal notification. Wait a bounded
       // interval for that exact turn; stale totals and an RPC ACK do not count as shrinkage.
@@ -89,6 +111,8 @@ export class CodexCompactAttempt {
   }
 
   private finish(success: boolean): void {
+    if (this.settled) return;
+    this.settled = true;
     clearTimeout(this.timer);
     this.signal.removeEventListener('abort', this.interrupt);
     this.resolve({
@@ -100,6 +124,7 @@ export class CodexCompactAttempt {
 
   /** Called only for this thread, while no foreground turn owns the writer. */
   handle(method: string, params: Record<string, unknown>): boolean {
+    if (!this.submitted || this.settled || (params.threadId != null && params.threadId !== this.threadId)) return false;
     const turn = params.turn as { id?: string; status?: string; error?: unknown } | undefined;
     const id = turn?.id || params.turnId;
     if (method === 'turn/started' && typeof id === 'string' && id) {
@@ -108,7 +133,7 @@ export class CodexCompactAttempt {
       if (this.signal.aborted) this.interrupt();
       return true;
     }
-    if (!this.turnId || (id && id !== this.turnId)) return false;
+    if (!this.turnId || id !== this.turnId) return false;
     if (method === 'thread/tokenUsage/updated' && id === this.turnId) {
       const usage = params.tokenUsage as {last?: {totalTokens?: number}} | undefined;
       const count = usage?.last?.totalTokens;
@@ -121,7 +146,8 @@ export class CodexCompactAttempt {
     const item = params.item as {type?: string; status?: string; error?: unknown} | undefined;
     if (method === 'thread/compacted' ||
         ((method === 'item/started' || method === 'item/completed') && item?.type === 'contextCompaction')) {
-      if (method !== 'item/started' && !item?.error && item?.status !== 'failed') this.marker = true;
+      if (item?.error || item?.status === 'failed' || item?.status === 'interrupted') this.interrupted = true;
+      else if (method !== 'item/started') this.marker = true;
       return true;
     }
     const error = (turn?.error ?? params.error) as {message?: string; codexErrorInfo?: unknown} | undefined;

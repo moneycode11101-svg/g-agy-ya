@@ -3,6 +3,7 @@ import {
   agentRpc,
   preservePromptText,
   type AgentDeliveryMode,
+  type AgentLoadedSession,
   type AgentModelOption,
   type AgentRuntimeInfo,
   type AgentSendPromptResult,
@@ -118,7 +119,23 @@ export interface ChatRuntimeBridgeCallbacks {
   findTabBySessionId: (tabSessionId: string) => { groupId: string; tabId: string; state: ChatTabState } | null;
 }
 
+interface HydrateOptions {
+  sourceIdentity?: string;
+  revision?: string;
+  allowEmpty?: boolean;
+}
+
 export interface ChatSessionStoreState {
+  keepHistoryBySession: Record<string, boolean>;
+  unflushedTurnBySession: Record<string, ChatMessage>;
+  hydratedSourceBySession: Record<string, string>;
+  syncRevisionBySession: Record<string, string>;
+  syncGenerationBySession: Record<string, number>;
+  syncTriggerBySession: Record<string, number>;
+  requestSessionSync: (tabSessionId: string) => void;
+  syncSessionFromDisk: (
+    tabSessionId: string, adapterId: string, externalSessionId: string, opts?: { force?: boolean }
+  ) => Promise<void>;
   messagesBySession: Record<string, ChatMessage[]>;
   metricsBySession: Record<string, SessionMetrics>;
   runningSessions: Record<string, boolean>;
@@ -154,7 +171,12 @@ export interface ChatSessionStoreState {
   refreshModels: (force?: boolean, adapterId?: string) => Promise<void>;
   refreshRuntimeInfo: (adapterId?: string) => Promise<void>;
 
-  hydrateSession: (tabSessionId: string, messages: ChatMessage[], metrics?: SessionMetrics | null) => void;
+  hydrateSession: (
+    tabSessionId: string,
+    messages: ChatMessage[],
+    metrics?: SessionMetrics | null,
+    opts?: HydrateOptions
+  ) => void;
   setSessionMetrics: (tabSessionId: string, metrics: SessionMetrics) => void;
   sendPrompt: (
     groupId: string,
@@ -197,11 +219,86 @@ function resolveAdapterForSession(
   return tab?.state?.adapterId || 'agent-agy';
 }
 
+const pendingSyncAfterTurn = new Set<string>();
+const inFlightSyncBySession = new Map<string, { source: string; promise: Promise<void> }>();
+
+function syncBlocked(state: ChatSessionStoreState, sid: string): boolean {
+  return Boolean(state.runningSessions[sid] || state.compactingSessions[sid] ||
+    state.queuedPromptsBySession[sid]?.length || state.messagesBySession[sid]?.some(m => m.streaming));
+}
+
+function drainPendingSync(sid: string) {
+  const store = useChatSessionStore.getState();
+  if (!pendingSyncAfterTurn.has(sid) || syncBlocked(store, sid)) return;
+  const state = store.callbacks?.findTabBySessionId(sid)?.state;
+  const conversationId = state?.externalSessionId ?? state?.agyConversationId;
+  if (conversationId) {
+    void store.syncSessionFromDisk(sid, state?.adapterId || 'agent-agy', conversationId, { force: true });
+  }
+}
+
+export function withRuntimeMetrics(metrics: SessionMetrics, current?: SessionMetrics): SessionMetrics {
+  if (!current || metrics.conversationId !== current.conversationId) return metrics;
+  const merged = { ...metrics };
+  for (const key of [
+    'autoCompactThreshold', 'isAutoCompactEnabled', 'precomputeCompactionEnabled',
+    'idleCompactionEnabled', 'compactRecoveryState', 'limitAutoResumeAt',
+  ] as const) {
+    if (metrics[key] === undefined && current[key] !== undefined) Object.assign(merged, { [key]: current[key] });
+  }
+  return merged;
+}
+
+// Live and persisted messages can have different IDs. Require matching content
+// before acknowledging a completed turn, even for a forced refresh.
+function sameContent(a: ChatMessage, b: ChatMessage) {
+  if (a.role !== b.role) return false;
+  const text = a.text.trim();
+  return text ? text.replace(/\s+/g, ' ') === b.text.trim().replace(/\s+/g, ' ') : !b.text.trim() && a.id === b.id;
+}
+
+function mergeDiskWindow(old: ChatMessage[], disk: ChatMessage[]): ChatMessage[] | null {
+  // Both adapters return a sliding window. Anchor on persistent IDs first.
+  let start = old.findIndex(m => m.id === disk[0].id && m.role === disk[0].role);
+  if (start < 0 && old.length >= disk.length) {
+    // A window made entirely of live messages has no shared IDs.
+    for (let overlap = disk.length; overlap > 0; overlap--) {
+      const offset = old.length - overlap;
+      if (disk.every((m, i) => i >= overlap || sameContent(old[offset + i], m))) {
+        start = offset;
+        break;
+      }
+    }
+  }
+  if (start < 0) return old.length > disk.length ? null : disk;
+  if (start + disk.length < old.length) return null;
+  return start ? [...old.slice(0, start), ...disk] : disk;
+}
+
+function withoutKey<T>(record: Record<string, T>, sid: string): Record<string, T> {
+  const next = { ...record };
+  delete next[sid];
+  return next;
+}
+
+function warnSession(state: ChatSessionStoreState, sid: string, text: string) {
+  return {
+    ...state.noticesBySession,
+    [sid]: [...(state.noticesBySession[sid] || []).slice(-3), { id: uid('nt'), level: 'warn' as const, text }],
+  };
+}
+
 /**
  * Multi-adapter session & streaming store owned by `pane-chat`.
  * Dynamically routes RPCs to `agent-agy`, `agent-claude`, or `agent-codex` via `adapterId`.
  */
 export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => ({
+  keepHistoryBySession: {},
+  unflushedTurnBySession: {},
+  hydratedSourceBySession: {},
+  syncRevisionBySession: {},
+  syncGenerationBySession: {},
+  syncTriggerBySession: {},
   messagesBySession: {},
   metricsBySession: {},
   runningSessions: {},
@@ -347,15 +444,100 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     }
   },
 
-  hydrateSession: (tabSessionId, messages, metrics) => {
-    set((prev) => ({
-      messagesBySession: prev.messagesBySession[tabSessionId]?.length
-        ? prev.messagesBySession
-        : { ...prev.messagesBySession, [tabSessionId]: messages },
-      metricsBySession: metrics
-        ? { ...prev.metricsBySession, [tabSessionId]: metrics }
-        : prev.metricsBySession,
-    }));
+  requestSessionSync: (sid) => set(prev => ({
+    syncTriggerBySession: { ...prev.syncTriggerBySession, [sid]: (prev.syncTriggerBySession[sid] || 0) + 1 },
+  })),
+
+  syncSessionFromDisk: async (sid, adapterId, externalSessionId, opts) => {
+    const state = get();
+    const cbs = state.callbacks;
+    if (!cbs || !externalSessionId) return;
+    if (syncBlocked(state, sid)) {
+      pendingSyncAfterTurn.add(sid);
+      return;
+    }
+    const source = `${adapterId}:${externalSessionId}`;
+    const current = inFlightSyncBySession.get(sid);
+    if (current?.source === source && !opts?.force) return current.promise;
+
+    pendingSyncAfterTurn.delete(sid);
+    const generation = (state.syncGenerationBySession[sid] || 0) + 1;
+    set({ syncGenerationBySession: { ...state.syncGenerationBySession, [sid]: generation } });
+    const load = async () => {
+      const loaded = await cbs.invokeRpc<AgentLoadedSession & { revision?: string }>(
+        agentRpc(adapterId, 'sessions.load'), { conversationId: externalSessionId }
+      );
+      const latest = get();
+      if (!loaded || latest.syncGenerationBySession[sid] !== generation ||
+          inFlightSyncBySession.get(sid)?.promise !== promise || latest.callbacks !== cbs) return;
+      const tab = cbs.findTabBySessionId(sid);
+      if (!tab || (tab.state.adapterId || 'agent-agy') !== adapterId ||
+          (tab.state.externalSessionId ?? tab.state.agyConversationId) !== externalSessionId) return;
+      latest.hydrateSession(sid, loaded.messages, loaded.metrics, {
+        sourceIdentity: source, revision: loaded.revision,
+      });
+    };
+    const promise = load().catch(() => {
+      // A missing or partially written transcript must not clear the current view.
+    }).finally(() => {
+      if (inFlightSyncBySession.get(sid)?.promise === promise) inFlightSyncBySession.delete(sid);
+    });
+    inFlightSyncBySession.set(sid, { source, promise });
+    return promise;
+  },
+
+  hydrateSession: (sid, diskMessages, diskMetrics, opts) => {
+    set(prev => {
+      const old = prev.messagesBySession[sid];
+      const source = opts?.sourceIdentity;
+      const changedSource = source !== undefined && source !== prev.hydratedSourceBySession[sid];
+      const current = prev.metricsBySession[sid];
+      const metrics = diskMetrics && withRuntimeMetrics(diskMetrics, current);
+      let messages = diskMessages;
+      if (syncBlocked(prev, sid)) {
+        pendingSyncAfterTurn.add(sid);
+        if (!changedSource && metrics?.lastCallAt && (!current || current.conversationId === metrics.conversationId) &&
+            metrics.lastCallAt > (current?.lastCallAt ?? 0)) {
+          return { metricsBySession: { ...prev.metricsBySession, [sid]: metrics } };
+        }
+        return prev;
+      }
+      // Automatic rollover changes the sync target, not ownership of the
+      // visible history. Only an explicit source change may replace it.
+      if (!changedSource && prev.keepHistoryBySession[sid]) {
+        return metrics ? { metricsBySession: { ...prev.metricsBySession, [sid]: metrics } } : prev;
+      }
+      if (!messages.length && old?.length && !opts?.allowEmpty) return prev;
+      const completed = prev.unflushedTurnBySession[sid];
+      if (old?.length && messages.length && (!changedSource || !prev.hydratedSourceBySession[sid])) {
+        const merged = mergeDiskWindow(old, messages);
+        if (!merged) return prev;
+        // An identical answer from an earlier turn is not an acknowledgement.
+        if (completed) {
+          const index = old.indexOf(completed);
+          if (!merged.some((m, i) => i >= index && sameContent(completed, m))) return prev;
+        }
+        messages = merged;
+      }
+      const last = old?.at(-1);
+      const next = messages.at(-1);
+      const replace = changedSource || !old?.length ||
+        (opts?.revision !== undefined && opts.revision !== prev.syncRevisionBySession[sid]) ||
+        old.length !== messages.length || last?.id !== next?.id || last?.role !== next?.role ||
+        last?.text !== next?.text || last?.blocks?.length !== next?.blocks?.length;
+      return {
+        keepHistoryBySession: changedSource ? withoutKey(prev.keepHistoryBySession, sid) : prev.keepHistoryBySession,
+        unflushedTurnBySession: completed ? withoutKey(prev.unflushedTurnBySession, sid) : prev.unflushedTurnBySession,
+        messagesBySession: replace ? { ...prev.messagesBySession, [sid]: messages } : prev.messagesBySession,
+        metricsBySession: metrics ? { ...prev.metricsBySession, [sid]: metrics }
+          : changedSource ? withoutKey(prev.metricsBySession, sid) : prev.metricsBySession,
+        hydratedSourceBySession: changedSource
+          ? { ...prev.hydratedSourceBySession, [sid]: source } : prev.hydratedSourceBySession,
+        syncRevisionBySession: opts?.revision !== undefined
+          ? { ...prev.syncRevisionBySession, [sid]: opts.revision }
+          : replace ? withoutKey(prev.syncRevisionBySession, sid) : prev.syncRevisionBySession,
+      };
+    });
   },
 
   setSessionMetrics: (tabSessionId, metrics) => {
@@ -640,6 +822,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
 
       if (res && !res.ok && res.steerRefused) {
         set((prev) => ({
+          runningSessions: { ...prev.runningSessions, [sid]: false },
+          activeTurnIdBySession: { ...prev.activeTurnIdBySession, [sid]: null },
+          compactingSessions: { ...prev.compactingSessions, [sid]: false },
           messagesBySession: {
             ...prev.messagesBySession,
             [sid]: (prev.messagesBySession[sid] || []).filter(
@@ -708,6 +893,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           },
         };
       });
+    } finally {
+      drainPendingSync(sid);
     }
   },
 
@@ -722,6 +909,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         },
       };
     });
+    drainPendingSync(tabSessionId);
   },
 
   updateQueuedPrompt: (tabSessionId, queueId, nextPrompt) => {
@@ -755,6 +943,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       delete next[tabSessionId];
       return { queuedPromptsBySession: next };
     });
+    drainPendingSync(tabSessionId);
   },
 
   cancelTurn: async (tabSessionId, adapterIdOverride) => {
@@ -793,6 +982,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         questionPrompts: nextQs,
       };
     });
+    drainPendingSync(tabSessionId);
   },
 
   submitAuthCode: async (tabSessionId, code) => {
@@ -1041,6 +1231,23 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
 
     if (ev.type === 'session_init') {
       const currentTab = cbs?.findTabBySessionId(sid);
+      const prevConvId = currentTab?.state.externalSessionId || currentTab?.state.agyConversationId;
+      const nextConvId = ev.agyConversationId;
+      const source = `${ev.adapterId || currentTab?.state.adapterId || 'agent-agy'}:${nextConvId}`;
+      if (nextConvId && (prevConvId !== nextConvId || get().hydratedSourceBySession[sid] !== source)) {
+        if (inFlightSyncBySession.get(sid)?.source !== source) inFlightSyncBySession.delete(sid);
+        set(prev => ({
+          metricsBySession: prev.metricsBySession[sid] && prev.metricsBySession[sid].conversationId !== nextConvId
+            ? withoutKey(prev.metricsBySession, sid) : prev.metricsBySession,
+          keepHistoryBySession: prevConvId && prevConvId !== nextConvId && prev.messagesBySession[sid]?.length
+            ? { ...prev.keepHistoryBySession, [sid]: true } : prev.keepHistoryBySession,
+          hydratedSourceBySession: { ...prev.hydratedSourceBySession, [sid]: source },
+          syncRevisionBySession: withoutKey(prev.syncRevisionBySession, sid),
+          noticesBySession: prevConvId && prevConvId !== nextConvId && prev.messagesBySession[sid]?.length
+            ? warnSession(prev, sid, `⚠️ 세션 ID가 새 대화로 전환되었습니다 (${prevConvId} → ${nextConvId}). 이전 대화 맥락이 이어지지 않을 수 있습니다.`)
+            : prev.noticesBySession,
+        }));
+      }
       cbs?.updateTabStateBySession(sid, {
         ...(ev.adapterId ? { adapterId: ev.adapterId } : {}),
         externalSessionId: ev.agyConversationId,
@@ -1105,6 +1312,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           compactingSessions: { ...prev.compactingSessions, [sid]: false },
         };
       });
+      drainPendingSync(sid);
       return;
     }
 
@@ -1460,7 +1668,24 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
 
     if (ev.type === 'done') {
       const now = Date.now();
+      // A load started before this turn may still resolve after streaming stops.
+      if (inFlightSyncBySession.delete(sid)) pendingSyncAfterTurn.add(sid);
       if (ev.sessionInvalidated === true) {
+        pendingSyncAfterTurn.delete(sid);
+        set(prev => {
+          const announced = /(?:다음.{0,20}새(?:로운)?\s*(?:세션|대화)|새\s*세션으로\s*시작|next.{0,30}new session)/i;
+          const alreadyNotified = announced.test(ev.error || '') ||
+            prev.noticesBySession[sid]?.some(n => announced.test(n.text));
+          return {
+            keepHistoryBySession: prev.messagesBySession[sid]?.length
+              ? { ...prev.keepHistoryBySession, [sid]: true } : prev.keepHistoryBySession,
+            hydratedSourceBySession: withoutKey(prev.hydratedSourceBySession, sid),
+            syncRevisionBySession: withoutKey(prev.syncRevisionBySession, sid),
+            noticesBySession: prev.messagesBySession[sid]?.length && !alreadyNotified
+              ? warnSession(prev, sid, '⚠️ 기존 세션이 무효화되었습니다. 다음 턴은 새 세션으로 시작합니다.')
+              : prev.noticesBySession,
+          };
+        });
         cbs?.updateTabStateBySession(sid, {
           externalSessionId: null,
           agyConversationId: null,
@@ -1499,7 +1724,11 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         delete nextPerms[sid];
         const nextQs = { ...prev.questionPrompts };
         delete nextQs[sid];
+        const assistantIndex = findActiveAssistantIndex(prev.messagesBySession[sid] || []);
+        const completed = list[assistantIndex] ?? list.at(-1);
         return {
+          unflushedTurnBySession: completed?.text.trim() && !ev.error && !ev.sessionInvalidated
+            ? { ...prev.unflushedTurnBySession, [sid]: completed } : prev.unflushedTurnBySession,
           messagesBySession: { ...prev.messagesBySession, [sid]: list },
           runningSessions: { ...prev.runningSessions, [sid]: false },
           activeTurnIdBySession: { ...prev.activeTurnIdBySession, [sid]: null },
@@ -1519,11 +1748,15 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             void get().sendPrompt(target.groupId, target.tabId, target.state, nextQueuedItem.prompt, nextQueuedItem.images);
           }
         }, 80);
+      } else {
+        drainPendingSync(sid);
       }
     }
   },
 
   cleanupSession: (tabSessionId) => {
+    inFlightSyncBySession.delete(tabSessionId);
+    pendingSyncAfterTurn.delete(tabSessionId);
     set((prev) => {
       const messagesBySession = { ...prev.messagesBySession };
       const metricsBySession = { ...prev.metricsBySession };
@@ -1548,6 +1781,12 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       delete noticesBySession[tabSessionId];
       delete errorsBySession[tabSessionId];
       return {
+        keepHistoryBySession: withoutKey(prev.keepHistoryBySession, tabSessionId),
+        unflushedTurnBySession: withoutKey(prev.unflushedTurnBySession, tabSessionId),
+        hydratedSourceBySession: withoutKey(prev.hydratedSourceBySession, tabSessionId),
+        syncRevisionBySession: withoutKey(prev.syncRevisionBySession, tabSessionId),
+        syncGenerationBySession: withoutKey(prev.syncGenerationBySession, tabSessionId),
+        syncTriggerBySession: withoutKey(prev.syncTriggerBySession, tabSessionId),
         messagesBySession,
         metricsBySession,
         runningSessions,

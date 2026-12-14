@@ -36,7 +36,7 @@ export function armRecoveryTimer(clock: RecoveryClock, signal: AbortSignal, ms: 
   (handle as { unref?: () => void } | undefined)?.unref?.();
 }
 
-const overflow = /\b(?:prompt (?:is )?too long|context_length_exceeded|maximum context length|context window exceeded)\b/i;
+const overflow = /\b(?:prompt (?:is )?too long|context_length_exceeded|context_overflow|prompt_too_long|contextWindowExceeded|maximum context length|context window exceeded)\b/i;
 
 export function isContextOverflow(error: unknown): boolean {
   // Inspect error envelopes, not the request, transcript or arbitrary tool output.

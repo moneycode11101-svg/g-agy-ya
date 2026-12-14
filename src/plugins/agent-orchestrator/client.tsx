@@ -152,6 +152,19 @@ function extractTaskRecord(val: unknown): OrchestratorTaskRecord | null {
   return null;
 }
 
+export interface OrchestratorActivityService {
+  getSnapshot(): {
+    enabled: boolean;
+    mode: OrchestrationMode;
+    activeTaskCount: number;
+    queuedTaskCount: number;
+    tasks: readonly OrchestratorTaskRecord[];
+  } | null;
+  subscribe(listener: () => void): () => void;
+  refresh(): Promise<void>;
+  openOrchestratorPage(): void;
+}
+
 interface OrchestratorUiStoreState {
   snapshot: OrchestratorStatusSnapshot | null;
   cliCheck: OrchestratorCliCheckResult | null;
@@ -1148,6 +1161,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
     let disposed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectAttempt = 0;
+    let activityRevision = 0;
     let inFlightRefresh: Promise<void> | null = null;
 
     const clearReconnectTimer = () => {
@@ -1171,18 +1185,19 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
     const refreshStatus = async () => {
       if (inFlightRefresh) return inFlightRefresh;
+      const revision = activityRevision;
       const run = (async () => {
         store.getState().setLoading(true);
         try {
           const snap = await ctx.rpc.invoke<OrchestratorStatusSnapshot>(ORCHESTRATOR_RPC.STATUS_GET);
-          if (disposed) return;
+          if (disposed || revision !== activityRevision) return;
           if (isStatusSnapshot(snap)) {
             reconnectAttempt = 0;
             clearReconnectTimer();
             store.getState().setSnapshot(snap);
           }
         } catch (err) {
-          if (disposed) return;
+          if (disposed || revision !== activityRevision) return;
           store.getState().setConnectionState('reconnecting');
           store.getState().setLastError(err instanceof Error ? err.message : String(err));
           scheduleReconnect();
@@ -1191,6 +1206,10 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
             store.getState().setLoading(false);
           }
           inFlightRefresh = null;
+          // A task delta before the first snapshot has no base to update.
+          if (!disposed && revision !== activityRevision && !store.getState().snapshot) {
+            void refreshStatus();
+          }
         }
       })();
       inFlightRefresh = run;
@@ -1523,6 +1542,31 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       openOrchestratorPane({ splitIfMissing: false });
     };
 
+    // Keep snapshot identity stable across unrelated UI store updates.
+    let source: OrchestratorStatusSnapshot | null = null;
+    let activity: ReturnType<OrchestratorActivityService['getSnapshot']> = null;
+    ctx.services.provide<OrchestratorActivityService>('orchestrator:activity', {
+      getSnapshot() {
+        const snap = store.getState().snapshot;
+        if (source !== snap) {
+          source = snap;
+          activity = snap && {
+            enabled: snap.enabled,
+            mode: normalizeOrchMode(snap.orchestrationMode, ctx.config.get().orchestrationMode),
+            activeTaskCount: snap.activeTaskCount,
+            queuedTaskCount: snap.queuedTaskCount,
+            tasks: snap.tasks,
+          };
+        }
+        return activity;
+      },
+      subscribe: (listener) => store.subscribe((next, prev) => {
+        if (next.snapshot !== prev.snapshot) listener();
+      }),
+      refresh: refreshStatus,
+      openOrchestratorPage: () => openOrchestratorPane({ splitIfMissing: false }),
+    });
+
     // Initial snapshot load & real-time bus subscriptions (cleaned up automatically via ctx.scope)
     void refreshStatus();
 
@@ -1540,6 +1584,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
     ctx.bus.subscribe<OrchestratorStatusSnapshot>(ORCHESTRATOR_BUS.STATE_UPDATED, (env) => {
       if (isStatusSnapshot(env.payload)) {
+        activityRevision++;
         reconnectAttempt = 0;
         clearReconnectTimer();
         store.getState().setSnapshot(env.payload);
@@ -1549,6 +1594,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
     ctx.bus.subscribe<unknown>(ORCHESTRATOR_BUS.TASK_UPDATED, (env) => {
       const p = env.payload;
       if (isStatusSnapshot(p)) {
+        activityRevision++;
         reconnectAttempt = 0;
         clearReconnectTimer();
         store.getState().setSnapshot(p);
@@ -1556,6 +1602,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       }
       const task = extractTaskRecord(p);
       if (task) {
+        activityRevision++;
         reconnectAttempt = 0;
         clearReconnectTimer();
         if (store.getState().snapshot) {

@@ -64,6 +64,8 @@ export function saveCachedAdapterModels(adapterId: string, models: readonly Agen
   const filtered = models.filter((m) => m && m.value && m.value !== 'default');
   if (filtered.length === 0) return;
   const file = readCacheFile();
+  const prev = file.adapters[adapterId];
+  if (prev && JSON.stringify(prev.models) === JSON.stringify(filtered)) return;
   file.adapters[adapterId] = {
     models: filtered,
     savedAt: new Date().toISOString(),

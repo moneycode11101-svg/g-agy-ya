@@ -349,6 +349,9 @@ export interface LayoutStoreState {
   setActiveTab: (groupId: string, tabId: string) => void;
   closeTab: (groupId: string, tabId: string) => Promise<void>;
   closeOtherTabs: (groupId: string, keepTabId: string) => Promise<void>;
+  closeAllTabs: (groupId: string) => Promise<void>;
+  closeTabsToRight: (groupId: string, tabId: string) => Promise<void>;
+  flushPersist: () => void;
   closeSplitPane: (groupId: string) => Promise<void>;
   setSplitRatio: (splitId: string, ratio: number) => void;
   updateTabState: (groupId: string, tabId: string, patch: Record<string, unknown>) => void;
@@ -363,7 +366,14 @@ export interface LayoutStoreState {
 const initialSeed = createInitialWorkspace();
 
 export const useLayoutStore = create<LayoutStoreState>((set, get) => {
+  let trailingTimer: ReturnType<typeof setTimeout> | undefined;
+  let maxWaitTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Structural changes also commit any pending split ratio.
   const persist = () => {
+    clearTimeout(trailingTimer);
+    clearTimeout(maxWaitTimer);
+    trailingTimer = maxWaitTimer = undefined;
     const s = get();
     if (s.bootPhase !== 'hydrated') return; // Never overwrite storage before hydration completes
     savePersistedLayout({
@@ -373,6 +383,21 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       sidebarOpen: s.sidebarOpen,
     });
   };
+
+  const flushPersist = () => {
+    if (trailingTimer !== undefined) persist();
+  };
+
+  const schedulePersist = () => {
+    clearTimeout(trailingTimer);
+    trailingTimer = setTimeout(flushPersist, 400);
+    maxWaitTimer ??= setTimeout(flushPersist, 2000);
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('blur', flushPersist);
+    window.addEventListener('beforeunload', flushPersist);
+  }
 
   const runTabDispose = async (tab: PaneTabRecord) => {
     const def = useSlotRegistry.getState().paneTypes[tab.paneType];
@@ -385,7 +410,83 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
     }
   };
 
+  const closingTabIds = new Set<string>();
+
+  const closeTabs = async (groupId: string, mode: 'single' | 'others' | 'right' | 'all' | 'split', anchorId?: string) => {
+    const targets = (group: PaneGroupRecord): PaneTabRecord[] => {
+      const anchor = group.tabs.findIndex((tab) => tab.id === anchorId);
+      if (mode !== 'split' && mode !== 'all' && anchor < 0) return [];
+      return group.tabs.filter((tab, index) => {
+        if (tab.pinned) return false;
+        switch (mode) {
+          case 'single': return index === anchor;
+          case 'others': return index !== anchor;
+          case 'right': return index > anchor;
+          case 'split':
+          case 'all': return true;
+        }
+      });
+    };
+
+    const initial = get().groups[groupId];
+    if (!initial) return;
+    const candidates = targets(initial).filter((tab) => !closingTabIds.has(tab.id));
+    // Split removal is atomic: never bypass a pin, lock or rejected confirmation.
+    if (mode === 'split' && candidates.length !== initial.tabs.length) return;
+    if (!candidates.length) return;
+    for (const tab of candidates) closingTabIds.add(tab.id);
+
+    try {
+      const approved = new Set<string>();
+      for (const candidate of candidates) {
+        const tab = get().groups[groupId]?.tabs.find((t) => t.id === candidate.id);
+        if (!tab || tab.pinned) {
+          if (mode === 'split') return;
+          continue;
+        }
+        const def = useSlotRegistry.getState().paneTypes[tab.paneType];
+        try {
+          if (!def?.beforeClose || await def.beforeClose(tab)) approved.add(tab.id);
+        } catch (err) {
+          console.error('[LayoutStore] beforeClose failed:', err);
+        }
+        if (mode === 'split' && !approved.has(tab.id)) return;
+      }
+
+      // Confirmations may yield to moves, pinning, reordering or newly opened tabs.
+      const latest = get();
+      const group = latest.groups[groupId];
+      if (!group) return;
+      const removed = targets(group).filter((tab) => approved.has(tab.id));
+      if (mode === 'split' && (removed.length !== group.tabs.length || removed.length !== candidates.length)) return;
+      if (!removed.length) return;
+      const removedIds = new Set(removed.map((tab) => tab.id));
+      const tabs = group.tabs.filter((tab) => !removedIds.has(tab.id));
+      const groups = { ...latest.groups };
+      let { layout, focusedGroupId } = latest;
+      const pruned = tabs.length === 0 ? removeLeafFromTree(layout, groupId) : null;
+
+      if (pruned) {
+        layout = pruned;
+        delete groups[groupId];
+        if (focusedGroupId === groupId) focusedGroupId = firstGroupId(layout);
+      } else {
+        if (!tabs.length) tabs.push(createFallbackTab());
+        const active = tabs.find((tab) => tab.id === group.activeTabId)
+          ?? tabs.find((tab) => tab.id === anchorId)
+          ?? tabs[tabs.length - 1];
+        groups[groupId] = { ...group, tabs, activeTabId: active.id };
+      }
+      set({ layout, groups, focusedGroupId });
+      persist();
+      for (const tab of removed) await runTabDispose(tab);
+    } finally {
+      for (const tab of candidates) closingTabIds.delete(tab.id);
+    }
+  };
+
   return {
+    flushPersist,
     bootPhase: 'booting',
     layout: initialSeed.layout,
     groups: initialSeed.groups,
@@ -471,6 +572,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
     },
 
     setSidebarOpen: (sidebarOpen) => {
+      if (get().sidebarOpen === sidebarOpen) return;
       set({ sidebarOpen });
       persist();
     },
@@ -770,7 +872,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
     setActiveTab: (groupId, tabId) => {
       const s = get();
       const grp = s.groups[groupId];
-      if (!grp) return;
+      if (!grp || (grp.activeTabId === tabId && s.focusedGroupId === groupId)) return;
       set({
         groups: { ...s.groups, [groupId]: { ...grp, activeTabId: tabId } },
         focusedGroupId: groupId,
@@ -778,131 +880,24 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       persist();
     },
 
-    closeTab: async (groupId, tabId) => {
-      const s = get();
-      const grp = s.groups[groupId];
-      if (!grp) return;
-      const closing = grp.tabs.find((t) => t.id === tabId);
-      if (!closing) return;
+    closeTab: (groupId, tabId) => closeTabs(groupId, 'single', tabId),
+    closeOtherTabs: (groupId, tabId) => closeTabs(groupId, 'others', tabId),
+    closeAllTabs: (groupId) => closeTabs(groupId, 'all'),
+    closeTabsToRight: (groupId, tabId) => closeTabs(groupId, 'right', tabId),
 
-      const def = useSlotRegistry.getState().paneTypes[closing.paneType];
-      if (def?.beforeClose) {
-        const allow = await def.beforeClose(closing);
-        if (!allow) return;
-      }
-
-      await runTabDispose(closing);
-
-      const latest = get();
-      const latestGrp = latest.groups[groupId];
-      if (!latestGrp) return;
-
-      const remaining = latestGrp.tabs.filter((t) => t.id !== tabId);
-      if (remaining.length > 0) {
-        const nextActive = latestGrp.activeTabId === tabId ? remaining[remaining.length - 1].id : latestGrp.activeTabId;
-        set({
-          groups: {
-            ...latest.groups,
-            [groupId]: { ...latestGrp, tabs: remaining, activeTabId: nextActive },
-          },
-        });
-        persist();
-        return;
-      }
-
-      const nextLayout = removeLeafFromTree(latest.layout, groupId);
-      if (!nextLayout) {
-        // Zero-Feature Core invariant (critic #12-9): never hardcode 'chat'
-        const fresh = createFallbackTab();
-        set({
-          groups: {
-            ...latest.groups,
-            [groupId]: { id: groupId, activeTabId: fresh.id, tabs: [fresh] },
-          },
-        });
-        persist();
-        return;
-      }
-
-      const nextGroups = { ...latest.groups };
-      delete nextGroups[groupId];
-      const nextFocus = latest.focusedGroupId === groupId ? firstGroupId(nextLayout) : latest.focusedGroupId;
-      set({ layout: nextLayout, groups: nextGroups, focusedGroupId: nextFocus });
-      persist();
-    },
-
-    closeOtherTabs: async (groupId, keepTabId) => {
-      const s = get();
-      const grp = s.groups[groupId];
-      if (!grp) return;
-
-      const keep: PaneTabRecord[] = [];
-      for (const tab of grp.tabs) {
-        if (tab.id === keepTabId || tab.pinned) {
-          keep.push(tab);
-        } else {
-          const def = useSlotRegistry.getState().paneTypes[tab.paneType];
-          if (def?.beforeClose) {
-            const ok = await def.beforeClose(tab);
-            if (!ok) {
-              keep.push(tab);
-              continue;
-            }
-          }
-          await runTabDispose(tab);
-        }
-      }
-
-      set({
-        groups: { ...get().groups, [groupId]: { ...grp, tabs: keep, activeTabId: keepTabId } },
-        focusedGroupId: groupId,
-      });
-      persist();
-    },
-
-    closeSplitPane: async (groupId) => {
-      const s = get();
-      const grp = s.groups[groupId];
-      if (!grp) return;
-
-      for (const tab of grp.tabs) {
-        const def = useSlotRegistry.getState().paneTypes[tab.paneType];
-        if (def?.beforeClose) {
-          const ok = await def.beforeClose(tab);
-          if (!ok) return;
-        }
-      }
-      for (const tab of grp.tabs) {
-        await runTabDispose(tab);
-      }
-
-      const latest = get();
-      const nextLayout = removeLeafFromTree(latest.layout, groupId);
-      if (!nextLayout) {
-        const fresh = createFallbackTab();
-        set({
-          groups: { [groupId]: { id: groupId, activeTabId: fresh.id, tabs: [fresh] } },
-          focusedGroupId: groupId,
-        });
-        persist();
-        return;
-      }
-      const nextGroups = { ...latest.groups };
-      delete nextGroups[groupId];
-      const nextFocus = latest.focusedGroupId === groupId ? firstGroupId(nextLayout) : latest.focusedGroupId;
-      set({ layout: nextLayout, groups: nextGroups, focusedGroupId: nextFocus });
-      persist();
-    },
+    closeSplitPane: (groupId) => closeTabs(groupId, 'split'),
 
     setSplitRatio: (splitId, ratio) => {
       set((s) => ({ layout: updateRatioInTree(s.layout, splitId, ratio) }));
-      persist();
+      schedulePersist();
     },
 
     updateTabState: (groupId, tabId, patch) => {
       const s = get();
       const grp = s.groups[groupId];
       if (!grp) return;
+      const cur = grp.tabs.find((t) => t.id === tabId)?.state;
+      if (!cur || Object.entries(patch).every(([k, v]) => Object.is(cur[k], v))) return;
       const nextTabs = grp.tabs.map((t) => (t.id === tabId ? { ...t, state: { ...t.state, ...patch } } : t));
       set({ groups: { ...s.groups, [groupId]: { ...grp, tabs: nextTabs } } });
       persist();
@@ -912,6 +907,8 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       const s = get();
       const grp = s.groups[groupId];
       if (!grp) return;
+      const cur = grp.tabs.find((t) => t.id === tabId);
+      if (!cur || Object.entries(patch).every(([k, v]) => Object.is(cur[k as keyof typeof patch], v))) return;
       const nextTabs = grp.tabs.map((t) => (t.id === tabId ? { ...t, ...patch } : t));
       set({ groups: { ...s.groups, [groupId]: { ...grp, tabs: nextTabs } } });
       persist();

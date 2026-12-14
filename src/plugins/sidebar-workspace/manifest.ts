@@ -1,8 +1,12 @@
 import { BUILTIN_PLUGIN_IDS, KERNEL_API_VERSION, type PluginManifest } from '../../kernel/shared/types';
+import { ORCHESTRATOR_PLUGIN_ID } from '../agent-orchestrator/types';
 
 export interface SidebarWorkspaceConfig extends Record<string, unknown> {
   projectFolders: string[];
   sessionLimit: number;
+  viewMode?: 'projects' | 'orchestration';
+  leadOnly?: boolean;
+  autoExpandAttention?: boolean;
 }
 
 export const SIDEBAR_WORKSPACE_MANIFEST: PluginManifest = {
@@ -25,9 +29,38 @@ export const SIDEBAR_WORKSPACE_MANIFEST: PluginManifest = {
     BUILTIN_PLUGIN_IDS.AGENT_CLAUDE,
     BUILTIN_PLUGIN_IDS.AGENT_CODEX,
     BUILTIN_PLUGIN_IDS.PANE_CHAT,
+    ORCHESTRATOR_PLUGIN_ID,
   ],
   capabilities: [],
   configSchema: [
+    {
+      key: 'viewMode',
+      label: '사이드바 보기',
+      group: '오케 계층',
+      type: 'enum',
+      widget: 'segmented',
+      defaultValue: 'projects',
+      options: [
+        { value: 'projects', label: '프로젝트' },
+        { value: 'orchestration', label: '오케 계층' },
+      ],
+    },
+    {
+      key: 'leadOnly',
+      label: '리드만',
+      group: '오케 계층',
+      type: 'boolean',
+      widget: 'toggle',
+      defaultValue: false,
+    },
+    {
+      key: 'autoExpandAttention',
+      label: '막힘 자동펼침',
+      group: '오케 계층',
+      type: 'boolean',
+      widget: 'toggle',
+      defaultValue: true,
+    },
     {
       key: 'projectFolders',
       label: '등록된 프로젝트 폴더',

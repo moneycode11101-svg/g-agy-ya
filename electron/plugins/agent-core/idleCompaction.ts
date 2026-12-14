@@ -57,7 +57,9 @@ export class IdleCompactionScheduler {
     armRecoveryTimer(this.options, signal, delay, () => {
       this.setDeadline(null);
       const drift = (this.options.now ?? Date.now)() - at;
-      if (signal.aborted || !Number.isFinite(drift) || drift > 60_000) return;
+      // Real setTimeout (monotonic) can fire 1-2ms ahead of quantized Date.now().
+      const earlyToleranceMs = this.options.now ? 0 : 50;
+      if (signal.aborted || !Number.isFinite(drift) || drift < -earlyToleranceMs || drift > 60_000) return;
       if (this.options.canRun?.() === false || signal.aborted) return;
       this.compacted.add(input.turnId);
       void this.run(signal);

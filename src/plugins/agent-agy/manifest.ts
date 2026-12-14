@@ -130,7 +130,7 @@ export const AGENT_AGY_MANIFEST: PluginManifest = {
     {
       key: 'nonBlockingPostTurnCompact',
       label: '답변 완료 후 백그라운드 압축',
-      description: '압축을 기다리지 않고 답변을 먼저 표시합니다. 새 입력은 압축보다 우선합니다.',
+      description: '답변을 먼저 표시합니다. 새 입력은 압축 취소를 확인한 뒤 같은 대화에 전송합니다.',
       group: '컨텍스트 자동 압축 (Gemini)',
       type: 'boolean',
       widget: 'toggle',
@@ -166,15 +166,6 @@ export const AGENT_AGY_MANIFEST: PluginManifest = {
       min: 1,
       max: 60,
       step: 1,
-    },
-    {
-      key: 'precomputeRolloverEnabled',
-      label: '80%에서 다음 세션 미리 준비',
-      description: '기준의 80%에 도달하면 새 세션과 인계 메모를 준비합니다. 기준에 도달하면 준비된 세션으로 전환하며, 이전 대화 전체는 이전 세션에 남습니다.',
-      group: '컨텍스트 자동 압축 (Gemini)',
-      type: 'boolean',
-      widget: 'toggle',
-      defaultValue: false,
     },
     {
       key: 'contextRecoveryEnabled',

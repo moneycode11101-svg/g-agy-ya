@@ -53,6 +53,8 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
   const setActiveTab = useLayoutStore((s) => s.setActiveTab);
   const closeTab = useLayoutStore((s) => s.closeTab);
   const closeOtherTabs = useLayoutStore((s) => s.closeOtherTabs);
+  const closeAllTabs = useLayoutStore((s) => s.closeAllTabs);
+  const closeTabsToRight = useLayoutStore((s) => s.closeTabsToRight);
   const closeSplitPane = useLayoutStore((s) => s.closeSplitPane);
   const addTabToGroup = useLayoutStore((s) => s.addTabToGroup);
   const convertTab = useLayoutStore((s) => s.convertTab);
@@ -79,7 +81,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
   const [fadeStart, setFadeStart] = useState(false);
   const [fadeEnd, setFadeEnd] = useState(false);
   const [isOverflowing, setIsOverflowing] = useState(false);
-  const showAllTabs = isOverflowing || group.tabs.length > 5;
+  const showAllTabs = isOverflowing || group.tabs.length > 1;
   const [pickerQuery, setPickerQuery] = useState('');
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
@@ -94,6 +96,9 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
 
   const activeTab = group.tabs.find((t) => t.id === group.activeTabId) || group.tabs[0];
   const activeTabIndex = group.tabs.findIndex((t) => t.id === activeTab?.id);
+  const unpinnedCount = group.tabs.filter((tab) => !tab.pinned).length;
+  const otherCount = group.tabs.filter((tab) => !tab.pinned && tab.id !== group.activeTabId).length;
+  const rightCount = group.tabs.filter((tab, i) => !tab.pinned && i > activeTabIndex).length;
   const totalGroups = Object.keys(groups).length;
 
   const registeredPanes = useMemo<PaneTypeDefinition[]>(() => {
@@ -317,6 +322,19 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
         disabled: unpinnedOthers === 0,
         onSelect: () => void closeOtherTabs(group.id, tab.id),
       },
+      {
+        type: 'item',
+        label: '오른쪽 탭 닫기',
+        disabled: !group.tabs.slice(group.tabs.indexOf(tab) + 1).some((t) => !t.pinned),
+        onSelect: () => void closeTabsToRight(group.id, tab.id),
+      },
+      {
+        type: 'item',
+        label: '모든 탭 닫기',
+        shortcut: '⌘⇧W',
+        disabled: unpinnedCount === 0,
+        onSelect: () => void closeAllTabs(group.id),
+      },
       ...(totalGroups > 1
         ? [
             { type: 'separator' as const },
@@ -352,6 +370,20 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
       { type: 'submenu', label: '아래로 분할', icon: <Rows2 size={13} />, items: buildSplitSubmenu('v', 'after') },
       { type: 'submenu', label: '왼쪽으로 분할', icon: <ArrowLeft size={13} />, items: buildSplitSubmenu('h', 'before') },
       { type: 'submenu', label: '위로 분할', icon: <ArrowUp size={13} />, items: buildSplitSubmenu('v', 'before') },
+      { type: 'separator' },
+      {
+        type: 'item',
+        label: '현재 창의 다른 탭 닫기',
+        disabled: otherCount === 0,
+        onSelect: () => void closeOtherTabs(group.id, group.activeTabId),
+      },
+      {
+        type: 'item',
+        label: '현재 창의 모든 탭 닫기',
+        shortcut: '⌘⇧W',
+        disabled: unpinnedCount === 0,
+        onSelect: () => void closeAllTabs(group.id),
+      },
       ...(totalGroups > 1
         ? [
             { type: 'separator' as const },
@@ -699,7 +731,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
               ref={pickerRef}
               role="dialog"
               aria-label={newTabOpen ? '새 탭' : '전체 탭'}
-              className="fixed w-[276px] max-w-[calc(100vw-16px)] overflow-y-auto scroll-thin rounded-xl border p-1.5 z-40 space-y-1"
+              className={`fixed ${newTabOpen ? 'w-[276px]' : 'w-[328px]'} max-w-[calc(100vw-16px)] overflow-y-auto scroll-thin rounded-xl border p-1.5 z-40 space-y-1`}
               style={{
                 background: 'var(--card)',
                 borderColor: 'var(--border-strong)',
@@ -726,6 +758,35 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
                   />
                 </div>
               </form>
+
+              {!newTabOpen && (
+                <div className="flex flex-wrap justify-between gap-1 pb-1 border-b border-[var(--border)]">
+                  {[
+                    { label: '다른 탭 닫기', count: otherCount, run: () => closeOtherTabs(group.id, group.activeTabId) },
+                    { label: '오른쪽 닫기', count: rightCount, run: () => closeTabsToRight(group.id, group.activeTabId) },
+                    { label: '모두 닫기', count: unpinnedCount, run: () => closeAllTabs(group.id), danger: true },
+                  ].map(({ label, count, run, danger }) => (
+                    <button
+                      key={label}
+                      type="button"
+                      disabled={count === 0}
+                      className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] text-[var(--muted)] transition-colors enabled:cursor-pointer disabled:opacity-40 ${
+                        danger
+                          ? 'enabled:hover:bg-red-500/10 enabled:hover:text-[var(--danger)]'
+                          : 'enabled:hover:bg-[var(--surface-active)] enabled:hover:text-[var(--fg)]'
+                      }`}
+                      onClick={() => {
+                        setPicker(null);
+                        setPickerQuery('');
+                        void run();
+                      }}
+                    >
+                      {label}
+                      <span className="num rounded px-1 bg-[var(--surface)]">{count}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {omniboxMatches.length > 0 && (
                 <div className="space-y-0.5 pt-0.5">
