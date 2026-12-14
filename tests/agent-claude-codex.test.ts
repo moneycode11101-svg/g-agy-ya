@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { CONTEXT_CONTINUE_MESSAGE } from '../electron/plugins/agent-core/contextRecovery.ts';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
@@ -189,7 +190,7 @@ interface MockSdkRun {
   failStream: (err: Error) => void;
 }
 
-function createMockClaudeSdk() {
+function createMockClaudeSdk(extraMethods: Record<string, unknown> = {}) {
   const runs: MockSdkRun[] = [];
 
   const sdk = {
@@ -244,6 +245,7 @@ function createMockClaudeSdk() {
       runs.push(run);
 
       const queryObj = {
+        ...extraMethods,
         async initializationResult() {
           return { models: [] };
         },
@@ -1056,7 +1058,7 @@ interface MockCodexRpcHarness {
   ) => Promise<unknown>;
 }
 
-function createMockCodexBridge(events: AgentEvent[]) {
+function createMockCodexBridge(events: AgentEvent[], options: { recoveryDelayMs?: number; idleCompactionDelayMs?: number } = {}) {
   const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
   const handlers = new Map<string, (params: Record<string, unknown>) => unknown | Promise<unknown>>();
   let onNotificationRef: ((method: string, params: Record<string, unknown>) => void) | null = null;
@@ -1075,6 +1077,7 @@ function createMockCodexBridge(events: AgentEvent[]) {
   handlers.set('turn/steer', (p) => ({ turnId: p.expectedTurnId }));
 
   const bridge = new CodexPluginBridge({
+    ...options,
     getConfig: () => ({ defaultModel: 'default', defaultEffort: 'xhigh', localPermission: 'auto', codexHome: '', cliPath: '' }),
     emit: (ev) => events.push(ev),
     createClient: (opts) => {
@@ -1875,4 +1878,200 @@ describe('Codex multi-account quota discovery, probing & Token Band projection',
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+});
+
+describe('Modern Claude and Codex bridge maintenance', () => {
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const latest = (events: AgentEvent[]) =>
+    events.filter((e): e is Extract<AgentEvent, { type: 'metrics' }> => e.type === 'metrics').at(-1)?.metrics;
+  const inputText = (input: Record<string, unknown>) =>
+    (input.message as {content: {text: string}[]}).content[0].text;
+  const claudeConfig = {
+    defaultModel: 'default', defaultEffort: 'default', localPermission: 'auto' as const,
+    configDir: '', cliPath: process.execPath,
+  };
+
+  async function until(predicate: () => boolean) {
+    const end = Date.now() + 2000;
+    while (!predicate()) {
+      assert.ok(Date.now() < end, 'expected bridge event was not emitted');
+      await flushMicrotasks();
+    }
+  }
+
+  it('Claude applies live flags and uses the summary threshold, not the configured window', async t => {
+    const applied: Record<string, unknown>[] = [];
+    const summaries: unknown[] = [];
+    const { sdk, runs } = createMockClaudeSdk({
+      async applyFlagSettings(flags: Record<string, unknown>) { applied.push(flags); },
+      async getContextUsage(request: unknown) {
+        summaries.push(request);
+        return { isAutoCompactEnabled: true, autoCompactThreshold: 143_000 };
+      },
+    });
+    const events: AgentEvent[] = [];
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => ({ ...claudeConfig, autoCompactWindow: 180_000 }),
+      emit: ev => events.push(ev), sdkLoader: async () => sdk, quota: makeFakeClaudeQuota(),
+    });
+    t.after(() => bridge.dispose());
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    await flush();
+    const settings = runs[0].options.settings as Record<string, unknown>;
+    assert.equal(settings.autoCompactWindow, 180_000);
+    assert.equal(settings.autoContinueAtUsageLimit, false);
+    assert.equal(applied[0].precomputeCompactionEnabled, true);
+    assert.equal(applied[0].idleCompaction, true);
+    assert.equal(latest(events)?.autoCompactThreshold, 143_000);
+    bridge.applyConfig({ ...claudeConfig, autoCompactWindow: 'auto', idleCompaction: false });
+    await flush();
+    assert.equal(applied.at(-1)?.autoCompactWindow, null);
+    assert.equal(latest(events)?.idleCompactionEnabled, false);
+    assert.ok(summaries.length >= 2);
+    for (const request of summaries) assert.deepEqual(request, { detail: 'summary' });
+  });
+
+  it('Claude retries a no-op compact once, then continues in the same SDK stream after success', async t => {
+    const { sdk, runs } = createMockClaudeSdk();
+    const events: AgentEvent[] = [];
+    const bridge = new ClaudePluginBridge({
+      getConfig: () => claudeConfig, emit: ev => events.push(ev),
+      sdkLoader: async () => sdk, quota: makeFakeClaudeQuota(), recoveryDelayMs: 1,
+    });
+    t.after(() => bridge.dispose());
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    const run = runs[0];
+    run.emitSdkMessage({ type: 'result', is_error: true, terminal_reason: 'prompt_too_long' });
+    const compact = (post_tokens: number) => {
+      run.emitSdkMessage({ type: 'system', subtype: 'status', status: 'compacting' });
+      run.emitSdkMessage({ type: 'system', subtype: 'compact_boundary',
+        compact_metadata: { trigger: 'manual', pre_tokens: 100_000, post_tokens } });
+      run.emitSdkMessage({ type: 'system', subtype: 'status', status: null, compact_result: 'success' });
+      run.emitSdkMessage({ type: 'result', subtype: 'success', is_error: false });
+    };
+    await until(() => run.pushedInputs.length >= 2);
+    assert.equal(inputText(run.pushedInputs[1]), '/compact');
+    compact(95_000);
+    await until(() => run.pushedInputs.length >= 3);
+    assert.equal(inputText(run.pushedInputs[2]), '/compact');
+    compact(12_000);
+    await until(() => run.pushedInputs.length >= 4);
+    assert.equal(runs.length, 1);
+    assert.deepEqual(run.pushedInputs.map(inputText), ['hello', '/compact', '/compact', CONTEXT_CONTINUE_MESSAGE]);
+    assert.equal(new Set(run.pushedInputs.map(input => input.session_id)).size, 1);
+    assert.equal(latest(events)?.compactRecoveryState, 'compacted');
+  });
+
+  it('Codex waits for the matching native compact to finish before resuming on the same thread', async t => {
+    const events: AgentEvent[] = [];
+    const { bridge, harness } = createMockCodexBridge(events, { recoveryDelayMs: 1 });
+    t.after(() => bridge.dispose());
+    const threadId = 'thr-100';
+    harness.setHandler('config/read', () => ({ config: { model_auto_compact_token_limit: 180_000 } }));
+    const starts = () => harness.requests.filter(req => req.method === 'turn/start');
+    const usage = (turnId: string, totalTokens: number) => harness.notify('thread/tokenUsage/updated', {
+      threadId, turnId, tokenUsage: { last: { totalTokens }, modelContextWindow: 200_000 },
+    });
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    harness.notify('turn/started', { threadId, turn: { id: 'turn-100' } });
+    usage('turn-100', 150_000);
+    harness.notify('turn/completed', { threadId, turn: {
+      id: 'turn-100', status: 'failed', error: { message: 'context_length_exceeded' },
+    } });
+    await until(() => harness.requests.some(req => req.method === 'thread/compact/start'));
+    assert.equal(starts().length, 1);
+    assert.equal(latest(events)?.autoCompactThreshold, 180_000);
+    const turnId = 'compact-101';
+    harness.notify('turn/started', { threadId, turn: { id: turnId } });
+    harness.notify('item/completed', { threadId, turnId, item: { type: 'contextCompaction', id: 'item-101' } });
+    usage(turnId, 20_000);
+    await flush();
+    assert.equal(starts().length, 1);
+    harness.notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
+    await until(() => starts().length >= 2);
+    assert.equal(starts().length, 2);
+    assert.equal(starts()[1].params.threadId, threadId);
+    assert.deepEqual(starts()[1].params.input, [{ type: 'text', text: CONTEXT_CONTINUE_MESSAGE }]);
+  });
+
+  it('Codex uses native idle compaction without starting a continuation turn', async t => {
+    const events: AgentEvent[] = [];
+    const { bridge, harness } = createMockCodexBridge(events, { idleCompactionDelayMs: 1 });
+    t.after(() => bridge.dispose());
+    const threadId = 'thr-100';
+    assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+    harness.notify('turn/started', { threadId, turn: { id: 'turn-100' } });
+    harness.notify('thread/tokenUsage/updated', {
+      threadId, turnId: 'turn-100', tokenUsage: { last: { totalTokens: 200_000 }, modelContextWindow: 400_000 },
+    });
+    harness.notify('turn/completed', { threadId, turn: { id: 'turn-100', status: 'completed' } });
+    await until(() => latest(events)?.compactRecoveryState === 'idle_compacting');
+    assert.equal(harness.requests.filter(r => r.method === 'thread/compact/start').length, 1);
+    const turnId = 'compact-idle';
+    harness.notify('turn/started', { threadId, turn: { id: turnId } });
+    harness.notify('item/completed', { threadId, turnId, item: { type: 'contextCompaction', id: 'idle' } });
+    harness.notify('thread/tokenUsage/updated', {
+      threadId, turnId, tokenUsage: { last: { totalTokens: 20_000 }, modelContextWindow: 400_000 },
+    });
+    harness.notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
+    await until(() => latest(events)?.compactRecoveryState === 'idle');
+    assert.equal(harness.requests.filter(req => req.method === 'turn/start').length, 1);
+  });
+
+  for (const provider of ['Claude', 'Codex']) {
+    for (const cancel of [true, false]) {
+      it(provider + ': five-hour ' + (cancel ? 'reservation cancellation is timestamp-scoped' : 'resume fires once, never before its deadline'), async t => {
+        const now = Date.now();
+        const resetsAt = Math.ceil(now / 1000) + 120;
+        const events: AgentEvent[] = [];
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+        let countStarts: () => number;
+        let cancelAt: (at: number) => void;
+        if (provider === 'Claude') {
+          const { sdk, runs } = createMockClaudeSdk();
+          const bridge = new ClaudePluginBridge({
+            getConfig: () => claudeConfig, quota: makeFakeClaudeQuota(), sdkLoader: async () => sdk,
+            emit: ev => events.push(ev), idleTtlMs: 0,
+          });
+          t.after(() => bridge.dispose());
+          assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+          runs[0].emitSdkMessage({ type: 'rate_limit_event',
+            rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt } });
+          runs[0].emitSdkMessage({ type: 'result', is_error: true, terminal_reason: 'blocking_limit' });
+          countStarts = () => runs[0].pushedInputs.length;
+          cancelAt = at => { bridge.cancelAutoResume('tab-1', at); };
+        } else {
+          const { bridge, harness } = createMockCodexBridge(events);
+          t.after(() => bridge.dispose());
+          const threadId = 'thr-100';
+          assert.ok((await bridge.sendPrompt(makeBaseReq())).ok);
+          harness.notify('turn/started', { threadId, turn: { id: 'turn-100' } });
+          harness.notify('account/rateLimits/updated', { rateLimits: {
+            limitId: 'codex', primary: { usedPercent: 100, windowDurationMins: 300, resetsAt },
+            secondary: { usedPercent: 50, windowDurationMins: 10080, resetsAt: resetsAt + 86_400 },
+          } });
+          harness.notify('turn/completed', { threadId, turn: { id: 'turn-100', status: 'failed',
+            error: { message: 'Usage limit reached for Codex', codexErrorInfo: 'usageLimitExceeded' } } });
+          countStarts = () => harness.requests.filter(r => r.method === 'turn/start').length;
+          cancelAt = at => bridge.cancelAutoResume('tab-1', at);
+        }
+        await flush();
+        const at = latest(events)?.limitAutoResumeAt;
+        assert.ok(at && at >= resetsAt * 1000 + 92_000 && at < resetsAt * 1000 + 98_000);
+        cancelAt(at - 1);
+        assert.equal(latest(events)?.limitAutoResumeAt, at);
+        if (cancel) {
+          cancelAt(at);
+          assert.equal(latest(events)?.limitAutoResumeAt, null);
+        }
+        t.mock.timers.tick(at - now - 1);
+        await flush();
+        assert.equal(countStarts(), 1);
+        t.mock.timers.tick(1);
+        await flush();
+        assert.equal(countStarts(), cancel ? 1 : 2);
+        assert.equal(latest(events)?.limitAutoResumeAt, null);
+      });
+    }
+  }
 });

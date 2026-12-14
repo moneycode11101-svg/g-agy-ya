@@ -13,6 +13,8 @@ import type { AgyPluginConfig } from '../agent-agy/types';
 import { useChatSessionStore, type ChatTabState } from '../pane-chat/chatStore';
 import type { HudTokenBarConfig } from './manifest';
 import { ProviderIcon } from './ProviderIcon';
+import { resolveCompactionHud } from './compactionModel';
+import { CompactionDetails, CompactionNotice, CompactionTick } from './CompactionStatus';
 import {
   bucketUsedPct,
   bucketWindowLabel,
@@ -105,19 +107,9 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
   const invocations = metrics?.invocations ?? 0;
   const { justCompacted, cacheBroken } = resolveTokenBarCacheStatus(metrics);
   const heavySession = usedPct >= warnPct;
-  const geminiAutoCompactThreshold = (() => {
-    if (adapterId !== BUILTIN_PLUGIN_IDS.AGENT_AGY) return null;
-    if (adapterConfig?.autoCompactEnabled === false) return null;
-    const m = effectiveModel.toLowerCase();
-    if (m.includes('claude') || m.includes('gpt') || /\bo[134]\b/.test(m)) return null;
-    if (win < 500_000) return null;
-    const raw = Number(adapterConfig?.autoCompactThresholdK);
-    const k =
-      Number.isFinite(raw) && raw > 0
-        ? Math.min(500, Math.max(150, raw >= 10_000 ? Math.round(raw / 1000) : Math.round(raw)))
-        : 400;
-    return k * 1000;
-  })();
+  const hud = resolveCompactionHud(adapterId, effectiveModel, win, metrics, adapterConfig);
+  const autoCompactThreshold = hud.threshold;
+  const compactBusy = isCompacting || Boolean(hud.activity);
   const ago = fmtAgo(metrics?.lastCallAt);
 
   const turnTokens = metrics?.lastTurnTokens ?? 0;
@@ -296,6 +288,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
         boxShadow: 'var(--shadow-popover)',
       }}
     >
+      <CompactionDetails hud={hud} />
       {compact && (
         <div className="grid grid-cols-2 gap-2 pb-2.5 border-b text-[11px]" style={{ borderColor: 'var(--border)' }}>
           <div>
@@ -378,19 +371,19 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
           </button>
           <button
             type="button"
-            disabled={isCompacting}
+            disabled={compactBusy}
             onClick={handleCompactClick}
             className="px-2 py-0.5 rounded-md text-[11px] cursor-pointer hover:bg-[var(--surface)] disabled:opacity-50 disabled:cursor-not-allowed"
-            style={{ color: isCompacting ? 'var(--accent)' : 'var(--muted)' }}
+            style={{ color: compactBusy ? 'var(--accent)' : 'var(--muted)' }}
             title={
-              isCompacting
+              compactBusy
                 ? '컨텍스트 압축 진행 중…'
-                : geminiAutoCompactThreshold
-                  ? `수동 /compact 실행 (Gemini 자동 압축 기준: ${fmtKo(geminiAutoCompactThreshold)})`
+                : autoCompactThreshold
+                  ? `수동 /compact 실행 (자동 압축 기준: ${fmtKo(autoCompactThreshold)})`
                   : '수동 /compact 실행'
             }
           >
-            {isCompacting ? '압축 중…' : '/compact'}
+            {compactBusy ? '압축 중…' : '/compact'}
           </button>
           <button
             type="button"
@@ -577,6 +570,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
   return (
     <div ref={wrapRef} className="space-y-1.5 relative @container">
       {drawerOpen && <div className="mb-1">{renderDrawer()}</div>}
+      <CompactionNotice hud={hud} ctx={ctx} adapterId={adapterId} sessionId={sessionId} compacting={isCompacting} />
 
       {compact ? (
         <div className="flex items-center gap-1.5">
@@ -593,6 +587,12 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
           >
             <div className="flex items-center gap-2 min-w-0 truncate num">
               <ProviderIcon adapterId={adapterId} size={12} style={{ color: 'var(--fg-soft)' }} />
+              {autoCompactThreshold != null && (
+                <span className="track w-11 shrink-0" title={`자동 압축 기준: ${fmtKo(autoCompactThreshold)}토큰`}>
+                  <span className="track-fill block" style={{ width: `${Math.min(100, usedPct)}%` }} />
+                  <CompactionTick hud={hud} />
+                </span>
+              )}
               {invocations === 0 ? (
                 <>
                   <span>새 대화 · 0 / {fmtKo(win)}</span>
@@ -700,6 +700,12 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                 >
                   {fmtKo(ctxTokens)}
                 </div>
+                {autoCompactThreshold != null && (
+                  <div className="track my-1.5" title={`자동 압축 기준: ${fmtKo(autoCompactThreshold)}토큰`}>
+                    <div className="track-fill" style={{ width: `${Math.min(100, usedPct)}%` }} />
+                    <CompactionTick hud={hud} />
+                  </div>
+                )}
                 <div
                   className="text-[11px] mt-0.5 truncate"
                   style={{
@@ -750,15 +756,15 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                   }}
                 >
                   {invocations === 0
-                    ? geminiAutoCompactThreshold
-                      ? `자동 압축 ${fmtKo(geminiAutoCompactThreshold)}`
+                    ? autoCompactThreshold
+                      ? `자동 압축 ${fmtKo(autoCompactThreshold)}`
                       : '이 대화 단독'
                     : heavySession
-                      ? geminiAutoCompactThreshold
-                        ? `새 방 권장 · 자동 ${fmtKo(geminiAutoCompactThreshold)}`
+                      ? autoCompactThreshold
+                        ? `새 방 권장 · 자동 ${fmtKo(autoCompactThreshold)}`
                         : `새 방 권장 · ${usedPct}%`
-                      : geminiAutoCompactThreshold
-                        ? `여유 · 자동 ${fmtKo(geminiAutoCompactThreshold)}`
+                      : autoCompactThreshold
+                        ? `여유 · 자동 ${fmtKo(autoCompactThreshold)}`
                         : `여유 · 전체 ${usedPct}%`}
                 </div>
               </div>

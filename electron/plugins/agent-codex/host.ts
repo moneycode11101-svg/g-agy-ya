@@ -38,6 +38,7 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
       },
     });
     bridge.attachQuotaService(quota);
+    ctx.scope.onDispose(ctx.config.onChange(() => bridge.onConfigChanged()), 'agent-codex:automation-config');
 
     const assetProvider = new CodexRuntimeAssetProvider({
       getCodexHome: () => String(ctx.config.get().codexHome || ''),
@@ -161,9 +162,14 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
       bridge.closeSession(payload.tabSessionId)
     );
     ctx.rpc.handle<AgentSendPromptRequest>(CODEX_RPC.PROMPT_SEND, (payload) => adapterService.sendPrompt(payload));
-    ctx.rpc.handle<{ tabSessionId: string }>(CODEX_RPC.PROMPT_CANCEL, (payload) =>
-      adapterService.cancelTurn(payload.tabSessionId)
-    );
+    ctx.rpc.handle<{ tabSessionId: string; cancelAutoResumeAt?: number }>(CODEX_RPC.PROMPT_CANCEL, (payload) => {
+      if ('cancelAutoResumeAt' in payload) {
+        // A stale HUD click must never interrupt a newer turn.
+        bridge.cancelAutoResume(payload.tabSessionId, payload.cancelAutoResumeAt);
+        return;
+      }
+      return adapterService.cancelTurn(payload.tabSessionId);
+    });
     ctx.rpc.handle<{ tabSessionId?: string; methodId?: string } | undefined, { ok: boolean; error?: string }>(
       CODEX_RPC.AUTH_LOGIN,
       async () => await bridge.startCliLogin()

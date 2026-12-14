@@ -7,6 +7,11 @@ export interface CodexPluginConfig extends Record<string, unknown> {
   localPermission: ChatMode;
   codexHome: string;
   cliPath: string;
+  // Optional so pre-upgrade settings keep working; use manifest defaults when absent.
+  idleCompactionEnabled?: boolean;
+  idleCompactionMinTokens?: number;
+  contextRecoveryEnabled?: boolean;
+  limitAutoResumeEnabled?: boolean;
 }
 
 export type CodexModelOption = AgentModelOption;

@@ -17,6 +17,13 @@ export interface AgyPluginConfig extends Record<string, unknown> {
   autoCompactEnabled?: boolean;
   /** Auto-compact threshold in thousands of tokens (K) for Gemini 1M sessions (default 400 = 400K). */
   autoCompactThresholdK?: number;
+  nonBlockingPostTurnCompact?: boolean;
+  idleCompactionEnabled?: boolean;
+  idleCompactionMinTokens?: number;
+  idleCompactionMinutes?: number;
+  precomputeRolloverEnabled?: boolean;
+  contextRecoveryEnabled?: boolean;
+  limitAutoResumeEnabled?: boolean;
 }
 
 export type AgyModelOption = AgentModelOption;

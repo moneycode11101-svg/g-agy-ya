@@ -133,6 +133,17 @@ export function computeAutoResumeResetsAt(
   return new Date(resetMs).toISOString();
 }
 
+/** A sparse update never authorizes a new resume; it can only invalidate an existing one. */
+export function invalidatesCodexResume(wire: CodexWireRateLimits, resetMs?: number, nowMs = Date.now()): boolean {
+  if (wire.spendControlReached || (wire.rateLimitReachedType && wire.rateLimitReachedType !== 'rate_limit_reached')) {
+    return true;
+  }
+  const exhausted = [wire.primary, wire.secondary].filter(w => w?.usedPercent === 100);
+  if (!exhausted.length) return false;
+  return exhausted.length !== 1 || exhausted[0]?.windowDurationMins !== 300 ||
+    extractCodexUsageLimitResetAtMs(wire, nowMs) !== resetMs;
+}
+
 /** Returns true when a Codex turn error indicates a usage/rate limit refusal. */
 export function isCodexUsageLimitError(
   errorMessage?: string | null,
@@ -159,6 +170,7 @@ export class CodexUsageLimitTracker {
   private threadId: string | null = null;
   private turnId: string | null = null;
   private resetAtMs: number | null = null;
+  private fiveHourOnly = false;
   private ambiguous = false;
 
   private failureTurnId: string | null = null;
@@ -175,6 +187,11 @@ export class CodexUsageLimitTracker {
 
   get activeTurnId(): string | null {
     return this.turnId;
+  }
+
+  /** Stricter than the general HUD reset: never infer a 5h window from time remaining. */
+  get fiveHourResetAtMs(): number | null {
+    return this.turnId && !this.ambiguous && this.fiveHourOnly ? this.resetAtMs : null;
   }
 
   get isAmbiguous(): boolean {
@@ -243,6 +260,8 @@ export class CodexUsageLimitTracker {
     }
 
     this.resetAtMs = extractCodexUsageLimitResetAtMs({ ...wire, limitId: 'codex' }, nowMs);
+    const exhausted = [wire.primary, wire.secondary].filter((w) => w?.usedPercent === 100);
+    this.fiveHourOnly = exhausted.length === 1 && exhausted[0]?.windowDurationMins === 300;
   }
 
   /**

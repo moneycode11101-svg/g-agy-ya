@@ -25,6 +25,9 @@ import {
 } from '../../../src/shared/agentProtocol';
 import { FALLBACK_CLAUDE_MODELS, type ClaudePluginConfig } from '../../../src/plugins/agent-claude/types';
 import { ORCHESTRATOR_MCP_SERVER_NAME } from '../../../src/plugins/agent-orchestrator/types';
+import { ContextRecovery, isContextOverflow, type CompactResult } from '../agent-core/contextRecovery';
+import { LimitAutoResumeEngine } from '../agent-core/limitAutoResume';
+import { ClaudeCompactSettings, claudeCompactSettings } from './compaction';
 import { TextDeltaCoalescer } from '../agent-core/textDeltaCoalescer';
 import { loadCachedAdapterModels, saveCachedAdapterModels } from '../shared/modelCache';
 import { isAlwaysAllowBlockedByPolicy, loadAdminPolicy } from '../shared/adminPolicy';
@@ -267,6 +270,24 @@ interface ClaudeWorkerSession {
   inTurn: boolean;
   activeTurnUuid: string | null;
   isCompacting: boolean;
+  compactSettings: ClaudeCompactSettings;
+  recovery: ContextRecovery;
+  limitResume: LimitAutoResumeEngine;
+  latestMetrics?: SessionMetrics;
+  compactAttempt?: {
+    uuid: string;
+    status?: 'success' | 'failed';
+    boundary?: Pick<CompactResult, 'preTokens' | 'postTokens'>;
+    settle: (result: CompactResult) => void;
+  };
+  cancelled: boolean;
+  overflowReported: boolean;
+  recoveryError?: string;
+  compactedTokens?: number;
+  compactNotified?: boolean;
+  conflictingLimit?: boolean;
+  delegated?: boolean;
+  rejectedUntil: number | null;
   unstartedMessageUuids: Set<string>;
   awaitingQueuedSteerResult: boolean;
   needsSteerSeparator: boolean;
@@ -329,7 +350,7 @@ export class ClaudePluginBridge {
   private readonly textCoalescer: TextDeltaCoalescer;
   private readonly thinkingCoalescer: TextDeltaCoalescer;
   private nextGen = 1;
-  private cachedVersion: string | null = null;
+  private readonly recoveryDelayMs?: number;
   private cachedModels: { items: AgentModelOption[]; fetchedAt: number; source: 'live' | 'disk' } | null = null;
   private inflightModelsProbe: Promise<AgentModelOption[]> | null = null;
   private activeLoginProc: ChildProcess | null = null;
@@ -344,12 +365,14 @@ export class ClaudePluginBridge {
     sdkLoader?: () => Promise<any>;
     /** Idle worker reclamation timeout in ms (default 10m; 0 disables idle reaping). */
     idleTtlMs?: number;
+    recoveryDelayMs?: number;
   }) {
     this.getConfig = opts.getConfig;
     this.quota = opts.quota;
     this.emit = opts.emit;
     this.onModelsUpdated = opts.onModelsUpdated;
     this.sdkLoader = opts.sdkLoader ?? loadClaudeAgentSdk;
+    this.recoveryDelayMs = opts.recoveryDelayMs;
     this.idleTtlMs =
       typeof opts.idleTtlMs === 'number' && Number.isFinite(opts.idleTtlMs) && opts.idleTtlMs >= 0
         ? opts.idleTtlMs
@@ -381,9 +404,118 @@ export class ClaudePluginBridge {
   }
 
   detectVersion(): string {
-    if (this.cachedVersion !== null) return this.cachedVersion;
-    this.cachedVersion = detectClaudeCliVersion(this.getConfig().cliPath);
-    return this.cachedVersion;
+    // Resolve the same current executable as openWorker, including a changed
+    // custom path or an in-place SDK upgrade.
+    return detectClaudeCliVersion(this.getConfig().cliPath);
+  }
+
+  applyConfig(next: Readonly<ClaudePluginConfig>): void {
+    for (const worker of this.workers.values()) {
+      if (next.limitAutoResumeEnabled === false) {
+        worker.rejectedUntil = null;
+        worker.limitResume.cancel();
+      }
+      if (next.contextRecoveryEnabled === false || next.autoCompactEnabled === false) {
+        if (worker.compactAttempt) {
+          void this.cancelTurn(worker.tabSessionId);
+          continue;
+        }
+        worker.recovery.cancel();
+      }
+      void worker.compactSettings.apply(worker.queryRuntime, next);
+      if (!worker.inTurn) this.scheduleWorkerIdleReap(worker);
+    }
+  }
+
+  cancelAutoResume(tabSessionId: string, at?: number): boolean {
+    const worker = this.workers.get(tabSessionId);
+    if (!worker || typeof at !== 'number' || worker.limitResume.scheduledAt !== at) return false;
+    worker.rejectedUntil = null;
+    worker.conflictingLimit = true; // Ignore a duplicate event from the just-cancelled turn.
+    worker.limitResume.cancel();
+    return true;
+  }
+
+  private publishMetrics(w: ClaudeWorkerSession): void {
+    if (w.closed || this.workers.get(w.tabSessionId) !== w) return;
+    // A first-turn rejection can precede any usage frame. Never lose its
+    // scheduled-at or cancellation event just because usage is unavailable.
+    const ctx = inferContextWindow(w.model, w.reportedContextWindows);
+    const q = this.quota.getCachedSnapshot();
+    const metrics: SessionMetrics = {
+      conversationId: w.sessionId, model: w.model || 'claude', invocations: w.invocations,
+      currentContext: w.lastMeasuredContext, contextWindow: ctx,
+      usedPct: ctx > 0 ? 100 * w.lastMeasuredContext / ctx : 0,
+      lastCacheRead: 0, lastInputTokens: 0, lastCacheHitPct: 0, lastCallAt: null,
+      lastTurnTokens: 0, lastTurnCalls: 0, lastTurnOutput: 0, tokPerSec: null,
+      sessionCumulative: w.sessionCumulative, overallCacheHitPct: 0, toolDeltas: [], recentTurns: w.recentTurns,
+      ...w.latestMetrics,
+      quotaBuckets: q.buckets, quotaUpdatedAt: q.updatedAt,
+      ...w.compactSettings.metrics,
+      compactRecoveryState: !w.inTurn && w.isCompacting ? 'idle_compacting' : w.recovery.state,
+      limitAutoResumeAt: w.limitResume.scheduledAt,
+    };
+    this.emit({ type: 'metrics', adapterId: ADAPTER_ID, tabSessionId: w.tabSessionId, metrics });
+  }
+
+  private canAutomate(w: ClaudeWorkerSession): boolean {
+    return this.workers.get(w.tabSessionId) === w && !w.closed && !w.cancelled &&
+      !w.inTurn && !w.isCompacting && !w.unstartedMessageUuids.size && !this.hasPendingInteraction(w.tabSessionId);
+  }
+
+  private pauseRecoveryTurn(w: ClaudeWorkerSession): void {
+    // No done while recovering: the orchestrator would settle the job twice.
+    w.inTurn = false;
+    w.activeTurnUuid = null;
+    w.isCompacting = false;
+    w.unstartedMessageUuids.clear();
+    this.scheduleWorkerIdleReap(w);
+  }
+
+  private recoverContext(w: ClaudeWorkerSession, signal: AbortSignal): Promise<CompactResult> {
+    if (signal.aborted || !this.canAutomate(w)) return Promise.resolve({ success: false });
+    return new Promise((resolve) => {
+      const uuid = crypto.randomUUID();
+      const cancel = () => settle({ success: false });
+      // Never retry on top of a hanging CLI command. Retire this stream and
+      // let a later human prompt reopen the persisted session safely.
+      const timeout = setTimeout(() => {
+        if (w.compactAttempt?.uuid !== uuid || this.workers.get(w.tabSessionId) !== w) return;
+        w.recovery.cancel();
+        this.finishTurn(w, 1, 'Claude 압축 응답 시간 초과', { errorClass: 'context_overflow' });
+        this.closeWorker(w.tabSessionId, { preserveSession: true });
+      }, 180_000);
+      timeout.unref?.();
+      const settle = (result: CompactResult) => {
+        clearTimeout(timeout);
+        signal.removeEventListener('abort', cancel);
+        resolve(result);
+      };
+      signal.addEventListener('abort', cancel, { once: true });
+      w.compactAttempt = { uuid, settle };
+      this.enqueueTurn(w, '/compact', uuid);
+    });
+  }
+
+  private noteRateLimit(w: ClaudeWorkerSession, info: Record<string, unknown>): void {
+    if (!w.inTurn || w.delegated || w.cancelled) return;
+    if (w.compactAttempt || this.getConfig().limitAutoResumeEnabled === false) {
+      // A denied /compact is not a no-op compaction. Do not use the second
+      // recovery attempt to retry a rejected request or send a continuation.
+      if (info.status === 'rejected') w.conflictingLimit = true;
+      return;
+    }
+    // The official SDK publishes epoch seconds; don't infer a reset from prose.
+    if (info.status === 'rejected' && info.rateLimitType === 'five_hour' &&
+        typeof info.resetsAt === 'number' && Number.isFinite(info.resetsAt) &&
+        !info.isUsingOverage && !info.overageInUse && !info.limitScope && !info.errorCode && !w.conflictingLimit) {
+      w.rejectedUntil = info.resetsAt * 1000;
+      w.limitResume.schedule({ status: 'rejected', rateLimitType: 'five_hour', resetMs: w.rejectedUntil });
+    } else if (info.status === 'rejected' || info.rateLimitType === 'five_hour') {
+      if (info.status === 'rejected') w.conflictingLimit = true;
+      w.rejectedUntil = null;
+      w.limitResume.cancel();
+    }
   }
 
   private emitAuthRequired(tabSessionId: string): void {
@@ -459,7 +591,6 @@ export class ClaudePluginBridge {
       });
       proc.on('close', (code) => {
         if (code === 0) {
-          this.cachedVersion = null;
           this.cachedModels = null;
           for (const sid of [...this.workers.keys()]) this.closeWorker(sid);
           void this.quota.fetchLiveQuota(true);
@@ -696,17 +827,23 @@ export class ClaudePluginBridge {
   private scheduleWorkerIdleReap(worker: ClaudeWorkerSession): void {
     this.clearWorkerIdleTimer(worker);
     if (this.idleTtlMs <= 0 || worker.closed || worker.inTurn) return;
+    // The SDK's native idle compaction runs near the end of its one-hour
+    // cache window. Do not reap an eligible long session after only ten minutes.
+    const keepForNativeIdle = this.idleTtlMs === DEFAULT_CLAUDE_IDLE_TTL_MS &&
+      this.getConfig().idleCompaction !== false && worker.lastMeasuredContext >= 100_000;
+    const ttl = keepForNativeIdle ? 60 * 60_000 : this.idleTtlMs;
     worker.idleTimer = setTimeout(() => {
       worker.idleTimer = null;
       if (worker.closed || worker.inTurn || this.workers.get(worker.tabSessionId) !== worker) {
         return;
       }
-      if (this.hasPendingInteraction(worker.tabSessionId)) {
+      if (this.hasPendingInteraction(worker.tabSessionId) || worker.isCompacting ||
+          worker.limitResume.scheduledAt !== null || worker.recovery.state === 'waiting') {
         this.scheduleWorkerIdleReap(worker);
         return;
       }
       this.closeWorker(worker.tabSessionId, { preserveSession: true });
-    }, this.idleTtlMs);
+    }, ttl);
     worker.idleTimer.unref?.();
   }
 
@@ -736,6 +873,16 @@ export class ClaudePluginBridge {
   async cancelTurn(tabSessionId: string): Promise<void> {
     const w = this.workers.get(tabSessionId);
     if (!w || w.closed) return;
+    w.cancelled = true;
+    w.rejectedUntil = null;
+    w.recovery.cancel();
+    w.limitResume.cancel();
+    if (!w.inTurn && !w.isCompacting) return;
+    if (w.compactAttempt) {
+      this.finishTurn(w, 1, '컨텍스트 복구가 취소되었습니다.');
+      this.closeWorker(tabSessionId, { preserveSession: true });
+      return;
+    }
     this.clearWorkerBashTails(w);
     this.textCoalescer.flushTurn(w.currentTurnId);
     this.thinkingCoalescer.flushTurn(w.currentTurnId);
@@ -819,6 +966,22 @@ export class ClaudePluginBridge {
     });
 
     let worker = this.workers.get(req.tabSessionId);
+    const replacingRecovery = Boolean(worker?.recoveryError);
+    if (req.deliveryMode === 'steer' && req.expectedTurnId && req.expectedTurnId !== worker?.activeTurnUuid) {
+      return { ok: false, steerRefused: 'turn_conflict' };
+    }
+    if (worker && !worker.closed) {
+      worker.rejectedUntil = null;
+      worker.recoveryError = undefined;
+      worker.limitResume.onUserInput();
+      worker.recovery.onUserInput();
+      if (worker.compactAttempt) {
+        // Do not steer a human prompt into /compact. Abort its SDK generation
+        // so even an old CLI without UUIDs can't finish the next human turn.
+        this.closeWorker(req.tabSessionId, { preserveSession: true });
+        worker = undefined;
+      }
+    }
     const sessionMatches =
       !requestedSessionId || !worker || worker.sessionId === requestedSessionId;
     const canReuse =
@@ -870,7 +1033,7 @@ export class ClaudePluginBridge {
     }
 
     // Explicit steer requested when no active turn is running: refuse without starting a fresh turn
-    if (req.deliveryMode === 'steer') {
+    if (req.deliveryMode === 'steer' && !replacingRecovery) {
       return {
         ok: false,
         steerRefused: req.expectedTurnId ? 'turn_conflict' : 'not_steerable',
@@ -958,9 +1121,24 @@ export class ClaudePluginBridge {
       worker = opened.worker;
     }
 
+    worker.delegated = Boolean(req.delegatedFrom);
+    return this.enqueueTurn(worker, this.formatPrompt(req), crypto.randomUUID(), false);
+  }
+
+  // Internal turns use the same persistent SDK session, model and permissions,
+  // but never pass through the human-input reset of either retry budget.
+  private enqueueTurn(
+    worker: ClaudeWorkerSession, finalText: string, turnUuid = crypto.randomUUID(), automatic = true
+  ): AgentSendPromptResult {
     // Prepare turn state (always fresh UUID per turn to avoid CLI dedup-skipping)
     this.clearWorkerIdleTimer(worker);
-    const turnUuid = crypto.randomUUID();
+    worker.cancelled = false;
+    worker.overflowReported = false;
+    worker.rejectedUntil = null;
+    worker.compactedTokens = undefined;
+    worker.compactNotified = false;
+    worker.conflictingLimit = false;
+    worker.streamUsage = null;
     worker.inTurn = true;
     worker.activeTurnUuid = turnUuid;
     worker.isCompacting = false;
@@ -969,7 +1147,7 @@ export class ClaudePluginBridge {
     worker.unstartedMessageUuids.add(turnUuid);
     worker.turnStartedAt = Date.now();
     worker.pendingToolNames = [];
-    worker.currentTurnId = `${req.tabSessionId}::${turnUuid}`;
+    worker.currentTurnId = `${worker.tabSessionId}::${turnUuid}`;
     worker.emittedAnyAssistantText = false;
     worker.streamedTextCounts.clear();
     worker.streamedThinkingCounts.clear();
@@ -984,17 +1162,17 @@ export class ClaudePluginBridge {
     this.emit({
       type: 'turn_state',
       adapterId: ADAPTER_ID,
-      tabSessionId: req.tabSessionId,
+      tabSessionId: worker.tabSessionId,
       phase: 'started',
       turnId: turnUuid,
     });
 
-    const finalText = this.formatPrompt(req);
     // Construct SDKUserMessage content blocks (skill slash commands at start of final text block)
     const contentBlocks: Array<Record<string, unknown>> = [{ type: 'text', text: finalText }];
     worker.inputQueue.push({
       type: 'user',
       uuid: turnUuid,
+      ...(automatic ? { origin: { kind: 'auto-continuation' } } : {}),
       session_id: worker.sessionId,
       parent_tool_use_id: null,
       message: {
@@ -1054,6 +1232,40 @@ export class ClaudePluginBridge {
       inTurn: false,
       activeTurnUuid: null,
       isCompacting: false,
+      cancelled: false,
+      overflowReported: false,
+      rejectedUntil: null,
+      compactSettings: new ClaudeCompactSettings(cfg, () => this.publishMetrics(worker)),
+      recovery: new ContextRecovery({
+        delayMs: this.recoveryDelayMs,
+        canRun: () => this.canAutomate(worker) && worker.limitResume.scheduledAt === null &&
+          this.getConfig().contextRecoveryEnabled !== false && this.getConfig().autoCompactEnabled !== false &&
+          worker.compactSettings.metrics.isAutoCompactEnabled !== false,
+        compact: (signal) => this.recoverContext(worker, signal),
+        resume: (message, signal) => {
+          if (!signal.aborted && this.canAutomate(worker)) {
+            worker.recoveryError = undefined;
+            this.enqueueTurn(worker, message);
+          }
+        },
+        onState: (state) => {
+          if (state === 'compacted') this.emitCompacted(worker);
+          this.publishMetrics(worker);
+          if ((state === 'spent' || state === 'stopped') && worker.recoveryError && !worker.closed && !worker.inTurn) {
+            this.finishTurn(worker, 1, worker.recoveryError, { errorClass: 'context_overflow' });
+          }
+        },
+      }),
+      limitResume: new LimitAutoResumeEngine({
+        canRun: () => this.canAutomate(worker) && worker.rejectedUntil !== null &&
+          this.getConfig().limitAutoResumeEnabled !== false,
+        resume: (signal) => {
+          if (!signal.aborted && this.canAutomate(worker)) {
+            this.enqueueTurn(worker, 'The five-hour usage limit has reset. Please continue from where you left off.');
+          }
+        },
+        onScheduled: () => this.publishMetrics(worker),
+      }),
       unstartedMessageUuids: new Set(),
       awaitingQueuedSteerResult: false,
       needsSteerSeparator: false,
@@ -1127,7 +1339,7 @@ export class ClaudePluginBridge {
         ...(opts.model && opts.model !== 'default' ? { model: opts.model } : {}),
         ...(opts.effort && opts.effort !== 'default' ? { effort: opts.effort } : {}),
         ...(mappedMcpServers ? { mcpServers: mappedMcpServers, mcpServersDelivery } : {}),
-        settings: { showThinkingSummaries: true },
+        settings: { showThinkingSummaries: true, ...claudeCompactSettings(cfg) },
         abortController,
         stderr: (chunk: string) => {
           stderrLines.push(chunk);
@@ -1178,9 +1390,12 @@ export class ClaudePluginBridge {
         return { ok: false, error: '세션이 초기화 중 종료되었습니다.' };
       }
 
+      void worker.compactSettings.apply(q, this.getConfig());
       return { ok: true, worker };
     } catch (err) {
       worker.closed = true;
+      worker.recovery.dispose();
+      worker.limitResume.dispose();
       this.clearWorkerIdleTimer(worker);
       inputQueue.close();
       abortController.abort();
@@ -1516,11 +1731,15 @@ export class ClaudePluginBridge {
       this.clearWorkerIdleTimer(worker);
       this.clearWorkerBashTails(worker);
       worker.closed = true;
+      worker.recovery.dispose();
+      worker.limitResume.dispose();
       worker.inputQueue.close();
       if (this.workers.get(worker.tabSessionId) === worker) {
         this.workers.delete(worker.tabSessionId);
       }
-      if (worker.inTurn) {
+      if (worker.recoveryError) {
+        this.finishTurn(worker, 1, worker.recoveryError, { errorClass: 'context_overflow' });
+      } else if (worker.inTurn) {
         this.finishTurn(worker, 0);
       }
     }
@@ -1550,6 +1769,8 @@ export class ClaudePluginBridge {
     }
 
     if (type === 'system') {
+      if (worker.compactAttempt && typeof msg.session_id === 'string' && msg.session_id !== worker.sessionId) return;
+      if (isSubagent && (msg.subtype === 'status' || msg.subtype === 'compact_boundary')) return;
       this.handleSystemMessage(worker, msg);
       return;
     }
@@ -1558,6 +1779,9 @@ export class ClaudePluginBridge {
       const info = msg.rate_limit_info;
       if (info && typeof info === 'object') {
         this.quota.applyStreamRateLimitEvent(info as Record<string, unknown>);
+        if (!isSubagent && (!msg.session_id || msg.session_id === worker.sessionId)) {
+          this.noteRateLimit(worker, info as Record<string, unknown>);
+        }
       }
       return;
     }
@@ -1589,9 +1813,18 @@ export class ClaudePluginBridge {
       return;
     }
 
-    if (type === 'result') {
+    if (type === 'result' && !isSubagent) {
       this.handleResultMessage(worker, msg);
     }
+  }
+
+  private emitCompacted(worker: ClaudeWorkerSession): void {
+    if (worker.compactNotified) return;
+    worker.compactNotified = true;
+    this.emit({
+      type: 'turn_state', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId,
+      phase: 'compacted', turnId: worker.activeTurnUuid || undefined,
+    });
   }
 
   private handleSystemMessage(worker: ClaudeWorkerSession, msg: Record<string, unknown>): void {
@@ -1619,8 +1852,20 @@ export class ClaudePluginBridge {
       if (typeof msg.permissionMode === 'string') {
         worker.currentPermissionMode = msg.permissionMode;
       }
+      const attempt = worker.compactAttempt;
+      if (msg.compact_result === 'failed' || (typeof msg.compact_error === 'string' && msg.compact_error)) {
+        if (attempt) attempt.status = 'failed';
+        worker.isCompacting = false;
+        this.publishMetrics(worker);
+        this.emit({ type: 'notice', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId,
+          level: 'warn', text: 'Claude 컨텍스트 압축에 실패했습니다.' });
+        return;
+      }
+      if (msg.compact_result === 'success' && attempt && attempt.status !== 'failed') attempt.status = 'success';
       if (status === 'compacting') {
         worker.isCompacting = true;
+        worker.compactNotified = false;
+        this.publishMetrics(worker);
         this.emit({
           type: 'turn_state',
           adapterId: ADAPTER_ID,
@@ -1634,47 +1879,38 @@ export class ClaudePluginBridge {
           tabSessionId: worker.tabSessionId,
           focus: '컨텍스트 자동 압축 중…',
         });
-      } else if (worker.isCompacting && (status === null || status === 'idle' || status === 'ready')) {
+      } else if (msg.compact_result === 'success' ||
+          (worker.isCompacting && (status === null || status === 'idle' || status === 'ready'))) {
         worker.isCompacting = false;
-        this.emit({
-          type: 'turn_state',
-          adapterId: ADAPTER_ID,
-          tabSessionId: worker.tabSessionId,
-          phase: 'compacted',
-          turnId: worker.activeTurnUuid || undefined,
-        });
+        this.publishMetrics(worker);
+        // A bare status:null ends progress, but does NOT prove success.
+        if (msg.compact_result === 'success' && !attempt) this.emitCompacted(worker);
       }
       return;
     }
 
     if (subtype === 'compact_boundary') {
+      const meta = msg.compact_metadata as Record<string, unknown> | undefined;
+      const preTokens = typeof meta?.pre_tokens === 'number' ? meta.pre_tokens : undefined;
+      const postTokens = typeof meta?.post_tokens === 'number' ? meta.post_tokens : undefined;
       worker.isCompacting = false;
       worker.streamUsage = null;
-      this.emit({
-        type: 'turn_state',
-        adapterId: ADAPTER_ID,
-        tabSessionId: worker.tabSessionId,
-        phase: 'compacted',
-        turnId: worker.activeTurnUuid || undefined,
-      });
-      const meta = msg.compact_metadata as Record<string, unknown> | undefined;
-      const postTokens = typeof meta?.post_tokens === 'number' ? meta.post_tokens : 0;
-      if (postTokens > 0) {
-        this.emit({
-          type: 'usage_delta',
-          adapterId: ADAPTER_ID,
-          tabSessionId: worker.tabSessionId,
-          used: postTokens,
-          size: inferContextWindow(worker.model, worker.reportedContextWindows),
-        });
+      if (worker.compactAttempt && meta?.trigger !== 'auto') {
+        worker.compactAttempt.boundary = { preTokens, postTokens };
+      } else {
+        this.emitCompacted(worker);
       }
-      this.emit({
-        type: 'notice',
-        adapterId: ADAPTER_ID,
-        tabSessionId: worker.tabSessionId,
-        level: 'info',
-        text: '컨텍스트가 압축되었습니다.',
-      });
+      if (postTokens !== undefined && Number.isFinite(postTokens) && postTokens >= 0) {
+        worker.compactedTokens = worker.lastMeasuredContext = postTokens;
+        const size = inferContextWindow(worker.model, worker.reportedContextWindows);
+        if (worker.latestMetrics) {
+          worker.latestMetrics = { ...worker.latestMetrics, currentContext: postTokens,
+            usedPct: size > 0 ? 100 * postTokens / size : 0 };
+        }
+        this.emit({ type: 'usage_delta', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId, used: postTokens, size });
+      }
+      this.publishMetrics(worker);
+      void worker.compactSettings.refresh(worker.queryRuntime);
       return;
     }
 
@@ -1984,6 +2220,12 @@ export class ClaudePluginBridge {
     const msgId = String(inner.id || worker.currentMessageId || '');
     const content = Array.isArray(inner.content) ? (inner.content as Array<Record<string, unknown>>) : [];
 
+    if (!isSubagent && msg.error && worker.inTurn) {
+      if (content.some((part) => part.type === 'text' && isContextOverflow(part.text))) worker.overflowReported = true;
+      if (msg.rate_limit_info && typeof msg.rate_limit_info === 'object') {
+        this.noteRateLimit(worker, msg.rate_limit_info as Record<string, unknown>);
+      }
+    }
     content.forEach((b, idx) => {
       const bType = String(b.type || '');
       if (bType === 'text' && !isSubagent && typeof b.text === 'string' && b.text) {
@@ -2096,6 +2338,17 @@ export class ClaudePluginBridge {
       return;
     }
 
+    // A stale result between the failed turn and /compact must not generate
+    // a second done, cancel the timer, or settle the pending recovery.
+    if (!worker.inTurn && worker.recoveryError) return;
+    const attempt = worker.compactAttempt;
+    if (attempt) {
+      const ids = Array.isArray(msg.user_message_uuids) && msg.user_message_uuids.length ? msg.user_message_uuids :
+        typeof msg.user_message_uuid === 'string' ? [msg.user_message_uuid] : [];
+      if ((ids.length && !ids.includes(attempt.uuid)) || worker.activeTurnUuid !== attempt.uuid ||
+          (typeof msg.session_id === 'string' && msg.session_id !== worker.sessionId) ||
+          (origin?.kind && origin.kind !== 'auto-continuation' && !ids.length)) return;
+    }
     // Mark the completing turn's UUID as started/completed so only still-unstarted `priority:"next"` steers remain.
     if (worker.awaitingQueuedSteerResult) {
       const nextSteerUuid = worker.unstartedMessageUuids.values().next().value;
@@ -2139,7 +2392,7 @@ export class ClaudePluginBridge {
           worker.streamUsage.cacheCreationTokens +
           worker.streamUsage.cacheReadTokens +
           worker.streamUsage.outputTokens
-        : inp + cw + cr + out;
+        : worker.compactedTokens ?? (inp + cw + cr + out);
       if (worker.pendingToolNames.length > 0) {
         const delta = prevCtx > 0 ? Math.max(0, latestCtx - prevCtx) : 0;
         const perTool = Math.round(delta / worker.pendingToolNames.length);
@@ -2160,7 +2413,7 @@ export class ClaudePluginBridge {
       const elapsedSec = worker.turnStartedAt > 0 ? (Date.now() - worker.turnStartedAt) / 1000 : 0;
       const tokPerSec = out > 0 && elapsedSec >= 0.2 ? Number((out / elapsedSec).toFixed(1)) : null;
 
-      const compacted = prevCtx > 20_000 && latestCtx > 0 && latestCtx < prevCtx * 0.65;
+      const compacted = worker.compactedTokens !== undefined || (prevCtx > 20_000 && latestCtx > 0 && latestCtx < prevCtx * 0.65);
       const cacheMiss = worker.invocations > 1 && latestCtx > 5000 && hitPct < 20;
       worker.recentTurns = [
         {
@@ -2208,14 +2461,37 @@ export class ClaudePluginBridge {
         quotaBuckets: qSnap.buckets,
         quotaUpdatedAt: qSnap.updatedAt,
       };
-      this.emit({ type: 'metrics', adapterId: ADAPTER_ID, tabSessionId: worker.tabSessionId, metrics });
+      worker.latestMetrics = metrics;
+      this.publishMetrics(worker);
     }
 
-    const isError = msg.is_error === true || (typeof msg.subtype === 'string' && msg.subtype !== 'success');
+    void worker.compactSettings.refresh(worker.queryRuntime);
+    const terminalOverflow = msg.terminal_reason === 'prompt_too_long';
+    const isError = msg.is_error === true || terminalOverflow ||
+      (worker.rejectedUntil !== null && (msg.terminal_reason === 'blocking_limit' || msg.terminal_reason === 'five_hour_line_reached')) ||
+      (typeof msg.subtype === 'string' && msg.subtype !== 'success');
     const resultText = typeof msg.result === 'string' ? msg.result.trim() : '';
     const rawErrors = Array.isArray(msg.errors) ? (msg.errors as unknown[]).map(String) : [];
     const errors = rawErrors.filter((e) => !e.startsWith('[ede_diagnostic]'));
 
+    if (attempt) {
+      worker.compactAttempt = undefined;
+      if (worker.conflictingLimit || msg.api_error_status === 429 || msg.api_error_status === 401 ||
+          msg.api_error_status === 403 || msg.terminal_reason === 'blocking_limit' ||
+          msg.terminal_reason === 'five_hour_line_reached' || (isError && CLAUDE_AUTH_RE.test(errors.join(' ') || resultText))) {
+        worker.recovery.cancel();
+        this.finishTurn(worker, 1, errors[0] || resultText || 'Claude 사용량 또는 인증 제한으로 압축 복구를 중단했습니다.');
+        return;
+      }
+      const success = !isError && !worker.cancelled && attempt.status === 'success';
+      if (worker.cancelled || worker.recovery.state === 'stopped') {
+        this.finishTurn(worker, 1, worker.recoveryError || '컨텍스트 복구가 취소되었습니다.');
+      } else {
+        this.pauseRecoveryTurn(worker);
+      }
+      attempt.settle({ success, ...attempt.boundary });
+      return;
+    }
     if (!isError && !worker.emittedAnyAssistantText && resultText && !worker.noticeTexts.has(resultText)) {
       let delta = resultText;
       if (worker.needsSteerSeparator) {
@@ -2231,7 +2507,8 @@ export class ClaudePluginBridge {
       : undefined;
 
     if (isError) {
-      if (worker.unstartedMessageUuids.size > 0) {
+      const queuedHumanInput = worker.unstartedMessageUuids.size > 0;
+      if (queuedHumanInput) {
         void this.withdrawUnstartedMessages(worker);
       }
       if (isPoisonedPreviousMessageIdError([resultText, ...rawErrors])) {
@@ -2249,10 +2526,34 @@ export class ClaudePluginBridge {
         this.closeWorker(worker.tabSessionId);
         return;
       }
-      this.finishTurn(worker, 1, errText);
+      const overflow = terminalOverflow || worker.overflowReported || isContextOverflow(errText) || isContextOverflow(resultText);
+      const limitFailure = !msg.terminal_reason || msg.terminal_reason === 'blocking_limit' ||
+        msg.terminal_reason === 'five_hour_line_reached' || msg.api_error_status === 429;
+      if (limitFailure && worker.rejectedUntil !== null && !worker.conflictingLimit && !overflow &&
+          !queuedHumanInput && !worker.cancelled && !CLAUDE_AUTH_RE.test(errText || '') &&
+          worker.limitResume.scheduledAt !== null) {
+        this.finishTurn(worker, 1, errText, {
+          errorClass: 'usage_limit', usageLimitResetAt: new Date(worker.rejectedUntil).toISOString(),
+        });
+        return;
+      }
+      worker.limitResume.cancel();
+      if (overflow && !worker.delegated && !worker.cancelled && worker.inTurn &&
+          !queuedHumanInput && !worker.conflictingLimit && !worker.rejectedUntil &&
+          this.getConfig().contextRecoveryEnabled !== false && this.getConfig().autoCompactEnabled !== false &&
+          worker.compactSettings.metrics.isAutoCompactEnabled !== false) {
+        worker.recoveryError = errText || 'Claude 컨텍스트 한도를 초과했습니다.';
+        if (worker.recovery.handleError('prompt too long')) {
+          this.pauseRecoveryTurn(worker);
+          return;
+        }
+      }
+      this.finishTurn(worker, 1, errText, overflow ? { errorClass: 'context_overflow' } : undefined);
       return;
     }
 
+    worker.limitResume.cancel();
+    worker.rejectedUntil = null;
     // Hold `turn_state: idle` and `done` when a mid-turn `priority: "next"` steer is still queued
     // so the steered follow-up turn streams before a single final `done` is emitted.
     if (worker.unstartedMessageUuids.size > 0) {
@@ -2291,7 +2592,8 @@ export class ClaudePluginBridge {
     error?: string,
     extra?: { errorClass?: AgentErrorClass; usageLimitResetAt?: string | null; sessionInvalidated?: boolean }
   ): void {
-    if (!worker.inTurn) return;
+    if (!worker.inTurn && !worker.recoveryError) return;
+    worker.recoveryError = undefined;
     worker.inTurn = false;
     worker.activeTurnUuid = null;
     worker.isCompacting = false;
@@ -2338,6 +2640,9 @@ export class ClaudePluginBridge {
     }
     this.clearWorkerIdleTimer(w);
     w.closed = true;
+    w.recoveryError = undefined;
+    w.recovery.dispose();
+    w.limitResume.dispose();
     w.inTurn = false;
     w.activeTurnUuid = null;
     this.workers.delete(tabSessionId);

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { CONTEXT_CONTINUE_MESSAGE } from '../electron/plugins/agent-core/contextRecovery';
 
 import {
   AgyProcessLineage,
@@ -1276,6 +1277,8 @@ if (args[0] === 'acp') {
   const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
   let sessionCount = 0;
   let pendingCompact = null;
+  // Each simulated session reports its own pre-checkpoint usage, not a fixed 418K.
+  const promptTokens = new Map();
 
   rl.on('line', (line) => {
     if (!line.trim()) return;
@@ -1331,6 +1334,16 @@ if (args[0] === 'acp') {
       const sid = msg.params.sessionId;
       const text = msg.params.prompt?.[0]?.text || '';
 
+      if (text === 'MOCK_OVERFLOW' || text === 'MOCK_FIVE_HOUR') {
+        const error = text === 'MOCK_OVERFLOW'
+          ? { code: -32603, message: 'prompt is too long' }
+          : { code: -32603, message: 'quota exhausted', data: {
+              status: 'rejected', rateLimitType: 'five_hour', resetMs: Date.now() + 100_000,
+            } };
+        send({ jsonrpc: '2.0', id: msg.id, error });
+        return;
+      }
+
       if (text === '/compact') {
         const timer = setTimeout(() => {
           pendingCompact = null;
@@ -1358,13 +1371,18 @@ if (args[0] === 'acp') {
             });
             return;
           }
-          // Mirror real agy ACP CHECKPOINT: emits pre-compact + summary usage_update, zero text chunks, outputTokens > 0
+          // Mirror ACP CHECKPOINT: the meter is input + cached reads + summary.
+          const before = promptTokens.get(sid) ?? 418000;
+          const inputTokens = Math.min(4500, before);
+          const cachedReadTokens = before - inputTokens;
+          const outputTokens = 5500;
+          const totalTokens = before + outputTokens;
           send({
             jsonrpc: '2.0',
             method: 'session/update',
             params: {
               sessionId: sid,
-              update: { sessionUpdate: 'usage_update', used: 423500, size: 1048576 },
+              update: { sessionUpdate: 'usage_update', used: totalTokens, size: 1048576 },
             },
           });
           send({
@@ -1372,7 +1390,7 @@ if (args[0] === 'acp') {
             id: msg.id,
             result: {
               stopReason: 'end_turn',
-              usage: { inputTokens: 4500, cachedReadTokens: 413500, outputTokens: 5500, totalTokens: 423500 },
+              usage: { inputTokens, cachedReadTokens, outputTokens, totalTokens },
             },
           });
         }, ${compactDelayMs});
@@ -1431,6 +1449,7 @@ if (args[0] === 'acp') {
       if (text.startsWith('HEAVY_')) {
         const usedMatch = /HEAVY_(\\d+)/.exec(text);
         const used = usedMatch ? Number(usedMatch[1]) : 415000;
+        promptTokens.set(sid, used);
         send({
           jsonrpc: '2.0',
           method: 'session/update',
@@ -1590,6 +1609,7 @@ describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
         localPermission: 'turbo',
         allowedCommands: [],
         autoCompactEnabled: true,
+        nonBlockingPostTurnCompact: false,
         autoCompactThresholdK: 400,
       }),
       quota,
@@ -1680,6 +1700,7 @@ describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
         localPermission: 'turbo',
         allowedCommands: [],
         autoCompactEnabled: true,
+        nonBlockingPostTurnCompact: false,
         autoCompactThresholdK: thresholdK,
       }),
       quota,
@@ -1755,6 +1776,7 @@ describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
         localPermission: 'turbo',
         allowedCommands: [],
         autoCompactEnabled: true,
+        nonBlockingPostTurnCompact: false,
         autoCompactThresholdK: 400,
       }),
       quota,
@@ -1845,6 +1867,7 @@ describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
         localPermission: 'turbo',
         allowedCommands: [],
         autoCompactEnabled: true,
+        nonBlockingPostTurnCompact: false,
         autoCompactThresholdK: 400,
       }),
       quota,
@@ -1928,6 +1951,7 @@ describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
         localPermission: 'turbo',
         allowedCommands: [],
         autoCompactEnabled: true,
+        nonBlockingPostTurnCompact: false,
         autoCompactThresholdK: 400,
       }),
       quota,
@@ -2033,6 +2057,7 @@ describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
         localPermission: 'turbo',
         allowedCommands: [],
         autoCompactEnabled: true,
+        nonBlockingPostTurnCompact: false,
         autoCompactThresholdK: thresholdK,
       }),
       quota,
@@ -2230,6 +2255,7 @@ describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
           localPermission: 'turbo',
           allowedCommands: [],
           autoCompactEnabled: true,
+          nonBlockingPostTurnCompact: false,
           autoCompactThresholdK: 400,
         }),
         quota,
@@ -2313,6 +2339,7 @@ describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
         localPermission: 'turbo',
         allowedCommands: [],
         autoCompactEnabled: true,
+        nonBlockingPostTurnCompact: false,
         autoCompactThresholdK: thresholdK,
       }),
       quota,
@@ -2458,3 +2485,123 @@ describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
 });
 
 
+
+describe('Modern AGY maintenance with fake ACP', () => {
+  function setup(t: import('node:test').TestContext, config: Record<string, unknown> = {}, compactDelayMs = 20) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-maintenance-'));
+    const { binPath, logPath } = writeFakeCompactAgyBinary(dir, { compactDelayMs, rejectCompactOnCancel: true });
+    const events: AgyEvent[] = [];
+    const model = 'gemini-4-neon-xhigh';
+    const tabSessionId = 'tab-maintenance';
+    const bridge = new AgyPluginBridge({
+      getConfig: () => ({
+        defaultModel: model, defaultEffort: 'default', defaultMode: 'turbo',
+        localPermission: 'turbo', allowedCommands: [], ...config,
+      }),
+      emit: ev => events.push(ev),
+      quota: { getCachedSnapshot: () => ({ buckets: [], updatedAt: null }) } as unknown as AgyQuotaService,
+      resolveBinary: () => binPath,
+      inspectTranscript: () => null,
+      analyzeSession: () => null,
+      persistSideEffects: false,
+      idleTtlMs: 0,
+      recoveryDelayMs: 1,
+    });
+    t.after(() => {
+      bridge.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const send = async (prompt: string) => {
+      const res = await bridge.sendPrompt({
+        tabSessionId, agyConversationId: null, prompt, cwd: dir, model, effort: '', mode: 'turbo',
+      });
+      assert.equal(res.ok, true, res.error);
+    };
+    const calls = () => !fs.existsSync(logPath) ? [] : fs.readFileSync(logPath, 'utf8')
+      .split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line).msg);
+    const prompts = () => calls().filter(call => call.method === 'session/prompt');
+    const metrics = () => events.filter((e): e is Extract<AgyEvent, { type: 'metrics' }> => e.type === 'metrics')
+      .at(-1)?.metrics;
+    return { bridge, events, tabSessionId, send, calls, prompts, metrics };
+  }
+
+  it('finishes the visible turn first, cancels one background compact and delivers the next prompt once', async t => {
+    const { events, send, calls, prompts, metrics } = setup(t, {}, 15_000);
+    await send('HEAVY_418000');
+    await waitFor(() => prompts()[1]);
+    assert.equal(metrics()?.compactRecoveryState, 'post_turn_compacting');
+    assert.equal(events.filter(e => e.type === 'done').length, 1);
+    assert.equal(metrics()?.autoCompactThreshold, 400_000);
+    await send('typed during background');
+    await waitFor(() => events.filter(e => e.type === 'done')[1]);
+    const ordered = calls().filter(c => c.method === 'session/prompt' || c.method === 'session/cancel')
+      .map(c => c.method === 'session/cancel' ? 'cancel' : c.params.prompt[0].text);
+    assert.deepEqual(ordered, ['HEAVY_418000', '/compact', 'cancel', 'typed during background']);
+    assert.equal(events.some(e => e.type === 'turn_state' && ['compacting', 'compacted'].includes(e.phase)), false);
+    assert.equal(events.filter(e => e.type === 'done').length, 2);
+  });
+
+  it('recovers from an overflow on the same session and cancels an exact five-hour reservation only', async t => {
+    const { bridge, send, events, prompts, metrics, tabSessionId } = setup(t);
+    await send('MOCK_OVERFLOW');
+    await waitFor(() => prompts()[2]);
+    const sent = prompts();
+    assert.equal(new Set(sent.map(c => c.params.sessionId)).size, 1);
+    assert.equal(sent[1].params.prompt[0].text, '/compact');
+    assert.equal(sent[2].params.prompt[0].text, CONTEXT_CONTINUE_MESSAGE);
+    await waitFor(() => events.find(e => e.type === 'done' && e.exitCode === 0));
+    await send('MOCK_FIVE_HOUR');
+    const at = await waitFor(() => metrics()?.limitAutoResumeAt || undefined);
+    assert.ok(at > Date.now() + 90_000);
+    bridge.cancelAutoResume(tabSessionId, at + 1);
+    assert.equal(metrics()?.limitAutoResumeAt, at);
+    bridge.cancelAutoResume(tabSessionId, at);
+    assert.equal(metrics()?.limitAutoResumeAt, null);
+    assert.equal(prompts().length, 4);
+  });
+
+  it('resumes an eligible five-hour rejection once after the reset, on its original ACP session', async t => {
+    const { send, prompts, metrics } = setup(t);
+    // The fake ACP has its own wall clock, so use a real timer for IPC polling.
+    const delay = setTimeout;
+    const wallNow = Date.now;
+    const now = wallNow();
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+    await send('MOCK_FIVE_HOUR');
+    while (!metrics()?.limitAutoResumeAt) {
+      assert.ok(wallNow() - now < 3000, 'reservation was not published');
+      await new Promise<void>(resolve => delay(resolve, 10));
+    }
+    const at = metrics()!.limitAutoResumeAt!;
+    assert.ok(at > now + 190_000);
+    t.mock.timers.tick(at - now - 1);
+    assert.equal(prompts().length, 1);
+    t.mock.timers.tick(1);
+    t.mock.timers.reset();
+    await waitFor(() => prompts()[1]);
+    const sent = prompts();
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].params.sessionId, sent[0].params.sessionId);
+    assert.match(sent[1].params.prompt[0].text, /please continue/i);
+    assert.equal(metrics()?.limitAutoResumeAt, null);
+  });
+
+  it('prepares an opt-in empty ACP session at 80% and swaps without a speculative prompt', async t => {
+    const { events, send, calls, prompts } = setup(t, { precomputeRolloverEnabled: true });
+    await send('HEAVY_330000');
+    await waitFor(() => calls().find(c => c.method === 'session/set_mode' && c.params.sessionId === 'compact-sess-2'));
+    assert.equal(prompts().length, 1);
+    await send('HEAVY_410000');
+    await waitFor(() => events.find(e => e.type === 'session_init' && e.agyConversationId === 'compact-sess-2'));
+    assert.deepEqual(prompts().map(c => c.params.prompt[0].text), ['HEAVY_330000', 'HEAVY_410000']);
+  });
+
+  it('executes an idle compact without a second visible turn', async t => {
+    const { events, send, prompts } = setup(t, { idleCompactionMinutes: 0.001 });
+    await send('HEAVY_220000');
+    await waitFor(() => events.find(e => e.type === 'metrics' && e.metrics.compactRecoveryState === 'idle_compacting'));
+    await waitFor(() => events.find(e => e.type === 'usage_delta' && e.used < 40_000));
+    assert.deepEqual(prompts().map(c => c.params.prompt[0].text), ['HEAVY_220000', '/compact']);
+    assert.equal(events.filter(e => e.type === 'done').length, 1);
+  });
+});

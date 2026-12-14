@@ -107,10 +107,17 @@ export const agentClaudeClientPlugin: ClientPluginModule<ClaudePluginConfig> = {
       };
 
       useEffect(() => {
-        void ctx.rpc
-          .invoke<ClaudeRuntimeInfo>(CLAUDE_RPC.RUNTIME_INFO)
-          .then((info) => setRuntimeInfo(info))
-          .catch(() => {});
+        let active = true;
+        setRuntimeInfo(null);
+        const timer = setTimeout(() => {
+          void ctx.rpc.invoke<ClaudeRuntimeInfo>(CLAUDE_RPC.RUNTIME_INFO)
+            .then((info) => { if (active) setRuntimeInfo(info); })
+            .catch(() => {});
+        }, 250);
+        return () => { active = false; clearTimeout(timer); };
+      }, [cfg.cliPath, cfg.configDir]);
+
+      useEffect(() => {
         const unsub = ctx.bus.subscribe<AccountQuotaSnapshot>(CLAUDE_BUS.QUOTA_UPDATED, (env) => {
           if (env.payload?.buckets?.length) setQuota(env.payload);
         });
@@ -188,7 +195,7 @@ export const agentClaudeClientPlugin: ClientPluginModule<ClaudePluginConfig> = {
                 >
                   <div className="min-w-0">
                     <div className="truncate">
-                      <span>런타임 · </span>
+                      <span>현재 실행 설정 · </span>
                       <span className="font-mono">
                         {runtimeInfo.cliVersion}
                         {runtimeInfo.homePath ? ` · ${runtimeInfo.homePath}` : ''}

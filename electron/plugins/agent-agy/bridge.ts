@@ -33,6 +33,20 @@ import {
 } from '../../../src/plugins/agent-agy/types';
 import { ORCHESTRATOR_MCP_SERVER_NAME } from '../../../src/plugins/agent-orchestrator/types';
 import { TextDeltaCoalescer } from '../agent-core/textDeltaCoalescer';
+import { ContextRecovery, isContextOverflow, isEffectiveCompaction } from '../agent-core/contextRecovery';
+import { IdleCompactionScheduler } from '../agent-core/idleCompaction';
+import { LimitAutoResumeEngine } from '../agent-core/limitAutoResume';
+import {
+  buildPostCompactContext,
+  buildStructuredCompactPrompt,
+  PostCompactRestoreTracker,
+} from '../agent-core/postCompactRestore';
+import {
+  agyHasOutstandingQuota,
+  agyLimitRejection,
+  resolveAgyIdleSettings,
+  supportsCompactInstructions,
+} from './maintenance';
 import { loadCachedAdapterModels, saveCachedAdapterModels } from '../shared/modelCache';
 import { AgyProcessLineage, readProcessTable, terminateLineage } from './processLineage';
 import { AgyQuotaService, buildAgySpawnEnv, resolveAgyBinary } from './quota';
@@ -491,7 +505,7 @@ export function detectAgyTurnFailureNotice(
     errorClass = 'rate_limited';
   } else if (/overloaded|503|529|unavailable/i.test(matchedMessage)) {
     errorClass = 'overloaded';
-  } else if (/context.*(?:length|window|overflow|limit)|too many tokens/i.test(matchedMessage)) {
+  } else if (isContextOverflow(matchedMessage) || /context.*(?:length|window|overflow|limit)|too many tokens/i.test(matchedMessage)) {
     errorClass = 'context_overflow';
   }
 
@@ -592,7 +606,7 @@ function classifyRpcError(msg: string): { errorClass: AgentErrorClass; sessionIn
   if (/overloaded|503|529|unavailable/i.test(msg)) {
     return { errorClass: 'overloaded', sessionInvalidated: false };
   }
-  if (/context.*(?:length|window|overflow|limit)|too many tokens/i.test(msg)) {
+  if (isContextOverflow(msg) || /context.*(?:length|window|overflow|limit)|too many tokens/i.test(msg)) {
     return { errorClass: 'context_overflow', sessionInvalidated: false };
   }
   return { errorClass: 'provider_error', sessionInvalidated: false };
@@ -765,7 +779,46 @@ interface DeferredDoneInfo {
   stopReason: string;
 }
 
+// A failure in the recovery command itself must not generate a second RPC
+// through a provider backoff or authentication gate.
+function isCompactRefusal(value: unknown, depth = 3): boolean {
+  if (typeof value === 'string' || typeof value === 'number') {
+    const text = String(value).replace(/[_-]/g, ' ');
+    return AUTH_REQUIRED_RE.test(text) || QUOTA_EXHAUSTED_RE.test(text) ||
+      /\b(?:401|403|429|unauthorized|forbidden|rejected|auth required|authentication failed|rate limit\w*|usage limit|quota|too many requests|resource exhausted|retry after)\b/i.test(text);
+  }
+  if (!value || typeof value !== 'object' || depth <= 0) return false;
+  const rec = value as Record<string, unknown>;
+  return rec.retryAfter != null || rec.retry_after != null ||
+    ['message', 'code', 'status', 'type', 'error', 'data', 'rateLimitInfo', 'stopReason'].some(
+      key => isCompactRefusal(rec[key], depth - 1)
+    );
+}
+
+interface BackgroundCompact {
+  kind: 'post_turn' | 'idle' | 'recovery';
+  controller: AbortController;
+  task: Promise<boolean>;
+}
+
+interface AgyMaintenance {
+  idle: IdleCompactionScheduler;
+  recovery: ContextRecovery;
+  limit: LimitAutoResumeEngine;
+  restore: PostCompactRestoreTracker;
+  inputGeneration: number;
+  finishingForCompact?: boolean;
+  pendingRestore?: string;
+  background?: BackgroundCompact;
+  rollover?: { id: string; model: string; mode: string; ready: boolean; summary: string };
+}
+
 interface TabSessionBinding {
+  maintenance?: AgyMaintenance;
+  sessionOptions: Record<string, unknown>;
+  supportsCompactInput?: boolean;
+  lastMetrics?: SessionMetrics;
+  nextGoal?: string;
   tabSessionId: string;
   daemonKey: DaemonKey;
   sessionId: string;
@@ -794,6 +847,7 @@ interface TabSessionBinding {
   suppressOutputForCompact: boolean;
   compactEmittedTextLen: number;
   compactObservedUsed: number;
+  compactRefusal?: boolean;
   lastObservedContextTokens: number;
   lastObservedContextWindow: number;
   receivedUsageThisTurn: boolean;
@@ -844,7 +898,11 @@ export class AgyPluginBridge {
   private daemons = new Map<DaemonKey, AcpDaemon>();
   private tabBindings = new Map<string, TabSessionBinding>();
   private sessionToTab = new Map<string, string>();
-  private evictedBindings = new Map<string, { sessionId: string; cwd: string }>();
+  private evictedBindings = new Map<string, {
+    sessionId: string; cwd: string; pendingRestore?: string;
+  }>();
+  // ACP can advertise command inputs before session/new has returned its id.
+  private compactInputs = new Set<string>();
   private tabCloseGen = new Map<string, number>();
   private pendingPermissions = new Map<string, PendingPermission>();
   private oneShotRuns = new Map<string, OneShotRun>();
@@ -864,6 +922,7 @@ export class AgyPluginBridge {
   private readonly appVersion: string;
   private readonly idleTtlMs: number;
   private readonly autoCompactTimeoutMs: number;
+  private readonly recoveryDelayMs?: number;
   private readonly textCoalescer: TextDeltaCoalescer;
   private readonly thinkingCoalescer: TextDeltaCoalescer;
   private assetRevision = 0;
@@ -893,8 +952,10 @@ export class AgyPluginBridge {
     idleTtlMs?: number;
     /** Safety timeout for automatic `/compact` requests in ms (default 90s). */
     autoCompactTimeoutMs?: number;
+    recoveryDelayMs?: number;
   }) {
     this.getConfig = opts.getConfig;
+    this.recoveryDelayMs = opts.recoveryDelayMs;
     this.quota = opts.quota;
     this.emit = opts.emit;
     this.onModelsUpdated = opts.onModelsUpdated;
@@ -983,6 +1044,7 @@ export class AgyPluginBridge {
     this.evictedBindings.set(binding.tabSessionId, {
       sessionId: binding.sessionId,
       cwd: binding.cwd,
+      pendingRestore: binding.maintenance?.pendingRestore,
     });
     while (this.evictedBindings.size > MAX_EVICTED_BINDING_CACHE) {
       const oldestKey = this.evictedBindings.keys().next().value;
@@ -991,10 +1053,17 @@ export class AgyPluginBridge {
     }
   }
 
+  private maintenancePending(binding: TabSessionBinding): boolean {
+    const m = binding.maintenance;
+    return !!m && (!!m.background || m.idle.scheduledAt !== null || m.limit.scheduledAt !== null ||
+      m.recovery.state === 'waiting' || m.recovery.state === 'compacting');
+  }
+
   private scheduleBindingIdleReap(binding: TabSessionBinding): void {
     this.clearBindingIdleTimer(binding);
     if (
       this.idleTtlMs <= 0 ||
+      this.maintenancePending(binding) ||
       this.disposed ||
       binding.inTurn ||
       binding.inFlightPrompts > 0 ||
@@ -1014,7 +1083,7 @@ export class AgyPluginBridge {
       ) {
         return;
       }
-      if (this.hasPendingPermissionForTab(binding.tabSessionId)) {
+      if (this.maintenancePending(binding) || this.hasPendingPermissionForTab(binding.tabSessionId)) {
         this.scheduleBindingIdleReap(binding);
         return;
       }
@@ -1067,6 +1136,7 @@ export class AgyPluginBridge {
     if (opts?.preserveSession) {
       this.saveEvictedBinding(binding);
     }
+    this.disposeMaintenance(binding);
 
     this.tabBindings.delete(tabSessionId);
     if (this.sessionToTab.get(binding.sessionId) === tabSessionId) {
@@ -1202,7 +1272,7 @@ export class AgyPluginBridge {
   private emitMetricsIfChanged(tabSessionId: string, metrics: SessionMetrics | null): void {
     if (!metrics) return;
     const binding = this.tabBindings.get(tabSessionId);
-    if (binding?.isCompacting) return;
+    if (binding?.isCompacting || (binding && metrics.conversationId !== binding.sessionId)) return;
     if (
       binding?.compactedSinceLastTurn &&
       !metrics.recentTurns?.[0]?.compacted &&
@@ -1212,7 +1282,11 @@ export class AgyPluginBridge {
       // Disk transcript has not flushed the new CHECKPOINT yet; keep the freshly lowered HUD usage.
       return;
     }
+    if (binding) binding.lastMetrics = metrics;
+    metrics = this.decorateMetrics(metrics, binding);
     const sig = [
+      metrics.autoCompactThreshold, metrics.isAutoCompactEnabled, metrics.precomputeCompactionEnabled,
+      metrics.idleCompactionEnabled, metrics.compactRecoveryState, metrics.limitAutoResumeAt,
       metrics.conversationId,
       metrics.invocations,
       metrics.currentContext,
@@ -1238,7 +1312,9 @@ export class AgyPluginBridge {
       }
     );
     this.sessionWatchers.set(tabSessionId, stop);
-    return initial;
+    const binding = this.tabBindings.get(tabSessionId);
+    if (binding && initial && binding.sessionId === conversationId) binding.lastMetrics = initial;
+    return initial ? this.decorateMetrics(initial, binding) : null;
   }
 
   unwatchSession(tabSessionId: string): void {
@@ -1256,7 +1332,17 @@ export class AgyPluginBridge {
     this.cancelPendingPermissionsForTab(tabSessionId);
 
     const binding = this.tabBindings.get(tabSessionId);
-    if (!binding || !binding.inTurn) return;
+    if (!binding) return;
+    const maintenance = binding.maintenance;
+    if (maintenance) {
+      maintenance.inputGeneration++;
+      maintenance.background?.controller.abort();
+      maintenance.idle.cancel();
+      maintenance.limit.cancel();
+      maintenance.recovery.cancel();
+      this.discardRollover(binding);
+    }
+    if (!binding.inTurn) return;
     binding.cancelledByUser = true;
 
     const daemon = this.daemons.get(binding.daemonKey);
@@ -1423,6 +1509,31 @@ export class AgyPluginBridge {
       };
     }
 
+    // Cancel before the first await: a human turn owns the next prompt, even when
+    // the previous done event synchronously drained the UI queue.
+    const prior = this.tabBindings.get(req.tabSessionId);
+    const maintenance = prior?.maintenance;
+    const superseded = maintenance?.background;
+    const skipCompact = !!superseded || maintenance?.finishingForCompact;
+    if (maintenance) {
+      maintenance.inputGeneration++;
+      superseded?.controller.abort();
+      maintenance.idle.onUserInput();
+      if (req.delegatedFrom) {
+        maintenance.recovery.cancel();
+        maintenance.limit.cancel();
+      } else {
+        maintenance.recovery.onUserInput();
+        maintenance.limit.onUserInput();
+      }
+      if (superseded) {
+        await superseded.task;
+        if (this.disposed || this.tabBindings.get(req.tabSessionId) !== prior) {
+          return { ok: false, error: '세션이 종료되었습니다.' };
+        }
+      }
+    }
+
     // CLI-only meta commands (`/usage`, `/help`, `/changelog`)
     if (CLI_ONLY_SLASH_RE.test(trimmed)) {
       return this.sendOneShotCommand(req);
@@ -1528,6 +1639,7 @@ export class AgyPluginBridge {
     if (!canReuseBinding || !binding) {
       const prevBinding = binding;
       if (prevBinding) {
+        this.disposeMaintenance(prevBinding);
         this.clearBindingIdleTimer(prevBinding);
         this.clearPostSettleHold(prevBinding);
         this.sessionToTab.delete(prevBinding.sessionId);
@@ -1622,6 +1734,12 @@ export class AgyPluginBridge {
       }
 
       binding = {
+        sessionOptions: {
+          cwd,
+          ...(addDirs.length > 0 ? { additionalDirectories: addDirs } : {}),
+          mcpServers: acpMcpServers,
+          ...(sessionMeta ? { _meta: sessionMeta } : {}),
+        },
         tabSessionId: req.tabSessionId,
         daemonKey,
         sessionId,
@@ -1664,6 +1782,9 @@ export class AgyPluginBridge {
         lastTurnWasDelegated: false,
       };
 
+      const m = this.maintenanceFor(binding);
+      if (evicted?.sessionId === sessionId && evicted.cwd === cwd) m.pendingRestore = evicted.pendingRestore;
+      binding.supportsCompactInput = this.compactInputs.delete(sessionId);
       this.tabBindings.set(req.tabSessionId, binding);
       this.sessionToTab.set(sessionId, req.tabSessionId);
 
@@ -1703,31 +1824,11 @@ export class AgyPluginBridge {
     this.clearBindingIdleTimer(binding);
     this.clearPostSettleHold(binding);
 
-    const myTurnToken = binding.turnToken + 1;
-    const turnId = `agy-turn-${Date.now().toString(36)}-${myTurnToken}`;
     const isSlashCmd = trimmed.startsWith('/');
     const isManualCompact = isCompactSlashCommand(trimmed);
     const isDelegated = Boolean(req.delegatedFrom);
-    binding.turnToken = myTurnToken;
-    binding.activeTurnId = turnId;
-    binding.mode = effectiveMode;
-    binding.inTurn = true;
-    binding.inFlightPrompts = 1;
-    binding.cancelledByUser = false;
-    binding.emittedToolIds.clear();
-    binding.runningTools.clear();
-    binding.deferredDoneInfo = null;
-    binding.turnTextTail = '';
-    binding.turnTextTruncated = false;
-    binding.isCompacting = false;
-    binding.suppressOutputForCompact = false;
-    binding.compactEmittedTextLen = 0;
-    binding.compactObservedUsed = 0;
-    binding.receivedUsageThisTurn = false;
-    binding.turnHadToolCalls = false;
-    binding.lastTurnWasSlashCommand = isSlashCmd;
-    binding.lastTurnWasCompactCommand = isManualCompact;
-    binding.lastTurnWasDelegated = isDelegated;
+    const myTurnToken = this.beginTurn(binding, effectiveMode, isSlashCmd, isManualCompact, isDelegated);
+    const turnId = binding.activeTurnId!;
 
     // Live model switch with ZERO worker restart
     if (desiredModel && binding.model !== desiredModel) {
@@ -1769,11 +1870,15 @@ export class AgyPluginBridge {
     const activeBinding = binding;
 
     if (isManualCompact) {
+      this.discardRollover(activeBinding);
       const promptPromise = this.runManualCompactTurn(daemon, activeBinding, myTurnToken, contentBlocks);
       activeBinding.activePromptPromise = promptPromise;
       return { ok: true, turnId };
     }
 
+    // Keep the previous goal intact during pre-turn compaction. Record this
+    // turn only when it actually reaches dispatch.
+    if (!isSlashCmd && trimmed) activeBinding.nextGoal = stripInjectedSystemMessages(trimmed);
     const autoCfg = resolveAutoCompactConfig(cfg);
     const effectiveModel = activeBinding.model || desiredModel || cfg.defaultModel || '';
     const effectiveWindow =
@@ -1794,7 +1899,7 @@ export class AgyPluginBridge {
       isDelegatedWorker: isDelegated,
     });
 
-    if (preDecision.trigger) {
+    if (preDecision.trigger && !skipCompact && !this.swapPreparedSession(activeBinding, daemon)) {
       const promptPromise = this.runPreTurnCompactThenPrompt(
         daemon,
         activeBinding,
@@ -1813,6 +1918,310 @@ export class AgyPluginBridge {
     const promptPromise = this.dispatchSessionPrompt(daemon, activeBinding, myTurnToken, contentBlocks);
     activeBinding.activePromptPromise = promptPromise;
     return { ok: true, turnId };
+  }
+
+  private beginTurn(
+    binding: TabSessionBinding,
+    effectiveMode: ChatMode,
+    isSlashCmd: boolean,
+    isManualCompact: boolean,
+    isDelegated: boolean
+  ): number {
+    const myTurnToken = binding.turnToken + 1;
+    const turnId = `agy-turn-${Date.now().toString(36)}-${myTurnToken}`;
+    binding.nextGoal = undefined;
+    binding.turnToken = myTurnToken;
+    binding.activeTurnId = turnId;
+    binding.mode = effectiveMode;
+    binding.inTurn = true;
+    binding.inFlightPrompts = 1;
+    binding.cancelledByUser = false;
+    binding.emittedToolIds.clear();
+    binding.runningTools.clear();
+    binding.deferredDoneInfo = null;
+    binding.turnTextTail = '';
+    binding.turnTextTruncated = false;
+    binding.isCompacting = false;
+    binding.suppressOutputForCompact = false;
+    binding.compactEmittedTextLen = 0;
+    binding.compactObservedUsed = 0;
+    binding.receivedUsageThisTurn = false;
+    binding.turnHadToolCalls = false;
+    binding.lastTurnWasSlashCommand = isSlashCmd;
+    binding.lastTurnWasCompactCommand = isManualCompact;
+    binding.lastTurnWasDelegated = isDelegated;
+
+    return myTurnToken;
+  }
+
+  private canMaintain(b: TabSessionBinding): boolean {
+    const daemon = this.daemons.get(b.daemonKey);
+    return !this.disposed && !!daemon && !daemon.closed && !daemon.stale &&
+      this.tabBindings.get(b.tabSessionId) === b && !b.inTurn && !b.isCompacting &&
+      !b.maintenance?.background && !this.hasPendingPermissionForTab(b.tabSessionId) &&
+      !this.oneShotRuns.has(b.tabSessionId) && !b.cancelledByUser && !b.lastTurnWasDelegated &&
+      !b.lastTurnWasSlashCommand && !b.inFlightPrompts && !b.deferredDoneInfo;
+  }
+
+  private maintenanceFor(b: TabSessionBinding): AgyMaintenance {
+    if (b.maintenance) return b.maintenance;
+    const refresh = () => {
+      if (this.disposed || !b.maintenance || this.tabBindings.get(b.tabSessionId) !== b) return;
+      this.refreshMaintenanceMetrics(b);
+      this.scheduleBindingIdleReap(b);
+    };
+    b.maintenance = {
+      restore: new PostCompactRestoreTracker(),
+      inputGeneration: 0,
+      idle: new IdleCompactionScheduler({
+        canRun: () => this.canMaintain(b) && this.idleEligible(b),
+        compact: async signal => { await this.backgroundCompact(b, 'idle', signal); },
+        onScheduled: () => {
+          if (b.maintenance && this.tabBindings.get(b.tabSessionId) === b) this.scheduleBindingIdleReap(b);
+        },
+      }),
+      recovery: new ContextRecovery({
+        delayMs: this.recoveryDelayMs,
+        canRun: () => this.canMaintain(b) && this.getConfig().contextRecoveryEnabled !== false,
+        compact: async signal => {
+          const preTokens = b.lastObservedContextTokens;
+          const success = await this.backgroundCompact(b, 'recovery', signal);
+          return { success, preTokens, postTokens: b.lastObservedContextTokens };
+        },
+        resume: (message, signal) => this.resumeInPlace(b, message, signal),
+        onState: refresh,
+      }),
+      limit: new LimitAutoResumeEngine({
+        canRun: () => this.canMaintain(b) && this.getConfig().limitAutoResumeEnabled !== false &&
+          !agyHasOutstandingQuota(b.model, this.quota.getCachedSnapshot()),
+        resume: signal => this.resumeInPlace(b, 'Please continue from where you left off.', signal),
+        onScheduled: refresh,
+      }),
+    };
+    return b.maintenance;
+  }
+
+  private disposeMaintenance(b: TabSessionBinding): void {
+    const m = b.maintenance;
+    if (!m) return;
+    this.discardRollover(b);
+    b.maintenance = undefined;
+    m.background?.controller.abort();
+    m.idle.dispose();
+    m.recovery.dispose();
+    m.limit.dispose();
+    m.restore.clear();
+  }
+
+  private idleEligible(b: TabSessionBinding): boolean {
+    const cfg = this.getConfig();
+    const auto = resolveAutoCompactConfig(cfg);
+    return cfg.idleCompactionEnabled !== false && auto.enabled && !b.compactedSinceLastTurn &&
+      !b.autoCompactCircuitTripped && b.lastObservedContextTokens >= resolveAgyIdleSettings(cfg).minTokens &&
+      isGeminiAutoCompactEligible(b.model || cfg.defaultModel, b.lastObservedContextWindow, auto.thresholdTokens);
+  }
+
+  onConfigChanged(): void {
+    const cfg = this.getConfig();
+    for (const b of this.tabBindings.values()) {
+      const m = b.maintenance;
+      if (!m) continue;
+      if (cfg.contextRecoveryEnabled === false) m.recovery.cancel();
+      if (cfg.limitAutoResumeEnabled === false) m.limit.cancel();
+      if (!this.idleEligible(b)) m.idle.cancel();
+      if (cfg.autoCompactEnabled === false && m.background?.kind === 'post_turn') m.background.controller.abort();
+      if (!cfg.precomputeRolloverEnabled || cfg.autoCompactEnabled === false) this.discardRollover(b);
+      this.refreshMaintenanceMetrics(b);
+    }
+  }
+
+  cancelAutoResume(tabSessionId: string, at: number | undefined): void {
+    const limit = this.tabBindings.get(tabSessionId)?.maintenance?.limit;
+    if (limit && typeof at === 'number' && limit.scheduledAt === at) limit.cancel();
+  }
+
+  private scheduleRecovery(b: TabSessionBinding, outcome: {
+    error?: string; errorClass?: AgentErrorClass; rpcData?: unknown;
+  }): void {
+    if (!this.canMaintain(b)) return;
+    const m = this.maintenanceFor(b);
+    const cfg = this.getConfig();
+    if (outcome.errorClass === 'usage_limit' || outcome.errorClass === 'rate_limited') {
+      if (cfg.limitAutoResumeEnabled === false) return;
+      const rejection = agyLimitRejection(b.model, this.quota.getCachedSnapshot(), outcome.rpcData);
+      if (rejection) m.limit.schedule(rejection);
+    } else if (cfg.contextRecoveryEnabled !== false && outcome.errorClass === 'context_overflow') {
+      m.recovery.handleError({ message: outcome.error, data: outcome.rpcData });
+    }
+  }
+
+  // This is not a user turn: keep the same ACP session, model, permission mode and
+  // attempt budgets, with no extra pre-turn compact, new-session fallback or request replay.
+  private resumeInPlace(b: TabSessionBinding, message: string, signal: AbortSignal): void {
+    if (signal.aborted || !this.canMaintain(b)) return;
+    const daemon = this.daemons.get(b.daemonKey)!;
+    this.clearBindingIdleTimer(b);
+    b.maintenance?.idle.cancel();
+    const token = this.beginTurn(b, b.mode, false, false, false);
+    this.hydrateBindingCompactionState(b);
+    b.compactedSinceLastTurn = false;
+    this.emit({ type: 'turn_state', tabSessionId: b.tabSessionId, phase: 'started', turnId: b.activeTurnId! });
+    if (signal.aborted || b.cancelledByUser) {
+      this.finalizeTurn(b, { exitCode: 0 });
+      return;
+    }
+    b.activePromptPromise = this.dispatchSessionPrompt(daemon, b, token, [{ type: 'text', text: message }]);
+  }
+
+  private backgroundCompact(
+    b: TabSessionBinding,
+    kind: BackgroundCompact['kind'],
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    if (signal?.aborted || !this.canMaintain(b)) return Promise.resolve(false);
+    const m = this.maintenanceFor(b);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    this.clearBindingIdleTimer(b);
+    const daemon = this.daemons.get(b.daemonKey)!;
+    const turn = b.turnToken;
+    const task = Promise.resolve().then(async () => {
+      if (controller.signal.aborted || b.maintenance !== m || b.turnToken !== turn) return false;
+      const auto = resolveAutoCompactConfig(this.getConfig());
+      return this.runAutoCompact(daemon, b, turn, 'post_turn', b.lastObservedContextTokens,
+        auto.thresholdTokens, controller.signal);
+    }).catch(() => false).finally(() => {
+      signal?.removeEventListener('abort', abort);
+      if (m.background?.controller !== controller) return;
+      m.background = undefined;
+      if (b.maintenance === m && this.tabBindings.get(b.tabSessionId) === b && !b.inTurn) {
+        this.refreshMaintenanceMetrics(b);
+        this.scheduleBindingIdleReap(b);
+      }
+    });
+    m.background = { kind, controller, task };
+    this.refreshMaintenanceMetrics(b);
+    return task;
+  }
+
+  private decorateMetrics(metrics: SessionMetrics, b?: TabSessionBinding): SessionMetrics {
+    const cfg = this.getConfig();
+    const auto = resolveAutoCompactConfig(cfg);
+    const eligible = isGeminiAutoCompactEligible(b?.model || metrics.model || cfg.defaultModel,
+      metrics.contextWindow, auto.thresholdTokens);
+    const enabled = auto.enabled && eligible && !b?.autoCompactCircuitTripped;
+    const m = b?.maintenance;
+    return {
+      ...metrics,
+      autoCompactThreshold: eligible ? auto.thresholdTokens : undefined,
+      isAutoCompactEnabled: enabled,
+      precomputeCompactionEnabled: enabled && cfg.precomputeRolloverEnabled === true,
+      idleCompactionEnabled: enabled && cfg.idleCompactionEnabled !== false,
+      compactRecoveryState: m?.background?.kind === 'idle' ? 'idle_compacting' :
+        m?.background?.kind === 'post_turn' ? 'post_turn_compacting' : m?.recovery.state ?? 'idle',
+      limitAutoResumeAt: m?.limit.scheduledAt ?? null,
+    };
+  }
+
+  private refreshMaintenanceMetrics(b: TabSessionBinding): void {
+    if (this.disposed || this.tabBindings.get(b.tabSessionId) !== b) return;
+    const quota = this.quota.getCachedSnapshot();
+    const model = b.model || this.getConfig().defaultModel;
+    const contextWindow = b.lastObservedContextWindow || inferContextWindow(model);
+    const currentContext = b.lastObservedContextTokens;
+    // A first-prompt rejection often precedes creation of the disk transcript.
+    this.emitMetricsIfChanged(b.tabSessionId, {
+      ...(b.lastMetrics ?? {
+        invocations: 0, lastCacheRead: 0, lastInputTokens: 0, lastCacheHitPct: 0, lastCallAt: null,
+        lastTurnTokens: 0, lastTurnCalls: 0, lastTurnOutput: 0, tokPerSec: null, sessionCumulative: 0,
+        overallCacheHitPct: 0, toolDeltas: [], recentTurns: [],
+      }),
+      conversationId: b.sessionId, model, currentContext, contextWindow,
+      usedPct: contextWindow ? currentContext * 100 / contextWindow : 0,
+      quotaBuckets: quota.buckets,
+      quotaUpdatedAt: quota.updatedAt,
+    });
+  }
+
+  private discardRollover(b: TabSessionBinding): void {
+    const next = b.maintenance?.rollover;
+    if (!next || !b.maintenance) return;
+    b.maintenance.rollover = undefined;
+    if (next.id && !this.sessionToTab.has(next.id)) {
+      this.compactInputs.delete(next.id);
+      void this.sendBestEffortSessionClose(this.daemons.get(b.daemonKey), next.id);
+    }
+  }
+
+  // Prepare a bounded, local handoff plus an empty ACP session. No speculative
+  // model call, tool execution, transcript copy or token charge is needed.
+  private prepareRollover(b: TabSessionBinding, daemon: AcpDaemon): void {
+    if (!daemon.supportsSessionClose || !this.canMaintain(b) || !b.model || !b.acpMode) return;
+    const m = this.maintenanceFor(b);
+    if (m.rollover && (m.rollover.model !== b.model || m.rollover.mode !== b.acpMode)) {
+      this.discardRollover(b);
+    }
+    const summary = buildPostCompactContext(m.restore.snapshot());
+    if (!summary) return;
+    if (m.rollover) {
+      m.rollover.summary = summary;
+      return;
+    }
+    const next = { id: '', model: b.model, mode: b.acpMode, ready: false, summary };
+    m.rollover = next;
+    void (async () => {
+      try {
+        const res = await this.sendRequest(daemon, 'session/new', b.sessionOptions) as { sessionId?: string };
+        const id = res?.sessionId;
+        if (!id || typeof id !== 'string' || this.sessionToTab.has(id)) throw new Error('Invalid session');
+        if (m.rollover !== next) {
+          await this.sendBestEffortSessionClose(daemon, id);
+          return;
+        }
+        next.id = id;
+        await this.sendRequest(daemon, 'session/set_model', { sessionId: id, modelId: next.model });
+        if (m.rollover !== next) return;
+        if (next.mode) await this.sendRequest(daemon, 'session/set_mode', { sessionId: id, modeId: next.mode });
+        if (m.rollover === next) next.ready = true;
+      } catch {
+        if (m.rollover === next) this.discardRollover(b);
+      }
+    })();
+  }
+
+  private swapPreparedSession(b: TabSessionBinding, daemon: AcpDaemon): boolean {
+    const m = b.maintenance;
+    const next = m?.rollover;
+    if (!m || !next?.ready || !this.getConfig().precomputeRolloverEnabled ||
+        daemon.closed || daemon.stale || b.cancelledByUser || b.lastTurnWasDelegated ||
+        this.hasPendingPermissionForTab(b.tabSessionId) || this.sessionToTab.has(next.id) ||
+        next.model !== b.model || next.mode !== b.acpMode) return false;
+    // Keep the prepared checkpoint and the final turn's delta; swap requires no network round trip.
+    const fresh = buildPostCompactContext(m.restore.snapshot());
+    m.pendingRestore = next.summary === fresh ? fresh : [next.summary, fresh].filter(Boolean).join('\n');
+    m.rollover = undefined;
+    m.idle.markCompacted(b.turnToken);
+    const old = b.sessionId;
+    this.unwatchSession(b.tabSessionId);
+    b.hasActiveWatcher = false;
+    this.sessionToTab.delete(old);
+    b.sessionId = next.id;
+    this.sessionToTab.set(next.id, b.tabSessionId);
+    b.lastMetrics = undefined;
+    b.lastObservedContextTokens = 0;
+    b.turnStartPlannerCount = 0;
+    b.turnStartCheckpointCount = 0;
+    b.compactedSinceLastTurn = true;
+    b.consecutiveAutoCompactFailures = 0;
+    b.autoCompactCircuitTripped = false;
+    b.supportsCompactInput = this.compactInputs.delete(next.id);
+    this.emit({ type: 'session_init', tabSessionId: b.tabSessionId, agyConversationId: next.id });
+    this.refreshMaintenanceMetrics(b);
+    this.emit({ type: 'notice', tabSessionId: b.tabSessionId, level: 'info',
+      text: '미리 준비한 새 세션으로 전환했습니다. 다음 메시지에 작업 인계 메모가 포함됩니다.' });
+    void this.sendBestEffortSessionClose(daemon, old);
+    return true;
   }
 
   private hydrateBindingCompactionState(binding: TabSessionBinding): void {
@@ -1841,7 +2250,8 @@ export class AgyPluginBridge {
     sessionId: string,
     beforeCheckpointCount: number,
     maxAttempts = 5,
-    intervalMs = 150
+    intervalMs = 150,
+    signal?: AbortSignal
   ): Promise<TranscriptCheckpointInfo | null> {
     let afterDisk = this.inspectTranscript(sessionId);
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -1852,7 +2262,17 @@ export class AgyPluginBridge {
       ) {
         return afterDisk;
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, intervalMs));
+      if (signal?.aborted) return null;
+      await new Promise<void>((resolve) => {
+        const release = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', release);
+          resolve();
+        };
+        const timer = setTimeout(release, intervalMs);
+        signal?.addEventListener('abort', release, { once: true });
+      });
+      if (signal?.aborted) return null;
       afterDisk = this.inspectTranscript(sessionId);
     }
     return afterDisk;
@@ -1987,6 +2407,9 @@ export class AgyPluginBridge {
         (outputTokens > 0 || usageDropped);
 
       if (checkpointCreated || usageDropped || silentCompactAck) {
+        const maintenance = this.maintenanceFor(activeBinding);
+        maintenance.idle.markCompacted(myTurnToken);
+        maintenance.pendingRestore = buildPostCompactContext(maintenance.restore.snapshot());
         const postTokens = afterDisk?.compactedAfterLastPlanner
           ? afterDisk.estimatedPostCheckpointContext
           : usageDropped
@@ -2076,16 +2499,19 @@ export class AgyPluginBridge {
     myTurnToken: number,
     phase: 'pre_turn' | 'post_turn',
     preTokens: number,
-    thresholdTokens: number
+    thresholdTokens: number,
+    background?: AbortSignal
   ): Promise<boolean> {
-    if (
-      activeBinding.turnToken !== myTurnToken ||
-      !activeBinding.inTurn ||
-      activeBinding.cancelledByUser ||
-      daemon.closed
-    ) {
-      return false;
-    }
+    const stillOwned = () => activeBinding.turnToken === myTurnToken &&
+      this.tabBindings.get(activeBinding.tabSessionId) === activeBinding &&
+      (background ? !background.aborted && !activeBinding.inTurn : activeBinding.inTurn);
+    if (!stillOwned() || activeBinding.cancelledByUser || daemon.closed) return false;
+    const m = this.maintenanceFor(activeBinding);
+    this.discardRollover(activeBinding);
+    const snapshot = m.restore.snapshot();
+    const command = activeBinding.supportsCompactInput
+      ? '/compact ' + buildStructuredCompactPrompt(snapshot)
+      : '/compact';
 
     const beforeDisk = this.inspectTranscript(activeBinding.sessionId);
     const beforeCheckpointCount = beforeDisk?.checkpointCount ?? 0;
@@ -2097,38 +2523,49 @@ export class AgyPluginBridge {
 
     activeBinding.isCompacting = true;
     activeBinding.suppressOutputForCompact = true;
+    activeBinding.compactRefusal = false;
     activeBinding.compactEmittedTextLen = 0;
     activeBinding.compactObservedUsed = 0;
 
-    this.emit({
-      type: 'turn_state',
-      tabSessionId: activeBinding.tabSessionId,
-      phase: 'compacting',
-      turnId: activeBinding.activeTurnId || undefined,
-    });
-    this.emit({
-      type: 'focus_update',
-      tabSessionId: activeBinding.tabSessionId,
-      focus:
-        phase === 'pre_turn'
-          ? `컨텍스트 자동 압축 중… (${formatCompactTokensKo(preTokens)} → 압축 후 메시지 전송)`
-          : `컨텍스트 자동 압축 중… (${formatCompactTokensKo(preTokens)} ≥ ${formatCompactTokensKo(thresholdTokens)})`,
-    });
+    if (!background) {
+      this.emit({
+        type: 'turn_state',
+        tabSessionId: activeBinding.tabSessionId,
+        phase: 'compacting',
+        turnId: activeBinding.activeTurnId || undefined,
+      });
+      this.emit({
+        type: 'focus_update',
+        tabSessionId: activeBinding.tabSessionId,
+        focus:
+          phase === 'pre_turn'
+            ? `컨텍스트 자동 압축 중… (${formatCompactTokensKo(preTokens)} → 압축 후 메시지 전송)`
+            : `컨텍스트 자동 압축 중… (${formatCompactTokensKo(preTokens)} ≥ ${formatCompactTokensKo(thresholdTokens)})`,
+      });
+    }
 
     let timedOut = false;
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     let failureReason = '';
     let compactResult: unknown = null;
     let compactReq: Promise<unknown> | null = null;
+    let abort: (() => void) | undefined;
+    const rpcId = daemon.nextId;
 
     try {
       compactReq = this.sendRequest(daemon, 'session/prompt', {
         sessionId: activeBinding.sessionId,
-        prompt: [{ type: 'text', text: '/compact' }],
+        prompt: [{ type: 'text', text: command }],
       });
       // Prevent post-timeout rejection on cancelled `/compact` from becoming an unhandled rejection.
       void compactReq.catch(() => {});
       const timeoutPromise = new Promise<never>((_, reject) => {
+        abort = () => {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+          this.sendNotification(daemon, 'session/cancel', { sessionId: activeBinding.sessionId });
+          reject(new Error('cancelled'));
+        };
+        background?.addEventListener('abort', abort, { once: true });
         timeoutHandle = setTimeout(() => {
           timedOut = true;
           if (!daemon.closed) {
@@ -2141,7 +2578,10 @@ export class AgyPluginBridge {
       compactResult = await Promise.race([compactReq, timeoutPromise]);
     } catch (err) {
       failureReason = err instanceof Error ? err.message : String(err);
-      if (timedOut && compactReq && !daemon.closed) {
+      activeBinding.compactRefusal = isCompactRefusal(err);
+      // ACP session/update does not identify its prompt. Drain cancellation before
+      // delivering new input, rather than letting a stale reply mutate the next turn.
+      if ((timedOut || background?.aborted) && compactReq && !daemon.closed) {
         let cancelSettleTimer: ReturnType<typeof setTimeout> | null = null;
         await Promise.race([
           compactReq.then(
@@ -2154,26 +2594,32 @@ export class AgyPluginBridge {
           }),
         ]);
         if (cancelSettleTimer) clearTimeout(cancelSettleTimer);
+        daemon.pending.delete(rpcId);
       }
     } finally {
+      if (abort) background?.removeEventListener('abort', abort);
       if (timeoutHandle) {
         clearTimeout(timeoutHandle);
         timeoutHandle = null;
       }
-      activeBinding.isCompacting = false;
-      activeBinding.suppressOutputForCompact = false;
+      if (activeBinding.turnToken === myTurnToken) {
+        activeBinding.isCompacting = false;
+        activeBinding.suppressOutputForCompact = false;
+      }
     }
 
-    if (activeBinding.turnToken !== myTurnToken || !activeBinding.inTurn) {
+    if (!stillOwned()) {
       return false;
     }
 
-    this.emit({
-      type: 'turn_state',
-      tabSessionId: activeBinding.tabSessionId,
-      phase: 'compacted',
-      turnId: activeBinding.activeTurnId || undefined,
-    });
+    if (!background) {
+      this.emit({
+        type: 'turn_state',
+        tabSessionId: activeBinding.tabSessionId,
+        phase: 'compacted',
+        turnId: activeBinding.activeTurnId || undefined,
+      });
+    }
 
     const rec =
       compactResult && typeof compactResult === 'object'
@@ -2185,18 +2631,25 @@ export class AgyPluginBridge {
       return false;
     }
 
+    if (m.background?.kind === 'recovery' && (activeBinding.compactRefusal || isCompactRefusal(rec))) {
+      m.recovery.cancel();
+      this.emit({ type: 'notice', tabSessionId: activeBinding.tabSessionId, level: 'warn',
+        text: '인증 또는 사용량 제한으로 자동 압축이 거절되어 복구를 중지했습니다.' });
+      return false;
+    }
     const usage = rec.usage && typeof rec.usage === 'object' ? (rec.usage as Record<string, unknown>) : null;
     const outputTokens = Number(usage?.outputTokens || 0);
     const afterDisk = failureReason
       ? this.inspectTranscript(activeBinding.sessionId)
-      : await this.waitForTranscriptCheckpoint(activeBinding.sessionId, beforeCheckpointCount);
-    if (activeBinding.turnToken !== myTurnToken || !activeBinding.inTurn) {
+      : await this.waitForTranscriptCheckpoint(activeBinding.sessionId, beforeCheckpointCount, 5, 150, background);
+    if (!stillOwned()) {
       return false;
     }
 
     const checkpointCreated =
       afterDisk !== null &&
-      (afterDisk.checkpointCount > beforeCheckpointCount || afterDisk.compactedAfterLastPlanner);
+      (afterDisk.checkpointCount > beforeCheckpointCount ||
+        (!beforeDisk?.compactedAfterLastPlanner && afterDisk.compactedAfterLastPlanner));
     const usageDropped =
       activeBinding.compactObservedUsed > 0 &&
       preTokens > 0 &&
@@ -2208,12 +2661,25 @@ export class AgyPluginBridge {
       activeBinding.compactEmittedTextLen === 0 &&
       (outputTokens > 0 || usageDropped);
 
-    if (!failureReason && (checkpointCreated || usageDropped || silentCompactAck)) {
-      const postTokens = afterDisk?.compactedAfterLastPlanner
-        ? afterDisk.estimatedPostCheckpointContext
-        : usageDropped
-          ? activeBinding.compactObservedUsed
-          : estimatePostCheckpointContext(afterDisk?.firstPlannerContext ?? 0, outputTokens, preTokens);
+    const explicitPost = rec.postTokens ?? rec.post_tokens ?? usage?.postTokens;
+    const observed = activeBinding.compactObservedUsed;
+    // Classic AGY can report pre + summary as a cumulative usage_update.
+    // Outside recovery only, ignore this exact, independently accounted total.
+    const knownCumulative = m.background?.kind !== 'recovery' && observed === usage?.totalTokens &&
+      outputTokens > 0 && observed === preTokens + outputTokens;
+    const postTokens = typeof explicitPost === 'number' ? explicitPost
+      : afterDisk?.compactedAfterLastPlanner ? afterDisk.estimatedPostCheckpointContext
+      : observed > 0 && !knownCumulative ? observed
+      : estimatePostCheckpointContext(afterDisk?.firstPlannerContext ?? 0, outputTokens, preTokens);
+    const acknowledged = !failureReason && rec.success !== false &&
+      (!stopReason || stopReason === 'end_turn') &&
+      (checkpointCreated || usageDropped || silentCompactAck ||
+        (rec.success === true && typeof explicitPost === 'number'));
+    if (isEffectiveCompaction({ success: acknowledged, preTokens, postTokens })) {
+      m.idle.markCompacted(myTurnToken);
+      if (!activeBinding.supportsCompactInput) m.pendingRestore = buildPostCompactContext(snapshot);
+      // Do not let the previous turn's cached high-water mark overwrite new usage.
+      activeBinding.lastMetrics = undefined;
       activeBinding.lastObservedContextTokens = postTokens;
       activeBinding.compactedSinceLastTurn = true;
       activeBinding.consecutiveAutoCompactFailures = 0;
@@ -2270,9 +2736,16 @@ export class AgyPluginBridge {
     if (activeBinding.turnToken !== myTurnToken || !activeBinding.inTurn) return;
 
     if (!activeBinding.cancelledByUser && !daemon.closed) {
+      const m = this.maintenanceFor(activeBinding);
+      const inputGeneration = m.inputGeneration;
+      if (!activeBinding.lastTurnWasSlashCommand && activeBinding.turnTextTail.trim()) {
+        m.restore.update({ lastDecision: activeBinding.turnTextTail.trim().slice(-512) });
+      }
       const disk = this.inspectTranscript(activeBinding.sessionId);
       if (disk?.compactedAfterLastPlanner) {
         // agy's native checkpoint already compacted this turn; sync state without double-compacting.
+        this.discardRollover(activeBinding);
+        m.idle.markCompacted(myTurnToken);
         activeBinding.compactedSinceLastTurn = true;
         activeBinding.lastObservedContextTokens = disk.estimatedPostCheckpointContext;
         activeBinding.consecutiveAutoCompactFailures = 0;
@@ -2314,7 +2787,14 @@ export class AgyPluginBridge {
           isSteer: false,
           isDelegatedWorker: activeBinding.lastTurnWasDelegated,
         });
-        if (decision.trigger) {
+        if (decision.trigger && !this.swapPreparedSession(activeBinding, daemon)) {
+          if (cfg.nonBlockingPostTurnCompact !== false) {
+            m.finishingForCompact = true;
+            this.finalizeTurn(activeBinding, { exitCode: 0 });
+            m.finishingForCompact = false;
+            if (m.inputGeneration === inputGeneration) void this.backgroundCompact(activeBinding, 'post_turn');
+            return;
+          }
           await this.runAutoCompact(
             daemon,
             activeBinding,
@@ -2323,6 +2803,18 @@ export class AgyPluginBridge {
             currentCtx,
             autoCfg.thresholdTokens
           );
+        } else if (decision.reason === 'below_threshold') {
+          this.finalizeTurn(activeBinding, { exitCode: 0 });
+          if (m.inputGeneration !== inputGeneration || !this.canMaintain(activeBinding)) return;
+          if (this.idleEligible(activeBinding)) {
+            m.idle.schedule({ turnId: myTurnToken, tokens: currentCtx, ...resolveAgyIdleSettings(cfg) });
+          }
+          if (cfg.precomputeRolloverEnabled && currentCtx >= autoCfg.thresholdTokens * 0.8) {
+            this.prepareRollover(activeBinding, daemon);
+          } else {
+            this.discardRollover(activeBinding);
+          }
+          return;
         }
       }
     }
@@ -2348,6 +2840,7 @@ export class AgyPluginBridge {
     const contentBlocks = this.buildPromptBlocks(trimmed, images);
     activeBinding.inFlightPrompts += 1;
 
+    this.maintenanceFor(activeBinding).restore.update({ goal: stripInjectedSystemMessages(trimmed) });
     const prevPromise = activeBinding.activePromptPromise;
     const steerPromise = this.dispatchSessionPrompt(daemon, activeBinding, myTurnToken, contentBlocks);
     activeBinding.activePromptPromise = prevPromise
@@ -2367,6 +2860,15 @@ export class AgyPluginBridge {
     myTurnToken: number,
     contentBlocks: Array<Record<string, unknown>>
   ): Promise<void> {
+    const m = activeBinding.maintenance;
+    if (m && activeBinding.nextGoal) {
+      m.restore.update({ goal: activeBinding.nextGoal });
+      activeBinding.nextGoal = undefined;
+    }
+    if (m?.pendingRestore && !activeBinding.lastTurnWasSlashCommand) {
+      contentBlocks = [...contentBlocks, { type: 'text', text: m.pendingRestore }];
+      m.pendingRestore = undefined;
+    }
     return this.sendRequest(daemon, 'session/prompt', {
       sessionId: activeBinding.sessionId,
       prompt: contentBlocks,
@@ -2449,6 +2951,14 @@ export class AgyPluginBridge {
         }
 
         const classified = classifyRpcError(msg);
+        const rpcError = err as { data?: unknown; code?: unknown } | null;
+        const rpcData = rpcError?.data ?? { code: rpcError?.code };
+        if (classified.errorClass === 'provider_error') {
+          if (isContextOverflow(err)) classified.errorClass = 'context_overflow';
+          else if (agyLimitRejection(activeBinding.model, { buckets: [], updatedAt: null }, rpcData)) {
+            classified.errorClass = 'usage_limit';
+          }
+        }
         const needsAuth = classified.errorClass === 'auth_required';
         if (classified.sessionInvalidated) {
           this.invalidateBinding(activeBinding);
@@ -2458,6 +2968,7 @@ export class AgyPluginBridge {
           exitCode: 1,
           error: needsAuth ? undefined : msg,
           errorClass: classified.errorClass,
+          rpcData,
           sessionInvalidated: classified.sessionInvalidated || undefined,
         });
         if (needsAuth) {
@@ -2535,6 +3046,7 @@ export class AgyPluginBridge {
   }
 
   private invalidateBinding(binding: TabSessionBinding): void {
+    this.disposeMaintenance(binding);
     this.clearBindingIdleTimer(binding);
     this.clearPostSettleHold(binding);
     this.evictedBindings.delete(binding.tabSessionId);
@@ -2554,11 +3066,13 @@ export class AgyPluginBridge {
       errorClass?: AgentErrorClass;
       usageLimitResetAt?: string | null;
       sessionInvalidated?: boolean;
+      rpcData?: unknown;
     }
   ): void {
     this.clearPostSettleHold(binding);
     this.flushDeltasForTab(binding.tabSessionId);
     binding.inTurn = false;
+    binding.activePromptPromise = null;
     binding.activeTurnId = null;
     binding.inFlightPrompts = 0;
     binding.deferredDoneInfo = null;
@@ -2570,13 +3084,15 @@ export class AgyPluginBridge {
     binding.turnHadToolCalls = false;
     binding.runningTools.clear();
     this.cancelPendingPermissionsForTab(binding.tabSessionId);
+    if (outcome.exitCode !== 0 && !outcome.sessionInvalidated) this.scheduleRecovery(binding, outcome);
 
     if (!outcome.sessionInvalidated && this.persistSideEffects) {
       registerOwnSession({ conversationId: binding.sessionId, cwd: binding.cwd });
       this.ensureWatcher(binding);
     }
     const metrics = this.analyzeSession(binding.sessionId, this.quota.getCachedSnapshot());
-    this.emitMetricsIfChanged(binding.tabSessionId, metrics);
+    if (metrics) this.emitMetricsIfChanged(binding.tabSessionId, metrics);
+    else if (!outcome.sessionInvalidated) this.refreshMaintenanceMetrics(binding);
 
     this.emit({
       type: 'turn_state',
@@ -2617,6 +3133,7 @@ export class AgyPluginBridge {
       this.killOneShot(id);
     }
     for (const binding of this.tabBindings.values()) {
+      this.disposeMaintenance(binding);
       this.clearBindingIdleTimer(binding);
       this.clearPostSettleHold(binding);
     }
@@ -2629,6 +3146,7 @@ export class AgyPluginBridge {
     this.tabBindings.clear();
     this.sessionToTab.clear();
     this.evictedBindings.clear();
+    this.compactInputs.clear();
     this.tabCloseGen.clear();
     this.pendingPermissions.clear();
   }
@@ -2797,9 +3315,10 @@ export class AgyPluginBridge {
       // Clear bindings associated with this dead daemon
       for (const [tabId, binding] of [...this.tabBindings.entries()]) {
         if (binding.daemonKey !== key) continue;
+        this.saveEvictedBinding(binding);
+        this.disposeMaintenance(binding);
         this.clearBindingIdleTimer(binding);
         this.clearPostSettleHold(binding);
-        this.saveEvictedBinding(binding);
         this.flushDeltasForTab(tabId);
         this.cancelPendingPermissionsForTab(tabId);
         if (binding.inTurn) {
@@ -2887,6 +3406,7 @@ export class AgyPluginBridge {
     void this.cleanupLineage(daemon.lineage);
     for (const [tabId, binding] of [...this.tabBindings.entries()]) {
       if (binding.daemonKey !== key) continue;
+      this.disposeMaintenance(binding);
       this.clearBindingIdleTimer(binding);
       this.clearPostSettleHold(binding);
       this.sessionToTab.delete(binding.sessionId);
@@ -2967,7 +3487,8 @@ export class AgyPluginBridge {
         const errObj = msg.error as Record<string, unknown>;
         const errMsg =
           typeof errObj.message === 'string' ? errObj.message : JSON.stringify(errObj);
-        pending.reject(new Error(errMsg));
+        const error = Object.assign(new Error(errMsg), { data: errObj.data, code: errObj.code });
+        pending.reject(error);
       } else {
         pending.resolve(msg.result);
       }
@@ -3011,6 +3532,10 @@ export class AgyPluginBridge {
     const tabSessionId = this.sessionToTab.get(sessionId);
     const binding = tabSessionId ? this.tabBindings.get(tabSessionId) : undefined;
 
+    if (binding?.suppressOutputForCompact) {
+      this.sendJsonRpcResponse(daemon, rpcId, { outcome: { outcome: 'cancelled' } });
+      return;
+    }
     const rawOptions = Array.isArray(params.options) ? params.options : [];
     const options: PermissionOption[] = rawOptions
       .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object'))
@@ -3100,6 +3625,16 @@ export class AgyPluginBridge {
     // Available slash commands & active skills apply globally to all chat panes
     if (updateType === 'available_commands_update') {
       const rawCmds = Array.isArray(update.availableCommands) ? update.availableCommands : [];
+      const owner = this.tabBindings.get(this.sessionToTab.get(sessionId) ?? '');
+      const advertised = supportsCompactInstructions(rawCmds);
+      if (owner) owner.supportsCompactInput = advertised;
+      else if (sessionId) {
+        this.compactInputs.delete(sessionId);
+        if (advertised) this.compactInputs.add(sessionId);
+        if (this.compactInputs.size > MAX_EVICTED_BINDING_CACHE) {
+          this.compactInputs.delete(this.compactInputs.values().next().value!);
+        }
+      }
       const parsed = rawCmds
         .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
         .map((c) => ({
@@ -3153,6 +3688,14 @@ export class AgyPluginBridge {
       return;
     }
 
+    if (binding.suppressOutputForCompact && updateType === 'agent_message_chunk') {
+      const text = (update.content as { text?: unknown } | undefined)?.text;
+      if (typeof text === 'string') {
+        binding.compactEmittedTextLen += text.length;
+        if (isCompactRefusal(text)) binding.compactRefusal = true;
+      }
+      return;
+    }
     if (binding.cancelledByUser || !binding.inTurn) return;
 
     if (updateType === 'agent_thought_chunk') {
@@ -3216,6 +3759,9 @@ export class AgyPluginBridge {
       const kind = typeof update.kind === 'string' ? update.kind : undefined;
       const status = typeof update.status === 'string' ? update.status : '';
       const rawArgs = update.args ?? update.rawInput;
+      const restore = this.maintenanceFor(binding).restore;
+      const name = toolName === 'tool' ? binding.runningTools.get(toolId)?.name ?? kind : toolName;
+      if (name && status !== 'failed') restore.recordTool(name, rawArgs);
 
       // Special native Antigravity meta-tools: live focus & step checklist!
       if (toolName === 'update_focus') {
@@ -3224,6 +3770,7 @@ export class AgyPluginBridge {
             ? String((rawArgs as Record<string, unknown>).focus || '').trim()
             : '';
         if (focusText) {
+          restore.update({ plan: focusText });
           this.flushDeltasForTab(tabSessionId);
           this.emit({ type: 'focus_update', tabSessionId, focus: focusText });
         }
@@ -3233,6 +3780,7 @@ export class AgyPluginBridge {
       if (toolName === 'update_steps') {
         const steps = parseStepsPayload(rawArgs);
         if (steps) {
+          restore.update({ unfinished: steps.filter(s => s.status !== 'done' && s.status !== 'skipped').map(s => s.title) });
           this.flushDeltasForTab(tabSessionId);
           this.emit({ type: 'steps_update', tabSessionId, steps });
         }

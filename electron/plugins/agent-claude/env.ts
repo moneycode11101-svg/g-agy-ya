@@ -153,8 +153,8 @@ export function resolveBundledClaudeBinary(opts?: {
 
   const checkExisting = (candidate: string): string | null => {
     try {
-      if (candidate.includes('app.asar')) {
-        const unpacked = candidate.replace('app.asar', 'app.asar.unpacked');
+      if (candidate.includes('app.asar' + path.sep)) {
+        const unpacked = candidate.replace('app.asar' + path.sep, 'app.asar.unpacked' + path.sep);
         if (exists(unpacked)) return unpacked;
       }
       if (exists(candidate)) return candidate;
@@ -164,11 +164,24 @@ export function resolveBundledClaudeBinary(opts?: {
     return null;
   };
 
+  // Only pair the native optional dependency with its own SDK build. A hoisted
+  // older package (or a second package on cwd's search path) must not win just
+  // because its binary is present. In an ASAR, read metadata before unpacking.
+  function packageVersion(entry: string): string | undefined {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(path.dirname(entry), 'package.json'), 'utf8'));
+      return typeof manifest.version === 'string' ? manifest.version : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const expected = sdkEntry && packageVersion(sdkEntry);
   const subpaths = getBundledBinarySubpaths(platform, arch);
   for (const subpath of subpaths) {
     for (const req of resolvers) {
       try {
         const resolved = req.resolve(subpath);
+        if (expected && packageVersion(resolved) !== expected) continue;
         const found = checkExisting(resolved);
         if (found) return found;
       } catch {

@@ -48,6 +48,7 @@ export const agentClaudeHostPlugin: HostPluginModule<ClaudePluginConfig> = {
       },
     });
     bridgeRef = bridge;
+    ctx.scope.onDispose(ctx.config.onChange((next) => bridge.applyConfig(next)), 'agent-claude:live-flags');
 
     const assetProvider = new ClaudeRuntimeAssetProvider({
       getConfigDir: () => String(ctx.config.get().configDir || ''),
@@ -176,9 +177,13 @@ export const agentClaudeHostPlugin: HostPluginModule<ClaudePluginConfig> = {
       bridge.closeSession(payload.tabSessionId);
     });
     ctx.rpc.handle<AgentSendPromptRequest>(CLAUDE_RPC.PROMPT_SEND, (payload) => adapterService.sendPrompt(payload));
-    ctx.rpc.handle<{ tabSessionId: string }>(CLAUDE_RPC.PROMPT_CANCEL, (payload) =>
-      adapterService.cancelTurn(payload.tabSessionId)
-    );
+    ctx.rpc.handle<{ tabSessionId: string; cancelAutoResumeAt?: number }>(CLAUDE_RPC.PROMPT_CANCEL, (payload) => {
+      // A delayed click on a stale HUD must never interrupt a newer user turn.
+      if ('cancelAutoResumeAt' in payload) {
+        return bridge.cancelAutoResume(payload.tabSessionId, payload.cancelAutoResumeAt);
+      }
+      return adapterService.cancelTurn(payload.tabSessionId);
+    });
     ctx.rpc.handle<{ tabSessionId?: string; methodId?: string } | undefined, { ok: boolean; error?: string }>(
       CLAUDE_RPC.AUTH_LOGIN,
       async (payload) => await bridge.startCliLogin(payload?.methodId)

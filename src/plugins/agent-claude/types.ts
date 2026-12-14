@@ -7,6 +7,13 @@ export interface ClaudePluginConfig extends Record<string, unknown> {
   localPermission: ChatMode;
   configDir: string;
   cliPath: string;
+  // Older saved profiles omit these fields; default-on is applied at the adapter boundary.
+  autoCompactEnabled?: boolean;
+  precomputeCompactionEnabled?: boolean;
+  idleCompaction?: boolean;
+  autoCompactWindow?: 'auto' | number | `${number}`;
+  contextRecoveryEnabled?: boolean;
+  limitAutoResumeEnabled?: boolean;
 }
 
 export type ClaudeModelOption = AgentModelOption;

@@ -21,6 +21,8 @@ import type { AgyPluginConfig } from '../agent-agy/types';
 import { useChatSessionStore, type ChatTabState } from '../pane-chat/chatStore';
 import type { HudTokenBarConfig } from './manifest';
 import { ProviderIcon } from './ProviderIcon';
+import { resolveCompactionHud } from './compactionModel';
+import { CompactionDetails, CompactionNotice, CompactionTick } from './CompactionStatus';
 import {
   bucketUsedPct,
   bucketWindowLabel,
@@ -61,6 +63,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
   const refreshAllAccountQuotas = useChatSessionStore((s) => s.refreshAllAccountQuotas);
   const metricsBySession = useChatSessionStore((s) => s.metricsBySession);
   const runningSessions = useChatSessionStore((s) => s.runningSessions);
+  const compactingSessions = useChatSessionStore((s) => s.compactingSessions);
 
   const groups = useLayoutStore((s) => s.groups);
   const setActiveTab = useLayoutStore((s) => s.setActiveTab);
@@ -517,61 +520,79 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
               {openSessions.map((row, idx) => {
                 const meta = getProviderMeta(row.adapterId);
                 const full = row.usedPct >= 95;
+                const hud = resolveCompactionHud(
+                  row.adapterId, row.model, row.ctxWin, metricsBySession[row.sessionId], configsByPlugin[row.adapterId]
+                );
                 return (
-                  <button
+                  <div
                     key={`${row.groupId}:${row.tabId}`}
-                    type="button"
-                    onClick={() => setActiveTab(row.groupId, row.tabId)}
-                    className={`w-full px-4 py-3 text-left flex items-center justify-between gap-4 cursor-pointer transition-colors hover:bg-[var(--surface)] ${idx > 0 ? 'border-t' : ''}`}
+                    className={`px-4 py-3 space-y-1.5 hover:bg-[var(--surface)] ${idx > 0 ? 'border-t' : ''}`}
                     style={idx > 0 ? { borderColor: 'var(--border)' } : undefined}
                   >
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <ProviderIcon
-                        adapterId={row.adapterId}
-                        size={15}
-                        className={row.running ? 'animate-pulse' : undefined}
-                        style={{ color: 'var(--fg-soft)' }}
-                        title={meta.name}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-[13px] font-semibold truncate">{row.title}</span>
-                          <span className="text-[11px] truncate hidden @[600px]:inline" style={{ color: 'var(--muted)' }}>
-                            {row.model}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-3 mt-1.5">
-                          <div className="w-36 @[680px]:w-48 track h-[6px]">
-                            <div
-                              className="track-fill"
-                              style={{
-                                width: `${Math.min(100, row.usedPct)}%`,
-                                background: row.cacheBroken || full ? 'var(--danger)' : 'var(--fg)',
-                              }}
-                            />
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab(row.groupId, row.tabId)}
+                      className="w-full text-left flex items-center justify-between gap-4 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <ProviderIcon
+                          adapterId={row.adapterId}
+                          size={15}
+                          className={row.running ? 'animate-pulse' : undefined}
+                          style={{ color: 'var(--fg-soft)' }}
+                          title={meta.name}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-[13px] font-semibold truncate">{row.title}</span>
+                            <span className="text-[11px] truncate hidden @[600px]:inline" style={{ color: 'var(--muted)' }}>
+                              {row.model}
+                            </span>
                           </div>
-                          <span
-                            className="num text-[11.5px] font-medium"
-                            style={{ color: row.cacheBroken || full ? 'var(--danger)' : 'var(--fg-soft)' }}
-                          >
-                            {fmtKo(row.ctxTokens)} / {fmtKo(row.ctxWin)} ({row.usedPct}%)
-                          </span>
+                          <div className="flex items-center gap-3 mt-1.5">
+                            <div className="w-36 @[680px]:w-48 track h-[6px]">
+                              <div
+                                className="track-fill"
+                                style={{
+                                  width: `${Math.min(100, row.usedPct)}%`,
+                                  background: row.cacheBroken || full ? 'var(--danger)' : 'var(--fg)',
+                                }}
+                              />
+                              <CompactionTick hud={hud} />
+                            </div>
+                            <span
+                              className="num text-[11.5px] font-medium"
+                              style={{ color: row.cacheBroken || full ? 'var(--danger)' : 'var(--fg-soft)' }}
+                            >
+                              {fmtKo(row.ctxTokens)} / {fmtKo(row.ctxWin)} ({row.usedPct}%)
+                            </span>
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    <div className="flex items-center gap-4 shrink-0 text-[11.5px] num">
-                      <div className="text-right hidden @[520px]:block">
-                        <div style={{ color: row.cacheBroken ? 'var(--danger)' : 'var(--fg-soft)', fontWeight: row.cacheBroken ? 600 : 500 }}>
-                          {row.invocations === 0 ? '대기' : row.cacheBroken ? `캐시 깨짐 ${row.hitPct}%` : `캐시 ${row.hitPct}%`}
+                      <div className="flex items-center gap-4 shrink-0 text-[11.5px] num">
+                        <div className="text-right hidden @[520px]:block">
+                          <div style={{ color: row.cacheBroken ? 'var(--danger)' : 'var(--fg-soft)', fontWeight: row.cacheBroken ? 600 : 500 }}>
+                            {row.invocations === 0 ? '대기' : row.cacheBroken ? `캐시 깨짐 ${row.hitPct}%` : `캐시 ${row.hitPct}%`}
+                          </div>
+                          <div className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                            {row.tokPerSec != null ? `${Math.round(row.tokPerSec)} tok/s` : `누적 ${fmtKo(row.cumTokens)}`}
+                          </div>
                         </div>
-                        <div className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
-                          {row.tokPerSec != null ? `${Math.round(row.tokPerSec)} tok/s` : `누적 ${fmtKo(row.cumTokens)}`}
-                        </div>
+                        <ArrowUpRight size={14} style={{ color: 'var(--muted)' }} />
                       </div>
-                      <ArrowUpRight size={14} style={{ color: 'var(--muted)' }} />
+                    </button>
+                    <div className="pl-7 space-y-1">
+                      <CompactionDetails hud={hud} />
+                      <CompactionNotice
+                        hud={hud}
+                        ctx={ctx}
+                        adapterId={row.adapterId}
+                        sessionId={row.sessionId}
+                        compacting={compactingSessions[row.sessionId]}
+                      />
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>

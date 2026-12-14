@@ -170,6 +170,14 @@ export interface AccountQuotaSnapshot {
 }
 
 export interface SessionMetrics {
+  /** Effective threshold in tokens, not a percentage or a window override. */
+  autoCompactThreshold?: number;
+  isAutoCompactEnabled?: boolean;
+  precomputeCompactionEnabled?: boolean;
+  idleCompactionEnabled?: boolean;
+  compactRecoveryState?: string;
+  /** Epoch milliseconds for this session's pending resume; null clears it. */
+  limitAutoResumeAt?: number | null;
   conversationId: string;
   model: string;
   invocations: number;

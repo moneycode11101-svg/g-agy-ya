@@ -51,6 +51,8 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
       },
     });
 
+    ctx.scope.onDispose(ctx.config.onChange(() => bridge.onConfigChanged()), 'agent-agy:compaction-config');
+
     const assetProvider = new AgyRuntimeAssetProvider({
       onAssetsMutated: () => {
         bridge.bumpAssetRevision();
@@ -207,9 +209,16 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
       AGY_RPC.PROMPT_SEND,
       async (payload) => await adapterService.sendPrompt(payload)
     );
-    ctx.rpc.handle<{ tabSessionId: string }, void>(AGY_RPC.PROMPT_CANCEL, (payload) => {
-      bridge.cancelTurn(payload.tabSessionId);
-    });
+    ctx.rpc.handle<{ tabSessionId: string; cancelAutoResumeAt?: number }, void>(
+      AGY_RPC.PROMPT_CANCEL,
+      (payload) => {
+        if ('cancelAutoResumeAt' in payload) {
+          bridge.cancelAutoResume(payload.tabSessionId, payload.cancelAutoResumeAt);
+          return;
+        }
+        bridge.cancelTurn(payload.tabSessionId);
+      }
+    );
     ctx.rpc.handle<{ tabSessionId: string; code: string }, boolean>(
       AGY_RPC.AUTH_SUBMIT,
       (payload) => bridge.submitAuthCode(payload.tabSessionId, payload.code)
