@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 import { Cpu } from 'lucide-react';
 import { BUILTIN_PLUGIN_IDS } from '../kernel/shared/types';
 
@@ -45,13 +45,16 @@ export const ProviderIcon: React.FC<ProviderIconProps> = ({
   title,
 }) => {
   const brand = brands.get(adapterId || '');
+  const gradId = useId();
+  const applyBrandColor = tone === 'brand' && style?.color === undefined;
+  const showGradient = applyBrandColor && adapterId === BUILTIN_PLUGIN_IDS.AGENT_AGY;
   const common = {
     'data-provider': adapterId || 'unknown',
     'aria-hidden': title ? undefined : true,
     role: title ? 'img' : undefined,
     'aria-label': title,
     className: className ? `shrink-0 ${className}` : 'shrink-0',
-    style: tone === 'brand' && style?.color === undefined
+    style: applyBrandColor
       ? { ...style, color: brand?.brandColor ?? 'var(--muted)' }
       : style,
   };
@@ -61,7 +64,16 @@ export const ProviderIcon: React.FC<ProviderIconProps> = ({
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" {...common}>
       {tooltip}
-      <path d={brand.path} />
+      {showGradient && (
+        <defs>
+          <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stopColor="#1A73E8" />
+            <stop offset="52%" stopColor="#5B6AF5" />
+            <stop offset="100%" stopColor="#9B51E0" />
+          </linearGradient>
+        </defs>
+      )}
+      <path d={brand.path} fill={showGradient ? `url(#${gradId})` : 'currentColor'} />
     </svg>
   );
 };

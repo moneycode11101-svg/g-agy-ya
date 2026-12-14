@@ -2075,15 +2075,15 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
         >
           <div className="flex items-center gap-1.5 min-w-0">
             <Network
-              size={13}
+              size={13.5}
               style={{
                 color: brakeOpen
                   ? 'var(--sig-red)'
                   : cooldownCount > 0
                     ? 'var(--sig-amber)'
                     : busy
-                      ? 'var(--fg-soft)'
-                      : 'var(--muted)',
+                      ? 'var(--accent)'
+                      : '#8b5cf6',
               }}
               className="shrink-0"
             />
@@ -2102,9 +2102,9 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
               <>
                 <span
                   className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
-                  style={{ background: 'var(--fg-soft)' }}
+                  style={{ background: 'var(--accent)' }}
                 />
-                <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--fg-soft)' }}>
+                <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--accent)' }}>
                   워커 {active + queued}
                 </span>
               </>

@@ -1,12 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createElement } from 'react';
-import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
+import { renderToStaticMarkup } from 'react-dom/server.edge';
 import { ProviderIcon, getProviderBrandMeta, type ProviderIconProps } from '../src/components/ProviderIcon';
-
-const requireFromRoot = createRequire(resolve('package.json'));
-const { renderToStaticMarkup } = requireFromRoot('react-dom/server') as typeof import('react-dom/server');
 
 const providers = [
   ['agent-agy', 'Google Gemini (반중력)', '#4285F4', 'M12 0C12 6.627 6.627 12 0 12'],
@@ -30,11 +26,24 @@ test('ProviderIcon renders the provider-specific solid SVG marks', () => {
 test('ProviderIcon inherits color by default and respects explicit color over brand tone', () => {
   for (const [adapterId, , color] of providers) {
     assert.doesNotMatch(render({ adapterId }), /color:/);
-    assert.doesNotMatch(render({ adapterId, tone: 'mono' }), /color:/);
-    assert.ok(render({ adapterId, tone: 'brand' }).includes(`color:${color}`));
+    const mono = render({ adapterId, tone: 'mono' });
+    assert.doesNotMatch(mono, /color:/);
+    const brand = render({ adapterId, tone: 'brand' });
+    assert.ok(brand.includes(`color:${color}`));
     const override = render({ adapterId, tone: 'brand', style: { color: 'var(--fg)' } });
     assert.match(override, /color:var\(--fg\)/);
     assert.ok(!override.includes(color));
+
+    const solid = [mono, override];
+    if (adapterId === 'agent-agy') {
+      assert.match(brand, /<linearGradient id="([^"]+)".*<path [^>]*fill="url\(#\1\)"/);
+    } else {
+      solid.push(brand);
+    }
+    for (const svg of solid) {
+      assert.doesNotMatch(svg, /<defs|<linearGradient/);
+      assert.match(svg, /<path [^>]*fill="currentColor"/);
+    }
   }
 });
 

@@ -53,7 +53,7 @@ import {
 
 import {
   BranchGlyphIcon, CheckCircleIcon, ComposeIcon, DashedSpinnerIcon, FilterLinesIcon,
-  ShieldAlertIcon, SwarmIcon, WorkspaceGlyph, WorkspacePlusIcon,
+  ShieldAlertIcon, SwarmIcon, WorkspaceGlyph, WorkspacePlusIcon, resolveWorkspaceIconColor,
 } from './SidebarIcons';
 import {
   computeWorkspacePathHints, partitionFlatSessions, resolveSessionFeedStatus,
@@ -510,7 +510,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     const activeAdapter = activeChatState?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
     const isSelected = activeConvId === sess.conversationId && activeAdapter === sessAdapter;
     const badge = getProviderBrandMeta(sessAdapter);
-    const provider = <ProviderIcon adapterId={sessAdapter} size={10.5} tone="mono" title={badge.label} style={{ opacity: 0.65 }} />;
+    const provider = <ProviderIcon adapterId={sessAdapter} size={nested ? 13 : 13.5} tone="brand" title={badge.label} />;
     const hint = workers ? '워커 ' + workers : sess.model || (sess.cwd && folderBasename(sess.cwd));
     const mentionPayload: MentionedConversation = {
       conversationId: sess.conversationId,
@@ -605,7 +605,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
           ) : (
             <>
               <span className="flex items-center gap-1 h-4 text-[10.5px] text-[var(--muted)]">
-                <WorkspaceGlyph name={workspaceLabel} path={workspacePath} size={12} className="shrink-0" />
+                <WorkspaceGlyph name={workspaceLabel} path={workspacePath} size={13} className="shrink-0" />
                 <span className="truncate">{workspaceLabel}</span>
                 {pathHint && <span className="truncate opacity-75">{pathHint}</span>}
                 <span className="ml-auto flex items-center gap-1 shrink-0 tabular-nums group-hover:invisible group-focus-within:invisible"
@@ -732,8 +732,8 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             >
               {viewMode === 'projects' ? '세션' : (
                 <>
-                  <BranchGlyphIcon size={12} /> 오케 계층
-                  {counts.runningCount > 0 && <span className="text-[10px] text-[var(--fg-soft)]" title="실행 중">∙ {counts.runningCount}</span>}
+                  <BranchGlyphIcon size={12.5} style={{ color: orchestration ? 'var(--accent)' : undefined }} /> 오케 계층
+                  {counts.runningCount > 0 && <span className="text-[10px] text-[var(--accent)]" title="실행 중">∙ {counts.runningCount}</span>}
                   {counts.attentionCount > 0 && <span className="desk-orch-chip text-[var(--sig-amber)]" title="승인 필요">{counts.attentionCount}</span>}
                   {counts.failedCount > 0 && <span className="desk-orch-chip text-[var(--sig-red)]" title="실패">{counts.failedCount}</span>}
                 </>
@@ -749,7 +749,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
               onClick={() => void ctx.config.set({ autoExpandAttention: !autoExpandAttention })}>막힘 자동펼침</button>
             <button type="button" onClick={openBoard} title="오케 보드 열기 (⌘⇧O)" aria-label="오케 보드 열기"
               className="ml-auto rounded-md p-1.5 cursor-pointer hover:bg-[var(--surface-active)] hover:text-[var(--fg)]">
-              <SwarmIcon size={14} />
+              <SwarmIcon size={14} style={{ color: '#8b5cf6' }} />
             </button>
           </div>
         )}
@@ -943,7 +943,14 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                               {pg.items.length > 0 && (
                                 isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />
                               )}
-                              <WorkspaceGlyph name={pg.label} path={targetCwd} />
+                              <span
+                                className="grid place-items-center w-[19px] h-[19px] rounded-[5px] shrink-0"
+                                style={{
+                                  background: `color-mix(in srgb, ${resolveWorkspaceIconColor(pg.label, targetCwd)} 13%, transparent)`,
+                                }}
+                              >
+                                <WorkspaceGlyph name={pg.label} path={targetCwd} size={12.5} />
+                              </span>
                             </span>
                             <span
                               className="truncate"
@@ -1239,9 +1246,9 @@ function HierarchyTree({
           >
             <ProviderIcon
               adapterId={nodeAdapterId}
-              size={13}
-              tone="mono"
-              className="opacity-65"
+              size={13.5}
+              tone="brand"
+              className={status === 'running' ? 'motion-safe:animate-pulse' : undefined}
               title={provider.label}
             />
             <span className="rounded bg-[var(--surface-active)] text-[10px] px-1 shrink-0 text-[var(--muted)]">{role}</span>

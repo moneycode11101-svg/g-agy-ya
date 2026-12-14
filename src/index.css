@@ -6,6 +6,13 @@
   --sig-amber: #b47818;
   --sig-green: #2c8a5a;
   --sig-red: #b54545;
+  --ws-cube: #4f46e5;
+  --ws-nib: #d97706;
+  --ws-flask: #0d9488;
+  --ws-compass: #e11d48;
+  --ws-terminal: #0284c7;
+  --ws-code: #7c3aed;
+  --ws-layers: #2563eb;
   --sidebar-dock-bg: color-mix(in srgb, var(--sidebar) 95%, #0f172a 5%);
   --sidebar-bar-fill: color-mix(in srgb, var(--fg) 34%, transparent);
   --surface: #f1f2f5;
@@ -35,6 +42,13 @@
   --sig-amber: #d4a04a;
   --sig-green: #52b07f;
   --sig-red: #c96262;
+  --ws-cube: #818cf8;
+  --ws-nib: #fbbf24;
+  --ws-flask: #2dd4bf;
+  --ws-compass: #fb7185;
+  --ws-terminal: #38bdf8;
+  --ws-code: #a78bfa;
+  --ws-layers: #60a5fa;
   --sidebar-dock-bg: color-mix(in srgb, var(--sidebar) 88%, #000000 12%);
   --sidebar-bar-fill: color-mix(in srgb, var(--fg) 36%, transparent);
 }
@@ -44,6 +58,13 @@
     --sig-amber: #d4a04a;
     --sig-green: #52b07f;
     --sig-red: #c96262;
+    --ws-cube: #818cf8;
+    --ws-nib: #fbbf24;
+    --ws-flask: #2dd4bf;
+    --ws-compass: #fb7185;
+    --ws-terminal: #38bdf8;
+    --ws-code: #a78bfa;
+    --ws-layers: #60a5fa;
     --sidebar-dock-bg: color-mix(in srgb, var(--sidebar) 88%, #000000 12%);
     --sidebar-bar-fill: color-mix(in srgb, var(--fg) 36%, transparent);
     --bg: #0f1013;

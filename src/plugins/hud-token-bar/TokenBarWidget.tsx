@@ -467,7 +467,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
             <div className="space-y-2.5">
               <div className="flex items-center justify-between text-[11.5px]">
                 <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: 'var(--fg)' }}>
-                  <ProviderIcon adapterId={adapterId} size={13} style={{ color: 'var(--fg)' }} />
+                  <ProviderIcon adapterId={adapterId} size={13.5} tone="brand" />
                   <span>{quotaView.title}</span>
                 </span>
                 <span style={{ color: 'var(--muted)' }}>
@@ -504,7 +504,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-[11.5px]">
                 <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: 'var(--fg)' }}>
-                  <ProviderIcon adapterId={adapterId} size={13} style={{ color: 'var(--fg)' }} />
+                  <ProviderIcon adapterId={adapterId} size={13.5} tone="brand" />
                   <span>{quotaView.title}</span>
                 </span>
                 <span style={{ color: 'var(--muted)' }}>
@@ -586,7 +586,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
             title="클릭해서 상세 토큰·도구별 증가·사용 한도 보기"
           >
             <div className="flex items-center gap-2 min-w-0 truncate num">
-              <ProviderIcon adapterId={adapterId} size={12} style={{ color: 'var(--fg-soft)' }} />
+              <ProviderIcon adapterId={adapterId} size={13} tone="brand" />
               {autoCompactThreshold != null && (
                 <span className="track w-11 shrink-0" title={`자동 압축 기준: ${fmtKo(autoCompactThreshold)}토큰`}>
                   <span className="track-fill block" style={{ width: `${Math.min(100, usedPct)}%` }} />
@@ -795,7 +795,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                             : quotaView.title
                         }
                       >
-                        <ProviderIcon adapterId={adapterId} size={12} style={{ color: 'var(--fg)' }} />
+                        <ProviderIcon adapterId={adapterId} size={13} tone="brand" />
                         <span className="truncate">{quotaView.title}</span>
                       </button>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -831,7 +831,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                   <>
                     <div className="flex items-center justify-between text-[11px] mb-1.5" style={{ color: 'var(--muted)' }}>
                       <span className="inline-flex items-center gap-1.5 truncate">
-                        <ProviderIcon adapterId={adapterId} size={12} style={{ color: 'var(--fg-soft)' }} />
+                        <ProviderIcon adapterId={adapterId} size={13} tone="brand" />
                         <span className="truncate">{quotaView.title}</span>
                       </span>
                       <div className="flex items-center gap-1.5 shrink-0">

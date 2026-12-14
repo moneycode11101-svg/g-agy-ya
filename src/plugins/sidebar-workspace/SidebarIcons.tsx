@@ -31,22 +31,43 @@ export function resolveWorkspaceIconKey(name: string, path = ''): WorkspaceIconK
   return keys[hash % keys.length];
 }
 
+export const WORKSPACE_ICON_COLORS: Record<WorkspaceIconKey, string> = {
+  cube: 'var(--ws-cube)',
+  nib: 'var(--ws-nib)',
+  flask: 'var(--ws-flask)',
+  compass: 'var(--ws-compass)',
+  terminal: 'var(--ws-terminal)',
+  code: 'var(--ws-code)',
+  layers: 'var(--ws-layers)',
+};
+
+export function resolveWorkspaceIconColor(name: string, path?: string): string {
+  return WORKSPACE_ICON_COLORS[resolveWorkspaceIconKey(name, path)];
+}
+
 interface IconProps {
+  style?: React.CSSProperties;
   size?: number;
   className?: string;
 }
 
-function Icon({ size = 14, className, children }: React.PropsWithChildren<IconProps>) {
+function Icon({ size = 14, className, style, children }: React.PropsWithChildren<IconProps>) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={className}>
+      strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={className} style={style}>
       {children}
     </svg>
   );
 }
 
-export function WorkspaceGlyph({ name, path, ...props }: IconProps & { name: string; path?: string }) {
-  return <Icon {...props}>{glyphs[resolveWorkspaceIconKey(name, path)]}</Icon>;
+export function WorkspaceGlyph({
+  name, path, tone = 'color', style, ...props
+}: IconProps & { name: string; path?: string; tone?: 'color' | 'mono' }) {
+  const key = resolveWorkspaceIconKey(name, path);
+  const iconStyle = tone === 'color' && style?.color === undefined
+    ? { color: WORKSPACE_ICON_COLORS[key], ...style }
+    : style;
+  return <Icon {...props} style={iconStyle}>{glyphs[key]}</Icon>;
 }
 
 export const DashedSpinnerIcon = (props: IconProps) => (

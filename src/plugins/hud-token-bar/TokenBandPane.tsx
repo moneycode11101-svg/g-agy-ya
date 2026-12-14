@@ -348,7 +348,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <ProviderIcon adapterId={p.adapterId} size={15} style={{ color: 'var(--fg)' }} />
+                          <ProviderIcon adapterId={p.adapterId} size={16} tone="brand" />
                           <span className="text-[13.5px] font-bold truncate">{p.meta.name}</span>
                         </div>
                         <div className="text-[11px] mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
@@ -541,8 +541,8 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
                         <ProviderIcon
                           adapterId={row.adapterId}
                           size={15}
+                          tone="brand"
                           className={row.running ? 'animate-pulse' : undefined}
-                          style={{ color: 'var(--fg-soft)' }}
                           title={meta.name}
                         />
                         <div className="min-w-0 flex-1">

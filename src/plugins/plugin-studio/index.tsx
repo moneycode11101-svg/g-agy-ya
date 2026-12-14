@@ -44,7 +44,7 @@ const SidebarStudioEntryButton: React.FC = () => {
       title={`라이브 플러그인 스튜디오 열기 (⌘⇧P) · 로컬 ${localCount}개 · 오류 ${errorCount}개`}
       aria-label="플러그인 스튜디오"
     >
-      <Blocks size={13.5} />
+      <Blocks size={14} style={{ color: '#6366f1' }} />
       {(errorCount > 0 || localCount > 0) && (
         <span
           className="w-1.5 h-1.5 rounded-full absolute top-1 right-1"

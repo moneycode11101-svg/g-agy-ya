@@ -63,11 +63,11 @@ const SidebarTokenBandEntryButton: React.FC = () => {
       title="전역 토큰 밴드 보드 열기 (⌘⇧U)"
     >
       <span className="flex items-center gap-2 min-w-0">
-        <Gauge size={13} style={{ color: anyExhausted ? 'var(--sig-red)' : 'var(--muted)' }} className="shrink-0" />
+        <Gauge size={13} style={{ color: anyExhausted ? 'var(--sig-red)' : 'var(--accent)' }} className="shrink-0" />
         <span className="truncate">토큰 밴드</span>
       </span>
       <span className="flex items-center gap-1 shrink-0">
-        <span className="flex items-center gap-1">
+        <span className="flex items-center gap-1.5">
           {providers.map((p) => {
             const isMulti = p.pools.length > 1 && p.pools.every((pool) => Boolean(pool.accountId));
             const exhausted = isMulti
@@ -80,12 +80,13 @@ const SidebarTokenBandEntryButton: React.FC = () => {
               <ProviderIcon
                 key={p.adapterId}
                 adapterId={p.adapterId}
-                size={10.5}
-                tone="mono"
-                style={{
-                  color: exhausted ? 'var(--sig-red)' : 'var(--muted)',
-                  opacity: p.allBuckets.length > 0 ? (exhausted ? 1 : 0.72) : 0.3,
-                }}
+                size={13}
+                tone="brand"
+                style={
+                  exhausted
+                    ? { color: 'var(--sig-red)', opacity: 1 }
+                    : { opacity: p.allBuckets.length > 0 ? 1 : 0.35 }
+                }
                 title={`${p.meta.shortName}: ${p.maxUsedPct != null ? `최대 ${p.maxUsedPct}% 사용` : '미조회'}`}
               />
             );
@@ -105,7 +106,7 @@ const SidebarTokenBandEntryButton: React.FC = () => {
           className="block h-full"
           style={{
             width: `${Math.max(0, Math.min(100, highestPct ?? 0))}%`,
-            background: anyExhausted ? 'var(--sig-red)' : 'var(--sidebar-bar-fill)',
+            background: anyExhausted ? 'var(--sig-red)' : 'var(--accent)',
           }}
         />
       </span>

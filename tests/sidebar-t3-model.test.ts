@@ -74,9 +74,15 @@ test('NFC case-insensitive search covers workspace, title, hint, cwd and model w
   }
 });
 
-test('workspace glyphs and status and action icons render monochrome geometric SVGs', () => {
+test('workspace glyphs use semantic colors by default and support monochrome geometric SVGs', () => {
   const samples = { core: 'cube', writer: 'nib', 실험: 'flask', design: 'compass', shell: 'terminal', desk: 'code' };
-  for (const [name, key] of Object.entries(samples)) assert.equal(resolveWorkspaceIconKey(name), key);
+  for (const [name, key] of Object.entries(samples)) {
+    assert.equal(resolveWorkspaceIconKey(name), key);
+    const colored = renderToStaticMarkup(createElement(WorkspaceGlyph, { name }));
+    assert.ok(colored.includes(`color:var(--ws-${key})`));
+    const mono = renderToStaticMarkup(createElement(WorkspaceGlyph, { name, tone: 'mono' }));
+    assert.doesNotMatch(mono, /color:/);
+  }
   assert.equal(resolveWorkspaceIconKey('xyz', '/lab'), 'flask');
   const icons = [
     ...Object.keys(samples).map(name => createElement(WorkspaceGlyph, { name })),
