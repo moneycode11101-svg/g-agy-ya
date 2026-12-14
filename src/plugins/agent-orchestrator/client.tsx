@@ -1616,7 +1616,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
             type="button"
             data-orchestrator-chip="true"
             onClick={() => setOpen((v) => !v)}
-            className="relative inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] app-no-drag"
+            className="relative inline-flex items-center gap-1.5 h-7 px-2 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface-active)] app-no-drag"
             style={{
               background: open
                 ? 'var(--surface-active)'
@@ -1626,7 +1626,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
                     ? 'color-mix(in srgb, var(--warn) 12%, transparent)'
                     : busy
                       ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
-                      : 'transparent',
+                      : undefined,
               color: brakeOpen
                 ? 'var(--danger)'
                 : cooldownCount > 0
@@ -1647,7 +1647,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
                       : `멀티모델 협업 기본값 · ${ORCHESTRATION_MODE_META[mode].label} 모드${moonshotBoost ? ' (+문샷)' : ''} (${isEnabled && snapshot?.mcpListening ? '활성' : '대기'})`
             }
           >
-            <Network size={13} className="shrink-0" />
+            <Network size={14} className="shrink-0" />
             {brakeOpen ? (
               <span>브레이크</span>
             ) : cooldownCount > 0 ? (
@@ -1991,7 +1991,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       );
     };
 
-    // 4. 사이드바 상단 1급 엔트리 (`플러그인 스튜디오` · `토큰 밴드` 바로 아래)
+    // 4. 사이드바 하단 유틸리티
     const SidebarOrchestratorEntryButton: React.FC = () => {
       const groups = useLayoutStore((s) => s.groups);
       const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
@@ -2017,7 +2017,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           type="button"
           data-orchestrator-sidebar-entry="true"
           onClick={() => openOrchestratorPane({ splitIfMissing: false })}
-          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[13px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+          className="w-full h-7 flex items-center justify-between gap-2 px-2 rounded-md text-[12px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
           style={{
             background: isFocused ? 'var(--surface-active)' : undefined,
             color: isFocused ? 'var(--fg)' : 'var(--fg-soft)',
@@ -2027,7 +2027,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
         >
           <div className="flex items-center gap-2 min-w-0">
             <Network
-              size={14}
+              size={13.5}
               style={{
                 color: brakeOpen
                   ? 'var(--danger)'
@@ -2163,8 +2163,8 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
     ctx.slots.register('sidebar.section', {
       id: 'orchestrator-nav',
-      zone: 'top',
-      order: 3,
+      zone: 'footer',
+      order: 20,
       Component: SidebarOrchestratorEntryButton,
     });
 
@@ -2183,7 +2183,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
     ctx.slots.register('titlebar.actions', {
       id: 'orchestrator-titlebar-chip',
       zone: 'right',
-      order: 15,
+      order: 10,
       Component: OrchestratorTitlebarChip,
     });
 

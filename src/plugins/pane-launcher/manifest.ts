@@ -15,7 +15,7 @@ export const paneLauncherManifest: PluginManifest = {
     client: './src/plugins/pane-launcher/index.tsx',
   },
   contributes: {
-    slots: ['pane.type', 'titlebar.actions'],
+    slots: ['pane.type'],
     paneTypes: [{ type: 'launcher', label: '새 창 선택', icon: 'LayoutGrid' }],
     commands: [
       { id: 'pane-launcher:split-right', title: '오른쪽으로 분할 (새 창 선택)', defaultShortcut: 'Mod+D' },

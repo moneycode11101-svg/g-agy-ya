@@ -36,7 +36,7 @@ const SidebarStudioEntryButton: React.FC = () => {
     <button
       type="button"
       onClick={() => toggleStudio()}
-      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[13px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+      className="w-full h-7 flex items-center justify-between gap-2 px-2 rounded-md text-[12px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
       style={{
         background: isStudioFocused ? 'var(--surface-active)' : undefined,
         color: isStudioFocused ? 'var(--fg)' : 'var(--fg-soft)',
@@ -45,7 +45,7 @@ const SidebarStudioEntryButton: React.FC = () => {
       title="라이브 플러그인 스튜디오 열기 (⌘⇧P)"
     >
       <span className="flex items-center gap-2 min-w-0">
-        <Blocks size={14} style={{ color: 'var(--accent)' }} className="shrink-0" />
+        <Blocks size={13.5} style={{ color: 'var(--accent)' }} className="shrink-0" />
         <span className="truncate">플러그인 스튜디오</span>
       </span>
       <span className="flex items-center gap-1 shrink-0">
@@ -84,21 +84,21 @@ const TitlebarVisualControls: React.FC = () => {
     : false;
 
   return (
-    <div className="flex items-center gap-0.5 app-no-drag">
+    <div className="flex items-center gap-0.5 pl-1 ml-0.5 border-l border-[var(--border)] app-no-drag">
       <button
         type="button"
         onClick={() => {
           if (!xrayActive && studioOpen) setStudioOpen(false);
           toggleXray();
         }}
-        className="p-1.5 rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface)]"
+        className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag"
         style={{
           color: xrayActive ? 'var(--accent)' : 'var(--muted)',
           background: xrayActive ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : undefined,
         }}
         title="UI X-Ray 투시 오버레이 토글 (⌘⇧X)"
       >
-        <ScanEye size={15} />
+        <ScanEye size={14.5} />
       </button>
       <button
         type="button"
@@ -106,14 +106,14 @@ const TitlebarVisualControls: React.FC = () => {
           if (!studioOpen && xrayActive) toggleXray();
           toggleStudio();
         }}
-        className="relative p-1.5 rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface)]"
+        className="relative h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag"
         style={{
           color: studioOpen ? 'var(--accent)' : 'var(--muted)',
           background: studioOpen ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : undefined,
         }}
         title="플러그인 스튜디오 열기 (⌘⇧P)"
       >
-        <Blocks size={15} />
+        <Blocks size={14.5} />
         {hasError && (
           <span
             className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"
@@ -244,11 +244,11 @@ const pluginStudioClient: ClientPluginModule = {
       Component: PluginStudioPane,
     });
 
-    // 2. Register first-class top Sidebar entry button ("플러그인 스튜디오")
+    // 2. Register Sidebar footer entry button ("플러그인 스튜디오")
     ctx.slots.register('sidebar.section', {
       id: 'plugin-studio-nav',
-      zone: 'top',
-      order: 1,
+      zone: 'footer',
+      order: 30,
       Component: SidebarStudioEntryButton,
     });
 
@@ -256,7 +256,7 @@ const pluginStudioClient: ClientPluginModule = {
     ctx.slots.register('titlebar.actions', {
       id: 'plugin-studio-titlebar',
       zone: 'right',
-      order: 15,
+      order: 35,
       Component: TitlebarVisualControls,
     });
 

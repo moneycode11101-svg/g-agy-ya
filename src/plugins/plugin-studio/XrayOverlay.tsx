@@ -59,6 +59,36 @@ function measureAllAnchors(includeEmptyDomSlots: boolean): {
 
   const vw = window.innerWidth;
   const vh = window.innerHeight;
+  const clips = new Map<HTMLElement, DOMRect | null>();
+  const clipsOverflow = /^(auto|scroll|hidden|clip)$/;
+
+  function visibleRect(el: HTMLElement, rect: DOMRect) {
+    let left = Math.max(0, rect.left);
+    let top = Math.max(0, rect.top);
+    let right = Math.min(vw, rect.right);
+    let bottom = Math.min(vh, rect.bottom);
+
+    for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+      let clip = clips.get(parent);
+      if (clip === undefined) {
+        const style = window.getComputedStyle(parent);
+        clip = clipsOverflow.test(style.overflowY) || clipsOverflow.test(style.overflow)
+          ? parent.getBoundingClientRect()
+          : null;
+        clips.set(parent, clip);
+      }
+      if (!clip) continue;
+      left = Math.max(left, clip.left);
+      top = Math.max(top, clip.top);
+      right = Math.min(right, clip.right);
+      bottom = Math.min(bottom, clip.bottom);
+    }
+
+    const width = right - left;
+    const height = bottom - top;
+    if (width < 4 || height < 4) return null;
+    return { left, top, width, height, area: width * height };
+  }
 
   for (const a of anchors) {
     if (!a.element || !a.element.isConnected) continue;
@@ -83,14 +113,8 @@ function measureAllAnchors(includeEmptyDomSlots: boolean): {
     }
     if (isZero) continue;
 
-    // Clamp to visible viewport
-    const left = Math.max(0, r.left);
-    const top = Math.max(0, r.top);
-    const right = Math.min(vw, r.right);
-    const bottom = Math.min(vh, r.bottom);
-    const width = right - left;
-    const height = bottom - top;
-    if (width < 4 || height < 4) continue;
+    const bounds = visibleRect(a.element, r);
+    if (!bounds) continue;
 
     visible.push({
       id: a.mountId,
@@ -100,11 +124,7 @@ function measureAllAnchors(includeEmptyDomSlots: boolean): {
       groupId: a.groupId,
       tabId: a.tabId,
       depth: a.depth,
-      left,
-      top,
-      width,
-      height,
-      area: width * height,
+      ...bounds,
     });
   }
 
@@ -119,13 +139,8 @@ function measureAllAnchors(includeEmptyDomSlots: boolean): {
       if (!pluginId && !includeEmptyDomSlots) return;
       if (slotId === 'overlay.layer' && pluginId === BUILTIN_PLUGIN_IDS.PLUGIN_STUDIO) return;
 
-      const r = el.getBoundingClientRect();
-      if (r.width < 4 || r.height < 4) return;
-      const left = Math.max(0, r.left);
-      const top = Math.max(0, r.top);
-      const width = Math.min(vw, r.right) - left;
-      const height = Math.min(vh, r.bottom) - top;
-      if (width < 4 || height < 4) return;
+      const bounds = visibleRect(el, el.getBoundingClientRect());
+      if (!bounds) return;
 
       visible.push({
         id: `dom:${slotId}:${pluginId || 'empty'}:${idx}`,
@@ -133,11 +148,7 @@ function measureAllAnchors(includeEmptyDomSlots: boolean): {
         pluginId,
         contributionId: el.dataset.deskContrib,
         depth: pluginId ? 1 : 0,
-        left,
-        top,
-        width,
-        height,
-        area: width * height,
+        ...bounds,
       });
     });
   }
@@ -500,7 +511,7 @@ export const XrayOverlay: React.FC = () => {
               e.stopPropagation();
               openInspectorForBox(box, e.clientX, e.clientY);
             }}
-            className="fixed rounded-lg transition-colors cursor-pointer"
+            className="fixed overflow-hidden rounded-lg transition-colors cursor-pointer"
             style={{
               left: box.left,
               top: box.top,

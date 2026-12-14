@@ -8,7 +8,6 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
-  ListFilter,
   MessageSquare,
   Pencil,
   Plus,
@@ -528,24 +527,33 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             },
           ]);
         }}
-        className="group flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
-        style={{
-          background: isSelected ? 'var(--surface-active)' : undefined,
-          color: isSelected ? 'var(--fg)' : 'var(--fg-soft)',
-        }}
+        className="group flex min-h-[30px] items-center gap-2 rounded-lg px-2 py-1 cursor-pointer transition-colors text-[var(--fg-soft)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)]"
+        style={isSelected ? {
+          background: 'var(--sidebar-row-active, var(--surface-active))',
+          boxShadow: 'var(--sidebar-row-active-shadow, none)',
+          color: 'var(--fg)',
+          fontWeight: 500,
+        } : undefined}
         title={`[${badge.label}] ${sess.title} · 채팅 입력창으로 드래그해 멘션`}
       >
-        <div className="flex items-center gap-1.5 min-w-0">
+        <button
+          type="button"
+          aria-current={isSelected ? 'true' : undefined}
+          className="flex flex-1 items-center gap-2 min-w-0 cursor-pointer text-left"
+        >
           <span
             className="w-1.5 h-1.5 rounded-full shrink-0"
             style={{ background: badge.color }}
             title={badge.label}
           />
-          <span className={`truncate text-[13px] ${isSelected ? 'font-medium' : ''}`}>{sess.title}</span>
-        </div>
+          <span className="truncate text-[12.5px]">{sess.title}</span>
+        </button>
 
-        <div className="flex items-center shrink-0">
-          <span className="text-[11px] num group-hover:hidden" style={{ color: 'var(--muted)' }}>
+        <div className="grid items-center justify-items-end shrink-0">
+          <span
+            className="col-start-1 row-start-1 text-[10.5px] num group-hover:invisible group-focus-within:invisible"
+            style={{ color: 'var(--muted)' }}
+          >
             {fmtAgo(sess.updatedAt)}
           </span>
           <button
@@ -554,7 +562,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
               e.stopPropagation();
               openSession(sess, 'h');
             }}
-            className="hidden group-hover:inline-flex p-0.5 rounded hover:bg-[var(--card)] cursor-pointer"
+            className="col-start-1 row-start-1 invisible group-hover:visible group-focus-within:visible p-1 rounded hover:bg-[var(--card)] cursor-pointer"
             style={{ color: 'var(--muted)' }}
             title="옆 창으로 분할 열기"
           >
@@ -566,144 +574,131 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   };
 
   return (
-    <div className="flex flex-col gap-3">
-      {/* + 새 대화 화이트 필 버튼 */}
-      <div className="px-1">
-        <button
-          type="button"
-          onClick={() => ctx.workspace.openTab('chat')}
-          className="w-full flex items-center gap-2 px-3 py-2 rounded-xl border text-[13px] font-medium cursor-pointer transition-colors hover:opacity-90"
-          style={{
-            background: 'var(--card)',
-            borderColor: 'var(--border)',
-            boxShadow: 'var(--shadow-sm)',
-            color: 'var(--fg)',
-          }}
-        >
-          <Plus size={15} strokeWidth={2} />
-          <span>새 대화</span>
-        </button>
-      </div>
-
-      {/* 프로젝트 섹션 */}
-      <div>
-        <div
-          className="px-2 pt-1 pb-1 flex items-center justify-between text-[11.5px]"
-          style={{ color: 'var(--muted)' }}
-        >
-          <span className="font-medium">프로젝트</span>
-          <div className="flex items-center gap-0.5">
+    <div className="flex flex-col">
+      <div className="sticky top-0 z-10 -mx-2 px-2 pt-2.5 pb-2 border-b" style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}>
+        <div className="flex items-center gap-1 text-[var(--fg-soft)]">
+          <button
+            type="button"
+            onClick={() => ctx.workspace.openTab('chat')}
+            className="flex flex-1 h-8 items-center gap-2 px-2.5 rounded-lg border text-[12.5px] font-medium cursor-pointer transition-colors border-[var(--border)] hover:border-[var(--border-strong)]"
+            style={{ background: 'var(--card)', boxShadow: 'var(--shadow-sm, none)', color: 'var(--fg)' }}
+            title="새 대화 (⌘N)"
+          >
+            <Plus size={15} />
+            <span>새 대화</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (filterOpen) setFilterQuery('');
+              setFilterOpen(!filterOpen);
+            }}
+            aria-expanded={filterOpen}
+            className="grid place-items-center h-8 w-8 rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--fg)] aria-expanded:bg-[var(--surface-active)] aria-expanded:text-[var(--fg)]"
+            title="프로젝트·대화 검색"
+            aria-label="프로젝트·대화 검색"
+          >
+            <Search size={15} />
+          </button>
+          <div ref={projectMenuWrapRef} className="relative">
             <button
               type="button"
-              onClick={() => {
-                setFilterOpen((v) => {
-                  if (v) setFilterQuery('');
-                  return !v;
-                });
-              }}
-              className="p-1 rounded hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
-              style={{
-                background: filterOpen || filterQuery ? 'var(--surface-active)' : undefined,
-                color: filterOpen || filterQuery ? 'var(--fg)' : undefined,
-              }}
-              title="프로젝트·대화 필터"
-              aria-label="프로젝트·대화 필터"
+              onClick={() => setProjectMenuOpen((v) => !v)}
+              aria-expanded={projectMenuOpen}
+              className="grid place-items-center h-8 w-8 rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--fg)] aria-expanded:bg-[var(--surface-active)] aria-expanded:text-[var(--fg)]"
+              title="새 프로젝트 (⌘⇧N)"
+              aria-label="새 프로젝트"
             >
-              <ListFilter size={12} />
+              <FolderPlus size={16} />
             </button>
 
-            <div ref={projectMenuWrapRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setProjectMenuOpen((v) => !v)}
-                className="p-1 rounded hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+            {projectMenuOpen && (
+              <div
+                className="absolute right-0 top-full mt-1 z-[110] min-w-[184px] max-h-[60vh] overflow-y-auto rounded-xl border p-1 text-[12.5px] select-none"
                 style={{
-                  background: projectMenuOpen ? 'var(--surface-active)' : undefined,
-                  color: projectMenuOpen ? 'var(--fg)' : undefined,
+                  background: 'var(--card)',
+                  borderColor: 'var(--border-strong)',
+                  boxShadow: 'var(--shadow-popover)',
+                  color: 'var(--fg)',
                 }}
-                title="새 프로젝트 (⌘⇧N)"
-                aria-label="새 프로젝트"
               >
-                <FolderPlus size={12} />
-              </button>
-
-              {projectMenuOpen && (
-                <div
-                  className="absolute right-0 top-full mt-1 z-[110] min-w-[184px] rounded-xl border p-1 text-[12.5px] select-none"
-                  style={{
-                    background: 'var(--card)',
-                    borderColor: 'var(--border-strong)',
-                    boxShadow: 'var(--shadow-popover)',
-                    color: 'var(--fg)',
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => openProjectModal({ mode: 'create' })}
-                    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--surface)]"
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <FolderPlus size={13} style={{ color: 'var(--fg-soft)' }} className="shrink-0" />
-                      <span className="truncate font-medium">새 프로젝트</span>
-                    </span>
-                    <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--muted)' }}>
-                      ⌘⇧N
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleQuickAddExistingFolder()}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--surface)]"
-                  >
-                    <FolderOpen size={13} style={{ color: 'var(--muted)' }} className="shrink-0" />
-                    <span className="truncate">기존 폴더 열기...</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => void refreshAll()}
-              className="p-1 rounded hover:bg-[var(--surface-active)] cursor-pointer"
-              title="새로고침"
-              aria-label="새로고침"
-            >
-              <RefreshCw size={11} className={loadingSessions ? 'animate-spin' : ''} />
-            </button>
-          </div>
-        </div>
-
-        {/* 인라인 필터 입력창 */}
-        {filterOpen && (
-          <div className="px-1.5 pb-1.5">
-            <div
-              className="flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[12px]"
-              style={{ background: 'var(--card)', borderColor: 'var(--border-strong)' }}
-            >
-              <Search size={12} style={{ color: 'var(--muted)' }} className="shrink-0" />
-              <input
-                ref={filterInputRef}
-                type="text"
-                value={filterQuery}
-                onChange={(e) => setFilterQuery(e.target.value)}
-                placeholder="프로젝트·대화 검색..."
-                className="flex-1 min-w-0 bg-transparent outline-none text-[12px]"
-                style={{ color: 'var(--fg)' }}
-              />
-              {filterQuery && (
                 <button
                   type="button"
-                  onClick={() => setFilterQuery('')}
-                  className="p-0.5 rounded hover:bg-[var(--surface)] cursor-pointer"
-                  style={{ color: 'var(--muted)' }}
+                  onClick={() => openProjectModal({ mode: 'create' })}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--surface)]"
                 >
-                  <X size={11} />
+                  <span className="flex items-center gap-2 min-w-0">
+                    <FolderPlus size={13} style={{ color: 'var(--fg-soft)' }} className="shrink-0" />
+                    <span className="truncate font-medium">새 프로젝트</span>
+                  </span>
+                  <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--muted)' }}>
+                    ⌘⇧N
+                  </span>
                 </button>
-              )}
-            </div>
+                <button
+                  type="button"
+                  onClick={() => void handleQuickAddExistingFolder()}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--surface)]"
+                >
+                  <FolderOpen size={13} style={{ color: 'var(--muted)' }} className="shrink-0" />
+                  <span className="truncate">기존 폴더 열기...</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+        {filterOpen && (
+          <div
+            className="mt-2 flex items-center gap-1.5 h-7.5 px-2 py-1 rounded-lg border text-[12px]"
+            style={{ background: 'var(--card)', borderColor: 'var(--border-strong)' }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                setFilterQuery('');
+                setFilterOpen(false);
+              }
+            }}
+          >
+            <Search size={12} style={{ color: 'var(--muted)' }} className="shrink-0" />
+            <input
+              ref={filterInputRef}
+              type="text"
+              value={filterQuery}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              placeholder="프로젝트·대화 검색..."
+              aria-label="프로젝트·대화 검색"
+              className="flex-1 min-w-0 bg-transparent outline-none text-[var(--fg)]"
+            />
+            {filterQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilterQuery('');
+                  filterInputRef.current?.focus();
+                }}
+                aria-label="검색어 지우기"
+                className="p-0.5 rounded hover:bg-[var(--surface)] cursor-pointer text-[var(--muted)]"
+              >
+                <X size={11} />
+              </button>
+            )}
           </div>
         )}
+      </div>
+
+      <div>
+        <div className="flex items-center justify-between px-2 h-7 text-[11px] font-semibold tracking-[0.01em] uppercase text-[var(--muted)]">
+          <span>프로젝트 <span className="num">{projectGroups.length}</span></span>
+          <button
+            type="button"
+            onClick={() => void refreshAll()}
+            className="p-1 rounded hover:bg-[var(--surface-active)] hover:text-[var(--fg)] cursor-pointer"
+            title="새로고침"
+            aria-label="새로고침"
+          >
+            <RefreshCw size={12} className={loadingSessions ? 'animate-spin' : ''} />
+          </button>
+        </div>
 
         {projectGroups.length === 0 ? (
           <button
@@ -833,17 +828,19 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                             : []),
                       ]);
                     }}
-                    className="group flex items-center justify-between gap-1 px-2 py-1 text-[12.5px] font-medium rounded-lg cursor-pointer hover:bg-[var(--surface-active)]"
-                    style={{ color: 'var(--fg-soft)' }}
+                    className="group flex h-8 items-center gap-2 px-2 text-[12.5px] font-medium rounded-lg cursor-pointer transition-colors text-[var(--fg-soft)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)]"
                   >
-                    <span className="flex items-center gap-1.5 min-w-0">
-                      {pg.items.length > 0 ? (
-                        <span className="shrink-0 opacity-65" style={{ color: 'var(--muted)' }}>
-                          {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                        </span>
-                      ) : (
-                        <Folder size={13} style={{ color: 'var(--muted)' }} className="shrink-0" />
-                      )}
+                    <button
+                      type="button"
+                      aria-expanded={pg.items.length > 0 ? !isCollapsed : undefined}
+                      className="flex flex-1 items-center gap-2 min-w-0 text-left cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1 shrink-0 text-[var(--muted)]">
+                        {pg.items.length > 0 && (
+                          isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />
+                        )}
+                        {pg.items.length > 0 && !isCollapsed ? <FolderOpen size={14} /> : <Folder size={14} />}
+                      </span>
                       <span
                         className="truncate"
                         title={(
@@ -862,14 +859,14 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                           {pg.folders.length}
                         </span>
                       )}
-                    </span>
+                    </button>
 
-                    <div className="flex items-center gap-0.5 shrink-0">
-                      {isCollapsed && pg.items.length > 0 && (
-                        <span className="text-[10.5px] num mr-0.5 group-hover:hidden" style={{ color: 'var(--muted)' }}>
-                          {pg.items.length}
-                        </span>
-                      )}
+                    {isCollapsed && pg.items.length > 0 && (
+                      <span className="text-[10.5px] num px-1 rounded bg-[var(--surface)] text-[var(--muted)] group-hover:hidden group-focus-within:hidden">
+                        {pg.items.length}
+                      </span>
+                    )}
+                    <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
                       {pg.projectRecord && (
                         <button
                           type="button"
@@ -877,23 +874,27 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                             e.stopPropagation();
                             openProjectModal({ mode: 'edit', project: pg.projectRecord });
                           }}
-                          className="p-0.5 rounded opacity-0 group-hover:opacity-100 hover:bg-[var(--card)] cursor-pointer transition-opacity"
+                          className="grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer"
                           style={{ color: 'var(--muted)' }}
                           title="프로젝트 편집"
                         >
                           <Pencil size={11} />
                         </button>
                       )}
-                      {!pg.projectRecord && pg.pinnedFolderPath && (
+                      {(pg.projectRecord || pg.pinnedFolderPath) && (
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            void handleRemovePinnedFolder(pg.pinnedFolderPath!);
+                            if (pg.projectRecord) {
+                              void handleDeleteProject(pg.projectRecord, pg.pinnedFolderPath);
+                            } else if (pg.pinnedFolderPath) {
+                              void handleRemovePinnedFolder(pg.pinnedFolderPath);
+                            }
                           }}
-                          className="p-0.5 rounded opacity-0 group-hover:opacity-100 hover:bg-[var(--card)] cursor-pointer transition-opacity"
+                          className="grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer"
                           style={{ color: 'var(--muted)' }}
-                          title="프로젝트 폴더 제거"
+                          title={pg.projectRecord ? '프로젝트 삭제' : '프로젝트 목록에서 제거'}
                         >
                           <Trash2 size={11} />
                         </button>
@@ -904,7 +905,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                           e.stopPropagation();
                           openNewChatInProject();
                         }}
-                        className="p-0.5 rounded opacity-60 group-hover:opacity-100 hover:bg-[var(--card)] cursor-pointer transition-opacity"
+                        className="grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer"
                         style={{ color: 'var(--muted)' }}
                         title={`${pg.label}에서 새 대화`}
                         aria-label={`${pg.label}에서 새 대화`}
@@ -914,7 +915,9 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                     </div>
                   </div>
                   {!isCollapsed && pg.items.length > 0 && (
-                    <div className="pl-2 space-y-0.5">{pg.items.map(renderSessionRow)}</div>
+                    <div className="ml-3 pl-2 border-l space-y-0.5" style={{ borderColor: 'var(--border)' }}>
+                      {pg.items.map(renderSessionRow)}
+                    </div>
                   )}
                 </div>
               );
@@ -923,30 +926,20 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         )}
       </div>
 
-      {/* 최근 대화 섹션 */}
-      <div>
-        <div
-          className="px-2 pt-1 pb-1 flex items-center justify-between text-[11.5px]"
-          style={{ color: 'var(--muted)' }}
-        >
-          <span className="font-medium">대화</span>
-          <button
-            type="button"
-            onClick={() => ctx.workspace.openTab('chat')}
-            className="p-1 rounded hover:bg-[var(--surface-active)] cursor-pointer"
-            title="새 대화 (⌘N)"
-          >
-            <Plus size={12} />
-          </button>
-        </div>
-        {standaloneSessions.length === 0 && projectGroups.length === 0 ? (
-          <div className="px-2.5 py-3 text-[12px]" style={{ color: 'var(--muted)' }}>
-            저장된 대화가 없습니다.
+      {(standaloneSessions.length > 0 || projectGroups.length === 0) && (
+        <div className="mt-3">
+          <div className="flex items-center px-2 h-7 text-[11px] font-semibold tracking-[0.01em] uppercase text-[var(--muted)]">
+            대화
           </div>
-        ) : (
-          <div className="space-y-0.5">{standaloneSessions.map(renderSessionRow)}</div>
-        )}
-      </div>
+          {standaloneSessions.length === 0 ? (
+            <div className="px-2.5 py-3 text-[12px]" style={{ color: 'var(--muted)' }}>
+              {filterQuery.trim() ? '일치하는 대화가 없습니다.' : '저장된 대화가 없습니다.'}
+            </div>
+          ) : (
+            <div className="space-y-0.5">{standaloneSessions.map(renderSessionRow)}</div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

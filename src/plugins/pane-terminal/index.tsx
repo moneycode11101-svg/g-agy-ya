@@ -75,7 +75,7 @@ export const paneTerminalClientManifest: PluginManifest = {
   capabilities: ['process:spawn', 'fs:read'],
   configSchema,
   contributes: {
-    slots: ['pane.type', 'titlebar.actions', 'sidebar.section', 'settings.section'],
+    slots: ['pane.type', 'titlebar.actions', 'settings.section'],
     paneTypes: [{ type: 'terminal', label: '터미널 (zsh)', icon: 'Terminal' }],
     commands: [{ id: 'pane-terminal:new-tab', title: '새 터미널 열기', defaultShortcut: 'Mod+Shift+T' }],
   },
@@ -293,7 +293,9 @@ function createTerminalComponent(ctx: DeskClientContext): React.FC<PaneComponent
               cols: termRef.current.cols,
               rows: termRef.current.rows,
             });
-            termRef.current.focus();
+            if (!document.activeElement?.closest?.('[role="tablist"]')) {
+              termRef.current.focus();
+            }
           }
         } catch {
           // ignore
@@ -457,33 +459,16 @@ export const paneTerminalClient: ClientPluginModule = {
     ctx.slots.register('titlebar.actions', {
       id: 'quick-split',
       zone: 'right',
-      order: 10,
-      Component: () => (
-        <button
-          type="button"
-          onClick={() => ctx.workspace.openTab('terminal', undefined, { split: 'h' })}
-          className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
-          style={{ color: 'var(--muted)' }}
-          title="옆에 터미널 분할 열기 (⌘⇧T)"
-        >
-          <TerminalIcon size={15} />
-        </button>
-      ),
-    });
-
-    ctx.slots.register('sidebar.section', {
-      id: 'quick-terminal',
-      zone: 'top',
       order: 20,
       Component: () => (
         <button
           type="button"
           onClick={() => ctx.workspace.openTab('terminal', undefined, { split: 'h' })}
-          className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[13px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
-          style={{ color: 'var(--fg-soft)' }}
+          className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag"
+          style={{ color: 'var(--muted)' }}
+          title="오른쪽에 터미널 분할 (새 탭: ⌘⇧T)"
         >
-          <TerminalIcon size={14} style={{ color: 'var(--muted)' }} />
-          <span>터미널 분할</span>
+          <TerminalIcon size={14.5} />
         </button>
       ),
     });

@@ -59,7 +59,7 @@ export const paneGitDiffManifest: PluginManifest = {
   capabilities: ['process:spawn', 'fs:read', 'fs:write'],
   configSchema: paneGitDiffConfigSchema,
   contributes: {
-    slots: ['pane.type', 'sidebar.section', 'settings.section'],
+    slots: ['pane.type', 'titlebar.actions', 'settings.section'],
     paneTypes: [{ type: 'diff', label: 'Git Diff', icon: 'GitCompareArrows' }],
     commands: [{ id: 'pane-git-diff:new-tab', title: 'Git Diff 탭 열기', defaultShortcut: 'Mod+Shift+G' }],
   },

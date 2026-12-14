@@ -63,7 +63,7 @@ export const paneGitDiffClientManifest: PluginManifest = {
   capabilities: ['process:spawn', 'fs:read', 'fs:write'],
   configSchema,
   contributes: {
-    slots: ['pane.type', 'sidebar.section', 'settings.section'],
+    slots: ['pane.type', 'titlebar.actions', 'settings.section'],
     paneTypes: [{ type: 'diff', label: 'Git Diff', icon: 'GitCompareArrows' }],
     commands: [{ id: 'pane-git-diff:new-tab', title: 'Git Diff 탭 열기', defaultShortcut: 'Mod+Shift+G' }],
   },
@@ -363,19 +363,19 @@ export const paneGitDiffClient: ClientPluginModule = {
       },
     });
 
-    ctx.slots.register('sidebar.section', {
-      id: 'quick-diff',
-      zone: 'top',
-      order: 40,
+    ctx.slots.register('titlebar.actions', {
+      id: 'quick-split',
+      zone: 'right',
+      order: 24,
       Component: () => (
         <button
           type="button"
           onClick={() => ctx.workspace.openTab('diff', undefined, { split: 'h' })}
-          className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[13px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
-          style={{ color: 'var(--fg-soft)' }}
+          className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag"
+          style={{ color: 'var(--muted)' }}
+          title="오른쪽에 Git Diff 분할 (새 탭: ⌘⇧G)"
         >
-          <GitCompareArrows size={14} style={{ color: 'var(--muted)' }} />
-          <span>Git Diff</span>
+          <GitCompareArrows size={14.5} />
         </button>
       ),
     });

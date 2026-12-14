@@ -24,7 +24,7 @@ const FONT_STACKS: Record<string, string> = {
 };
 
 const LIGHT_PRESETS = [
-  { label: '기본 밝은 테마', lightBg: '#FFFFFF', lightFg: '#0A0A0C', lightAccent: '#2F75C3' },
+  { label: '기본 밝은 테마', lightBg: '#ffffff', lightFg: '#141518', lightAccent: '#2F75C3' },
   { label: '아이보리 페이퍼', lightBg: '#FAF8F5', lightFg: '#1F1D1A', lightAccent: '#B45309' },
   { label: '쿨 슬레이트', lightBg: '#F8FAFC', lightFg: '#0F172A', lightAccent: '#2563EB' },
 ];
@@ -45,7 +45,7 @@ export const useDynamicSettingsModalStore = create<SettingsModalState>((set) => 
   setActiveSectionKey: (activeSectionKey) => set({ activeSectionKey }),
 }));
 
-function buildThemeTokens(cfg: Record<string, unknown>): {
+export function buildThemeTokens(cfg: Record<string, unknown>): {
   cssVars: Record<string, string>;
   datasets: Record<string, string>;
   fontStack: string;
@@ -55,8 +55,8 @@ function buildThemeTokens(cfg: Record<string, unknown>): {
   const prefersDark = typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches;
   const isDark = theme === 'dark' || (theme === 'system' && prefersDark);
 
-  const bg = String(isDark ? cfg.darkBg || '#111317' : cfg.lightBg || '#FFFFFF');
-  const fg = String(isDark ? cfg.darkFg || '#EEF1F6' : cfg.lightFg || '#0A0A0C');
+  const bg = String(isDark ? cfg.darkBg ?? '#0f1013' : cfg.lightBg ?? '#ffffff');
+  const fg = String(isDark ? cfg.darkFg ?? '#f1f3f7' : cfg.lightFg ?? '#141518');
   const accent = String(isDark ? cfg.darkAccent || '#4C8DFF' : cfg.lightAccent || '#2F75C3');
   const fontSizePx = typeof cfg.fontSizePx === 'number' ? cfg.fontSizePx : 14;
   const fontFamily = typeof cfg.fontFamily === 'string' ? cfg.fontFamily : 'System UI';
@@ -64,24 +64,46 @@ function buildThemeTokens(cfg: Record<string, unknown>): {
 
   const palette: Record<string, string> = isDark
     ? {
-        '--sidebar': '#16181d',
-        '--surface': '#1d2027',
-        '--surface-active': '#252932',
-        '--card': '#181b21',
-        '--border': contrast === 'high' ? '#3b4252' : '#252932',
-        '--border-strong': contrast === 'high' ? '#4c566a' : '#323846',
-        '--fg-soft': '#cbd5e1',
-        '--muted': contrast === 'high' ? '#a7b0c0' : '#848d9d',
+        '--sidebar': '#15161a',
+        '--surface': '#1c1e24',
+        '--surface-active': 'rgba(255, 255, 255, 0.07)',
+        '--card': '#1a1c22',
+        '--border': contrast === 'high' ? '#3b4252' : 'rgba(255, 255, 255, 0.08)',
+        '--border-strong': contrast === 'high' ? '#4c566a' : 'rgba(255, 255, 255, 0.14)',
+        '--fg-soft': '#c8ced9',
+        '--muted': contrast === 'high' ? '#a7b0c0' : '#8b92a1',
+        '--placeholder': '#5f6878',
+        '--ok': '#22c55e',
+        '--warn': '#f59e0b',
+        '--danger': '#f87171',
+        '--shadow-sm': '0 1px 2px rgba(0, 0, 0, 0.25)',
+        '--shadow-composer': '0 4px 18px rgba(0, 0, 0, 0.32)',
+        '--shadow-popover': '0 10px 30px rgba(0, 0, 0, 0.45)',
+        '--tab-divider': 'rgba(255, 255, 255, 0.09)',
+        '--sidebar-row-active': 'rgba(255, 255, 255, 0.10)',
+        '--sidebar-row-active-shadow': 'inset 0 0 0 1px rgba(255, 255, 255, 0.06)',
+        '--shadow-tab': '0 1px 2px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.07)',
       }
     : {
-        '--sidebar': '#f7f8fa',
-        '--surface': '#f3f4f6',
-        '--surface-active': '#eaedf2',
+        '--sidebar': bg.toLowerCase() === '#ffffff' ? '#f7f7f9' : `color-mix(in srgb, ${bg} 96.5%, #0f172a 3.5%)`,
+        '--surface': '#f1f2f5',
+        '--surface-active': 'rgba(15, 23, 42, 0.06)',
         '--card': bg,
-        '--border': contrast === 'high' ? '#cbd2dc' : '#eceef2',
-        '--border-strong': contrast === 'high' ? '#9aa5b4' : '#dde1e8',
-        '--fg-soft': '#374151',
-        '--muted': contrast === 'high' ? '#4b5563' : '#848c99',
+        '--border': contrast === 'high' ? '#cbd2dc' : 'rgba(15, 23, 42, 0.08)',
+        '--border-strong': contrast === 'high' ? '#9aa5b4' : 'rgba(15, 23, 42, 0.14)',
+        '--fg-soft': '#3f4450',
+        '--muted': contrast === 'high' ? '#4b5563' : '#717886',
+        '--placeholder': '#9ca3af',
+        '--ok': '#16a34a',
+        '--warn': '#b45309',
+        '--danger': '#b91c1c',
+        '--shadow-sm': '0 1px 2px rgba(15, 23, 42, 0.04)',
+        '--shadow-composer': '0 2px 12px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04)',
+        '--shadow-popover': '0 8px 28px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.06)',
+        '--tab-divider': 'rgba(15, 23, 42, 0.10)',
+        '--sidebar-row-active': '#ffffff',
+        '--sidebar-row-active-shadow': '0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05)',
+        '--shadow-tab': '0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05)',
       };
 
   return {
@@ -89,7 +111,7 @@ function buildThemeTokens(cfg: Record<string, unknown>): {
       '--bg': bg,
       '--fg': fg,
       '--accent': accent,
-      '--accent-hover': accent,
+      '--accent-hover': `color-mix(in srgb, ${accent} 86%, ${isDark ? '#ffffff' : '#000000'})`,
       '--chat-font-size': `${fontSizePx}px`,
       ...palette,
     },
@@ -480,11 +502,12 @@ export const themeAppearanceClient: ClientPluginModule = {
         <button
           type="button"
           onClick={() => useDynamicSettingsModalStore.getState().openModal()}
-          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[13px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+          className="w-full flex items-center gap-2 h-7 px-2 rounded-md text-[12px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
           style={{ color: 'var(--fg-soft)' }}
         >
-          <Settings size={14} style={{ color: 'var(--muted)' }} />
+          <Settings size={13.5} style={{ color: 'var(--muted)' }} />
           <span>설정</span>
+          <kbd className="ml-auto font-sans text-[11px] text-[var(--muted)]">⌘,</kbd>
         </button>
       ),
     });

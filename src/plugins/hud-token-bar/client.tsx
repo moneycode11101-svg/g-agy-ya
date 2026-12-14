@@ -53,7 +53,7 @@ const SidebarTokenBandEntryButton: React.FC = () => {
     <button
       type="button"
       onClick={() => openGlobalTokenBandPane({ splitIfMissing: false })}
-      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[13px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+      className="w-full h-7 flex items-center justify-between gap-2 px-2 rounded-md text-[12px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
       style={{
         background: isFocused ? 'var(--surface-active)' : undefined,
         color: isFocused ? 'var(--fg)' : 'var(--fg-soft)',
@@ -62,7 +62,7 @@ const SidebarTokenBandEntryButton: React.FC = () => {
       title="전역 토큰 밴드 보드 열기 (⌘⇧U)"
     >
       <span className="flex items-center gap-2 min-w-0">
-        <Gauge size={14} style={{ color: anyExhausted ? 'var(--danger)' : 'var(--fg-soft)' }} className="shrink-0" />
+        <Gauge size={13.5} style={{ color: anyExhausted ? 'var(--danger)' : 'var(--fg-soft)' }} className="shrink-0" />
         <span className="truncate">토큰 밴드</span>
       </span>
       <span className="flex items-center gap-1 shrink-0">
@@ -125,11 +125,11 @@ const TitlebarTokenBandButton: React.FC = () => {
     <button
       type="button"
       onClick={() => openGlobalTokenBandPane({ splitIfMissing: true })}
-      className="relative p-1.5 rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface)] app-no-drag"
+      className="relative h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag"
       style={{ color: anyExhausted ? 'var(--danger)' : 'var(--muted)' }}
       title="전역 토큰 밴드 통합 보드 열기 (⌘⇧U)"
     >
-      <Gauge size={15} />
+      <Gauge size={14.5} />
       {anyExhausted && (
         <span
           className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"
@@ -194,11 +194,11 @@ export const hudTokenBarClientPlugin: ClientPluginModule<HudTokenBarConfig> = {
       Component: BoundTokenBandPane,
     });
 
-    // 3. First-class Sidebar Top Entry (right under Plugin Studio)
+    // 3. Sidebar Footer Entry
     ctx.slots.register('sidebar.section', {
       id: 'token-band-nav',
-      zone: 'top',
-      order: 2,
+      zone: 'footer',
+      order: 10,
       Component: SidebarTokenBandEntryButton,
     });
 
@@ -206,7 +206,7 @@ export const hudTokenBarClientPlugin: ClientPluginModule<HudTokenBarConfig> = {
     ctx.slots.register('titlebar.actions', {
       id: 'token-band-titlebar',
       zone: 'right',
-      order: 14,
+      order: 12,
       Component: TitlebarTokenBandButton,
     });
 

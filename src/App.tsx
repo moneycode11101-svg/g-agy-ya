@@ -171,7 +171,7 @@ export const App: React.FC = () => {
       >
         <div
           className={`h-full flex items-center justify-between px-3 shrink-0 transition-all ${
-            showSidebar ? 'w-[244px] border-r' : 'w-auto'
+            showSidebar ? 'w-[248px] border-r' : 'w-auto'
           }`}
           style={{
             background: showSidebar ? 'var(--sidebar)' : 'var(--bg)',
@@ -184,7 +184,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={toggleSidebar}
-                className="p-1.5 rounded-lg hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+                className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
                 style={{ color: 'var(--muted)' }}
                 title="사이드바 토글 (⌘B)"
               >
@@ -197,23 +197,25 @@ export const App: React.FC = () => {
 
         <div className="flex-1 min-w-0 px-4 flex items-center justify-between gap-3">
           <div className="flex items-center gap-1.5 text-[13px] min-w-0">
-            <span className="truncate" style={{ color: 'var(--muted)' }}>
+            <span className="min-w-0 max-w-[35%] truncate" title={rawProjectLabel} style={{ color: 'var(--muted)' }}>
               {rawProjectLabel}
             </span>
             <span style={{ color: 'var(--border-strong)' }}>/</span>
-            <span className="font-medium truncate" style={{ color: 'var(--fg)' }}>
+            <span className="min-w-0 font-medium truncate" title={titleLabel} style={{ color: 'var(--fg)' }}>
               {titleLabel}
             </span>
-            <SlotOutlet slotId="titlebar.actions" zone="center" compactError />
+            <div className="app-no-drag flex items-center gap-1 shrink-0 empty:hidden">
+              <SlotOutlet slotId="titlebar.actions" zone="center" compactError />
+            </div>
           </div>
 
-          <div className="flex items-center gap-0.5 app-no-drag shrink-0">
+          <div className="flex items-center gap-1 app-no-drag shrink-0">
             <SlotOutlet slotId="titlebar.actions" zone="right" compactError />
             {splitCount > 1 && (
               <button
                 type="button"
                 onClick={() => void resetLayout()}
-                className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
+                className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface)] cursor-pointer transition-colors"
                 style={{ color: 'var(--muted)' }}
                 title="단일 화면으로 복귀"
               >
@@ -228,17 +230,17 @@ export const App: React.FC = () => {
       <div className="flex-1 min-h-0 flex">
         {showSidebar && (
           <aside
-            className="w-[244px] shrink-0 border-r flex flex-col select-none min-h-0"
+            className="w-[248px] shrink-0 border-r flex flex-col select-none min-h-0"
             style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}
             data-desk-slot="sidebar.section"
           >
-            <div className="px-2.5 pt-2.5 pb-1.5 space-y-0.5 shrink-0">
+            <div className="empty:hidden px-2 pt-2 pb-1.5 space-y-0.5 shrink-0">
               <SlotOutlet slotId="sidebar.section" zone="top" />
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto scroll-thin px-2 pb-3 flex flex-col">
+            <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 pb-3 flex flex-col">
               <SlotOutlet slotId="sidebar.section" zone="body" />
             </div>
-            <div className="p-2 border-t shrink-0 space-y-0.5" style={{ borderColor: 'var(--border)' }}>
+            <div className="px-2 py-1.5 border-t shrink-0 space-y-0.5" style={{ borderColor: 'var(--border)' }}>
               <SlotOutlet slotId="sidebar.section" zone="footer" />
             </div>
           </aside>

@@ -65,7 +65,7 @@ export const themeAppearanceConfigSchema: readonly ConfigFieldSchema[] = [
     label: '라이트 배경색',
     group: '라이트 팔레트',
     type: 'color',
-    defaultValue: '#FFFFFF',
+    defaultValue: '#ffffff',
     keywords: ['색상', '배경', 'light', 'color'],
   },
   {
@@ -73,7 +73,7 @@ export const themeAppearanceConfigSchema: readonly ConfigFieldSchema[] = [
     label: '라이트 전경색',
     group: '라이트 팔레트',
     type: 'color',
-    defaultValue: '#0A0A0C',
+    defaultValue: '#141518',
     keywords: ['색상', '글자색', 'light', 'color'],
   },
   {
@@ -89,7 +89,7 @@ export const themeAppearanceConfigSchema: readonly ConfigFieldSchema[] = [
     label: '다크 배경색',
     group: '다크 팔레트',
     type: 'color',
-    defaultValue: '#111317',
+    defaultValue: '#0f1013',
     keywords: ['다크', '배경', 'dark', 'color'],
   },
   {
@@ -97,7 +97,7 @@ export const themeAppearanceConfigSchema: readonly ConfigFieldSchema[] = [
     label: '다크 전경색',
     group: '다크 팔레트',
     type: 'color',
-    defaultValue: '#EEF1F6',
+    defaultValue: '#f1f3f7',
     keywords: ['다크', '글자색', 'dark', 'color'],
   },
   {

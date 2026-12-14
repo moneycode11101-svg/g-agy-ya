@@ -129,7 +129,7 @@ export const paneWebviewClientManifest: PluginManifest = {
   capabilities: ['electron:webview'],
   configSchema,
   contributes: {
-    slots: ['pane.type', 'titlebar.actions', 'sidebar.section', 'settings.section'],
+    slots: ['pane.type', 'titlebar.actions', 'settings.section'],
     paneTypes: [{ type: 'webview', label: '웹사이트 (브라우저)', icon: 'Globe' }],
     commands: [
       { id: 'pane-webview:new-tab', title: '새 웹사이트 탭 열기', defaultShortcut: 'Mod+T' },
@@ -501,33 +501,16 @@ export const paneWebviewClient: ClientPluginModule = {
     ctx.slots.register('titlebar.actions', {
       id: 'quick-split',
       zone: 'right',
-      order: 20,
+      order: 22,
       Component: () => (
         <button
           type="button"
           onClick={() => ctx.workspace.openTab('webview', { url: getDefaultUrl() }, { split: 'h' })}
-          className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
+          className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag"
           style={{ color: 'var(--muted)' }}
-          title="옆에 웹뷰 분할 열기 (⌘T)"
+          title="오른쪽에 웹뷰 분할 (새 탭: ⌘T)"
         >
-          <Globe size={15} />
-        </button>
-      ),
-    });
-
-    ctx.slots.register('sidebar.section', {
-      id: 'quick-webview',
-      zone: 'top',
-      order: 30,
-      Component: () => (
-        <button
-          type="button"
-          onClick={() => ctx.workspace.openTab('webview', { url: getDefaultUrl() }, { split: 'h' })}
-          className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[13px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
-          style={{ color: 'var(--fg-soft)' }}
-        >
-          <Globe size={14} style={{ color: 'var(--muted)' }} />
-          <span>웹뷰 분할</span>
+          <Globe size={14.5} />
         </button>
       ),
     });

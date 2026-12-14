@@ -211,7 +211,7 @@ const TitlebarUpdateControl: React.FC = () => {
             <button
               type="button"
               onClick={handlePillClick}
-              className="h-[27px] px-3 rounded-full inline-flex items-center gap-1.5 text-[12px] font-semibold cursor-pointer transition-all hover:brightness-95 active:scale-[0.98] whitespace-nowrap shrink-0"
+              className="h-7 app-no-drag px-3 rounded-full inline-flex items-center gap-1.5 text-[12px] font-semibold cursor-pointer transition-all hover:brightness-95 active:scale-[0.98] whitespace-nowrap shrink-0"
               style={{
                 background: 'var(--accent)',
                 color: '#ffffff',
@@ -226,7 +226,7 @@ const TitlebarUpdateControl: React.FC = () => {
             <button
               type="button"
               onClick={handleTogglePopover}
-              className="p-1.5 rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface)] shrink-0"
+              className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag shrink-0"
               style={{ color: open ? 'var(--fg)' : 'var(--muted)' }}
               title="업데이트 상세 · 변경 내역 보기"
               aria-label="업데이트 상세 보기"
@@ -238,7 +238,7 @@ const TitlebarUpdateControl: React.FC = () => {
           <button
             type="button"
             onClick={handleTogglePopover}
-            className="relative p-1.5 rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface)] shrink-0"
+            className="relative h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag shrink-0"
             style={{ color: open ? 'var(--fg)' : 'var(--muted)' }}
             title={hasDismissedPatch ? '대기 중인 업데이트가 있습니다' : '앱 업데이트 확인'}
             aria-label="앱 업데이트 확인"
@@ -246,7 +246,7 @@ const TitlebarUpdateControl: React.FC = () => {
             {isChecking ? (
               <Loader2 size={14} className="animate-spin shrink-0" />
             ) : (
-              <ArrowUpCircle size={15} className="shrink-0" />
+              <ArrowUpCircle size={14.5} className="shrink-0" />
             )}
             {hasDismissedPatch && (
               <span
@@ -604,7 +604,7 @@ export const appUpdaterClient: ClientPluginModule<AppUpdaterConfig> = {
     ctx.slots.register('titlebar.actions', {
       id: 'app-updater-badge',
       zone: 'right',
-      order: 8,
+      order: 5,
       Component: TitlebarUpdateControl,
     });
 

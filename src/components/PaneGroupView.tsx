@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
   Columns2,
   Copy,
   Edit3,
@@ -41,7 +43,11 @@ interface PaneGroupViewProps {
 
 type DropZone = SplitDirection | 'center' | null;
 
+const actionButton = 'h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors';
+
 export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) => {
+  const sidebarOpen = useLayoutStore((s) => s.sidebarOpen);
+  const layout = useLayoutStore((s) => s.layout);
   const groups = useLayoutStore((s) => s.groups);
   const setFocusedGroup = useLayoutStore((s) => s.setFocusedGroup);
   const setActiveTab = useLayoutStore((s) => s.setActiveTab);
@@ -68,18 +74,26 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
   const getEntries = useSlotRegistry((s) => s.getEntries);
   const showMenu = useContextMenuStore((s) => s.showMenu);
 
-  const [newTabOpen, setNewTabOpen] = useState(false);
-  const [newTabQuery, setNewTabQuery] = useState('');
+  const [picker, setPicker] = useState<'new' | 'tabs' | null>(null);
+  const newTabOpen = picker === 'new';
+  const [fadeStart, setFadeStart] = useState(false);
+  const [fadeEnd, setFadeEnd] = useState(false);
+  const [isOverflowing, setIsOverflowing] = useState(false);
+  const showAllTabs = isOverflowing || group.tabs.length > 5;
+  const [pickerQuery, setPickerQuery] = useState('');
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
   const [dropZone, setDropZone] = useState<DropZone>(null);
   const [tabDropTargetId, setTabDropTargetId] = useState<string | null>(null);
 
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
-  const plusSearchRef = useRef<HTMLInputElement | null>(null);
+  const tabsBtnRef = useRef<HTMLButtonElement>(null);
+  const pickerRef = useRef<HTMLDivElement>(null);
+  const stripRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
   const activeTab = group.tabs.find((t) => t.id === group.activeTabId) || group.tabs[0];
+  const activeTabIndex = group.tabs.findIndex((t) => t.id === activeTab?.id);
   const totalGroups = Object.keys(groups).length;
 
   const registeredPanes = useMemo<PaneTypeDefinition[]>(() => {
@@ -89,28 +103,103 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
       .filter((p) => p.type !== 'launcher' && p.showInOmnibox !== false);
   }, [getEntries, paneSlotEntries]);
 
-  useEffect(() => {
-    if (!newTabOpen) return;
-    requestAnimationFrame(() => plusSearchRef.current?.focus());
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (plusBtnRef.current?.parentElement?.contains(target)) return;
-      setNewTabOpen(false);
-      setNewTabQuery('');
+  const measure = useCallback(() => {
+    const strip = stripRef.current;
+    if (!strip) return;
+    const { scrollWidth, clientWidth, scrollLeft } = strip;
+    setFadeStart(scrollLeft > 1);
+    setFadeEnd(scrollWidth - clientWidth - scrollLeft > 1);
+    setIsOverflowing(scrollWidth > clientWidth + 2);
+  }, []);
+
+  useLayoutEffect(() => {
+    const strip = stripRef.current!;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      const max = strip.scrollWidth - strip.clientWidth;
+      if (e.deltaY > 0 ? strip.scrollLeft >= max : strip.scrollLeft <= 0) return;
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? strip.clientWidth : 1;
+      e.preventDefault();
+      strip.scrollLeft += e.deltaY * unit;
     };
+    const observer = new ResizeObserver(measure);
+    observer.observe(strip);
+    strip.addEventListener('scroll', measure);
+    strip.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      observer.disconnect();
+      strip.removeEventListener('scroll', measure);
+      strip.removeEventListener('wheel', onWheel);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    measure();
+  }, [group.tabs, activeTab?.id, measure]);
+
+  useEffect(() => {
+    const strip = stripRef.current;
+    const tab = strip?.children[activeTabIndex];
+    if (!strip || !tab) return;
+    const bounds = strip.getBoundingClientRect();
+    const rect = tab.getBoundingClientRect();
+    if (rect.left >= bounds.left && rect.right <= bounds.right) return;
+    tab.scrollIntoView({
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+      inline: 'nearest',
+      block: 'nearest',
+    });
+  }, [activeTab?.id, activeTabIndex]);
+
+  useLayoutEffect(() => {
+    if (!picker) return;
+    const anchor = newTabOpen ? plusBtnRef.current : tabsBtnRef.current;
+    const popup = pickerRef.current;
+    if (!anchor || !popup) {
+      setPicker(null);
+      return;
+    }
+    const updatePos = () => {
+      const rect = anchor.getBoundingClientRect();
+      const below = window.innerHeight - rect.bottom - 14;
+      const above = rect.top - 14;
+      const flip = below < 320 && above > below;
+      popup.style.maxHeight = Math.max(0, Math.min(420, flip ? above : below)) + 'px';
+      popup.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - popup.offsetWidth - 8)) + 'px';
+      popup.style.top = (flip ? rect.top - 6 - popup.offsetHeight : rect.bottom + 6) + 'px';
+    };
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (!anchor.contains(target) && !popup.contains(target)) setPicker(null);
+    };
+    const closePicker = () => setPicker(null);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setNewTabOpen(false);
-        setNewTabQuery('');
+        e.preventDefault();
+        e.stopPropagation();
+        closePicker();
+        anchor.focus();
+      } else if ((e.metaKey || e.ctrlKey) &&
+        (e.key === ',' || e.key.toLowerCase() === 'k' || (e.shiftKey && e.key.toLowerCase() === 'p'))) {
+        closePicker();
       }
     };
+    updatePos();
+    const observer = new ResizeObserver(updatePos);
+    observer.observe(popup);
+    observer.observe(stripRef.current!);
+    window.addEventListener('resize', updatePos);
     window.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', closePicker);
     return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', updatePos);
       window.removeEventListener('mousedown', onDown);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', closePicker);
     };
-  }, [newTabOpen]);
+  }, [picker, newTabOpen, showAllTabs, sidebarOpen, layout]);
 
   useEffect(() => {
     if (!draggedTab) {
@@ -279,7 +368,20 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
     showMenu(x, y, items);
   };
 
-  const q = newTabQuery.trim();
+  const q = newTabOpen ? pickerQuery.trim() : '';
+  const tabQuery = pickerQuery.trim().toLowerCase();
+  const matchingTabs = picker === 'tabs'
+    ? group.tabs.filter((tab) => tab.title.toLowerCase().includes(tabQuery))
+    : [];
+
+  const selectTab = (tab: PaneTabRecord) => {
+    setPicker(null);
+    setActiveTab(group.id, tab.id);
+    const selected = stripRef.current?.children[group.tabs.indexOf(tab)] as HTMLElement | undefined;
+    selected?.focus({ preventScroll: true });
+    if (tab.id === activeTab?.id) selected?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  };
+
   const qLower = q.toLowerCase();
 
   const omniboxMatches = useMemo(() => {
@@ -303,8 +405,8 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
   }, [qLower, registeredPanes]);
 
   const handleQuickCreate = (paneType: string, init?: Record<string, unknown>) => {
-    setNewTabOpen(false);
-    setNewTabQuery('');
+    setPicker(null);
+    setPickerQuery('');
     addTabToGroup(group.id, paneType, init);
   };
 
@@ -403,7 +505,14 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
       >
         {/* 좌측: 탭 목록 + '+' 동적 옴니박스 피커 */}
         <div className="flex items-center gap-0.5 min-w-0 flex-1">
-          <div className="flex items-center gap-0.5 min-w-0 overflow-x-auto scroll-thin">
+          <div
+            ref={stripRef}
+            role="tablist"
+            aria-label="패인 탭"
+            data-fade-start={fadeStart}
+            data-fade-end={fadeEnd}
+            className="desk-tab-strip flex items-center gap-0.5 min-w-0 p-0.5"
+          >
             {group.tabs.map((tab, idx) => {
               const isActive = tab.id === activeTab?.id;
               const isEditing = editingTabId === tab.id;
@@ -411,10 +520,47 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
               const paneDef = paneTypesMap[tab.paneType];
               const Icon = paneDef?.icon || LayoutGrid;
               const TabBadge = paneDef?.TabBadge;
+              const closeButton = !tab.pinned && !isEditing && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void closeTab(group.id, tab.id);
+                  }}
+                  tabIndex={isActive ? 0 : -1}
+                  className={`h-[18px] w-[18px] inline-flex items-center justify-center rounded hover:bg-[var(--surface-active)] shrink-0 cursor-pointer ${
+                    isActive ? 'ml-auto opacity-55 hover:opacity-100 transition-opacity' : ''
+                  }`}
+                  title="탭 닫기 (⌘W)"
+                >
+                  <X size={11.5} />
+                </button>
+              );
 
               return (
                 <div
                   key={tab.id}
+                  role="tab"
+                  aria-selected={isActive}
+                  aria-label={tab.title}
+                  tabIndex={isActive ? 0 : -1}
+                  data-active={isActive}
+                  data-pinned={Boolean(tab.pinned)}
+                  onKeyDown={(e) => {
+                    if (isEditing || e.target !== e.currentTarget || e.metaKey || e.ctrlKey || e.altKey) return;
+                    const count = group.tabs.length;
+                    let next: number;
+                    switch (e.key) {
+                      case 'ArrowLeft': next = (idx + count - 1) % count; break;
+                      case 'ArrowRight': next = (idx + 1) % count; break;
+                      case 'Home': next = 0; break;
+                      case 'End': next = count - 1; break;
+                      default: return;
+                    }
+                    e.preventDefault();
+                    setActiveTab(group.id, group.tabs[next].id);
+                    (stripRef.current?.children[next] as HTMLElement)?.focus({ preventScroll: true });
+                  }}
                   draggable={!isEditing}
                   onDragStart={(e) => {
                     e.dataTransfer.effectAllowed = 'move';
@@ -449,11 +595,8 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
                     setEditingTitle(tab.title);
                   }}
                   onContextMenu={(e) => openTabContextMenu(e, tab)}
-                  className="group relative flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12px] cursor-pointer max-w-[196px] shrink-0 transition-colors"
+                  className="desk-tab group flex items-center gap-1.5 px-2 rounded-md text-[12px] cursor-pointer transition-colors"
                   style={{
-                    background: isActive ? 'var(--card)' : 'transparent',
-                    color: isActive ? 'var(--fg)' : 'var(--muted)',
-                    boxShadow: isActive ? 'var(--shadow-sm)' : undefined,
                     borderLeft: isDropTarget ? '2px solid var(--accent)' : undefined,
                     opacity: !paneDef && tab.paneType !== CORE_EMPTY_PANE_TYPE ? 0.65 : 1,
                   }}
@@ -485,11 +628,18 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
                           setEditingTabId(null);
                         }
                       }}
-                      className="w-28 bg-transparent outline-none border-b text-[12px] font-medium"
+                      className="min-w-0 flex-1 bg-transparent outline-none border-b text-[12px] font-medium"
                       style={{ borderColor: 'var(--accent)', color: 'var(--fg)' }}
                     />
                   ) : (
-                    <span className="truncate font-medium">{tab.title}</span>
+                    <div className="relative flex-1 min-w-0 flex items-center">
+                      <span className="min-w-0 truncate font-medium">{tab.title}</span>
+                      {!isActive && closeButton && (
+                        <div className="desk-tab-close-overlay absolute right-0 hidden group-hover:flex group-focus-within:flex">
+                          {closeButton}
+                        </div>
+                      )}
+                    </div>
                   )}
 
                   {TabBadge && (
@@ -498,19 +648,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
                     </PluginErrorBoundary>
                   )}
 
-                  {!tab.pinned && !isEditing && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void closeTab(group.id, tab.id);
-                      }}
-                      className="p-0.5 rounded opacity-0 group-hover:opacity-60 hover:!opacity-100 hover:bg-[var(--surface)] cursor-pointer transition-opacity"
-                      title="탭 닫기 (⌘W)"
-                    >
-                      <X size={11} />
-                    </button>
-                  )}
+                  {isActive && closeButton}
                 </div>
               );
             })}
@@ -521,8 +659,12 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
             <button
               ref={plusBtnRef}
               type="button"
-              onClick={() => setNewTabOpen((v) => !v)}
-              className="p-1.5 rounded-lg hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+              aria-expanded={newTabOpen}
+              onClick={() => {
+                setPickerQuery('');
+                setPicker(newTabOpen ? null : 'new');
+              }}
+              className={actionButton}
               style={{
                 color: newTabOpen ? 'var(--fg)' : 'var(--muted)',
                 background: newTabOpen ? 'var(--surface-active)' : undefined,
@@ -532,89 +674,149 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
             >
               <Plus size={14} />
             </button>
+          </div>
+          {showAllTabs && (
+            <button
+              ref={tabsBtnRef}
+              type="button"
+              title="전체 탭"
+              aria-label={`전체 탭 ${group.tabs.length}개`}
+              aria-expanded={picker === 'tabs'}
+              className="h-7 px-1.5 inline-flex items-center gap-0.5 rounded-md text-[11px] num text-[var(--muted)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)] cursor-pointer transition-colors shrink-0"
+              onClick={() => {
+                setPickerQuery('');
+                setPicker(picker === 'tabs' ? null : 'tabs');
+              }}
+            >
+              <span>{group.tabs.length}</span>
+              <ChevronDown size={12} />
+            </button>
+          )}
 
-            {newTabOpen && (
-              <div
-                className="absolute top-full left-0 mt-1.5 w-[276px] rounded-xl border p-1.5 z-[90] space-y-1"
-                style={{
-                  background: 'var(--card)',
-                  borderColor: 'var(--border-strong)',
-                  boxShadow: 'var(--shadow-popover)',
-                }}
-              >
-                <form onSubmit={handleNewTabOmniboxSubmit}>
-                  <div
-                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs"
-                    style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
-                  >
-                    <Search size={12} style={{ color: 'var(--muted)' }} className="shrink-0" />
-                    <input
-                      ref={plusSearchRef}
-                      type="text"
-                      value={newTabQuery}
-                      onChange={(e) => setNewTabQuery(e.target.value)}
-                      placeholder="URL 또는 패인 플러그인 검색..."
-                      className="w-full bg-transparent outline-none text-[12px]"
-                      style={{ color: 'var(--fg)' }}
-                    />
-                  </div>
-                </form>
+          {picker && createPortal(
+            <div
+              key={picker}
+              ref={pickerRef}
+              role="dialog"
+              aria-label={newTabOpen ? '새 탭' : '전체 탭'}
+              className="fixed w-[276px] max-w-[calc(100vw-16px)] overflow-y-auto scroll-thin rounded-xl border p-1.5 z-40 space-y-1"
+              style={{
+                background: 'var(--card)',
+                borderColor: 'var(--border-strong)',
+                boxShadow: 'var(--shadow-popover)',
+              }}
+            >
+              <form onSubmit={newTabOpen ? handleNewTabOmniboxSubmit : (e) => {
+                e.preventDefault();
+                if (matchingTabs[0]) selectTab(matchingTabs[0]);
+              }}>
+                <div
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs"
+                  style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                >
+                  <Search size={12} style={{ color: 'var(--muted)' }} className="shrink-0" />
+                  <input
+                    autoFocus
+                    type="text"
+                    value={pickerQuery}
+                    onChange={(e) => setPickerQuery(e.target.value)}
+                    placeholder={newTabOpen ? 'URL 또는 패인 플러그인 검색...' : '전체 탭 검색...'}
+                    className="w-full bg-transparent outline-none text-[12px]"
+                    style={{ color: 'var(--fg)' }}
+                  />
+                </div>
+              </form>
 
-                {omniboxMatches.length > 0 && (
-                  <div className="space-y-0.5 pt-0.5">
-                    {omniboxMatches.slice(0, 3).map((m) => {
-                      const Icon = m.pane.icon;
-                      return (
-                        <button
-                          key={`match:${m.pane.type}:${m.label}`}
-                          type="button"
-                          onClick={() => handleQuickCreate(m.pane.type, m.init)}
-                          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[12px] text-left cursor-pointer hover:bg-[var(--surface)]"
-                        >
-                          <span className="flex items-center gap-2 min-w-0">
-                            <span style={{ color: 'var(--accent)' }} className="shrink-0">
-                              <Icon size={13} />
-                            </span>
-                            <span className="truncate">{m.label}</span>
-                          </span>
-                          <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--muted)' }}>
-                            ↵
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
+              {omniboxMatches.length > 0 && (
                 <div className="space-y-0.5 pt-0.5">
-                  {filteredQuickPanes.map((pane) => {
-                    const Icon = pane.icon;
+                  {omniboxMatches.slice(0, 3).map((m) => {
+                    const Icon = m.pane.icon;
                     return (
                       <button
-                        key={pane.type}
+                        key={`match:${m.pane.type}:${m.label}`}
                         type="button"
-                        onClick={() => handleQuickCreate(pane.type)}
-                        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[12.5px] text-left cursor-pointer hover:bg-[var(--surface)]"
-                        style={{ color: 'var(--fg)' }}
+                        onClick={() => handleQuickCreate(m.pane.type, m.init)}
+                        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[12px] text-left cursor-pointer hover:bg-[var(--surface)]"
                       >
                         <span className="flex items-center gap-2 min-w-0">
-                          <span style={{ color: 'var(--muted)' }} className="shrink-0">
+                          <span style={{ color: 'var(--accent)' }} className="shrink-0">
                             <Icon size={13} />
                           </span>
-                          <span className="truncate">{pane.label}</span>
+                          <span className="truncate">{m.label}</span>
                         </span>
-                        {pane.shortcut && (
-                          <span className="text-[11px] font-mono shrink-0" style={{ color: 'var(--muted)' }}>
-                            {pane.shortcut}
-                          </span>
-                        )}
+                        <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--muted)' }}>
+                          ↵
+                        </span>
                       </button>
                     );
                   })}
                 </div>
+              )}
+
+              <div className="space-y-0.5 pt-0.5">
+                {!newTabOpen && matchingTabs.length === 0 && (
+                  <p className="p-2 text-xs text-[var(--muted)]">일치하는 탭이 없습니다.</p>
+                )}
+                {matchingTabs.map((tab) => {
+                  const Icon = paneTypesMap[tab.paneType]?.icon || LayoutGrid;
+                  return (
+                    <div
+                      key={tab.id}
+                      className="flex items-center rounded-md px-1 text-xs hover:bg-[var(--surface)]"
+                      style={{ background: tab.id === activeTab?.id ? 'var(--surface-active)' : undefined }}
+                    >
+                      <button
+                        type="button"
+                        className="flex items-center gap-2 flex-1 min-w-0 h-7 px-1 cursor-pointer"
+                        aria-current={tab.id === activeTab?.id}
+                        onClick={() => selectTab(tab)}
+                      >
+                        <span className="shrink-0"><Icon size={13} /></span>
+                        <span className="truncate">{tab.title}</span>
+                      </button>
+                      {tab.pinned ? (
+                        <Pin size={12} aria-label="고정됨" className="mx-2 text-[var(--muted)]" />
+                      ) : (
+                        <button
+                          type="button"
+                          className={actionButton}
+                          aria-label={`${tab.title} 닫기`}
+                          onClick={() => void closeTab(group.id, tab.id)}
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {newTabOpen && filteredQuickPanes.map((pane) => {
+                  const Icon = pane.icon;
+                  return (
+                    <button
+                      key={pane.type}
+                      type="button"
+                      onClick={() => handleQuickCreate(pane.type)}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[12.5px] text-left cursor-pointer hover:bg-[var(--surface)]"
+                      style={{ color: 'var(--fg)' }}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span style={{ color: 'var(--muted)' }} className="shrink-0">
+                          <Icon size={13} />
+                        </span>
+                        <span className="truncate">{pane.label}</span>
+                      </span>
+                      {pane.shortcut && (
+                        <span className="text-[11px] font-mono shrink-0" style={{ color: 'var(--muted)' }}>
+                          {pane.shortcut}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
-            )}
-          </div>
+            </div>,
+            document.body
+          )}
         </div>
 
         {/* 우측: 플러그인 탭바 액션 슬롯 + 분할 버튼 + '⋯' 창 작업 메뉴 */}
@@ -623,7 +825,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
           <button
             type="button"
             onClick={() => splitGroup(group.id, 'h')}
-            className="p-1.5 rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+            className={actionButton}
             style={{ color: 'var(--muted)' }}
             title="오른쪽으로 분할 (⌘D)"
           >
@@ -632,7 +834,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
           <button
             type="button"
             onClick={() => splitGroup(group.id, 'v')}
-            className="p-1.5 rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+            className={actionButton}
             style={{ color: 'var(--muted)' }}
             title="아래로 분할 (⌘⇧D)"
           >
@@ -644,7 +846,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
               const r = e.currentTarget.getBoundingClientRect();
               openPaneActionsMenu(r.right - 210, r.bottom + 4);
             }}
-            className="p-1.5 rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+            className={actionButton}
             style={{ color: 'var(--muted)' }}
             title="창 작업"
             aria-label="창 작업"
