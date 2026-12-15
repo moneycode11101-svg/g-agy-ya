@@ -1,96 +1,24 @@
 <div align="center">
-
-<img src="assets/icon.png" alt="g-agy-ya icon" width="88" />
-
-# 제제이야 (`g-agy-ya`)
-
-**순정 Antigravity(`agy`)에 토큰밴드 하나 달려는데 그것조차 못 만들게 막혀 있어서, 답답해서 직접 만든 AI 작업 앱.**
-
-[한국어](README.md) · [English](README.en.md) · [패치노트 (CHANGELOG)](CHANGELOG.md)
-
-[![v0.3.0](https://img.shields.io/badge/release-v0.3.0-6554c0.svg)](CHANGELOG.md)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Zero Telemetry](https://img.shields.io/badge/Telemetry-0%25-16a34a.svg)](#faq)
-
+  <img src="assets/icon.png" alt="g-agy-ya" width="96" />
+  <h1>제제이야 · g-agy-ya</h1>
+  <p><strong>세 개의 AI 에이전트를 한 팀으로.</strong></p>
+  <p>Antigravity · Claude Code · Codex를 한 창에서 협업시키고,<br />
+  토큰과 사용 한도까지 관리하는 오픈소스 데스크톱 워크스페이스.</p>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.3.0-6554c0?style=flat-square" alt="v0.3.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/telemetry-none-16a34a?style=flat-square" alt="No telemetry" />
+  <p><a href="README.en.md">English</a> · <a href="#quick-start">빠른 시작</a> · <a href="CHANGELOG.md">변경 이력</a> · <a href="https://github.com/moneycode11101-svg/g-agy-ya/issues">Issues</a></p>
 </div>
 
-## 왜 만들었나요?
+<img src="docs/demos/split-workspace.gif" alt="에이전트 채팅, 브라우저, 터미널을 자유롭게 분할하는 제제이야" width="100%" />
 
-“방금 그 도구가 토큰을 얼마나 썼지? 이 대화, 끝까지 갈 수 있을까?” 처음엔 채팅창 위에서 딱 이 두 가지만 보고 싶었습니다.
+**멀티모델 병렬 위임 · 쿼타 최적화 · 세션 복구 · 플러그인 기반 무한 분할**
 
-이왕 직접 만드는 김에 반중력·Claude·Codex를 한 창에 모았습니다. 이제는 한쪽에서 코드를 고치고, 옆에서 결과를 띄워 보고, 이상한 부분을 바로 짚어 AI에게 다시 보냅니다. 토큰밴드가 필요 없는 날엔요? 스위치 하나로 끄면 됩니다.
+<a id="quick-start"></a>
 
-## 주요 변경 요약 · v0.3.0 하이라이트
+## 빠른 시작
 
-- **긴 대화 이어가기** — 3사 자동 압축과 한도 초기화 후 재개를 지원합니다. 기존 세션을 열 수 없을 때 몰래 빈 대화로 바꾸지 않습니다.
-- **협업 흐름 따라가기** — 세션마다 협업 방식을 고르고, 사이드바에서 리드가 누구에게 일을 맡겼는지 확인합니다.
-- **리뷰와 정리** — 웹 요소·콘솔 출력·diff 코멘트를 대화로 보내고, 리뷰가 끝나면 고정 탭만 남겨 한 번에 정리합니다.
-
-[전체 누적 패치노트 보기 (CHANGELOG.md)](CHANGELOG.md)
-
-## 핵심 기능
-
-### 1. 실시간 토큰 밴드와 3사 통합 한도 보드 · `⌘⇧U`
-
-입력창 바로 위에서 **컨텍스트 사용량, 캐시 적중률, 생성 속도(`tok/s`), 압축 상태**를 봅니다. 토큰이 갑자기 늘었다면 밴드를 펼쳐 최근 턴과 도구별 토큰 증분을 확인하세요.
-
-`⌘⇧U`로 반중력·Claude Code·Codex의 5시간·주간 한도를 나란히 비교합니다. **잔여량이 20% 이하**인 구간은 경고로 표시합니다.
-
-<img src="docs/demos/token-band.gif" alt="실시간 토큰 밴드를 펼쳐 3사 한도 비교하기" width="100%" />
-
-### 2. 멀티모델 허브와 L3 멀티모델 오케스트레이터 · `⌘⇧O`
-
-**반중력(`agy`) · Claude Code(`claude`, Agent SDK 0.3.346) · OpenAI Codex(`codex`)**를 한 앱에서 씁니다. 모델과 추론 강도를 고르고, 세 대화를 나란히 띄워 답을 직접 비교해도 됩니다.
-
-- **세션별 협업 모드** — `단독`은 직접 답하고, `효율`은 필요한 일만 나눠 맡기고, `성능`은 결과의 품질을 우선합니다. 협업 중 **문샷**을 켜면 워커 하나가 다른 가설을 병렬로 시험합니다.
-- **쿼타 옵티마이저** — 여러 계정의 남은 한도를 고려해 위임 작업을 자동 분산합니다. `⌘⇧O`에서 내장 **14-Way 벤치마크** 순위표와 파레토 맵, 실행 중인 워커를 확인하세요.
-- **사이드바** — 폴더별로 찾을 때는 `프로젝트`, 리드와 하위 세션을 따라갈 때는 `오케 계층`을 선택하세요. `리드만`으로 목록을 줄이고 `막힘 자동펼침`으로 확인이 필요한 가지를 펼칩니다.
-
-<img src="docs/demos/multi-model.gif" alt="모델과 추론 강도 선택 및 3사 대화 나란히 보기" width="100%" />
-
-### 3. 3사 자동 컨텍스트 압축과 복구 · 대화 맥락 보존
-
-- **대화가 길어지면** AGY·Claude·Codex에서 자동 압축과 유휴 압축을 설정할 수 있습니다. 컨텍스트 초과로 중단된 작업은 압축 성공을 확인한 뒤 같은 세션에서 자동으로 이어갑니다.
-- **5시간 한도에 걸리면** 한도 거절과 초기화 시각이 모두 확인된 경우에만 자동 재개를 예약합니다. 새 메시지를 보내거나 취소하면 예약이 풀립니다.
-- **앱과 CLI를 오갈 때** 최신 대화 기록(트랜스크립트)을 자동으로 동기화합니다. 재개에 실패해도 조용히 새 세션으로 초기화하지 않습니다. 반중력 데스크톱 앱 전용 대화는 CLI로 억지로 열지 않고 원래 앱에서 이어가도록 안내합니다.
-
-### 4. 무한 분할 워크스페이스와 탭 일괄 닫기
-
-T3 Code와 Mixdog의 패턴을 참고해 플로팅 필 탭바, 간결한 타이틀바, 차분한 사이드바로 정돈했습니다. `⌘D`로 오른쪽, `⌘⇧D`로 아래쪽을 계속 나누거나 탭을 다른 창 가장자리로 끌어 도킹하세요.
-
-- **내장 브라우저(`⌘T`)** — Google에서 시작해 Gemini, AI Studio, GitHub, `localhost:3000`, `localhost:5173`으로 바로 이동합니다. 화면에서 문제 요소를 찍거나 콘솔 출력을 골라 리뷰에 첨부하세요.
-- **내장 터미널(`⌘⇧T`)과 Git Diff(`⌘⇧G`)** — 옆에서 개발 서버를 띄우고, 워킹트리 변경 사항을 보며 diff에 코멘트를 남깁니다.
-- **탭 정리** — `⌘⇧W`는 현재 분할 창의 탭을 일괄 닫습니다. 탭 메뉴에서는 전체·다른 탭·오른쪽 탭 중 골라 닫을 수 있습니다. 일괄 닫기에서는 고정 탭을 남깁니다.
-
-<img src="docs/demos/split-workspace.gif" alt="브라우저와 터미널 탭을 끌어 네 칸으로 나누기" width="100%" />
-
-### 5. 세션 간 협업과 아티팩트 뷰어 · 인터랙티브 HTML
-
-- **잠깐 다른 게 궁금할 때** — `/btw` 뒤에 짧은 질문을 적으면 본 대화에 남기지 않고 따로 묻습니다.
-- **다른 세션과 일할 때** — `start_session`으로 새 세션을 시작하고 피어 디렉토리에서 연결된 세션을 찾아 메시지를 주고받습니다. 사이드바의 대화를 입력창으로 끌어 멘션하거나 웹 링크를 칩으로 첨부하세요.
-- **결과를 확인할 때** — 채팅 속 이미지는 클릭하면 라이트박스로 커집니다. 코드와 문서는 오른쪽 파일 뷰어(`pane-artifact`)에서 열립니다. 마크다운 미리보기와 원본을 전환하고, 파일이 바뀌면 갱신된 내용을 바로 봅니다.
-- **직접 조작해 볼 때** — 번들 플러그인 `generative-ui`가 에이전트에 HTML 위젯 작성법을 알려줍니다. 답변의 `<agent-embed>`는 로컬 HTML을 채팅 안에서 조작할 수 있게 렌더링합니다.
-
-<img src="docs/demos/chat-image-lightbox.gif" alt="채팅의 인라인 이미지를 라이트박스로 확대하기" width="100%" />
-
-### 6. 모든 기능이 플러그인 · 반중력 SSD 보호
-
-**UI X-Ray(`⌘⇧X`)**로 화면 각 부분을 담당하는 플러그인을 찾고, **통창 플러그인 스튜디오(`⌘⇧P`)**에서 재시작 없이 켜고 끕니다. 직접 만들어 보고 싶다면 [샘플 플러그인](examples/sample-focus-timer)을 마운트해 보세요.
-
-<img src="docs/demos/plugin-philosophy.gif" alt="UI X-Ray로 토큰밴드를 찾아 스튜디오에서 끄고 켜기" width="100%" />
-
-- **반중력 기본 번들 3종** — [`korean-pack`](bundled-plugins/korean-pack), [`token-band`](bundled-plugins/token-band), [`generative-ui`](bundled-plugins/generative-ui). 다시 설치하려면 `npm run install:plugins`를 실행하세요.
-- **원클릭 인앱 업데이트(`app-updater`)** — Git으로 설치했다면 상단 업데이트 배지에서 최신 패치 적용부터 빌드와 재시작까지 진행합니다.
-- **디스크 쓰기 줄이기** — 연속 저장은 디바운스로 묶고, 변경이 없으면 쓰지 않습니다. 반중력 앱 DB는 `sqlite3 -readonly`로 조회합니다.
-- **로그 폭주 경보** — `taskLogHealth`가 활성 세션의 `task-*.log`를 읽기 전용으로 감시합니다. 급격한 증가나 반복적인 잘라내기·재작성(`O_TRUNC` 패턴)이 의심되면 경고만 띄우고 로그를 건드리지 않습니다.
-
-## 설치 및 실행
-
-**Node.js 22+**와 사용할 공식 CLI 하나 이상을 준비하고 로그인하세요. 셋을 다 설치할 필요는 없습니다. 내장 터미널에는 `python3`가 필요합니다.
-
-- Antigravity: `agy`
-- Claude Code: `npm install -g @anthropic-ai/claude-code`
-- OpenAI Codex: `npm install -g @openai/codex`
+Node.js 22+와 사용할 공식 CLI 하나 이상을 설치하고 로그인하세요. 내장 터미널 사용 시 `python3`가 필요합니다.
 
 ```bash
 git clone https://github.com/moneycode11101-svg/g-agy-ya.git
@@ -98,43 +26,97 @@ cd g-agy-ya
 npm install && npm start
 ```
 
-개발 모드로 실행하려면 `npm run dev`를 쓰세요.
+| 에이전트 | CLI |
+| --- | --- |
+| Antigravity | `agy` |
+| Claude Code | `npm install -g @anthropic-ai/claude-code` |
+| OpenAI Codex | `npm install -g @openai/codex` |
 
-## 자주 쓰는 단축키
+셋을 모두 설치할 필요는 없습니다. 기존 CLI 계정과 서비스 한도가 그대로 적용됩니다.
 
-| macOS | 하는 일 |
-| :--- | :--- |
-| `⌘N` | 새 대화 |
-| `⌘W` | 현재 탭 닫기 |
-| `⌘⇧W` | 현재 창의 고정되지 않은 탭 모두 닫기 |
+## 핵심 기능
+
+### 1. 에이전트가 에이전트를 부린다
+
+<img src="docs/demos/multi-model.gif" alt="세 프로바이더의 모델과 추론 강도를 선택하고 나란히 사용" width="100%" />
+
+로컬 MCP 기반 L3 오케스트레이터로 에이전트 간 협업을 제어합니다.
+
+| 모드 | 동작 |
+| --- | --- |
+| 단독 | 선택한 에이전트가 직접 처리 |
+| 효율 | 필요한 작업만 위임 |
+| 성능 | 결과의 품질을 우선해 협업 |
+
+**Moonshot**을 켜면 별도의 워커가 대안 가설을 병렬로 탐색합니다. **Quota Optimizer**는 계정별 잔여 한도를 고려해 위임하고, 오케스트레이션 화면(`⌘⇧O`)에서는 14개 조합의 내장 벤치마크·파레토 맵·실행 중인 워커를 확인할 수 있습니다. 사이드바의 오케 계층으로 리드와 워커의 관계, 막힌 작업까지 추적하세요.
+
+### 2. 토큰부터 세션 복구까지
+
+<img src="docs/demos/token-band.gif" alt="실시간 토큰 밴드와 통합 사용 한도 보드" width="100%" />
+
+- **Token Band** — 컨텍스트 사용량, 캐시 적중률, 생성 속도(`tok/s`), 턴·도구별 토큰 증분과 압축 상태를 실시간으로 표시합니다.
+- **통합 한도 보드** (`⌘⇧U`) — 세 프로바이더의 5시간·주간 한도를 비교하고 잔여량 20% 이하를 경고합니다.
+- **Context Recovery** — 세 프로바이더의 자동·유휴 압축과 컨텍스트 초과 시 복구를 지원합니다. 압축 성공 후 같은 세션에서 작업을 이어가며, 재개 실패를 빈 대화로 숨기지 않습니다.
+- **Limit Auto-Resume** — 한도 거절과 초기화 시각이 확인되면 자동 재개를 예약합니다. 앱과 CLI 간 최신 대화 기록도 동기화합니다.
+
+### 3. 코드 작성부터 결과 검토까지 한 창에서
+
+| 기능 | 활용 |
+| --- | --- |
+| 무한 분할 · 탭 도킹 | 채팅을 옆으로, 브라우저를 아래로. 작업에 맞춰 배치 |
+| 브라우저 · PTY 터미널 | 개발 서버 실행, 결과 미리보기, 웹 요소·콘솔 출력을 리뷰에 첨부 |
+| Git Diff · 워크트리 | 변경 코드 확인 및 줄 단위 코멘트 |
+| 세션 협업 | `start_session`, 피어 메시징, 대화 멘션, 별도 `/btw` 질문 |
+| 아티팩트 · Generative UI | 코드·Markdown 미리보기, 이미지 확대, 채팅 안에서 인터랙티브 HTML 실행 |
+
+### 4. 앱 자체가 플러그인 플랫폼
+
+<img src="docs/demos/plugin-philosophy.gif" alt="UI X-Ray로 화면의 플러그인을 확인하고 Plugin Studio에서 전환" width="100%" />
+
+**UI X-Ray** (`⌘⇧X`)로 화면의 각 부분을 어떤 플러그인이 담당하는지 확인하고, **Plugin Studio** (`⌘⇧P`)에서 재시작 없이 켜고 끕니다. [샘플 플러그인](examples/sample-focus-timer)으로 직접 확장할 수도 있습니다.
+
+기본 제공 플러그인: [Korean Pack](bundled-plugins/korean-pack) · [Token Band](bundled-plugins/token-band) · [Generative UI](bundled-plugins/generative-ui)
+
+## v0.3.0 · 2026-12-14
+
+세션 맥락 보존 · 최신 기록 동기화 · 오케스트레이션 계층 · 고정 탭 보호 · Antigravity 로그 폭증 감시 및 디스크 쓰기 완화. 자동화 테스트 **136 → 328개**.
+
+[전체 변경 이력 →](CHANGELOG.md)
+
+<details>
+<summary><strong>macOS 단축키</strong></summary>
+
+| 단축키 | 동작 |
+| --- | --- |
+| `⌘N` / `⌘W` | 새 채팅 / 현재 탭 닫기 |
 | `⌘D` / `⌘⇧D` | 오른쪽 / 아래로 분할 |
-| `⌘T` / `⌘⇧T` | 브라우저 / 터미널 탭 열기 |
-| `⌘⇧G` | Git Diff 열기 |
-| `⌘⇧U` | 3사 통합 한도 보드 |
-| `⌘⇧O` | 멀티모델 오케스트레이터 |
-| `⌘⇧P` | 플러그인 스튜디오 |
-| `⌘⇧X` | UI X-Ray 켜기 / 끄기 |
-| `⌘B` | 사이드바 열기 / 닫기 |
-| `⌘K` | 커맨드 팔레트 |
-| `⌘,` | 설정 |
-| `⌘⇧N` | 새 프로젝트 |
+| `⌘T` / `⌘⇧T` / `⌘⇧G` | 브라우저 / 터미널 / Git Diff |
+| `⌘⇧U` / `⌘⇧O` | 한도 보드 / 오케스트레이터 |
+| `⌘⇧P` / `⌘⇧X` | Plugin Studio / UI X-Ray |
+| `⌘⇧W` | 현재 분할 창의 비고정 탭 모두 닫기 |
+| `⌘K` / `⌘B` / `⌘,` / `⌘⇧N` | 커맨드 팔레트 / 사이드바 / 설정 / 새 프로젝트 |
 
-<a id="faq"></a>
+</details>
 
-## 자주 묻는 것 (FAQ)
+<details>
+<summary><strong>개발 및 업데이트</strong></summary>
 
-**별도 API 키를 등록해야 하나요?**
+Electron · React · TypeScript · Vite 기반입니다.
 
-기존 공식 CLI 로그인을 그대로 쓸 수 있습니다. 사용할 서비스의 계정과 한도가 적용됩니다.
+```bash
+npm run dev              # 개발 모드
+npm test                 # 자동화 테스트
+npm run install:plugins  # 번들 플러그인 재설치
+```
 
-**제로 텔레메트리면 대화도 컴퓨터 밖으로 나가지 않나요?**
+Git으로 설치했다면 `app-updater`를 통해 인앱 업데이트를 사용할 수 있습니다. 자동 확인을 끄려면 Plugin Studio에서 해당 플러그인을 비활성화하세요.
 
-아닙니다. 제제이야는 사용 행태를 추적하거나 자체 서버로 대화를 중계하지 않습니다. 다만 모델에 보낸 질문과 첨부 내용은 해당 서비스에서 처리하고, 업데이트 확인 시에는 GitHub에 접속합니다.
+</details>
 
-**업데이트 자동 확인을 끌 수 있나요?**
+## 프라이버시 & 라이선스
 
-네. 플러그인 스튜디오에서 `app-updater`를 끄면 됩니다.
+앱 자체의 사용 추적이나 자체 서버를 통한 대화 중계는 없습니다. 모델에 전송하는 프롬프트와 첨부는 해당 서비스에서 처리되며, 업데이트 확인은 GitHub에 접속합니다.
 
-## 라이선스
+독립적인 오픈소스 프로젝트이며 Google, Anthropic, OpenAI의 공식 앱이 아닙니다. [MIT License](LICENSE)
 
-[MIT License](LICENSE)
+프로젝트가 유용하다면 GitHub에 Star를 남겨주세요. 버그와 기능 제안은 [Issues](https://github.com/moneycode11101-svg/g-agy-ya/issues)에서 환영합니다.
