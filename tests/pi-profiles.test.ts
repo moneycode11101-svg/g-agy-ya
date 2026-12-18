@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { credentials, prepareInput, toolPolicy, trimDuplicateMedia } from '../electron/plugins/agent-pi/worker.mjs';
+import { createServer } from 'node:net';
+import { callbackAvailable, credentials, prepareInput, toolPolicy, trimDuplicateMedia } from '../electron/plugins/agent-pi/worker.mjs';
 import { PiAccounts, type Subscription } from '../electron/plugins/agent-pi/accounts';
 import { PiBridge } from '../electron/plugins/agent-pi/bridge';
 import { listPiSessions, loadPiSession, sessionsDir } from '../electron/plugins/agent-pi/history';
@@ -95,7 +96,7 @@ test('Pi login cancels, retries the same name, and ignores results from the old 
   children[0].output({ type: 'save', credential: subscription('wrong') });
   children[0].emit('exit');
   assert.equal(accounts.list().length, 0);
-  children[1].output({ type: 'browser', url: 'https://auth.openai.com/oauth/authorize' });
+  children[1].output({ type: 'browser', url: 'https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback' });
   children[1].output({ type: 'save', credential: subscription('correct') });
   const result = await retry;
   assert.ok(result.ok && result.profileId);
@@ -105,6 +106,28 @@ test('Pi login cancels, retries the same name, and ignores results from the old 
   assert.equal((await rejected).ok, false);
   assert.equal(urls.length, 1);
   assert.equal(accounts.read(result.profileId).accountId, 'correct');
+});
+
+test('busy Pi callback keeps the browser closed and permits retry with the same profile name', async t => {
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => { if (server.listening) server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  assert.equal(await callbackAvailable(addr.port), false);
+  const { bridge, children, accounts, urls } = fixture(t);
+  const result = bridge.startLogin('studio');
+  children[0].output({ type: 'callback_unavailable' });
+  assert.match((await result).error!, /1455/);
+  assert.equal(urls.length, 0);
+  assert.equal(accounts.list().length, 0);
+  await new Promise<void>(resolve => server.close(() => resolve()));
+  assert.equal(await callbackAvailable(addr.port), true);
+  const retry = bridge.startLogin('studio');
+  children[1].output({ type: 'browser', url: 'https://auth.openai.com/oauth/authorize?redirect_uri=https://invalid.example' });
+  assert.equal((await retry).ok, false);
+  assert.equal(urls.length, 0);
+  assert.equal(accounts.list().length, 0);
 });
 
 test('three Pi profiles start on demand, isolate events and route steering, permission and cancellation per tab', async t => {

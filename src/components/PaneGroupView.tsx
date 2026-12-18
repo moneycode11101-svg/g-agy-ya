@@ -675,7 +675,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
                       style={{ borderColor: 'var(--accent)', color: 'var(--fg)' }}
                     />
                   ) : (
-                    <div className="relative flex-1 min-w-0 flex items-center">
+                    <div className="relative flex-auto min-w-0 flex items-center">
                       <span className="min-w-0 truncate font-medium">{tab.title}</span>
                       {!isActive && closeButton && (
                         <div className="desk-tab-close-overlay absolute right-0 hidden group-hover:flex group-focus-within:flex">

@@ -86,11 +86,12 @@ Use **UI X-Ray (`⌘⇧X`)** to see which plugin owns each part of the screen. S
 
 ## Install and Run
 
-Install **Node.js 22+** and sign in to at least one official CLI. You don’t need all three. The embedded terminal requires `python3`.
+Install Node.js 22 or later and the engine you plan to use. Pi requires Node.js 22.19 or later. The embedded terminal requires `python3`.
 
 - Antigravity: `agy`
 - Claude Code: `npm install -g @anthropic-ai/claude-code`
-- OpenAI Codex: `npm install -g @openai/codex`
+- Install Codex CLI with `npm install -g @openai/codex`.
+- Install the Pi SDK with `npm install -g @earendil-works/pi-coding-agent`. Tested with 1.10.0.
 
 ```bash
 git clone https://github.com/moneycode11101-svg/g-agy-ya.git
@@ -99,6 +100,21 @@ npm install && npm start
 ```
 
 For development, use `npm run dev`.
+
+### Accounts and new tabs
+
+Open Account Management at startup or from the top right. Choose an engine, a profile, a working folder and how to send follow-ups. Start a profile name with a letter or digit and use up to 32 ASCII letters, digits, underscores or hyphens. Check the account in the browser when signing in. You can reuse the name after cancelling.
+
+- **Codex** uses a separate `CODEX_HOME` under `~/.codex-workers/<name>` for each managed account. Older conversations without a profile use their original default home.
+- **Pi** signs in separately with your ChatGPT subscription. The app encrypts credentials using OS-backed storage and keeps transcripts in per-account directories. Transcripts can contain prompts and images. Leave CLI authentication files in place. Unlock your keychain before signing in and finish other logins using port 1455 first.
+- **Parallel work** uses a separate tab for each account. Choose the profile above the composer before the first message locks it to that tab. Use separate worktrees for concurrent edits to the same files.
+- **Queue** sends one follow-up after each completed reply. While a turn is running, force a message into the queue with `⌘Enter`, or `⌘⇧Enter` if you use `⌘Enter` to send. Drafts and queued messages last only for the current app session.
+
+### Pi context and media
+
+Click the usage indicator for the context size and auto-compaction threshold. `/compact` requests a summary and may consume subscription usage. The post-compaction size is an estimate until the next reply. Pi supports direct chats. Shell commands require approval each time and run with your OS user permissions.
+
+For optional media tools, install the local `mm-pi-media` extension with `pi install /path/to/mm/pi-media` and install FFmpeg and ffprobe. Check the setup in Account Management. Attach a clip inside your working directory and ask GPT-6.3 Astra to compare lip sync over a short interval. `video_read` samples frames and `audio_read` sends source audio. Specify a time range for long clips.
 
 ## Common Shortcuts
 
@@ -125,7 +141,7 @@ For development, use `npm run dev`.
 
 **Do I need a separate API key?**
 
-You can use your existing CLI sign-in. The provider’s account limits still apply.
+The official CLIs use their own sign-ins. Pi uses the ChatGPT subscription you connect in Account Management.
 
 **Does zero telemetry mean my chats stay on my computer?**
 

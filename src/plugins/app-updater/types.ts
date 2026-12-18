@@ -30,6 +30,7 @@ export interface AppUpdaterStateSnapshot {
   readonly remoteSha: string | null;
   readonly latestVersion: string | null;
   readonly aheadCount: number;
+  readonly localOnlyCount?: number;
   readonly commits: UpdateCommitItem[];
   readonly releaseNotes: string | null;
   readonly releaseUrl: string;
@@ -40,6 +41,18 @@ export interface AppUpdaterStateSnapshot {
   readonly error: string | null;
   readonly lastCheckedAt: string | null;
   readonly dismissedRemoteKey: string | null;
+}
+
+export function compareCounts(text: string) {
+  const match = /^(\d+)\s+(\d+)$/.exec(text.trim());
+  if (!match) throw new Error('로컬과 원격의 변경 내역을 비교할 수 없습니다.');
+  return { localOnlyCount: Number(match[1]), aheadCount: Number(match[2]) };
+}
+
+export function manualUpdateReason(state: Pick<AppUpdaterStateSnapshot, 'mode' | 'status' | 'updateSource' | 'localOnlyCount' | 'dirtyWorkingTree'> | null) {
+  if (state?.mode !== 'git' || state.status !== 'update-available' || state.updateSource !== 'remote') return;
+  if (state.localOnlyCount) return `로컬에만 있는 커밋이 ${state.localOnlyCount}개입니다. 원격 변경 사항을 적용하려면 직접 병합해야 합니다.`;
+  if (state.dirtyWorkingTree) return '수정 중인 파일이 있습니다. 로컬 변경 사항을 정리한 뒤 업데이트를 다시 확인하세요.';
 }
 
 export interface AppUpdaterConfig extends Record<string, unknown> {

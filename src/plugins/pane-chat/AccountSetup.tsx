@@ -22,9 +22,15 @@ const steps = [
   { icon: SlidersHorizontal, name: '채팅 기본값', title: '새 탭을 내 방식대로' },
 ];
 
+function displayPath(value: string) {
+  const home = window.deskKernel?.env.homeDir;
+  if (!home) return value;
+  return value === home ? '~' : value.startsWith(home + '/') ? '~' + value.slice(home.length) : value;
+}
+
 function Diagnostics({ status }: { status?: PiStatus }) {
   const checks = [
-    { name: '키체인', icon: KeyRound, ready: status?.keychain, ok: 'Pi 구독 인증을 암호화해 이 Mac에 저장합니다.', missing: '키체인을 사용할 수 없어 Pi 로그인이 중지됩니다.' },
+    { name: '키체인', icon: KeyRound, ready: status?.keychain, ok: 'Pi 구독 인증을 암호화해 이 Mac에 저장합니다.', missing: '키체인을 사용할 수 없어 로그인을 멈췄습니다. 잠금을 해제한 뒤 로그인을 다시 시도하세요.' },
     { name: 'Pi SDK', icon: Layers, ready: status?.version, ok: 'v' + status?.version + ' · ChatGPT 구독 전용', missing: 'Node 22.19 이상에서 npm install -g @earendil-works/pi-coding-agent' },
     { name: '영상과 원음', icon: Video, ready: status?.media && status.ffmpeg, ok: 'GPT-6.3 Astra · video_read · audio_read', missing: !status?.ffmpeg ? 'FFmpeg와 ffprobe를 설치하고 다시 확인하세요.' : 'Pi에 mm-pi-media 확장을 설치하면 사용할 수 있습니다.' },
   ];
@@ -215,10 +221,10 @@ function AccountSetup({ ctx, request, close }: { ctx: Context; request: Request;
                 '계정을 고르면 새 탭의 기본값이 됩니다. 기존 대화는 원래 계정을 유지합니다.'}</p>
               {!!profiles.length && <div className="acct-profiles">{profiles.map(profile =>
                 <div key={profile.id} className="acct-row" data-selected={selected?.id === profile.id}>
-                  <button disabled={busy} aria-pressed={selected?.id === profile.id} onClick={() => choose(profile.id)}>
+                  <button disabled={busy} title={profile.homePath} aria-pressed={selected?.id === profile.id} onClick={() => choose(profile.id)}>
                     <span className="acct-avatar">{profile.label[0].toUpperCase()}</span>
                     <span><strong>{profile.label}</strong> {profile.email && <em>{profile.email}</em>}
-                      <small title={profile.homePath}>{profile.homePath}</small></span>
+                      {!isPi && <small>{displayPath(profile.homePath)}</small>}</span>
                     {selected?.id === profile.id && <Check className="acct-ok" size={16} />}
                   </button>
                   {isPi && <button className="acct-link" disabled={busy || !canLogin} onClick={() => void login(profile)}>재로그인</button>}
@@ -234,7 +240,7 @@ function AccountSetup({ ctx, request, close }: { ctx: Context; request: Request;
               {accounts.error && <p role="alert">{accounts.error}</p>}
             </> : <>
               <p>{label} CLI의 로컬 로그인과 설정을 사용합니다.</p>
-              <div className="acct-checks"><div><Layers size={18} /><div><strong>{info?.email || info?.cliVersion || '로그인 상태 미확인'}</strong><small>{info?.homePath}</small></div></div></div>
+              <div className="acct-checks"><div><Layers size={18} /><div><strong>{info?.email || info?.cliVersion || '로그인 상태 미확인'}</strong><small title={info?.homePath ?? undefined}>{info?.homePath && displayPath(info.homePath)}</small></div></div></div>
               <button className="acct-secondary" disabled={busy} onClick={() => void login()}><KeyRound size={15} />{label} 로그인</button>
             </>}
           </>}
@@ -245,7 +251,7 @@ function AccountSetup({ ctx, request, close }: { ctx: Context; request: Request;
           {step === 2 && <>
             <label>기본 작업 폴더</label>
             <button className="acct-folder" onClick={() => void pickFolder()} title={folder || '홈 폴더'}>
-              <FolderOpen size={16} /><span>{folder || '홈 폴더'}</span><b>선택</b>
+              <FolderOpen size={16} /><span>{folder ? displayPath(folder) : '홈 폴더'}</span><b>선택</b>
             </button>
             <label>메시지 전송</label>
             <div className="acct-segments">{(['enter', 'cmd-enter'] as const).map(option =>

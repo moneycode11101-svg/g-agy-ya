@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { createServer } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -229,7 +230,16 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   }
 }
 
+export function callbackAvailable(port = 1455) {
+  return new Promise(resolve => {
+    const server = createServer(socket => socket.destroy());
+    server.once('error', () => resolve(false));
+    server.listen({ host: '127.0.0.1', port, exclusive: true }, () => server.close(() => resolve(true)));
+  });
+}
+
 async function login(runtime, send) {
+  if (!await callbackAvailable()) return send({ type: 'callback_unavailable' });
   await runtime.login(provider, 'oauth', {
     async prompt(request) {
       if (request.type === 'select') return 'browser';

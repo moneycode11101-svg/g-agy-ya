@@ -114,7 +114,9 @@ function TokenDetails({ data, groupId, tab, ctx, close }: TokenBarWidgetProps & 
   const loadingThisQuota = useChatSessionStore(s => Boolean(s.loadingQuotaByAdapter[adapterId]));
   const refreshAccountQuota = useChatSessionStore(s => s.refreshAccountQuota);
   const running = useChatSessionStore(s => Boolean(s.runningSessions[sessionId]));
-  const [drawerTab, setDrawerTab] = useState<'tools' | 'turns' | 'quota'>('turns');
+  const [selected, setDrawerTab] = useState<'tools' | 'turns' | 'quota'>('turns');
+  const hasToolData = Boolean(metrics?.toolDeltas?.length);
+  const drawerTab = selected === 'tools' && !hasToolData ? 'turns' : selected;
   const [quotaDisplayMode, setQuotaDisplayMode] = useState<'used' | 'remaining'>('used');
   const [agyPoolOverride, setAgyPoolOverride] = useState<'gemini' | 'claude' | null>(null);
   const quotaView = selectHudQuotaView({ adapterId, model: effectiveModel, accountQuotaByAdapter, legacyAgyQuota, metrics, agyPoolOverride });
@@ -247,7 +249,7 @@ function TokenDetails({ data, groupId, tab, ctx, close }: TokenBarWidgetProps & 
         <div className="flex items-center gap-4">
           {([
             ['turns', '최근 대화'],
-            ['tools', '도구'],
+            ...(hasToolData ? [['tools', '도구'] as const] : []),
             ...(supportsQuota ? [['quota', '구독 한도'] as const] : []),
           ] as const).map(([key, label]) => (
             <button

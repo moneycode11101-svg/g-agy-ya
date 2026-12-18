@@ -6,7 +6,7 @@ import { type PiAccounts, type Subscription, privateDirectory } from './accounts
 import { discoverPi, workerEnv } from './runtime';
 
 export type Output =
-  | { type: 'ready' | 'failed' }
+  | { type: 'ready' | 'failed' | 'callback_unavailable' }
   | { type: 'browser'; url: string }
   | { type: 'save'; credential: Subscription; key: string }
   | { type: 'steered'; key: string; ok: boolean }
@@ -78,11 +78,14 @@ export class PiLogin {
         child.on('message', (message: Output) => {
           if (this.cancelPending !== cancel) return;
           if (message.type === 'failed') return fail();
+          if (message.type === 'callback_unavailable') {
+            return finish({ ok: false, error: '로그인에 필요한 1455 포트를 열 수 없습니다. 다른 로그인을 마친 뒤 같은 이름으로 다시 시도하세요.' });
+          }
           if (message.type === 'browser') {
             try {
               const url = new URL(message.url);
               if (url.origin !== 'https://auth.openai.com' || url.pathname !== '/oauth/authorize' ||
-                  url.username || url.password) return fail();
+                  url.username || url.password || url.searchParams.get('redirect_uri') !== 'http://localhost:1455/auth/callback') return fail();
               void this.open(url.href).catch(fail);
             } catch { fail(); }
           }

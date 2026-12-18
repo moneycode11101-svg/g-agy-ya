@@ -26,6 +26,7 @@ import { appUpdaterManifest } from './manifest';
 import {
   APP_UPDATER_BUS,
   APP_UPDATER_RPC,
+  manualUpdateReason,
   type AppUpdaterConfig,
   type AppUpdaterStateSnapshot,
 } from './types';
@@ -119,14 +120,15 @@ const TitlebarUpdateControl: React.FC = () => {
   const isChecking = snap?.status === 'checking';
 
   const hasVisibleReady = isReadyToRestart && !isDismissed;
-  const hasVisibleUpdate = isUpdateAvailable && !isDismissed;
+  const reason = manualUpdateReason(snap);
+  const hasVisibleUpdate = isUpdateAvailable && !isDismissed && !reason;
   const showUpdatePill = isUpdating || hasVisibleReady || hasVisibleUpdate;
   const hasDismissedPatch = isDismissed && (isReadyToRestart || isUpdateAvailable);
 
   const canOneClickApplyAndRestart = Boolean(
     isUpdateAvailable &&
       snap?.mode === 'git' &&
-      (snap.updateSource === 'local-commit' || !snap.dirtyWorkingTree)
+      !reason
   );
 
   useEffect(() => {
@@ -203,7 +205,7 @@ const TitlebarUpdateControl: React.FC = () => {
           : `새 패치 ${snap?.aheadCount || 1}건 적용 후 바로 재시작`
         : '업데이트 상세 확인';
 
-  if (!showUpdatePill && !open) return null;
+  if (!showUpdatePill && !open && (!reason || isDismissed)) return null;
 
   return (
     <>
@@ -242,7 +244,7 @@ const TitlebarUpdateControl: React.FC = () => {
             onClick={handleTogglePopover}
             className="relative h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag shrink-0"
             style={{ color: open ? 'var(--fg)' : 'var(--muted)' }}
-            title={hasDismissedPatch ? '대기 중인 업데이트가 있습니다' : '앱 업데이트 확인'}
+            title={reason || (hasDismissedPatch ? '대기 중인 업데이트가 있습니다' : '앱 업데이트 확인')}
             aria-label="앱 업데이트 확인"
           >
             {isChecking ? (
@@ -405,7 +407,7 @@ const TitlebarUpdateControl: React.FC = () => {
                       )}
                     </div>
                     <p className="text-[11.5px] leading-snug" style={{ color: 'var(--fg-soft)' }}>
-                      {snap.updateSource === 'local-commit'
+                      {reason ? '현재 버전을 계속 사용할 수 있습니다.' : snap.updateSource === 'local-commit'
                         ? '아래 버튼을 누르면 로컬 커밋을 빌드하고 바로 다시 시작합니다.'
                         : snap.mode === 'git'
                           ? '아래 버튼을 누르면 git pull · 빌드 후 바로 다시 시작합니다.'
@@ -451,7 +453,7 @@ const TitlebarUpdateControl: React.FC = () => {
                     </pre>
                   )}
 
-                  {snap.mode === 'git' && snap.updateSource !== 'local-commit' && snap.dirtyWorkingTree && (
+                  {reason && (
                     <div
                       className="rounded-xl border px-2.5 py-2 flex items-start gap-2 text-[11px]"
                       style={{
@@ -461,7 +463,7 @@ const TitlebarUpdateControl: React.FC = () => {
                       }}
                     >
                       <AlertTriangle size={13} className="shrink-0 mt-0.5" style={{ color: 'var(--warn)' }} />
-                      <span>로컬에 수정 중인 파일이 감지되었습니다. 변경사항을 보호하기 위해 커밋/정리 후 업데이트해 주세요.</span>
+                      <span>{reason}</span>
                     </div>
                   )}
                 </>
@@ -531,10 +533,9 @@ const TitlebarUpdateControl: React.FC = () => {
                       나중에
                     </button>
                   )}
-                  {snap?.status === 'update-available' && (
+                  {snap?.status === 'update-available' && !reason && (
                     <button
                       type="button"
-                      disabled={snap.mode === 'git' && snap.updateSource !== 'local-commit' && snap.dirtyWorkingTree}
                       onClick={() => void invokeApply(snap.mode === 'git')}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] font-semibold cursor-pointer hover:brightness-95 disabled:opacity-45 disabled:cursor-not-allowed"
                       style={{ background: 'var(--accent)', color: '#fff' }}
@@ -586,6 +587,7 @@ export const appUpdaterClient: ClientPluginModule<AppUpdaterConfig> = {
       if (
         (snap.status === 'update-available' || snap.status === 'ready-to-restart') &&
         notifyKey &&
+        !manualUpdateReason(snap) &&
         notifyKey !== prevNotifiedKey &&
         notifyKey !== snap.dismissedRemoteKey
       ) {

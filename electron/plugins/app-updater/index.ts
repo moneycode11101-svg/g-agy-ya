@@ -9,6 +9,8 @@ import { appUpdaterManifest } from '../../../src/plugins/app-updater/manifest';
 import {
   APP_UPDATER_BUS,
   APP_UPDATER_RPC,
+  compareCounts,
+  manualUpdateReason,
   type AppUpdaterConfig,
   type AppUpdaterStateSnapshot,
   type UpdateApplyStage,
@@ -434,7 +436,7 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
       repoSlug: string,
       localSha: string,
       branch: string
-    ): Promise<{ aheadCount: number; remoteSha: string | null; commits: UpdateCommitItem[] } | null> => {
+    ): Promise<{ aheadCount: number; localOnlyCount: number; remoteSha: string | null; commits: UpdateCommitItem[] } | null> => {
       try {
         const res = await fetch(
           `https://api.github.com/repos/${repoSlug}/compare/${encodeURIComponent(localSha)}...${encodeURIComponent(branch)}`,
@@ -449,6 +451,7 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
         if (!res.ok) return null;
         const data = (await res.json()) as {
           ahead_by?: number;
+          behind_by?: number;
           commits?: Array<{
             sha?: string;
             commit?: { message?: string; committer?: { date?: string } };
@@ -465,6 +468,7 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
           }));
         const remoteSha = list.length > 0 ? String(list[list.length - 1]?.sha || '').slice(0, 7) : localSha.slice(0, 7);
         return {
+          localOnlyCount: typeof data.behind_by === 'number' ? data.behind_by : 0,
           aheadCount: typeof data.ahead_by === 'number' ? data.ahead_by : commits.length,
           remoteSha: remoteSha || null,
           commits,
@@ -517,7 +521,7 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
             if (fetchRes.ok) {
               const targetRef = `origin/${cfg.branch}`;
               const [countRes, remoteShaRes, logRes] = await Promise.all([
-                runCmd('git', ['rev-list', '--count', `HEAD..${targetRef}`], repoRoot, 5_000),
+                runCmd('git', ['rev-list', '--left-right', '--count', `HEAD...${targetRef}`], repoRoot, 5_000),
                 runCmd('git', ['rev-parse', '--short', targetRef], repoRoot, 5_000),
                 runCmd(
                   'git',
@@ -527,7 +531,7 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
                 ),
               ]);
 
-              const aheadCount = countRes.ok ? Number.parseInt(countRes.stdout.trim(), 10) || 0 : 0;
+              const { aheadCount, localOnlyCount } = compareCounts(countRes.ok ? countRes.stdout : '');
               const remoteSha = remoteShaRes.ok ? remoteShaRes.stdout.trim() : null;
               const commits = logRes.ok ? parseGitLogLines(logRes.stdout) : [];
 
@@ -546,6 +550,7 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
                 currentSha,
                 remoteSha,
                 aheadCount,
+                localOnlyCount,
                 commits,
                 dirtyWorkingTree,
                 progressText: null,
@@ -573,6 +578,7 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
                   currentSha,
                   remoteSha: cmp.remoteSha,
                   aheadCount: cmp.aheadCount,
+                  localOnlyCount: cmp.localOnlyCount,
                   commits: cmp.commits,
                   dirtyWorkingTree,
                   progressText: null,
@@ -678,6 +684,8 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
       }
 
       const cfg = getCfg();
+      const reason = manualUpdateReason(state);
+      if (reason) return { ok: false, error: reason };
       const isLocalCommitOnly = state.updateSource === 'local-commit';
       applying = true;
       const setStage = (applyStage: UpdateApplyStage, progressText: string) => {

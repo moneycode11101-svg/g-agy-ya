@@ -186,8 +186,7 @@ body,
 }
 
 .desk-tab:has(.desk-account) {
-  min-width: min(145px, 100%);
-  flex-basis: auto;
+  min-width: 145px;
   max-width: 228px;
 }
 
@@ -211,7 +210,7 @@ body,
   background: color-mix(in srgb, var(--accent) 9%, transparent);
 }
 
-.desk-tab[data-pinned="true"] {
+.desk-tab[data-pinned="true"]:not(:has(.desk-account)) {
   flex: 0 0 auto;
   min-width: 32px;
   max-width: 124px;
