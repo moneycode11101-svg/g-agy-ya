@@ -1,0 +1,48 @@
+import { safeStorage } from 'electron';
+import os from 'node:os';
+import path from 'node:path';
+import type { HostPluginModule } from '../../../src/kernel/shared/types';
+import { AGENT_BUS, type AgentSendPromptRequest } from '../../../src/shared/agentProtocol';
+import { PI_ADAPTER, PI_MODELS, type PiStatus } from '../../../src/plugins/agent-pi/manifest';
+import { PiAccounts } from './accounts';
+import { PiBridge } from './bridge';
+import { listPiSessions, loadPiSession } from './history';
+import { discoverPi } from './runtime';
+
+export const agentPiHostPlugin: HostPluginModule = {
+  activate(ctx) {
+    const accounts = new PiAccounts(path.join(ctx.host.dataDir, 'profiles'), safeStorage);
+    const bridge = new PiBridge(accounts, event => {
+      ctx.bus.publish(PI_ADAPTER.busEventTopic, event);
+      ctx.bus.publish(AGENT_BUS.EVENT, event);
+    }, url => ctx.host.openExternal(url));
+    ctx.scope.onDispose(() => bridge.dispose(), 'agent-pi:dispose');
+    ctx.rpc.handle<void, PiStatus>('agent-pi:status', () => {
+      const { version, media, ffmpeg } = discoverPi();
+      return { version, media: !!media, ffmpeg, keychain: accounts.keychain };
+    });
+    ctx.rpc.handle('agent-pi:profiles.list', () => accounts.list());
+    ctx.rpc.handle<{ name: string; profileId?: string }>('agent-pi:profiles.add', async input => {
+      const result = await bridge.startLogin(input.name.trim(), input.profileId);
+      if (result.ok) ctx.bus.publish('agent-pi:profiles.updated', {});
+      return result;
+    });
+    ctx.rpc.handle('agent-pi:auth.cancel', () => bridge.login.cancel());
+    ctx.rpc.handle<AgentSendPromptRequest>('agent-pi:prompt.send', input => bridge.send(input));
+    ctx.rpc.handle<{ tabSessionId: string }>('agent-pi:prompt.cancel', input => bridge.cancel(input.tabSessionId));
+    ctx.rpc.handle<{ tabSessionId: string; requestId: string; optionId: string | null }>(
+      'agent-pi:permission.respond', input => bridge.respond(input.tabSessionId, input.requestId, input.optionId)
+    );
+    ctx.rpc.handle<{ limit?: number }>('agent-pi:sessions.list', input => listPiSessions(accounts, input?.limit ?? 30));
+    ctx.rpc.handle<{ conversationId: string }>('agent-pi:sessions.load', input => loadPiSession(accounts, input.conversationId));
+    ctx.rpc.handle('agent-pi:sessions.watch', () => null);
+    ctx.rpc.handle('agent-pi:sessions.unwatch', () => {});
+    ctx.rpc.handle<{ tabSessionId: string }>('agent-pi:sessions.close', input => bridge.close(input.tabSessionId));
+    ctx.rpc.handle('agent-pi:models.list', () => PI_MODELS);
+    ctx.rpc.handle('agent-pi:quota.get', () => ({ adapterId: PI_ADAPTER.id, buckets: [], updatedAt: null }));
+    ctx.rpc.handle('agent-pi:runtime.info', () => ({
+      appVersion: ctx.host.appVersion, cliVersion: discoverPi().version || '미설치', hostname: os.hostname(),
+      email: null, planTier: null, homePath: accounts.root,
+    }));
+  },
+};

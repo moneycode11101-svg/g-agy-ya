@@ -93,7 +93,24 @@ function createWindow() {
 app.on('before-quit', () => {
   isQuitting = true;
   kernel?.plugins.markQuitting();
-  void kernel?.dispose();
+});
+
+let disposing = false;
+app.on('will-quit', event => {
+  if (!kernel) return;
+  event.preventDefault();
+  if (disposing) return;
+  disposing = true;
+  const exit = () => {
+    if (!kernel) return;
+    kernel = null;
+    setImmediate(() => app.quit());
+  };
+  const deadline = setTimeout(exit, 8000);
+  void kernel.dispose().catch(error => console.error('Kernel shutdown failed', error)).finally(() => {
+    clearTimeout(deadline);
+    exit();
+  });
 });
 
 app.whenReady().then(async () => {
@@ -126,6 +143,7 @@ app.whenReady().then(async () => {
   createWindow();
 
   app.on('activate', () => {
+    if (isQuitting) return;
     if (mainWindow) {
       mainWindow.show();
       mainWindow.focus();
@@ -136,7 +154,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
-  if (isQuitting || process.platform !== 'darwin') {
+  if (!isQuitting && process.platform !== 'darwin') {
     app.quit();
   }
 });

@@ -475,7 +475,6 @@ export class CodexPluginBridge {
     this.activeLoginPromise = new Promise<{ ok: boolean; error?: string }>((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      let errBuf = '';
       const finish = (res: { ok: boolean; error?: string }) => {
         if (settled) return;
         settled = true;
@@ -515,9 +514,8 @@ export class CodexPluginBridge {
         finish({ ok: false, error: '로그인 대기 시간이 초과되었습니다 (3분). 다시 시도해 주세요.' });
       }, 180_000);
 
-      proc.stderr?.on('data', (chunk: Buffer) => {
-        errBuf = (errBuf + chunk.toString('utf8')).slice(-2048);
-      });
+      proc.stderr?.resume();
+      proc.stdout?.resume();
       proc.on('error', (err) => {
         const msg = /ENOENT/i.test(err.message)
           ? 'Codex CLI(`codex`)가 설치되어 있지 않습니다. `npm install -g @openai/codex` 또는 ChatGPT 앱 설치 후 다시 시도해 주세요.'
@@ -534,8 +532,7 @@ export class CodexPluginBridge {
           this.emit({ type: 'auth_cleared', adapterId: ADAPTER_ID, tabSessionId: '' });
           finish({ ok: true });
         } else {
-          const cleanErr = errBuf.trim().split('\n').slice(-2).join(' ');
-          finish({ ok: false, error: cleanErr || `Codex CLI 로그인이 완료되지 않았습니다 (code ${code ?? 1}).` });
+          finish({ ok: false, error: code === null ? '로그인을 취소했습니다.' : `Codex CLI 로그인이 완료되지 않았습니다 (code ${code ?? 1}).` });
         }
       });
     });

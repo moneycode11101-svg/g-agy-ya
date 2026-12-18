@@ -10,6 +10,10 @@ export interface PaneChatConfig extends Record<string, unknown> {
   pendingMessageMode: 'auto' | 'queue' | 'immediate';
   confirmCloseRunning: boolean;
   defaultCwd: string;
+  setupComplete?: boolean;
+  setupDismissed?: boolean;
+  defaultAdapter?: string;
+  defaultProfiles?: Record<string, string>;
   warnOnCacheReset: boolean;
   transcriptView: 'normal' | 'thinking' | 'detailed';
   chatWidth: 'narrow' | 'medium' | 'wide';
@@ -34,6 +38,7 @@ export const PANE_CHAT_MANIFEST: PluginManifest = {
     BUILTIN_PLUGIN_IDS.AGENT_AGY,
     BUILTIN_PLUGIN_IDS.AGENT_CLAUDE,
     BUILTIN_PLUGIN_IDS.AGENT_CODEX,
+    BUILTIN_PLUGIN_IDS.AGENT_PI,
   ],
   provides: ['pane:chat', `widget-anchor:${PANE_WIDGET_ANCHORS.CHAT_ABOVE_COMPOSER}`, `widget-anchor:${PANE_WIDGET_ANCHORS.CHAT_COMPOSER_BADGE}`],
   capabilities: [],
@@ -131,8 +136,8 @@ export const PANE_CHAT_MANIFEST: PluginManifest = {
     },
   ],
   contributes: {
-    slots: ['pane.type', 'settings.section'],
-    paneTypes: [{ type: 'chat', label: '새 채팅 (agy)', icon: 'message-square' }],
+    slots: ['pane.type', 'settings.section', 'overlay.layer', 'titlebar.actions'],
+    paneTypes: [{ type: 'chat', label: '새 채팅', icon: 'message-square' }],
     commands: [{ id: 'pane-chat:new-chat', title: '새 채팅 탭', defaultShortcut: 'Mod+N' }],
   },
 };

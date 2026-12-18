@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useCodexProfiles } from '../agent-codex/useCodexProfiles';
-import { codexSessionProfile, FALLBACK_CODEX_MODELS } from '../agent-codex/types';
+import { useChatProfiles } from './useChatProfiles';
+import { sessionProfile, supportsProfiles } from '../../shared/chatProfiles';
+import { PI_MODELS } from '../agent-pi/manifest';
+import { FALLBACK_CODEX_MODELS } from '../agent-codex/types';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import {
   AlertTriangle,
@@ -194,12 +196,14 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const currentAdapter = availableAdapters.find((a) => a.id === adapterId) || null;
   const adapterAvailable = Boolean(currentAdapter);
   const isCodex = adapterId === 'agent-codex';
-  const profileId = isCodex ? codexSessionProfile(externalSessionId) ?? state.codexProfileId : undefined;
-  const codex = useCodexProfiles(ctx, isCodex && adapterAvailable, profileId, state.cwd);
+  const profiled = supportsProfiles(adapterId);
+  const profileId = externalSessionId ? sessionProfile(adapterId, externalSessionId) : state.profileId;
+  const accounts = useChatProfiles(ctx, profiled && adapterAvailable ? adapterId : undefined, profileId, state.cwd);
+  const manageProfiles = () => void ctx.commands.execute('pane-chat:accounts', { adapterId, sessionId });
   const sharedModels = useChatSessionStore(
     (s) => s.availableModelsByAdapter[adapterId] ?? s.availableModels
   );
-  const availableModels = profileId ? codex.models ?? FALLBACK_CODEX_MODELS : sharedModels;
+  const availableModels = profileId ? accounts.models ?? (isCodex ? FALLBACK_CODEX_MODELS : PI_MODELS) : sharedModels;
   const accountQuotaByAdapter = useChatSessionStore((s) => s.accountQuotaByAdapter);
   const legacyAgyQuota = useChatSessionStore((s) => s.accountQuota);
   const runtimeInfoByAdapter = useChatSessionStore((s) => s.runtimeInfoByAdapter);
@@ -233,7 +237,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     (s) => s.snapshot?.runtimeAssetsByAdapter?.[adapterId]?.assets
   );
 
-  const runtimeAssets = profileId ? codex.assets : sharedAssets;
+  const runtimeAssets = profileId ? accounts.assets : sharedAssets;
 
   const [input, setInput] = useState(state.initialPrompt || '');
   const [authCode, setAuthCode] = useState('');
@@ -666,7 +670,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const handleRefreshModels = async () => {
     setRefreshingModels(true);
     try {
-      if (profileId) codex.refresh();
+      if (profileId) accounts.refresh();
       else await refreshModels(true, adapterId);
     } finally {
       setRefreshingModels(false);
@@ -688,7 +692,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     });
     updateState({
       adapterId: nextAdapterId,
-      codexProfileId: undefined,
+      profileId: cfg.defaultProfiles?.[nextAdapterId],
+      ...(nextAdapterId === 'agent-pi' && { orchestrationMode: 'solo' as const }),
       model: resolved.model,
       effort: resolved.effort,
       externalSessionId: null,
@@ -826,6 +831,10 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
 
   const handleSubmit = async (e?: React.FormEvent, delivery?: ChatPromptDeliveryOption) => {
     e?.preventDefault();
+    if (profiled && !externalSessionId && !accounts.current) {
+      manageProfiles();
+      return;
+    }
     const ta = textareaRef.current;
 
     // Flush active macOS dictation / multi-word IME composition BEFORE reading `ta.value`
@@ -862,7 +871,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
           !question ? '/btw 뒤에 질문을 입력하세요.' : '곁질문은 첨부 없는 텍스트만 보냅니다.', 'warn');
         return;
       }
-      setQuickAsk({ question, adapterId, cwd: state.cwd, model: state.model, effort: state.effort });
+      setQuickAsk({ question, adapterId, profileId, cwd: state.cwd, model: state.model, effort: state.effort });
       setInput('');
       return;
     }
@@ -1128,10 +1137,10 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     [accountQuotaByAdapter, adapterId, legacyAgyQuota, metrics, state.model]
   );
 
-  const profileQuota = accountQuotaByAdapter[adapterId]?.accounts?.find(a => a.homePath === codex.current?.homePath);
+  const profileQuota = accountQuotaByAdapter[adapterId]?.accounts?.find(a => a.homePath === accounts.current?.homePath);
   const hudQuotaView = profileId && accountQuotaByAdapter[adapterId]?.accounts
     ? { ...combinedQuota, buckets: profileQuota?.buckets ?? [], updatedAt: profileQuota?.updatedAt ?? null,
-        title: 'Codex · ' + (codex.current?.label ?? '계정 확인 필요') }
+        title: 'Codex · ' + (accounts.current?.label ?? '계정 확인 필요') }
     : combinedQuota;
 
   const currentModelLabel = formatModelDisplayLabel(
@@ -1396,7 +1405,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   })}
                 </div>
               )}
-              {isCodex && (
+              {profiled && (
                 <div className="flex flex-col items-center gap-2 text-xs">
                   <div className="flex items-center gap-2">
                     <label>계정
@@ -1404,25 +1413,26 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                         style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
                         disabled={!!externalSessionId || isRunning || queuedPrompts.length > 0}
                         value={profileId ?? ''}
-                        onChange={e => updateState({ codexProfileId: e.target.value || undefined })}>
-                        <option value="">기본 · {codex.profiles[0]?.email || '설정된 프로필'}</option>
-                        {profileId && !codex.current && <option value={profileId}>계정 확인 필요</option>}
-                        {codex.profiles.filter((p, i) => i || p.id === profileId).map(p => (
+                        onChange={e => updateState({ profileId: e.target.value || undefined })}>
+                        <option value="">{externalSessionId && isCodex ? '기존 기본 계정' : '계정을 선택하세요'}</option>
+                        {profileId && !accounts.current && <option value={profileId}>계정 확인 필요</option>}
+                        {accounts.profiles.filter(p => p.managed || p.id === profileId).map(p => (
                           <option key={p.id} value={p.id}>{p.label} · {p.email || p.planTier || p.homePath}</option>
                         ))}
                       </select>
                     </label>
-                    <button type="button" className="px-2 py-2 underline" onClick={() =>
-                      void ctx.commands.execute('settings:open', 'agent-codex-settings')}>계정 추가</button>
+                    <button type="button" className="px-2 py-2 underline" onClick={manageProfiles}>계정 관리</button>
                   </div>
-                  <span className="break-all" style={{ color: codex.error ? 'var(--danger)' : 'var(--muted)' }}>
-                    {codex.error || codex.current?.homePath}
+                  <span className="break-all" style={{ color: accounts.error ? 'var(--danger)' : 'var(--muted)' }}>
+                    {accounts.error || accounts.current?.homePath}
                   </span>
                 </div>
               )}
               <div className="text-[13px] max-w-md leading-relaxed" style={{ color: 'var(--muted)' }}>
                 {adapterId === 'agent-claude'
                   ? 'Anthropic 공식 Claude Agent SDK 상주 세션으로 연결됩니다 (로컬 훅·CLAUDE.md 유지 · 텔레메트리 0%).'
+                  : adapterId === 'agent-pi'
+                    ? 'ChatGPT 구독으로 실행합니다. 셸 명령은 매번 승인을 요청합니다.'
                   : adapterId === 'agent-codex'
                     ? '첫 메시지를 보낸 뒤에는 이 탭의 계정이 고정됩니다.'
                     : '각 채팅은 공식 agy acp 상주 세션으로 연결됩니다. 상단 분할 버튼으로 Claude·Codex·웹뷰·터미널을 옆에 띄워둘 수 있습니다.'}
@@ -2252,11 +2262,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                 if (isEnterKey && (!composing || isHangulComposing)) {
                   const wantCmd = cfg.sendKey === 'cmd-enter';
                   const isAltImmediate = isRunning && e.altKey && !e.shiftKey && !e.metaKey && !e.ctrlKey;
+                  const forceQueue = isRunning && (e.metaKey || e.ctrlKey) && !e.altKey && e.shiftKey === wantCmd;
                   const isNormalSend =
                     (wantCmd && (e.metaKey || e.ctrlKey)) || (!wantCmd && !e.shiftKey && !e.altKey);
-                  if (isAltImmediate || isNormalSend) {
+                  if (forceQueue || isAltImmediate || isNormalSend) {
                     e.preventDefault();
-                    void handleSubmit(undefined, isAltImmediate ? 'immediate' : undefined);
+                    void handleSubmit(undefined, forceQueue ? 'queue' : isAltImmediate ? 'immediate' : undefined);
                   }
                 }
               }}
@@ -2395,8 +2406,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   >
                     <ProviderIcon adapterId={adapterId} size={12} tone="brand" />
                     <span>{currentAdapter?.shortLabel || adapterId}</span>
-                    {isCodex && <span className="max-w-24 truncate" title={codex.current?.homePath}>
-                      {codex.current?.label || '계정 확인'}
+                    {profiled && <span className="max-w-24 truncate" title={accounts.current?.homePath}>
+                      {accounts.current?.label || '계정 확인'}
                     </span>}
                   </button>
                 )}
@@ -2435,7 +2446,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     anchorRef={modelBtnRef}
                     onClose={() => setModelMenuOpen(false)}
                     adapterId={adapterId}
-                    planTier={isCodex ? codex.current?.planTier ?? null : runtimeInfoByAdapter[adapterId]?.planTier ?? null}
+                    planTier={profiled ? accounts.current?.planTier ?? null : runtimeInfoByAdapter[adapterId]?.planTier ?? null}
                     availableModelsCount={availableModels.filter((m) => m.value !== 'default').length}
                     modelFamilies={modelFamilies}
                     currentModel={state.model}

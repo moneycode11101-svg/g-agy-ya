@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { KeyRound, Loader2, RefreshCw, Terminal } from 'lucide-react';
+import { KeyRound, RefreshCw, Terminal } from 'lucide-react';
 import { SchemaSettingsForm } from '../../kernel/client/SchemaSettingsForm';
 import type { ClientPluginModule, DeskClientContext } from '../../kernel/shared/types';
 import type { ClientAgentAdapterDescriptor } from '../../shared/agentProtocol';
@@ -67,31 +67,6 @@ export const agentCodexClientPlugin: ClientPluginModule<CodexPluginConfig> = {
       const [quota, setQuota] = useState<AccountQuotaSnapshot | null>(null);
       const [loadingQuota, setLoadingQuota] = useState(false);
       const [runtimeInfo, setRuntimeInfo] = useState<CodexRuntimeInfo | null>(null);
-      const [loggingIn, setLoggingIn] = useState(false);
-      const [loginStatus, setLoginStatus] = useState<string | null>(null);
-
-      const [newProfile, setNewProfile] = useState('');
-      const handleCliLogin = async (name?: string) => {
-        setLoggingIn(true);
-        setLoginStatus(null);
-        try {
-          const res = await ctx.rpc.invoke<{ ok: boolean; error?: string }>(
-            name ? CODEX_RPC.ADD_PROFILE : CODEX_RPC.AUTH_LOGIN, name ? { name } : undefined
-          );
-          if (res?.ok) {
-            setLoginStatus(name ? name + ' 로그인 완료 · 새 Codex 탭에서 선택하세요.' : '기본 프로필 로그인 완료');
-            if (name) setNewProfile('');
-            void loadQuota(true);
-          } else {
-            setLoginStatus(res?.error || '로그인에 실패했습니다.');
-          }
-        } catch (err) {
-          setLoginStatus(err instanceof Error ? err.message : '로그인 요청 실패');
-        } finally {
-          setLoggingIn(false);
-        }
-      };
-
       const loadQuota = async (force = false) => {
         setLoadingQuota(true);
         try {
@@ -122,31 +97,11 @@ export const agentCodexClientPlugin: ClientPluginModule<CodexPluginConfig> = {
 
       return (
         <div className="space-y-5">
-          <div className="rounded-xl border p-4 space-y-2" style={{ borderColor: 'var(--border)' }}>
-            <div className="text-[13px] font-semibold">독립 계정 추가</div>
-            <p className="text-xs" style={{ color: 'var(--muted)' }}>
-              새 탭에서 계정을 선택하세요. 로그인 정보와 대화는 프로필별로 저장됩니다.
-            </p>
-            <form className="flex gap-2" onSubmit={e => {
-              e.preventDefault();
-              if (!loggingIn && newProfile) void handleCliLogin(newProfile);
-            }}>
-              <input aria-label="새 Codex 프로필 이름" required pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,31}"
-                className="min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-xs"
-                style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
-                value={newProfile} onChange={e => setNewProfile(e.target.value)} disabled={loggingIn}
-                placeholder="영문 또는 숫자로 시작하는 이름" maxLength={32} />
-              <button type="submit" disabled={loggingIn || !newProfile}
-                className="px-3 rounded-lg text-xs font-medium text-white disabled:opacity-50"
-                style={{ background: 'var(--accent)' }}>계정 추가 및 로그인</button>
-            </form>
-            <div className="text-[11px] break-all" style={{ color: 'var(--muted)' }}>
-              ~/.codex-workers/{newProfile || '프로필명'}
-            </div>
-            <div role="status" className="text-xs">{loggingIn ? '브라우저에서 로그인해 주세요.' : loginStatus}</div>
-            {loggingIn && <button type="button" className="text-xs underline" onClick={() => void ctx.rpc.invoke(CODEX_RPC.AUTH_CANCEL)}>로그인 취소</button>}
-          </div>
-
+          <button type="button" onClick={() => void ctx.commands.execute('pane-chat:accounts', { adapterId: 'agent-codex' })}
+            className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-xs text-white cursor-pointer"
+            style={{ background: 'var(--accent)' }}>
+            <KeyRound size={14} /> 계정 관리 · 로그인
+          </button>
           <SchemaSettingsForm
             schema={AGENT_CODEX_MANIFEST.configSchema || []}
             values={cfg}
@@ -270,29 +225,6 @@ export const agentCodexClientPlugin: ClientPluginModule<CodexPluginConfig> = {
                         {runtimeInfo.homePath ? ` · ${runtimeInfo.homePath}` : ''}
                       </span>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {loggingIn ? (
-                      <button
-                        type="button"
-                        onClick={() => void ctx.rpc.invoke(CODEX_RPC.AUTH_CANCEL)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
-                        style={{ background: 'var(--surface)', color: 'var(--fg-soft)' }}
-                      >
-                        <Loader2 size={11} className="animate-spin" />
-                        <span>로그인 취소</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => void handleCliLogin()}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer hover:opacity-90"
-                        style={{ background: 'var(--accent)', color: '#fff' }}
-                      >
-                        <KeyRound size={11} />
-                        <span>기본 프로필 로그인</span>
-                      </button>
-                    )}
                   </div>
                 </div>
               )}

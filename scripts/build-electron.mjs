@@ -34,6 +34,7 @@ await Promise.all([
   }),
 ]);
 
+fs.copyFileSync(path.join(root, 'electron/plugins/agent-pi/worker.mjs'), path.join(outDir, 'pi-worker.mjs'));
 fs.copyFileSync(path.join(root, 'electron/pty_helper.py'), path.join(outDir, 'pty_helper.py'));
 
-console.log('[build:electron] built dist-electron/main.cjs, preload.cjs, mcp-stdio-bridge.cjs & pty_helper.py');
+console.log('[build:electron] built dist-electron/main.cjs, preload.cjs, mcp-stdio-bridge.cjs, pi-worker.mjs & pty_helper.py');

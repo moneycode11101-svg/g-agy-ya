@@ -1,3 +1,4 @@
+import { validProfileName } from '../../../src/shared/chatProfiles';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -51,8 +52,13 @@ export class CodexProfiles {
       try {
         if (!isCodexWorkerHome(folder)) continue;
         const real = fs.realpathSync(folder);
-        if (profiles.some(p => p.homePath === real)) continue;
-        profiles.push(describe(real, dir.name));
+        const existing = profiles.find(p => p.homePath === real);
+        if (existing) {
+          existing.label = dir.name;
+          existing.managed = true;
+        } else {
+          profiles.push({ ...describe(real, dir.name), managed: true });
+        }
       } catch {
         continue;
       }
@@ -117,8 +123,10 @@ export class CodexProfiles {
       if (req.externalSessionId && req.agyConversationId && req.externalSessionId !== req.agyConversationId) {
         return { ok: false, error: 'Codex 대화 ID가 일치하지 않습니다.' };
       }
-      const profile = this.resolve(profileId ?? req.codexProfileId ?? bound?.id);
+      const selected = req.profileId ?? req.codexProfileId;
+      const profile = this.resolve(profileId ?? selected ?? bound?.id);
       if ((bound && bound.id !== profile.id) ||
+          (selected !== undefined && selected !== profile.id) ||
           (req.codexProfileId !== undefined && req.codexProfileId !== profile.id) ||
           (threadId && !profileId && profile.id !== this.resolve().id)) {
         return { ok: false, error: '이 대화의 Codex 계정을 변경할 수 없습니다. 새 탭에서 선택해 주세요.' };
@@ -188,13 +196,13 @@ export class CodexProfiles {
     try {
       let profile: CodexProfile;
       if (newName !== undefined) {
-        if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(newName)) throw new Error('프로필 이름을 확인해 주세요.');
+        if (!validProfileName(newName)) throw new Error('프로필 이름을 확인해 주세요.');
         fs.mkdirSync(this.workersDir, { recursive: true, mode: 0o700 });
         const folder = path.join(this.workersDir, newName);
         const pending = path.join(folder, '.agy-login-pending');
         if (fs.lstatSync(this.workersDir).isSymbolicLink()) throw new Error('계정 폴더가 연결 경로입니다.');
         if (fs.existsSync(folder)) {
-          if (!fs.lstatSync(folder).isDirectory() || !fs.existsSync(pending) ||
+          if (!fs.lstatSync(folder).isDirectory() || !fs.lstatSync(pending, { throwIfNoEntry: false })?.isFile() ||
               fs.lstatSync(path.join(folder, 'auth.json'), { throwIfNoEntry: false })) {
             throw new Error('이미 있는 프로필입니다. 다른 이름을 선택해 주세요.');
           }
@@ -206,6 +214,7 @@ export class CodexProfiles {
       } else {
         if (tab && !this.tabs.has(tab)) throw new Error('로그인할 계정을 확인할 수 없습니다.');
         profile = this.resolve(tab ? this.tabs.get(tab)?.id : undefined);
+        if (!profile.managed) throw new Error('기본 경로의 인증은 원래 앱에서 관리합니다. 계정 관리에서 독립 계정을 추가해 주세요.');
       }
       const bridge = this.instance(profile);
       if (bridge.busyForLogin()) throw new Error('이 계정에서 실행 중인 작업이 끝난 뒤 로그인해 주세요.');
@@ -225,6 +234,7 @@ export class CodexProfiles {
             bridge.dispose();
             this.bridges.delete(profile.id);
           }
+          return { ...result, profileId: updated.id };
         }
         return result;
       } finally {

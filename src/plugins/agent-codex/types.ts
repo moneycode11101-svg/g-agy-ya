@@ -57,19 +57,10 @@ export const FALLBACK_CODEX_MODELS: CodexModelOption[] = [
   },
 ];
 
-export interface CodexProfile {
-  id: string;
-  label: string;
-  homePath: string;
-  email: string | null;
-  planTier: string | null;
-}
-
-export function codexSessionProfile(value?: string | null) {
-  return value?.startsWith('cx1:') ? value.split(':', 2)[1] || 'invalid' : undefined;
-}
+export type { ChatProfile as CodexProfile } from '../../shared/chatProfiles';
 
 export function parseCodexSession(value?: string | null) {
+  if (value?.startsWith('pi1:')) throw new Error('이 대화는 Pi에서만 열 수 있습니다.');
   if (!value?.startsWith('cx1:')) return { threadId: value || null, profileId: undefined };
   const match = /^cx1:([a-f0-9]{24}):([^:]+)$/.exec(value);
   if (!match) throw new Error('Codex 세션 식별자가 올바르지 않습니다.');

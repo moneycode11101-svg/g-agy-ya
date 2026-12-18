@@ -24,7 +24,9 @@ import type {
 import { saveSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
 import { FALLBACK_AGY_MODELS } from '../agent-agy/types';
 import { FALLBACK_CLAUDE_MODELS } from '../agent-claude/types';
-import { codexSessionProfile, FALLBACK_CODEX_MODELS } from '../agent-codex/types';
+import { sessionProfile, supportsProfiles } from '../../shared/chatProfiles';
+import { PI_MODELS } from '../agent-pi/manifest';
+import { FALLBACK_CODEX_MODELS } from '../agent-codex/types';
 import {
   buildAuthFailureMessage,
   buildAuthRequestErrorMessage,
@@ -83,6 +85,7 @@ const DEFAULT_FALLBACK_MODELS_BY_ADAPTER: Record<string, AgentModelOption[]> = {
   'agent-agy': FALLBACK_AGY_MODELS,
   'agent-claude': FALLBACK_CLAUDE_MODELS,
   'agent-codex': FALLBACK_CODEX_MODELS,
+  'agent-pi': PI_MODELS,
 };
 
 export interface QueuedPromptItem {
@@ -92,7 +95,7 @@ export interface QueuedPromptItem {
 }
 
 export interface ChatTabState extends Record<string, unknown> {
-  codexProfileId?: string;
+  profileId?: string;
   sessionId: string;
   adapterId: string;
   externalSessionId: string | null;
@@ -655,7 +658,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             tabSessionId: sid,
             agyConversationId: convId,
             externalSessionId: convId,
-            ...(adapterId === 'agent-codex' && { codexProfileId: state.codexProfileId }),
+            ...(supportsProfiles(adapterId) && { profileId: state.profileId }),
             prompt: trimmed,
             cwd: state.cwd,
             addDirs: state.addDirs,
@@ -800,7 +803,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           tabSessionId: sid,
           agyConversationId: convId,
           externalSessionId: convId,
-          ...(adapterId === 'agent-codex' && { codexProfileId: state.codexProfileId }),
+          ...(supportsProfiles(adapterId) && { profileId: state.profileId }),
           prompt: trimmed,
           cwd: state.cwd,
           addDirs: state.addDirs,
@@ -1033,7 +1036,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         set((prev) => {
           const nextAuth = { ...prev.authPrompts };
           for (const sid of Object.keys(nextAuth)) {
-            if (adapterId === 'agent-codex' ? sid === tabSessionId : resolveAdapterForSession(cbs, sid) === adapterId) {
+            if (supportsProfiles(adapterId) ? sid === tabSessionId : resolveAdapterForSession(cbs, sid) === adapterId) {
               delete nextAuth[sid];
             }
           }
@@ -1254,7 +1257,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       cbs?.updateTabStateBySession(sid, {
         ...(ev.adapterId ? { adapterId: ev.adapterId } : {}),
         externalSessionId: ev.agyConversationId,
-        ...(ev.adapterId === 'agent-codex' && { codexProfileId: codexSessionProfile(ev.agyConversationId) }),
+        ...(ev.adapterId && supportsProfiles(ev.adapterId) && { profileId: sessionProfile(ev.adapterId, ev.agyConversationId) }),
         agyConversationId: ev.agyConversationId,
         ...(ev.model ? { model: ev.model } : {}),
         source: 'cli',
@@ -1698,7 +1701,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
 
       const queued = get().queuedPromptsBySession[sid] || [];
       const nextQueuedItem = queued[0];
-      const shouldDequeue = Boolean(nextQueuedItem && !ev.error && cbs);
+      const shouldDequeue = Boolean(nextQueuedItem && !ev.error && ev.exitCode === 0 && !ev.sessionInvalidated && cbs);
       const remainingQueue = shouldDequeue ? queued.slice(1) : queued;
 
       set((prev) => {
@@ -1746,12 +1749,10 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       });
 
       if (shouldDequeue && nextQueuedItem && cbs) {
-        setTimeout(() => {
-          const target = cbs.findTabBySessionId(sid);
-          if (target) {
-            void get().sendPrompt(target.groupId, target.tabId, target.state, nextQueuedItem.prompt, nextQueuedItem.images);
-          }
-        }, 80);
+        const target = cbs.findTabBySessionId(sid);
+        if (target) {
+          void get().sendPrompt(target.groupId, target.tabId, target.state, nextQueuedItem.prompt, nextQueuedItem.images, 'follow_up');
+        }
       } else {
         drainPendingSync(sid);
       }

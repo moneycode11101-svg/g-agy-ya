@@ -101,7 +101,7 @@ export function inWorkspace(root: unknown, candidate: unknown): boolean {
   return !!base && (candidate === base || candidate.startsWith(base + '/'));
 }
 
-export type QuickAsk = Pick<AgentSendPromptRequest, 'cwd' | 'model' | 'effort'> & {
+export type QuickAsk = Pick<AgentSendPromptRequest, 'cwd' | 'model' | 'effort' | 'profileId'> & {
   adapterId: string;
   question: string;
 };
@@ -111,7 +111,7 @@ export function askSeparately(
 ): () => void {
   const tabSessionId = 'btw-' + crypto.randomUUID();
   const { adapterId, question, cwd, model, effort } = ask;
-  if (!['agent-agy', 'agent-claude', 'agent-codex'].includes(adapterId) ||
+  if (!['agent-agy', 'agent-claude', 'agent-codex', 'agent-pi'].includes(adapterId) ||
       !question.trim() || question.length > 4000) {
     onEnd('지원하는 모델과 4,000자 이내의 질문을 선택하세요.');
     return () => {};
@@ -148,7 +148,7 @@ export function askSeparately(
     }
   });
   const req: AgentSendPromptRequest = {
-    tabSessionId, agyConversationId: null, externalSessionId: null, cwd, model, effort,
+    tabSessionId, agyConversationId: null, externalSessionId: null, cwd, model, effort, profileId: ask.profileId,
     // An explicit empty MCP list disables automatic host injection on all three adapters.
     mode: 'strict', orchestrationMode: 'solo', moonshotBoost: false, deliveryMode: 'follow_up', mcpServers: [],
     prompt: '별도 곁질문입니다. 도구 사용·파일 읽기·변경·위임 없이 아래 질문에만 짧게 답하세요.\n\n' +

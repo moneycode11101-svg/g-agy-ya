@@ -163,6 +163,8 @@ export function getAdapterCliLabel(adapterId: string): string {
       return 'agy CLI';
     case 'agent-claude':
       return 'Claude Code CLI';
+    case 'agent-pi':
+      return 'Pi';
     case 'agent-codex':
       return 'Codex CLI';
     default:

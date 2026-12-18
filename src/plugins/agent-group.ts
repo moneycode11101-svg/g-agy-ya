@@ -5,6 +5,8 @@ import { agentClaudeClientPlugin } from './agent-claude/client';
 import { AGENT_CLAUDE_MANIFEST } from './agent-claude/manifest';
 import { agentCodexClientPlugin } from './agent-codex/client';
 import { AGENT_CODEX_MANIFEST } from './agent-codex/manifest';
+import { agentPiClientPlugin } from './agent-pi/client';
+import { AGENT_PI_MANIFEST } from './agent-pi/manifest';
 import { agentOrchestratorClientPlugin } from './agent-orchestrator/client';
 import { AGENT_ORCHESTRATOR_MANIFEST } from './agent-orchestrator/manifest';
 import { hudTokenBarClientPlugin } from './hud-token-bar/client';
@@ -16,10 +18,7 @@ import { RUNTIME_CONTEXT_INSPECTOR_MANIFEST } from './runtime-context-inspector/
 import { sidebarWorkspaceClientPlugin } from './sidebar-workspace/client';
 import { SIDEBAR_WORKSPACE_MANIFEST } from './sidebar-workspace/manifest';
 
-/**
- * Wave 2 Agent & Data Client plugin packages (8 bundled plugins: 3 agent engines + L3 orchestrator + 4 workspace/UI plugins).
- * Registered into Renderer via `bootstrapClientKernel({ builtins: [...AGENT_CLIENT_PLUGINS, ...] })`.
- */
+
 export const AGENT_CLIENT_PLUGINS: BuiltinPluginPackage[] = [
   {
     manifest: AGENT_AGY_MANIFEST,
@@ -32,6 +31,10 @@ export const AGENT_CLIENT_PLUGINS: BuiltinPluginPackage[] = [
   {
     manifest: AGENT_CODEX_MANIFEST,
     client: agentCodexClientPlugin as ClientPluginModule,
+  },
+  {
+    manifest: AGENT_PI_MANIFEST,
+    client: agentPiClientPlugin,
   },
   {
     manifest: AGENT_ORCHESTRATOR_MANIFEST,

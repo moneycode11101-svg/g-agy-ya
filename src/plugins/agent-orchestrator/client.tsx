@@ -1757,7 +1757,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const [open, setOpen] = useState(false);
       const btnRef = useRef<HTMLButtonElement | null>(null);
 
-      if (cfg.enabled === false) return null;
+      if (cfg.enabled === false || tab.state?.adapterId === 'agent-pi') return null;
 
       const tabState = (tab.state || {}) as {
         sessionId?: string;

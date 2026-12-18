@@ -1,0 +1,227 @@
+import assert from 'node:assert/strict';
+import type { ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { PiAccounts, type Subscription } from '../electron/plugins/agent-pi/accounts';
+import { PiBridge } from '../electron/plugins/agent-pi/bridge';
+import { listPiSessions, loadPiSession, sessionsDir } from '../electron/plugins/agent-pi/history';
+import { workerEnv } from '../electron/plugins/agent-pi/runtime';
+import type { AgentEvent } from '../src/shared/types';
+import type { AgentSendPromptRequest } from '../src/shared/agentProtocol';
+import { sessionProfile } from '../src/shared/chatProfiles';
+
+class Process extends EventEmitter {
+  killed = false;
+  calls: any[] = [];
+  send(data: unknown) { this.calls.push(data); }
+  kill() { this.killed = true; }
+  output(data: unknown) { this.emit('message', data); }
+}
+
+function subscription(accountId: string): Subscription {
+  return { type: 'oauth', accountId, access: randomUUID(), refresh: randomUUID(), expires: Date.now() + 1000000 };
+}
+
+function fixture(t: TestContext) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'desk-pi-')));
+  const keychain = new Map<string, string>();
+  const storage = {
+    isEncryptionAvailable: () => true,
+    encryptString(value: string) {
+      const id = randomUUID();
+      keychain.set(id, value);
+      return Buffer.from(id);
+    },
+    decryptString(blob: Buffer) { return keychain.get(blob.toString())!; },
+  };
+  const accounts = new PiAccounts(path.join(root, 'profiles'), storage);
+  const events: AgentEvent[] = [];
+  const children: Process[] = [];
+  const urls: string[] = [];
+  const bridge = new PiBridge(accounts, event => events.push(event), async url => { urls.push(url); }, () => {
+    const child = new Process();
+    children.push(child);
+    return child as unknown as ChildProcess;
+  });
+  const request = (profileId: string, tabSessionId: string): AgentSendPromptRequest => ({
+    tabSessionId, profileId, prompt: 'hello', agyConversationId: null, cwd: root,
+    mode: 'strict', model: 'gpt-6.3-astra', effort: 'medium',
+  });
+  t.after(() => { bridge.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
+  return { root, accounts, storage, bridge, request, children, events, urls };
+}
+
+test('Pi account metadata is passive and a locked keychain never falls back to plaintext', t => {
+  const { accounts, storage } = fixture(t);
+  assert.deepEqual(accounts.list(), []);
+  assert.equal(accounts.keychain, null);
+  const credential = subscription('one');
+  const id = accounts.save('studio', credential);
+  assert.equal(accounts.read(id).access, credential.access);
+  const vault = path.join(accounts.root, 'studio.' + id + '.vault');
+  assert.equal(fs.statSync(vault).mode & 0o777, 0o600);
+  assert.ok(!fs.readFileSync(vault, 'utf8').includes(credential.refresh));
+  assert.ok(!JSON.stringify(accounts.list()).includes(credential.access));
+  assert.throws(() => accounts.save('another', credential));
+  assert.throws(() => accounts.save('STUDIO', subscription('two')));
+  assert.throws(() => accounts.save('../beta', subscription('two')));
+  assert.throws(() => accounts.save('studio', subscription('other'), id));
+  assert.throws(() => accounts.save('studio', { ...credential, type: 'api_key' } as never, id));
+  assert.deepEqual(accounts.read(id), credential);
+  const next = subscription('one');
+  accounts.save('studio', next, id);
+  assert.deepEqual(accounts.read(id), next);
+  storage.isEncryptionAvailable = () => false;
+  assert.equal(accounts.list()[0].label, 'studio');
+  assert.throws(() => accounts.read(id));
+  assert.throws(() => accounts.save('beta', subscription('two')));
+  assert.equal(fs.readdirSync(accounts.root).length, 1);
+});
+
+test('Pi login cancels, retries the same name, and ignores results from the old process', async t => {
+  const { bridge, children, accounts, urls } = fixture(t);
+  const first = bridge.startLogin('studio');
+  assert.equal((await bridge.startLogin('other')).ok, false);
+  assert.equal(bridge.login.cancel(), true);
+  assert.ok(children[0].killed);
+  assert.equal((await first).ok, false);
+  const retry = bridge.startLogin('studio');
+  children[0].output({ type: 'save', credential: subscription('wrong') });
+  children[0].emit('exit');
+  assert.equal(accounts.list().length, 0);
+  children[1].output({ type: 'browser', url: 'https://auth.openai.com/oauth/authorize' });
+  children[1].output({ type: 'save', credential: subscription('correct') });
+  const result = await retry;
+  assert.ok(result.ok && result.profileId);
+  assert.equal(accounts.read(result.profileId).accountId, 'correct');
+  const rejected = bridge.startLogin('studio', result.profileId);
+  children[2].output({ type: 'browser', url: 'https://invalid.example/oauth/authorize' });
+  assert.equal((await rejected).ok, false);
+  assert.equal(urls.length, 1);
+  assert.equal(accounts.read(result.profileId).accountId, 'correct');
+});
+
+test('three Pi profiles start on demand, isolate events and route steering, permission and cancellation per tab', async t => {
+  const { accounts, bridge, children, request, events } = fixture(t);
+  const ids = ['alpha', 'bravo', 'charlie'].map(name => accounts.save(name, subscription(name)));
+  assert.equal(children.length, 0);
+  const requests = ids.map((id, i) => request(id, 't' + i));
+  const starts = await Promise.all(requests.map(req => bridge.send(req)));
+  assert.ok(starts.every(result => result.ok && result.turnId));
+  assert.equal(children.length, 3);
+  for (const child of children) child.output({ type: 'ready' });
+  for (const [i, child] of children.entries()) {
+    const { turn, tab } = child.calls[0];
+    assert.equal(tab, 't' + i);
+    assert.equal(turn, starts[i].turnId);
+    assert.ok(child.calls[0].dir.startsWith(accounts.profile(ids[i]).homePath + path.sep));
+    child.output({ type: 'event', tab, turn, event: { type: 'opened' } });
+    child.output({ type: 'event', tab, turn, event: { type: 'tokens', input: 400, cacheRead: 100, cacheWrite: 0, output: 8, size: 1000 } });
+  }
+  const opened = events.filter(event => event.type === 'session_init');
+  assert.equal(new Set(opened.map(event => event.agyConversationId)).size, 3);
+  assert.equal(sessionProfile('agent-pi', opened[1].agyConversationId), ids[1]);
+  const usage = events.find(event => event.type === 'metrics')!.metrics;
+  assert.equal(usage.currentContext, 508);
+  assert.equal(usage.lastTurnTokens, 408);
+  assert.equal(usage.lastCacheHitPct, 20);
+  const spoof = { type: 'event', tab: 't0', turn: starts[0].turnId, event: { type: 'text_delta', delta: 'leak' } };
+  children[1].output(spoof);
+  assert.ok(!events.some(event => event.type === 'text_delta'));
+  const invalid = await bridge.send({ ...requests[0], deliveryMode: 'steer', expectedTurnId: starts[1].turnId });
+  assert.equal(invalid.steerRefused, 'turn_conflict');
+  const steer = bridge.send({ ...requests[0], deliveryMode: 'steer', expectedTurnId: starts[0].turnId });
+  const sent = children[0].calls.at(-1);
+  assert.equal(sent.type, 'steer');
+  children[0].output({ type: 'steered', key: sent.key, ok: true });
+  assert.equal((await steer).steered, true);
+  const permission = { type: 'permission_request', request: { requestId: 'same' } };
+  children[0].output({ ...spoof, event: permission });
+  assert.equal(bridge.respond('t1', 'same', 'once'), false);
+  assert.equal(bridge.respond('t0', 'same', 'once'), true);
+  assert.equal(bridge.respond('t0', 'same', 'once'), false);
+  assert.equal(children[0].calls.at(-1).allow, true);
+  assert.equal((await bridge.send({ ...requests[0], profileId: ids[1] })).ok, false);
+  assert.equal((await bridge.startLogin('alpha', ids[0])).ok, false);
+  assert.ok((await bridge.send(request(ids[0], 'next'))).ok);
+  assert.equal(children.length, 3);
+  bridge.cancel('t2');
+  assert.equal(children[2].calls.at(-1).type, 'cancel');
+  children[2].output({ type: 'done', tab: 't2', turn: starts[2].turnId, result: 'cancelled' });
+  assert.ok(events.some(event => event.type === 'done' && event.tabSessionId === 't2' && event.exitCode === 130));
+  bridge.close('t0');
+  assert.equal(children[0].killed, false);
+  bridge.close('next');
+  assert.equal(children[0].killed, true);
+  assert.equal(children[1].killed, false);
+  assert.ok((await bridge.send(request(ids[0], 'new'))).ok);
+  children[0].emit('exit');
+  children[3].output({ type: 'ready' });
+  assert.equal(children[3].calls[0].tab, 'new');
+});
+
+test('Pi resumes only the requested account and transcript, and refuses moved paths, links and foreign IDs', async t => {
+  const { accounts, bridge, root, children, request } = fixture(t);
+  const id = accounts.save('alpha', subscription('alpha'));
+  const other = accounts.save('bravo', subscription('bravo'));
+  const conversation = randomUUID();
+  const dir = sessionsDir(accounts.profile(id));
+  const file = path.join(dir, '2026-12-19T12-00-00-000Z_' + conversation + '.jsonl');
+  const sessionId = 'pi1:' + id + ':' + conversation;
+  const rows = [
+    { type: 'session', cwd: root, id: conversation },
+    { type: 'message', id: 'one', message: { role: 'user', timestamp: 123, content: [{ type: 'text', text: 'topic' }] } },
+    { type: 'message', id: 'two', message: { role: 'assistant', timestamp: 124, content: [{ type: 'text', text: 'reply' }] } },
+  ];
+  fs.writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n'));
+  assert.equal((await listPiSessions(accounts, 10))[0].conversationId, sessionId);
+  assert.deepEqual((await loadPiSession(accounts, sessionId)).messages.map(m => m.text), ['topic', 'reply']);
+  const req = { ...request(id, 'restored'), externalSessionId: sessionId };
+  for (const patch of [{ profileId: other }, { externalSessionId: 'cx1:' + id + ':legacy' },
+    { externalSessionId: '../outside' }, { externalSessionId: 'pi1:' + id + ':' + randomUUID() },
+    { cwd: 'relative' }, { cwd: path.join(root, 'gone') }, { agyConversationId: 'unrelated' }]) {
+    assert.equal((await bridge.send({ ...req, ...patch })).ok, false);
+  }
+  assert.equal(children.length, 0);
+  assert.ok((await bridge.send(req)).ok);
+  assert.equal((await bridge.send({ ...req, tabSessionId: 'duplicate' })).ok, false);
+  children[0].output({ type: 'ready' });
+  assert.equal(children[0].calls[0].file, file);
+  bridge.close('restored');
+  fs.renameSync(file, path.join(root, 'outside'));
+  fs.symlinkSync(path.join(root, 'outside'), file);
+  await assert.rejects(loadPiSession(accounts, sessionId));
+  assert.equal((await bridge.send(req)).ok, false);
+  const home = accounts.profile(other).homePath;
+  fs.symlinkSync(root, home);
+  assert.equal((await bridge.send(request(other, 'linked'))).ok, false);
+});
+
+test('Pi worker rejects foreign provider updates, disables ambient credentials and enforces tool boundaries', async t => {
+  const { root } = fixture(t);
+  const { credentials, toolPolicy } = await import(pathToFileURL(path.resolve('electron/plugins/agent-pi/worker.mjs')).href);
+  const active = subscription('alpha');
+  const store = credentials(active, () => {});
+  assert.equal(await store.read('another'), undefined);
+  assert.deepEqual(await store.list(), [{ providerId: 'openai-codex', type: 'oauth' }]);
+  await assert.rejects(store.modify('openai-codex', () => subscription('bravo')));
+  await assert.rejects(store.modify('another', () => active));
+  const env = workerEnv('/usr/bin:.:../bin', root);
+  assert.equal(env.PATH, '/usr/bin');
+  for (const key of ['OPENAI_API_KEY', 'CODEX_HOME', 'NODE_OPTIONS', 'PI_API_KEY', 'CODEX_SQLITE_HOME']) assert.ok(!(key in env));
+  fs.symlinkSync(path.dirname(root), path.join(root, 'link'));
+  for (const name of ['write', 'edit', 'bash']) {
+    assert.equal(toolPolicy([root], 'strict', name, { path: 'test' }), 'deny');
+    assert.equal(toolPolicy([root], 'plan', name, { path: 'test' }), 'deny');
+    assert.equal(toolPolicy([root], 'auto', name, { path: 'test' }), 'ask');
+  }
+  assert.equal(toolPolicy([root], 'auto', 'read', { path: '../outside' }), 'deny');
+  assert.equal(toolPolicy([root], 'auto', 'read', { path: 'link/data' }), 'deny');
+  assert.equal(toolPolicy([root], 'turbo', 'bash', { command: 'pwd' }), 'ask');
+  assert.equal(toolPolicy([root], 'accept-edits', 'write', { path: 'file' }), 'allow');
+});

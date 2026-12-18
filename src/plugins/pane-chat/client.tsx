@@ -1,5 +1,6 @@
 import React from 'react';
-import { codexSessionProfile } from '../agent-codex/types';
+import { registerAccountSetup } from './AccountSetup';
+import { sessionProfile, supportsProfiles } from '../../shared/chatProfiles';
 import { ProviderIcon, getProviderBrandMeta } from '../../components/ProviderIcon';
 import { MessageSquare } from 'lucide-react';
 import {
@@ -126,8 +127,10 @@ function getOrchestratorDefaults(): {
 }
 
 function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext<PaneChatConfig>): ChatTabState {
-  const adapterId =
-    typeof raw.adapterId === 'string' && raw.adapterId ? raw.adapterId : BUILTIN_PLUGIN_IDS.AGENT_AGY;
+  const config = ctx.config.get();
+  const restoring = Boolean(raw.externalSessionId || raw.agyConversationId || raw.sessionId);
+  const adapterId = typeof raw.adapterId === 'string' && raw.adapterId ? raw.adapterId :
+    (!restoring && config.defaultAdapter) || BUILTIN_PLUGIN_IDS.AGENT_AGY;
   const adapterCfg = getAdapterDefaults(adapterId);
   const modeRaw = (raw.mode as ChatMode | undefined) || adapterCfg.localPermission || 'auto';
   const validModes: readonly ChatMode[] = ['turbo', 'auto', 'accept-edits', 'plan', 'strict'];
@@ -188,8 +191,10 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
   return {
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : uid('sess'),
     adapterId,
-    ...(adapterId === 'agent-codex' && {
-      codexProfileId: codexSessionProfile(externalSessionId) ?? (typeof raw.codexProfileId === 'string' ? raw.codexProfileId : undefined),
+    ...(supportsProfiles(adapterId) && {
+      profileId: externalSessionId ? sessionProfile(adapterId, externalSessionId) :
+        typeof raw.profileId === 'string' ? raw.profileId :
+        adapterId === 'agent-codex' && typeof raw.codexProfileId === 'string' ? raw.codexProfileId : config.defaultProfiles?.[adapterId],
     }),
     externalSessionId,
     agyConversationId: externalSessionId,
@@ -199,7 +204,7 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
     model,
     effort,
     mode,
-    orchestrationMode,
+    orchestrationMode: adapterId === 'agent-pi' ? 'solo' : orchestrationMode,
     ...(orchestrationModePinned ? { orchestrationModePinned: true } : {}),
     moonshotBoost,
     ...(moonshotBoostPinned ? { moonshotBoostPinned: true } : {}),
@@ -278,6 +283,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         'agent-agy': 1,
         'agent-claude': 2,
         'agent-codex': 3,
+        'agent-pi': 4,
       };
       list.sort((a, b) => (order[a.id] ?? 99) - (order[b.id] ?? 99));
       useChatSessionStore.getState().setAvailableAdapters(list);
@@ -297,6 +303,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
       };
     });
 
+    registerAccountSetup(ctx);
     ctx.scope.onDispose(bindSessionTabs(ctx), 'pane-chat:session-tabs');
 
     // Unified cross-adapter Event Bus subscription (`agent:event` + `agent:quota.updated`)
@@ -361,8 +368,8 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
 
     ctx.panes.registerType<ChatTabState>({
       type: 'chat',
-      label: '새 채팅 (반중력·Claude·Codex)',
-      description: '반중력 · Claude Code · Codex 멀티 엔진 대화',
+      label: '새 채팅 (반중력·Claude·Codex·Pi)',
+      description: '반중력 · Claude Code · Codex · Pi 멀티 엔진 대화',
       icon: MessageSquare,
       accentColor: '#3b82f6',
       shortcut: '⌘N',
@@ -390,7 +397,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
             moonshotBoost: s.moonshotBoost,
             moonshotBoostPinned: s.moonshotBoostPinned,
             adapterId: s.adapterId,
-            codexProfileId: s.codexProfileId,
+            profileId: s.profileId,
           },
           ctx
         );
@@ -401,6 +408,9 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         const q = query.trim().toLowerCase();
         if (q === 'claude' || q === '클로드') {
           return { score: 110, label: '새 채팅 (Claude Code)', init: { adapterId: 'agent-claude' } };
+        }
+        if (q === 'pi' || q === '파이') {
+          return { score: 110, label: '새 채팅 (Pi)', init: { adapterId: 'agent-pi' } };
         }
         if (q === 'codex' || q === 'gpt' || q === 'openai') {
           return { score: 110, label: '새 채팅 (Codex CLI)', init: { adapterId: 'agent-codex' } };

@@ -135,3 +135,40 @@ test('login is restricted to fresh profiles and leaves existing homes and runnin
   assert.deepEqual(homes.map(home => fs.readFileSync(path.join(home, 'auth.json'), 'utf8')), originals);
   assert.equal(pool.forTab('tab-0')?.getActiveTurnId('tab-0'), 'same-turn');
 });
+
+test('managed defaults remain selectable while login and session lookup never cross to other profiles', async t => {
+  const { pool, requests, config, homes } = fixture(t);
+  assert.equal((await pool.startLogin()).ok, false);
+  const { codexProfileId, ...req } = requests[0];
+  assert.equal((await pool.sendPrompt({ ...req, externalSessionId: 'pi1:' + codexProfileId + ':thread' })).ok, false);
+  assert.equal((await pool.sendPrompt({ ...req, profileId: codexProfileId, codexProfileId: requests[1].codexProfileId })).ok, false);
+  config.codexHome = homes[1];
+  const same = pool.profiles().filter(p => p.homePath === homes[1]);
+  assert.equal(same.length, 1);
+  assert.equal(same[0].managed, true);
+  assert.equal(same[0].label, 'one');
+  assert.equal((await pool.sendPrompt({ ...req, profileId: codexProfileId })).ok, true);
+  assert.equal((await pool.sendPrompt({ ...req, profileId: requests[1].codexProfileId })).ok, false);
+});
+
+test('a cancelled Codex login can retry the same new name, without touching configured authentication', async t => {
+  const { pool, config, workersDir, homes } = fixture(t);
+  fs.writeFileSync(config.cliPath, cli.replace("if (process.argv[2] === 'login') {", `if (process.argv[2] === 'login') {
+    const attempt = path.join(home, 'attempt');
+    if (!fs.existsSync(attempt)) {
+      fs.writeFileSync(attempt, '');
+      setInterval(() => {}, 500);
+      return;
+    }`));
+  const originals = homes.map(home => fs.statSync(path.join(home, 'auth.json')).mtimeMs);
+  const first = pool.startLogin(undefined, 'retry');
+  const marker = path.join(workersDir, 'retry', 'attempt');
+  for (let i = 0; i < 200 && !fs.existsSync(marker); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(fs.existsSync(marker));
+  assert.ok(pool.cancelLogin());
+  assert.equal((await first).ok, false);
+  assert.equal(pool.profiles().some(p => p.label === 'retry'), false);
+  assert.ok((await pool.startLogin(undefined, 'retry')).ok);
+  assert.equal(pool.profiles().filter(p => p.label === 'retry').length, 1);
+  assert.deepEqual(homes.map(home => fs.statSync(path.join(home, 'auth.json')).mtimeMs), originals);
+});

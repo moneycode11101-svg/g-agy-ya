@@ -18,7 +18,7 @@ import type { RuntimeAssetsProjection } from '../kernel/shared/types';
  * Notice: No external telemetry, analytics, PostHog, Axiom, Clerk, or cloud relay hooks exist.
  */
 
-export type AgentAdapterId = 'agent-agy' | 'agent-claude' | 'agent-codex' | (string & {});
+export type AgentAdapterId = 'agent-agy' | 'agent-claude' | 'agent-codex' | 'agent-pi' | (string & {});
 
 export interface AgentCapabilities {
   readonly quota: boolean;
@@ -94,6 +94,7 @@ export interface AgentDelegationMetadata {
 
 export interface AgentSendPromptRequest {
   codexProfileId?: string;
+  profileId?: string;
   tabSessionId: string;
   /** External provider session / thread ID (`agyConversationId` kept as alias for backward compat) */
   agyConversationId: string | null;

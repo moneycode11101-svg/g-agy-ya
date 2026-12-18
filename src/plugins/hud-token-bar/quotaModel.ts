@@ -31,6 +31,14 @@ export const PROVIDER_META: Record<string, ProviderMeta> = {
     sourceLabel: 'Claude SDK',
     settingsSectionId: 'agent-claude-settings',
   },
+  [BUILTIN_PLUGIN_IDS.AGENT_PI]: {
+    id: BUILTIN_PLUGIN_IDS.AGENT_PI,
+    name: 'Pi · ChatGPT 구독',
+    shortName: 'Pi',
+    accent: '#d87a42',
+    sourceLabel: 'Pi SDK',
+    settingsSectionId: 'pane-chat-accounts',
+  },
   [BUILTIN_PLUGIN_IDS.AGENT_CODEX]: {
     id: BUILTIN_PLUGIN_IDS.AGENT_CODEX,
     name: 'Codex (OpenAI)',
@@ -57,6 +65,7 @@ export function getProviderMeta(adapterId: string): ProviderMeta {
 /** Accurate default context window for new/unmeasured tabs by adapter & selected model */
 export function inferDefaultContextWindow(adapterId: string, model?: string): number {
   const m = String(model || '').toLowerCase();
+  if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_PI) return m.includes('6.3') ? 272_000 : 500_000;
   if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_CODEX) {
     if (m.includes('1m')) return 1_000_000;
     return 400_000;
@@ -232,6 +241,13 @@ export function selectHudQuotaView(opts: {
     snap && snap.buckets.length > 0 ? snap.buckets : (metrics?.quotaBuckets ?? []);
   const updatedAt = snap?.updatedAt || metrics?.quotaUpdatedAt || null;
   const error = snap?.error;
+
+  if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_PI) {
+    return {
+      adapterId, title: 'Pi · 구독', accent: meta.accent, sourceLabel: meta.sourceLabel, buckets: [],
+      updatedAt: null, canToggleAgyPool: false, error: 'Pi는 구독 잔여 한도를 제공하지 않습니다. 토큰은 실제 호출 기록 기준입니다.',
+    };
+  }
 
   if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_CODEX) {
     const accountGroups = extractCodexAccountPools(snap, rawBuckets);

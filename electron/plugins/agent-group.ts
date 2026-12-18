@@ -32,6 +32,8 @@ import {
 import { agentAgyHostPlugin } from './agent-agy/host';
 import { agentClaudeHostPlugin } from './agent-claude/host';
 import { agentCodexHostPlugin } from './agent-codex/host';
+import { agentPiHostPlugin } from './agent-pi/host';
+import { AGENT_PI_MANIFEST } from '../../src/plugins/agent-pi/manifest';
 import { agentOrchestratorHostPlugin } from './agent-orchestrator/host';
 
 const MENTION_SKIP_DIRS = new Set([
@@ -477,6 +479,10 @@ export const AGENT_HOST_PLUGINS: BuiltinPluginPackage[] = [
   {
     manifest: AGENT_CODEX_MANIFEST,
     host: agentCodexHostPlugin as HostPluginModule,
+  },
+  {
+    manifest: AGENT_PI_MANIFEST,
+    host: agentPiHostPlugin,
   },
   {
     manifest: AGENT_ORCHESTRATOR_MANIFEST,

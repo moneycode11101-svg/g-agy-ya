@@ -12,6 +12,7 @@ export const BUILTIN_PLUGIN_IDS = {
   AGENT_AGY: 'agent-agy',
   AGENT_CLAUDE: 'agent-claude',
   AGENT_CODEX: 'agent-codex',
+  AGENT_PI: 'agent-pi',
   PANE_CHAT: 'pane-chat',
   PANE_TERMINAL: 'pane-terminal',
   PANE_WEBVIEW: 'pane-webview',
