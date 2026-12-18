@@ -11,8 +11,9 @@ import {
 import { useChatSessionStore } from '../pane-chat/chatStore';
 import { HUD_TOKEN_BAR_MANIFEST, type HudTokenBarConfig } from './manifest';
 import { bucketUsedPct, buildGlobalProviderSummaries, openGlobalTokenBandPane } from './quotaModel';
-import { TokenBandPane } from './TokenBandPane';
 import { TokenBarWidget, TokenNotice } from './TokenBarWidget';
+
+const TokenBandPane = React.lazy(() => import('./TokenBandPane').then(module => ({ default: module.TokenBandPane })));
 
 const TokenBandButton: React.FC<{ alertOnly?: boolean }> = ({ alertOnly }) => {
   const availableAdapters = useChatSessionStore((s) => s.availableAdapters);

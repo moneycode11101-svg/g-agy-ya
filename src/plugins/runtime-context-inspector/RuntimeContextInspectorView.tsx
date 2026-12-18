@@ -82,6 +82,7 @@ export interface RuntimeContextInspectorViewProps {
   ctx: DeskClientContext<RuntimeContextInspectorConfig>;
   cwdOverride?: string;
   adapterIdOverride?: string;
+  profileId?: string;
   compact?: boolean;
 }
 
@@ -89,12 +90,13 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
   ctx,
   cwdOverride,
   adapterIdOverride,
+  profileId,
   compact = false,
 }) => {
   const cfg = ctx.config.useConfig();
   const showBuiltinSkills = cfg.showBuiltinSkills !== false;
 
-  const snapshot = useIntrospectionStore((s) => s.snapshot);
+  const snapshot = useIntrospectionStore((s) => profileId ? undefined : s.snapshot);
   const acquireLive = useIntrospectionStore((s) => s.acquireLiveSubscription);
   const sendCommand = useIntrospectionStore((s) => s.sendCommand);
 
@@ -141,9 +143,10 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
   }, [adapterIdOverride]);
 
   useEffect(() => {
+    if (profileId) return;
     const release = acquireLive();
     return () => release();
-  }, [acquireLive]);
+  }, [acquireLive, profileId]);
 
   const scanForCwd = useCallback(
     async (cwd?: string) => {
@@ -151,17 +154,21 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
       try {
         const proj = await ctx.rpc.invoke<RuntimeAssetsProjection>(
           agentRpc(selectedAdapterId, 'assets.scan'),
-          { cwd }
+          { cwd, profileId }
         );
         if (proj) {
           setCwdProjectionByAdapter((prev) => ({
             ...prev,
             [proj.adapterPluginId || selectedAdapterId]: proj,
           }));
-        } else {
+        } else if (!profileId) {
           await sendCommand({ type: 'runtime-asset:rescan', adapterPluginId: selectedAdapterId });
         }
       } catch {
+        if (profileId) {
+          setCwdProjectionByAdapter({});
+          return;
+        }
         try {
           await sendCommand({ type: 'runtime-asset:rescan', adapterPluginId: selectedAdapterId });
         } catch {
@@ -171,7 +178,7 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
         setRescanning(false);
       }
     },
-    [ctx.rpc, selectedAdapterId, sendCommand]
+    [ctx.rpc, profileId, selectedAdapterId, sendCommand]
   );
 
   useEffect(() => {
@@ -179,6 +186,7 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
   }, [focusedCwd, scanForCwd]);
 
   useEffect(() => {
+    if (profileId) return;
     const onProj = (proj: RuntimeAssetsProjection | undefined) => {
       if (!proj?.adapterPluginId) return;
       setCwdProjectionByAdapter((prev) => ({
@@ -196,7 +204,7 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
       void unsubAgent();
       void unsubAgy();
     };
-  }, [ctx.bus]);
+  }, [ctx.bus, profileId]);
 
   const adapters = useMemo(() => {
     const merged: Record<string, RuntimeAssetsProjection> = {
@@ -210,10 +218,10 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
     return (
       cwdProjectionByAdapter[selectedAdapterId] ||
       snapshot?.runtimeAssetsByAdapter?.[selectedAdapterId] ||
-      adapters[0] ||
+      (!profileId && adapters[0]) ||
       null
     );
-  }, [adapters, cwdProjectionByAdapter, selectedAdapterId, snapshot?.runtimeAssetsByAdapter]);
+  }, [adapters, cwdProjectionByAdapter, profileId, selectedAdapterId, snapshot?.runtimeAssetsByAdapter]);
 
   const assets = projection?.assets || [];
   const symlinkCount = useMemo(() => assets.filter((a) => a.isSymlink).length, [assets]);
@@ -231,7 +239,7 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
   }, [assets, kindFilter, query, showBuiltinSkills]);
 
   const handleToggle = async (asset: RuntimeContextAsset) => {
-    if (busyAssetId) return;
+    if (profileId || busyAssetId) return;
     if (asset.controlMode === 'global-only') {
       const nextLabel = asset.enabled ? '비활성화' : '활성화';
       const warning = [
@@ -304,7 +312,7 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
           </div>
         </div>
         <div className="flex items-center gap-1.5">
-          {adapters.length > 1 && (
+          {!profileId && adapters.length > 1 && (
             <select
               value={selectedAdapterId}
               onChange={(e) => setSelectedAdapterId(e.target.value)}
@@ -506,7 +514,9 @@ export const RuntimeContextInspectorView: React.FC<RuntimeContextInspectorViewPr
             className="rounded-xl border px-4 py-8 text-center text-[12px]"
             style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--muted)' }}
           >
-            {projection ? '조건에 일치하는 런타임 자산이 없습니다.' : '활성 에이전트 어댑터(agent-agy)를 찾는 중...'}
+            {projection ? '조건에 일치하는 런타임 자산이 없습니다.'
+              : profileId && !rescanning ? '이 계정의 설정을 불러올 수 없습니다. 프로필 경로와 로그인을 확인해 주세요.'
+              : '설정을 불러오는 중…'}
           </div>
         ) : (
           filteredAssets.map((asset) => {

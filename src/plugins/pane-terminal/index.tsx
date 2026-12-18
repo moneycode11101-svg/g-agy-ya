@@ -1,8 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FitAddon } from '@xterm/addon-fit';
-import { WebLinksAddon } from '@xterm/addon-web-links';
-import { Terminal } from '@xterm/xterm';
-import '@xterm/xterm/css/xterm.css';
+import type { FitAddon, Terminal } from './xterm';
 import { Columns2, Copy, Eraser, FolderOpen, RotateCw, Rows2, Terminal as TerminalIcon, Trash2 } from 'lucide-react';
 import {
   BUILTIN_PLUGIN_IDS,
@@ -139,7 +136,7 @@ function detectDarkDom(): boolean {
   return typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches;
 }
 
-function createTerminalComponent(ctx: DeskClientContext): React.FC<PaneComponentProps<TerminalTabState>> {
+function createTerminalComponent(ctx: DeskClientContext, { Terminal, FitAddon, WebLinksAddon }: typeof import('./xterm')): React.FC<PaneComponentProps<TerminalTabState>> {
   return function TerminalPaneView({ groupId, tab, active }) {
     const splitGroup = useLayoutStore((s) => s.splitGroup);
     const closeTab = useLayoutStore((s) => s.closeTab);
@@ -444,7 +441,7 @@ export const paneTerminalClient: ClientPluginModule = {
         }
         return null;
       },
-      Component: createTerminalComponent(ctx),
+      Component: React.lazy(async () => ({ default: createTerminalComponent(ctx, await import('./xterm')) })),
     });
 
     ctx.commands.register({

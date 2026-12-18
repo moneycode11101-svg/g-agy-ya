@@ -8,9 +8,10 @@ import {
   type DeskClientContext,
 } from '../../kernel/client';
 import { PLUGIN_STUDIO_MANIFEST } from './manifest';
-import { PluginStudioPane } from './PluginStudioPane';
 import { usePluginStudioUiStore } from './studioState';
-import { XrayOverlay } from './XrayOverlay';
+
+const PluginStudioPane = React.lazy(() => import('./PluginStudioPane').then(module => ({ default: module.PluginStudioPane })));
+const XrayOverlay = React.lazy(() => import('./XrayOverlay').then(module => ({ default: module.XrayOverlay })));
 
 const SidebarStudioEntryButton: React.FC = () => {
   const studioOpen = usePluginStudioUiStore((s) => s.studioOpen);
@@ -262,7 +263,11 @@ const pluginStudioClient: ClientPluginModule = {
       id: 'ui-xray-overlay',
       zLayer: 'xray',
       order: 10,
-      Component: XrayOverlay,
+      Component: () => {
+        const active = useIntrospectionStore(s => s.xrayActive);
+        const ping = usePluginStudioUiStore(s => Boolean(s.pingedPluginId || s.pingedSlotId));
+        return active || ping ? <XrayOverlay /> : null;
+      },
     });
 
     ctx.slots.register('overlay.layer', {

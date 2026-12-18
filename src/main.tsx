@@ -4,7 +4,6 @@ import { App } from './App';
 import './index.css';
 import { initSharedPluginRuntime, KERNEL_PUBLIC_SDK } from './kernel/client';
 
-// Publish immutable React 19 / Zustand / Lucide / @agy-desk/kernel singletons BEFORE any plugin loads
 initSharedPluginRuntime(KERNEL_PUBLIC_SDK);
 
 class RootErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {

@@ -27,7 +27,6 @@ import { fmtAgo, shortModelLabel } from '../../utils/formatKo';
 import { saveSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
 import { ORCHESTRATION_MODE_META } from './benchmarks';
 import { AGENT_ORCHESTRATOR_MANIFEST } from './manifest';
-import { OrchestratorPane } from './OrchestratorPane';
 import {
   computeGlobalSyncTabPatch,
   countDivergentChatTabs,
@@ -35,7 +34,6 @@ import {
   resolveFocusedChatOrchestration,
   type ChatOrchStateShape,
 } from './sessionSync';
-import { OrchestratorSettingsPanel } from './SettingsPanel';
 import {
   ORCHESTRATOR_BUS,
   ORCHESTRATOR_RPC,
@@ -54,6 +52,9 @@ import {
   type RouteResolutionDecision,
   type WatchdogStage,
 } from './types';
+
+const OrchestratorPane = React.lazy(() => import('./OrchestratorPane').then(module => ({ default: module.OrchestratorPane })));
+const OrchestratorSettingsPanel = React.lazy(() => import('./SettingsPanel').then(module => ({ default: module.OrchestratorSettingsPanel })));
 
 const PREVIEW_ROLES: readonly OrchestratorRole[] = [
   'planner',

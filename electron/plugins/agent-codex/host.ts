@@ -200,10 +200,11 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
       bridge.read(bridge.resolve(payload?.profileId), b => b.listModels(Boolean(payload?.force)))
     );
     ctx.rpc.handle<void>(CODEX_RPC.RUNTIME_INFO, () => adapterService.getRuntimeInfo());
-    ctx.rpc.handle<{ cwd?: string; profileId?: string } | undefined>(CODEX_RPC.ASSETS_SCAN, payload => {
+    ctx.rpc.handle<{ cwd?: string; profileId?: string } | undefined>(CODEX_RPC.ASSETS_SCAN, async payload => {
       if (!payload?.profileId) return assetProvider.scanAssets(payload?.cwd);
       const profile = bridge.resolve(payload.profileId);
-      return new CodexRuntimeAssetProvider({ getCodexHome: () => profile.homePath }).scanAssets(payload.cwd);
+      const scan = await new CodexRuntimeAssetProvider({ getCodexHome: () => profile.homePath }).scanAssets(payload.cwd);
+      return { ...scan, adapterLabel: 'Codex · ' + profile.label };
     });
   },
 };

@@ -18,7 +18,7 @@ import type {
 } from '../shared/types';
 import { useCommandRegistry } from './commandRegistry';
 import { useLayoutStore } from './layoutStore';
-import { getDeskKernelBridge } from './sharedRuntime';
+import { getDeskKernelBridge, preparePluginIcons } from './sharedRuntime';
 import { useSlotRegistry } from './slotRegistry';
 
 // ============================================================================
@@ -461,6 +461,7 @@ export class ClientPluginManager {
         const pkg = this.builtins.get(item.id);
         clientMod = pkg?.client || null;
       } else if (item.clientModuleUrl) {
+        await preparePluginIcons();
         // Native browser ESM dynamic import over privileged `desk-plugin://` protocol (sandbox:true safe!)
         const imported = (await import(/* @vite-ignore */ item.clientModuleUrl)) as {
           default?: ClientPluginModule;

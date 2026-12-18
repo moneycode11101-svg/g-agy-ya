@@ -34,8 +34,8 @@ export const RUNTIME_CONTEXT_INSPECTOR_MANIFEST: PluginManifest = {
   configSchema: [
     {
       key: 'showComposerBadge',
-      label: '채팅 입력창 런타임 자산 배지 표시',
-      description: '채팅 컴포저 하단에 현재 활성 스킬·규칙·MCP 토큰 요약 칩을 표시합니다.',
+      label: '채팅 도구 메뉴에 런타임 자산 표시',
+      description: '입력창의 + 메뉴에서 해당 탭의 스킬과 규칙, MCP를 확인할 수 있습니다.',
       group: '런타임 자산 인스펙터',
       type: 'boolean',
       widget: 'toggle',

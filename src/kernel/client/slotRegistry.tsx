@@ -252,7 +252,7 @@ export class PluginErrorBoundary extends Component<PluginErrorBoundaryProps, Plu
   };
 
   render() {
-    if (!this.state.error) return this.props.children;
+    if (!this.state.error) return <React.Suspense fallback={null}>{this.props.children}</React.Suspense>;
 
     if (this.props.compact) {
       return (

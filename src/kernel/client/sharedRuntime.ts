@@ -2,7 +2,6 @@ import * as React from 'react';
 import * as ReactDOM from 'react-dom';
 import * as ReactDOMClient from 'react-dom/client';
 import * as ReactJsxRuntime from 'react/jsx-runtime';
-import * as LucideIcons from 'lucide-react';
 import * as Zustand from 'zustand';
 import type { DeskKernelBridge } from '../shared/types';
 
@@ -10,6 +9,22 @@ const KERNEL_SHIELD_STYLE_ID = 'desk-kernel-pointer-shield';
 const VALID_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
 let sharedInitialized = false;
+let iconLibrary: Record<string, unknown> = Object.freeze({});
+let iconsLoading: Promise<void> | undefined;
+
+function exportNames(module: Record<string, unknown>) {
+  return Object.keys(module).filter(key => key !== 'default' && VALID_IDENT.test(key));
+}
+
+export function preparePluginIcons() {
+  return iconsLoading ??= import('./pluginIcons').then(module => {
+    iconLibrary = Object.freeze(unwrapSharedModule(module));
+    window.deskKernel?.rpc.notify('kernel:shared-exports', { 'lucide-react': exportNames(iconLibrary) });
+  }).catch(error => {
+    iconsLoading = undefined;
+    throw error;
+  });
+}
 
 /**
  * Injects the zero-coupling CSS pointer-event shield once at kernel boot.
@@ -61,7 +76,7 @@ export function initSharedPluginRuntime(kernelSdkExports: Record<string, unknown
     'react/jsx-runtime': unwrapSharedModule(ReactJsxRuntime),
     'react/jsx-dev-runtime': unwrapSharedModule(ReactJsxRuntime),
     zustand: unwrapSharedModule(Zustand),
-    'lucide-react': unwrapSharedModule(LucideIcons),
+    get 'lucide-react'() { return iconLibrary; },
     '@agy-desk/kernel': kernelSdkExports,
   };
 
@@ -74,7 +89,7 @@ export function initSharedPluginRuntime(kernelSdkExports: Record<string, unknown
   // Notify Main of exact live export keys so `desk-plugin://__host__/<pkg>.mjs` matches 100%
   const exportMap: Record<string, string[]> = {};
   for (const [spec, mod] of Object.entries(sharedRegistry)) {
-    exportMap[spec] = Object.keys(mod).filter((k) => k !== 'default' && VALID_IDENT.test(k));
+    if (spec !== 'lucide-react') exportMap[spec] = exportNames(mod);
   }
 
   window.deskKernel?.rpc.notify('kernel:shared-exports', exportMap);

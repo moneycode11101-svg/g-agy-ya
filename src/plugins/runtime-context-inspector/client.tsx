@@ -14,19 +14,23 @@ import {
   RUNTIME_CONTEXT_INSPECTOR_MANIFEST,
   type RuntimeContextInspectorConfig,
 } from './manifest';
-import { RuntimeContextInspectorView } from './RuntimeContextInspectorView';
+import { inspectorTarget, type InspectorTarget } from './target';
+
+const RuntimeContextInspectorView = React.lazy(() => import('./RuntimeContextInspectorView').then(module => ({ default: module.RuntimeContextInspectorView })));
 
 export const runtimeContextInspectorClientPlugin: ClientPluginModule<RuntimeContextInspectorConfig> = {
   activate(ctx: DeskClientContext<RuntimeContextInspectorConfig>) {
     const SettingsSectionView: React.FC = () => <RuntimeContextInspectorView ctx={ctx} />;
 
-    const PaneView: React.FC<PaneComponentProps<{ cwd?: string; adapterId?: string }>> = ({ tab }) => (
+    const PaneView: React.FC<PaneComponentProps<InspectorTarget>> = ({ tab }) => (
       <div className="flex-1 min-h-0 overflow-y-auto scroll-thin p-5" style={{ background: 'var(--bg)' }}>
         <div className="max-w-[760px] mx-auto">
           <RuntimeContextInspectorView
             ctx={ctx}
             cwdOverride={tab.state?.cwd}
             adapterIdOverride={tab.state?.adapterId}
+            profileId={tab.state?.profileId}
+            key={tab.state?.profileId}
           />
         </div>
       </div>
@@ -34,26 +38,20 @@ export const runtimeContextInspectorClientPlugin: ClientPluginModule<RuntimeCont
 
     const ComposerRuntimeBadge: React.FC<{ groupId: string; tab: PaneTabRecord }> = ({ groupId, tab }) => {
       const cfg = ctx.config.useConfig();
-      const snapshot = useIntrospectionStore((s) => s.snapshot);
+      const target = inspectorTarget(tab.state);
+      const snapshot = useIntrospectionStore((s) => target && !target.profileId ? s.snapshot : undefined);
       const refreshSnapshot = useIntrospectionStore((s) => s.refreshSnapshot);
 
       useEffect(() => {
-        if (!snapshot) {
+        if (target && !target.profileId && !snapshot) {
           void refreshSnapshot();
         }
-      }, [refreshSnapshot, snapshot]);
+      }, [refreshSnapshot, snapshot, target?.profileId, target?.adapterId]);
 
-      if (cfg.showComposerBadge === false) return null;
-
-      const tabAdapterId =
-        typeof tab.state?.adapterId === 'string' && tab.state.adapterId
-          ? tab.state.adapterId
-          : BUILTIN_PLUGIN_IDS.AGENT_AGY;
-      if (tabAdapterId === 'agent-pi') return null;
-      const proj = tab.state?.profileId ? undefined : snapshot?.runtimeAssetsByAdapter?.[tabAdapterId];
+      if (!target || cfg.showComposerBadge === false) return null;
+      const proj = snapshot?.runtimeAssetsByAdapter?.[target.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY];
       const totalTokens = proj ? proj.totals.ruleTokens + proj.totals.skillTokens + proj.totals.mcpTokens : 0;
       const skillCount = proj ? proj.assets.filter((a) => a.kind === 'skill' && a.enabled).length : 0;
-      const tabCwd = typeof tab.state?.cwd === 'string' ? tab.state.cwd : undefined;
 
       return (
         <button
@@ -61,7 +59,7 @@ export const runtimeContextInspectorClientPlugin: ClientPluginModule<RuntimeCont
           onClick={() =>
             ctx.workspace.openTab(
               'runtime-assets',
-              { cwd: tabCwd, adapterId: tabAdapterId },
+              target,
               { groupId, split: 'h' }
             )
           }
@@ -104,7 +102,7 @@ export const runtimeContextInspectorClientPlugin: ClientPluginModule<RuntimeCont
     });
 
     // 2) Independent split pane (`runtime-assets`)
-    ctx.panes.registerType<{ cwd?: string; adapterId?: string }>({
+    ctx.panes.registerType<InspectorTarget>({
       type: 'runtime-assets',
       label: '런타임 자산 (스킬·MCP)',
       description: 'Layer 2 스킬·규칙·MCP 토큰 실측 및 제어',
@@ -119,6 +117,7 @@ export const runtimeContextInspectorClientPlugin: ClientPluginModule<RuntimeCont
         state: {
           cwd: typeof init?.cwd === 'string' ? init.cwd : undefined,
           adapterId: typeof init?.adapterId === 'string' ? init.adapterId : undefined,
+          profileId: init?.adapterId === BUILTIN_PLUGIN_IDS.AGENT_CODEX && typeof init.profileId === 'string' ? init.profileId : undefined,
         },
       }),
       matchOmnibox: (query) => {
@@ -145,8 +144,14 @@ export const runtimeContextInspectorClientPlugin: ClientPluginModule<RuntimeCont
       title: '런타임 자산 인스펙터 열기',
       run: () => {
         const focused = ctx.workspace.getFocusedTab();
-        const cwd = typeof focused?.tab.state?.cwd === 'string' ? focused.tab.state.cwd : undefined;
-        ctx.workspace.openTab('runtime-assets', { cwd }, { split: 'h' });
+        const target = inspectorTarget(focused?.tab.state);
+        if (!target) {
+          ctx.ui.toast(focused?.tab.state?.adapterId === 'agent-pi'
+            ? 'Pi는 입력창의 사용량 표시에서 문맥을 확인할 수 있습니다.'
+            : '먼저 이 탭의 Codex 계정을 선택해 주세요.', 'info');
+          return;
+        }
+        ctx.workspace.openTab('runtime-assets', target, { split: 'h' });
       },
     });
   },

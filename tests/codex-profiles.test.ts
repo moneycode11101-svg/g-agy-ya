@@ -3,9 +3,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { test, type TestContext } from 'node:test';
+import { inspectorTarget } from '../src/plugins/runtime-context-inspector/target';
 import { CodexProfiles } from '../electron/plugins/agent-codex/profiles';
 import type { AgentEvent } from '../src/shared/types';
 import type { AgentSendPromptRequest } from '../src/shared/agentProtocol';
+
+test('asset inspection follows the conversation profile and never substitutes a new chat default', () => {
+  const tab = { adapterId: 'agent-codex', cwd: '/project', profileId: 'new' };
+  assert.deepEqual(inspectorTarget(tab), tab);
+  assert.deepEqual(inspectorTarget({ ...tab, externalSessionId: 'cx1:old:thread' }), { ...tab, profileId: 'old' });
+  assert.equal(inspectorTarget({ ...tab, agyConversationId: 'legacy' })?.profileId, undefined);
+  assert.equal(inspectorTarget({ ...tab, profileId: undefined }), null);
+  assert.equal(inspectorTarget({ ...tab, adapterId: 'agent-pi' }), null);
+});
 
 const cli = `#!/usr/bin/env node
 const fs = require('node:fs');
