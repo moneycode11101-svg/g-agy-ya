@@ -75,7 +75,7 @@ export const paneTerminalClientManifest: PluginManifest = {
   capabilities: ['process:spawn', 'fs:read'],
   configSchema,
   contributes: {
-    slots: ['pane.type', 'titlebar.actions', 'settings.section'],
+    slots: ['pane.type', 'settings.section'],
     paneTypes: [{ type: 'terminal', label: '터미널 (zsh)', icon: 'Terminal' }],
     commands: [{ id: 'pane-terminal:new-tab', title: '새 터미널 열기', defaultShortcut: 'Mod+Shift+T' }],
   },
@@ -454,23 +454,6 @@ export const paneTerminalClient: ClientPluginModule = {
       run: () => {
         ctx.workspace.openTab('terminal');
       },
-    });
-
-    ctx.slots.register('titlebar.actions', {
-      id: 'quick-split',
-      zone: 'right',
-      order: 20,
-      Component: () => (
-        <button
-          type="button"
-          onClick={() => ctx.workspace.openTab('terminal', undefined, { split: 'h' })}
-          className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag"
-          style={{ color: 'var(--muted)' }}
-          title="오른쪽에 터미널 분할 (새 탭: ⌘⇧T)"
-        >
-          <TerminalIcon size={14.5} />
-        </button>
-      ),
     });
 
     ctx.slots.register('settings.section', {

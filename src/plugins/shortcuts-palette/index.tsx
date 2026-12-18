@@ -52,6 +52,7 @@ function createCommandPalette(ctx: DeskClientContext): React.FC {
   return function CommandPaletteOverlay() {
     const open = usePaletteStore((s) => s.open);
     const closePalette = usePaletteStore((s) => s.closePalette);
+    const listRef = useRef<HTMLDivElement>(null);
     const commandsMap = useCommandRegistry((s) => s.commands);
     const paneEntries = useSlotRegistry((s) => s.bySlot['pane.type']);
     const getEntries = useSlotRegistry((s) => s.getEntries);
@@ -62,10 +63,11 @@ function createCommandPalette(ctx: DeskClientContext): React.FC {
 
     const allItems = useMemo<PaletteEntry[]>(() => {
       void paneEntries;
+      if (!open) return [];
       const list: PaletteEntry[] = [];
 
       for (const cmd of Object.values(commandsMap)) {
-        if (cmd.id === 'palette:open') continue;
+        if (cmd.id === 'palette:open' || cmd.requiresArgs) continue;
         if (cmd.when && !cmd.when()) continue;
         list.push({
           id: `cmd:${cmd.id}`,
@@ -83,7 +85,7 @@ function createCommandPalette(ctx: DeskClientContext): React.FC {
       for (const pane of panes) {
         list.push({
           id: `pane-split:${pane.type}`,
-          title: `분할로 열기: ${pane.label}`,
+          title: `${pane.label} 오른쪽에 분할`,
           subtitle: `패인 · ${pane.ownerPluginId || pane.type}`,
           run: () => {
             ctx.workspace.openTab(pane.type, undefined, { split: 'h' });
@@ -92,7 +94,7 @@ function createCommandPalette(ctx: DeskClientContext): React.FC {
       }
 
       return list;
-    }, [commandsMap, getEntries, paneEntries]);
+    }, [open, commandsMap, getEntries, paneEntries]);
 
     const filtered = useMemo(() => {
       const q = query.trim().toLowerCase();
@@ -114,6 +116,10 @@ function createCommandPalette(ctx: DeskClientContext): React.FC {
       setSelectedIdx(0);
     }, [query]);
 
+    useEffect(() => {
+      if (open) listRef.current?.children.item(selectedIdx)?.scrollIntoView({ block: 'nearest' });
+    }, [open, selectedIdx, filtered]);
+
     if (!open) return null;
 
     const executeItem = (item?: PaletteEntry) => {
@@ -126,6 +132,7 @@ function createCommandPalette(ctx: DeskClientContext): React.FC {
 
     return (
       <div
+        role="dialog" aria-label="명령 검색"
         className="fixed inset-0 z-[80] flex items-start justify-center pt-[14vh] px-4"
         style={{ background: 'rgba(10, 12, 16, 0.36)', backdropFilter: 'blur(2px)' }}
         onMouseDown={(e) => {
@@ -144,11 +151,13 @@ function createCommandPalette(ctx: DeskClientContext): React.FC {
           <div className="px-3.5 py-2.5 border-b flex items-center gap-2" style={{ borderColor: 'var(--border)' }}>
             <Search size={15} style={{ color: 'var(--muted)' }} />
             <input
+              aria-label="명령 검색"
               ref={inputRef}
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
                 if (e.key === 'Escape') {
                   e.preventDefault();
                   closePalette();
@@ -163,7 +172,7 @@ function createCommandPalette(ctx: DeskClientContext): React.FC {
                   executeItem(filtered[selectedIdx]);
                 }
               }}
-              placeholder="명령 또는 패인 플러그인 검색..."
+              placeholder="명령이나 도구 검색"
               className="flex-1 bg-transparent outline-none text-[13.5px]"
               style={{ color: 'var(--fg)' }}
             />
@@ -177,7 +186,7 @@ function createCommandPalette(ctx: DeskClientContext): React.FC {
             </button>
           </div>
 
-          <div className="max-h-[340px] overflow-y-auto scroll-thin p-1.5 space-y-0.5">
+          <div ref={listRef} className="max-h-[min(56vh,420px)] overflow-y-auto scroll-thin p-1.5 space-y-0.5">
             {filtered.length === 0 ? (
               <div className="py-8 text-center text-[12.5px]" style={{ color: 'var(--muted)' }}>
                 일치하는 명령이 없습니다.
@@ -189,7 +198,7 @@ function createCommandPalette(ctx: DeskClientContext): React.FC {
                   <button
                     key={item.id}
                     type="button"
-                    onMouseEnter={() => setSelectedIdx(idx)}
+                    onMouseMove={() => setSelectedIdx(idx)}
                     onClick={() => executeItem(item)}
                     className="w-full px-3 py-2 rounded-xl flex items-center justify-between gap-3 text-left cursor-pointer transition-colors"
                     style={{
@@ -199,9 +208,7 @@ function createCommandPalette(ctx: DeskClientContext): React.FC {
                   >
                     <div className="min-w-0">
                       <div className="text-[13px] font-medium truncate">{item.title}</div>
-                      <div className="text-[11px] truncate" style={{ color: 'var(--muted)' }}>
-                        {item.subtitle}
-                      </div>
+
                     </div>
                     {item.shortcut && (
                       <kbd
@@ -226,7 +233,7 @@ const DynamicShortcutsSettingsSection: React.FC = () => {
   const commandsMap = useCommandRegistry((s) => s.commands);
   const items = useMemo(
     () =>
-      Object.values(commandsMap).sort((a, b) => {
+      Object.values(commandsMap).filter(cmd => !cmd.requiresArgs).sort((a, b) => {
         const sa = a.shortcut ? 0 : 1;
         const sb = b.shortcut ? 0 : 1;
         return sa - sb || a.title.localeCompare(b.title);
@@ -283,6 +290,21 @@ export const shortcutsPaletteClient: ClientPluginModule = {
       title: '커맨드 팔레트 열기',
       shortcut: 'Mod+K',
       run: () => usePaletteStore.getState().togglePalette(),
+    });
+
+    ctx.slots.register('titlebar.actions', {
+      id: 'command-launch',
+      zone: 'right',
+      order: 13,
+      Component: () => (
+        <button type="button" aria-label="명령 검색" title={`명령 검색 (${formatShortcutLabel('Mod+K')})`}
+          onClick={() => usePaletteStore.getState().openPalette()}
+          className="h-7 inline-flex items-center gap-2 rounded-lg px-2 text-xs cursor-pointer text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--fg)]">
+          <Search size={14} />
+          <span className="hidden lg:inline">명령 검색</span>
+          <kbd className="hidden lg:inline text-[11px]">{formatShortcutLabel('Mod+K')}</kbd>
+        </button>
+      ),
     });
 
     ctx.slots.register('overlay.layer', {

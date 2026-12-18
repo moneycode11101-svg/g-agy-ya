@@ -317,7 +317,8 @@ const OrchestratorPopoverPanel: React.FC<{
   onClose: () => void;
   ctx: DeskClientContext<OrchestratorPluginConfig>;
   actions: OrchestratorActions;
-}> = ({ open, anchorRef, placement, onClose, ctx, actions }) => {
+  session?: { mode: OrchestrationMode; moonshot: boolean; select: (mode: OrchestrationMode) => void; toggle: () => void };
+}> = ({ open, anchorRef, placement, onClose, ctx, actions, session }) => {
   const snapshot = useOrchestratorUiStore((s) => s.snapshot);
   const routingPreviews = useOrchestratorUiStore((s) => s.routingPreviews);
   const loading = useOrchestratorUiStore((s) => s.loading);
@@ -530,14 +531,21 @@ const OrchestratorPopoverPanel: React.FC<{
         </div>
       </div>
 
-      {/* 활성 세션 / 전역 협업 모드 빠른 전환 바 */}
-      <div
+      {(session || focusedOrch.focusedTab?.state?.adapterId !== 'agent-pi') && <div
         className="px-3.5 py-2 border-b flex items-center justify-between gap-2 shrink-0"
         style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
       >
         <span className="text-[11px] font-medium truncate" style={{ color: 'var(--muted)' }}>
-          {focusedOrch.focusedChatState ? '현재 채팅 모드' : '새 채팅 기본 모드'}
+          {session || focusedOrch.focusedChatState ? '이 대화' : '새 채팅 기본값'}
         </span>
+        {session && session.mode !== 'solo' && (
+          <button type="button" data-orchestrator-moonshot="true" aria-pressed={session.moonshot}
+            onClick={session.toggle} className="inline-flex items-center gap-1 p-1 rounded-md hover:bg-[var(--card)] cursor-pointer"
+            style={{ color: session.moonshot ? 'var(--accent)' : 'var(--muted)' }}
+            title="문샷 워커를 추가로 투입합니다">
+            <Sparkles size={12} />문샷 {session.moonshot ? '켬' : '끔'}
+          </button>
+        )}
         <div
           className="inline-flex items-center rounded-lg p-[2px] border text-[11px] shrink-0"
           style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
@@ -545,13 +553,15 @@ const OrchestratorPopoverPanel: React.FC<{
           aria-label="협업 모드 빠른 전환"
         >
           {(['solo', 'efficiency', 'performance'] as const).map((m) => {
-            const selected = focusedOrch.mode === m;
+            const selected = (session?.mode ?? focusedOrch.mode) === m;
+            const plan = m !== 'solo' ? snapshot?.optimalPlansByMode?.[m] : undefined;
             return (
               <button
                 key={m}
                 type="button"
                 aria-pressed={selected}
-                onClick={() => actions.selectModeForFocusedOrGlobal(m)}
+                data-orchestrator-mode={m}
+                onClick={() => (session?.select ?? actions.selectModeForFocusedOrGlobal)(m)}
                 className="px-2 py-[2px] rounded-md cursor-pointer transition-all leading-tight"
                 style={{
                   background: selected ? 'var(--card)' : 'transparent',
@@ -559,14 +569,14 @@ const OrchestratorPopoverPanel: React.FC<{
                   fontWeight: selected ? 600 : 400,
                   boxShadow: selected ? 'var(--shadow-sm)' : undefined,
                 }}
-                title={ORCHESTRATION_MODE_META[m].tooltip}
+                title={plan?.dynamicApplied ? plan.recipeTitle + ' · ' + plan.reason : ORCHESTRATION_MODE_META[m].tooltip}
               >
                 {ORCHESTRATION_MODE_META[m].label}
               </button>
             );
           })}
         </div>
-      </div>
+      </div>}
 
       {/* 서킷 브레이크 경고 배너 */}
       {brakeState !== 'closed' && (
@@ -1656,6 +1666,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const isEnabled = cfg.enabled !== false && (snapshot ? snapshot.enabled : true);
       const busy = active > 0 || queued > 0;
       const hasAlert = brakeOpen || cooldownCount > 0;
+      if (!busy && !hasAlert && !open) return null;
 
       return (
         <>
@@ -1747,7 +1758,6 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       );
     };
 
-    // 2. 채팅 컴포저 3모드 스위치 (`단독 | 효율 | 성능` + `문샷` + 상태 팝오버) — 세션별 독립 적용
     const ComposerOrchestratorBadge: React.FC<{ groupId: string; tab: PaneTabRecord }> = ({
       groupId,
       tab,
@@ -1853,132 +1863,18 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           className="inline-flex items-center gap-1 shrink-0"
           onClick={(e) => e.stopPropagation()}
         >
-          {/* 3모드 세그먼트 스위치: 단독 / 효율 / 성능 */}
-          <div
-            className="inline-flex items-center rounded-lg p-[2px] border text-[11px]"
-            style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
-            role="group"
-            aria-label="멀티모델 협업 모드"
-          >
-            {(['solo', 'efficiency', 'performance'] as const).map((m) => {
-              const selected = mode === m;
-              const meta = ORCHESTRATION_MODE_META[m];
-              const livePlan = m !== 'solo' ? snapshot?.optimalPlansByMode?.[m] : undefined;
-              const richTooltip =
-                livePlan && livePlan.dynamicApplied
-                  ? `${meta.label} 모드 — 현재 자동 가성비: ${livePlan.recipeTitle} (${livePlan.reason})`
-                  : meta.tooltip;
-              return (
-                <button
-                  key={m}
-                  type="button"
-                  data-orchestrator-mode={m}
-                  aria-pressed={selected}
-                  onClick={() => handleSelectMode(m)}
-                  className="px-1.5 py-[2px] rounded-md cursor-pointer transition-all leading-tight"
-                  style={{
-                    background: selected ? 'var(--card)' : 'transparent',
-                    color: selected
-                      ? m === 'performance'
-                        ? 'var(--accent)'
-                        : 'var(--fg)'
-                      : 'var(--muted)',
-                    fontWeight: selected ? 600 : 400,
-                    boxShadow: selected ? 'var(--shadow-sm)' : undefined,
-                  }}
-                  title={richTooltip}
-                >
-                  {meta.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* + 문샷 토글 (협업 모드에서만 노출, 기본 OFF) */}
-          {mode !== 'solo' && (
-            <button
-              type="button"
-              data-orchestrator-moonshot="true"
-              aria-pressed={moonshotBoost}
-              onClick={handleToggleMoonshot}
-              className="inline-flex items-center gap-0.5 px-1.5 py-[3px] rounded-lg border text-[10.5px] cursor-pointer transition-colors leading-tight"
-              style={{
-                background: moonshotBoost
-                  ? 'color-mix(in srgb, var(--warn) 14%, var(--card))'
-                  : 'transparent',
-                borderColor: moonshotBoost
-                  ? 'color-mix(in srgb, var(--warn) 45%, var(--border))'
-                  : 'var(--border)',
-                color: moonshotBoost ? 'var(--warn)' : 'var(--muted)',
-                fontWeight: moonshotBoost ? 600 : 400,
-              }}
-              title="문샷 별동대 — 최적화·난제 돌파 시 파격 가설 워커 1개 병렬 투입 (일상 개발 OFF 권장)"
-            >
-              <Sparkles size={10} />
-              <span>문샷</span>
-            </button>
-          )}
-
-          {/* 활성 워커/쿨다운/브레이크 또는 상태 팝오버 트리거 */}
-          {(busy || brakeOpen || cooldownCount > 0 || mode !== 'solo') && (
-            <button
-              ref={btnRef}
-              type="button"
-              data-orchestrator-popover-trigger="true"
-              onClick={() => setOpen((v) => !v)}
-              className="inline-flex items-center gap-1 px-1.5 py-[3px] rounded-lg text-[10.5px] cursor-pointer transition-colors hover:bg-[var(--surface)]"
-              style={{
-                background: open
-                  ? 'var(--surface-active)'
-                  : brakeOpen
-                    ? 'color-mix(in srgb, var(--danger) 12%, transparent)'
-                    : cooldownCount > 0
-                      ? 'color-mix(in srgb, var(--warn) 12%, transparent)'
-                      : busy
-                        ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
-                        : 'transparent',
-                color: brakeOpen
-                  ? 'var(--danger)'
-                  : cooldownCount > 0
-                    ? 'var(--warn)'
-                    : busy
-                      ? 'var(--accent)'
-                      : 'var(--muted)',
-                fontWeight: busy || brakeOpen || cooldownCount > 0 ? 600 : 400,
-              }}
-              title="멀티모델 협업 — 실행 워커·슬롯·쿨다운·자동 우회 상태 보기"
-            >
-              {brakeOpen ? (
-                <>
-                  <ShieldAlert size={11} />
-                  <span>브레이크</span>
-                </>
-              ) : cooldownCount > 0 ? (
-                <>
-                  <AlertTriangle size={11} />
-                  <span className="num">쿨다운 {cooldownCount}</span>
-                </>
-              ) : busy ? (
-                <>
-                  <span
-                    className="w-1.5 h-1.5 rounded-full animate-pulse"
-                    style={{ background: 'var(--accent)' }}
-                  />
-                  <span className="num">워커 {active + queued}</span>
-                </>
-              ) : (
-                <span
-                  className="w-1.5 h-1.5 rounded-full"
-                  style={{
-                    background: snapshot?.mcpListening ? 'var(--ok)' : 'var(--border-strong)',
-                    opacity: snapshot?.mcpListening ? 0.9 : 0.5,
-                  }}
-                />
-              )}
-            </button>
-          )}
-
+          <button ref={btnRef} type="button" data-orchestrator-popover-trigger="true"
+            aria-label={`협업 모드 · ${ORCHESTRATION_MODE_META[mode].label}`} aria-expanded={open}
+            title={ORCHESTRATION_MODE_META[mode].tooltip} onClick={() => setOpen(v => !v)}
+            className="inline-flex items-center gap-1.5 text-xs rounded-lg px-2 py-1.5 cursor-pointer hover:bg-[var(--surface)]"
+            style={{ color: brakeOpen ? 'var(--danger)' : cooldownCount ? 'var(--warn)' : (busy || mode !== 'solo') ? 'var(--accent)' : 'var(--muted)' }}>
+            <Network size={13} />
+            <span className="hidden @[470px]:inline">{ORCHESTRATION_MODE_META[mode].label}</span>
+            {moonshotBoost && <Sparkles size={11} />}
+            {busy && <span>{active + queued}</span>}
+          </button>
           <OrchestratorPopoverPanel
+            session={{ mode, moonshot: moonshotBoost, select: handleSelectMode, toggle: handleToggleMoonshot }}
             open={open}
             anchorRef={btnRef}
             placement="up"

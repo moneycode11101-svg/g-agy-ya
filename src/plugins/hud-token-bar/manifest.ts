@@ -16,7 +16,7 @@ export const HUD_TOKEN_BAR_MANIFEST: PluginManifest = {
   version: '2.0.0',
   apiVersion: `^${KERNEL_API_VERSION}`,
   description:
-    '채팅 입력창 위 엔진·모델 1:1 로컬 토큰 바 HUD + 3사(반중력·Claude·Codex) 통합 전역 토큰 밴드 대시보드 페이지',
+    '입력창에서 대화별 컨텍스트와 구독 한도를 확인합니다.',
   layer: 'app',
   category: 'chat-widget',
   icon: 'gauge',
@@ -35,8 +35,8 @@ export const HUD_TOKEN_BAR_MANIFEST: PluginManifest = {
   configSchema: [
     {
       key: 'newRoomWarnPct',
-      label: '새 방 권장 경고 기준 (%)',
-      description: '컨텍스트 사용률이 이 비율을 넘으면 토큰 바에 "새 방 권장"을 강조합니다.',
+      label: '컨텍스트 강조 기준 (%)',
+      description: '컨텍스트 사용률이 이 비율을 넘으면 사용량 표시를 강조합니다.',
       group: '토큰 바 HUD',
       type: 'number',
       widget: 'slider',
@@ -48,8 +48,8 @@ export const HUD_TOKEN_BAR_MANIFEST: PluginManifest = {
     },
     {
       key: 'forceCompact',
-      label: '항상 1줄 초슬림 HUD 사용',
-      description: '넓은 창에서도 4칸 카드 대신 1줄 컴팩트 토큰 바를 유지합니다.',
+      label: '사용량을 아이콘으로만 표시',
+      description: '자동 압축이 가까워지면 사용률도 함께 표시합니다.',
       group: '토큰 바 HUD',
       type: 'boolean',
       widget: 'toggle',
@@ -83,4 +83,4 @@ export const HUD_TOKEN_BAR_MANIFEST: PluginManifest = {
   },
 };
 
-export const HUD_TOKEN_BAR_ANCHOR = PANE_WIDGET_ANCHORS.CHAT_ABOVE_COMPOSER;
+export const HUD_TOKEN_BAR_ANCHOR = PANE_WIDGET_ANCHORS.CHAT_COMPOSER_STATUS;

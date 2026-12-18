@@ -62,6 +62,20 @@ function fixture(t: TestContext) {
   return { pool, make, requests, homes, config, events, calls, workersDir };
 }
 
+test('background history refreshes only the changed profile and manual refresh reads all', async t => {
+  const { pool, homes, calls, requests } = fixture(t);
+  const reads = () => homes.map(home => calls(home).filter(row => row.method === 'thread/list').length);
+  await pool.listSessions(20);
+  await pool.listSessions(12, true);
+  assert.deepEqual(reads(), [1, 1, 1, 1]);
+  assert.equal((await pool.sendPrompt(requests[1])).ok, true);
+  const sessions = await pool.listSessions(20, true);
+  assert.deepEqual(reads(), [1, 1, 2, 1]);
+  assert.equal(new Set(sessions.map(s => s.conversationId)).size, 4);
+  await pool.listSessions(20);
+  assert.deepEqual(reads(), [2, 2, 3, 2]);
+});
+
 test('three concurrent profiles own their processes, cwd, events, steering, cancellation and restored history', async t => {
   const { pool, make, requests, homes, config, events, calls } = fixture(t);
   const results = await Promise.all(requests.map(req => pool.sendPrompt(req)));

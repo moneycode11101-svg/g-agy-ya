@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { PanelLeft, RotateCcw, ShieldAlert } from 'lucide-react';
+import { Folder, PanelLeft, RotateCcw, ShieldAlert } from 'lucide-react';
 import { GlobalContextMenu } from './components/ContextMenu';
 import { SplitTree } from './components/SplitTree';
 import {
@@ -162,9 +162,8 @@ export const App: React.FC = () => {
       ? focusedTab.state.projectLabel
       : typeof focusedTab?.state?.cwd === 'string' && focusedTab.state.cwd
         ? focusedTab.state.cwd.split('/').filter(Boolean).pop() || 'Home'
-        : 'Workspace'
+        : '제제이야'
   ).normalize('NFC');
-  const titleLabel = focusedTab?.title || 'Workspace';
   const splitCount = Object.keys(groups).length;
   const hasSidebarSections = (sidebarEntries?.length || 0) > 0;
   const showSidebar = sidebarOpen && hasSidebarSections;
@@ -271,16 +270,14 @@ export const App: React.FC = () => {
             )}
             <SlotOutlet slotId="titlebar.actions" zone="left" compactError />
           </div>
+          {showSidebar && <span className="text-[13px] font-semibold tracking-tight px-2">제제이야</span>}
         </div>
 
         <div className="flex-1 min-w-0 px-4 flex items-center justify-between gap-3">
           <div className="flex items-center gap-1.5 text-[13px] min-w-0">
-            <span className="min-w-0 max-w-[35%] truncate" title={rawProjectLabel} style={{ color: 'var(--muted)' }}>
+            <Folder size={14} className="shrink-0 text-[var(--muted)]" />
+            <span className="min-w-0 truncate font-medium" title={typeof focusedTab?.state?.cwd === 'string' ? focusedTab.state.cwd : rawProjectLabel}>
               {rawProjectLabel}
-            </span>
-            <span style={{ color: 'var(--border-strong)' }}>/</span>
-            <span className="min-w-0 font-medium truncate" title={titleLabel} style={{ color: 'var(--fg)' }}>
-              {titleLabel}
             </span>
             <div className="app-no-drag flex items-center gap-1 shrink-0 empty:hidden">
               <SlotOutlet slotId="titlebar.actions" zone="center" compactError />

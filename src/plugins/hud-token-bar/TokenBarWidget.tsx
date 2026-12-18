@@ -1,8 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, ChevronDown, ChevronUp, RefreshCw } from 'lucide-react';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import { ArrowUpRight, X, RefreshCw } from 'lucide-react';
 import {
   BUILTIN_PLUGIN_IDS,
-  useLayoutStore,
   usePluginConfigStore,
   type DeskClientContext,
   type PaneTabRecord,
@@ -21,7 +20,6 @@ import {
   inferBucketWindow,
   inferDefaultContextWindow,
   openGlobalTokenBandPane,
-  resolveTokenBarCacheStatus,
   selectHudQuotaView,
 } from './quotaModel';
 
@@ -31,69 +29,19 @@ export interface TokenBarWidgetProps {
   ctx: DeskClientContext<HudTokenBarConfig>;
 }
 
-export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ctx }) => {
+function useUsage(tab: PaneTabRecord) {
   const state = tab.state as ChatTabState;
   const sessionId = state?.sessionId || '';
   const adapterId = state?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
-  const cfg = ctx.config.useConfig();
-  const warnPct = typeof cfg.newRoomWarnPct === 'number' ? cfg.newRoomWarnPct : 35;
-
   const metrics = useChatSessionStore((s) => s.metricsBySession[sessionId]);
   const isCompacting = useChatSessionStore((s) => Boolean(s.compactingSessions[sessionId]));
-  const accountQuotaByAdapter = useChatSessionStore((s) => s.accountQuotaByAdapter);
-  const legacyAgyQuota = useChatSessionStore((s) => s.accountQuota);
-  const loadingThisQuota = useChatSessionStore((s) => Boolean(s.loadingQuotaByAdapter[adapterId]));
-  const refreshAccountQuota = useChatSessionStore((s) => s.refreshAccountQuota);
-  const groups = useLayoutStore((s) => s.groups);
   const adapterConfig = usePluginConfigStore(
     (s) => s.configsByPlugin[adapterId] as Partial<AgyPluginConfig> | undefined
   );
   const adapterDefaultModel = adapterConfig?.defaultModel;
 
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<'tools' | 'turns' | 'quota'>('tools');
-  const [quotaDisplayMode, setQuotaDisplayMode] = useState<'used' | 'remaining'>('used');
-  const [agyPoolOverride, setAgyPoolOverride] = useState<'gemini' | 'claude' | null>(null);
-  const [, setNowTick] = useState(0);
-  const [boxWidth, setBoxWidth] = useState(720);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const id = window.setInterval(() => setNowTick((n) => n + 1), 30_000);
-    return () => window.clearInterval(id);
-  }, []);
-
-  useEffect(() => {
-    const el = wrapRef.current;
-    if (!el) return;
-    const sync = () => setBoxWidth(el.clientWidth || 720);
-    sync();
-    const ro = new ResizeObserver(sync);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
   const effectiveModel =
     state?.model && state.model !== 'default' ? state.model : metrics?.model || adapterDefaultModel || '';
-
-  // Reset manual Antigravity pool toggle whenever model or adapter changes
-  useEffect(() => {
-    setAgyPoolOverride(null);
-  }, [adapterId, effectiveModel]);
-
-  // Strict 1:1 provider/model quota mapping (Gemini -> Gemini, Codex -> Codex, Claude -> Claude Code)
-  const quotaView = selectHudQuotaView({
-    adapterId,
-    model: effectiveModel,
-    accountQuotaByAdapter,
-    legacyAgyQuota,
-    metrics,
-    agyPoolOverride,
-  });
-  const accountGroups = quotaView.accountGroups ?? [];
-  const isMultiAccountQuota = accountGroups.length > 1;
-  const activeBuckets = quotaView.buckets;
-  const hasQuota = activeBuckets.length > 0 || accountGroups.some((g) => g.buckets.length > 0);
 
   const ctxTokens = metrics?.currentContext ?? 0;
   const win = metrics?.contextWindow || inferDefaultContextWindow(adapterId, effectiveModel);
@@ -103,64 +51,103 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
       : win > 0
         ? Number(((ctxTokens / win) * 100).toFixed(1))
         : 0;
-  const hitPct = Math.round(metrics?.lastCacheHitPct ?? 0);
-  const invocations = metrics?.invocations ?? 0;
-  const { justCompacted, cacheBroken } = resolveTokenBarCacheStatus(metrics);
-  const heavySession = usedPct >= warnPct;
   const hud = resolveCompactionHud(adapterId, effectiveModel, win, metrics, adapterConfig);
+  return { state, adapterId, sessionId, metrics, ctxTokens, effectiveModel, win, usedPct, hud, isCompacting };
+}
+
+export function TokenNotice({ tab, ctx }: TokenBarWidgetProps) {
+  const { adapterId, sessionId, hud, isCompacting } = useUsage(tab);
+  return <CompactionNotice hud={hud} ctx={ctx} adapterId={adapterId} sessionId={sessionId} compacting={isCompacting} />;
+}
+
+export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
+  const data = useUsage(tab);
+  const { metrics, ctxTokens, win, usedPct, hud, isCompacting } = data;
+  const panel = useRef<HTMLDivElement>(null);
+  const id = useId();
+  const cfg = ctx.config.useConfig();
+  const [open, setOpen] = useState(false);
+  const close = () => panel.current?.hidePopover();
+
+  useEffect(() => {
+    if (!open) return;
+    window.addEventListener('resize', close);
+    return () => window.removeEventListener('resize', close);
+  }, [open]);
+
+  if (!metrics && !isCompacting) return null;
+  const pct = Math.min(100, Math.max(0, Math.round(usedPct)));
+  const label = isCompacting ? '압축 중' : ctxTokens && !pct ? '<1%' : pct + '%';
+  const title = `컨텍스트 ${label} · ${fmtKo(ctxTokens)} / ${fmtKo(win)} 토큰`;
+  const accent = hud.imminent || pct >= 90 ? 'var(--warn)' : pct >= (cfg.newRoomWarnPct ?? 35) ? 'var(--accent)' : 'var(--muted)';
+  return <>
+    <button type="button" aria-label={title} title={title} popoverTarget={id} aria-expanded={open}
+      onClick={event => {
+        const el = panel.current;
+        if (!el || open) return;
+        const { right, top } = event.currentTarget.getBoundingClientRect();
+        el.style.right = Math.max(12, Math.min(innerWidth - right, innerWidth - 504)) + 'px';
+        el.style.bottom = Math.max(12, innerHeight - top + 8) + 'px';
+        el.style.maxHeight = Math.max(120, top - 20) + 'px';
+      }}
+      className="inline-flex items-center gap-1.5 text-[11px] num cursor-pointer px-1.5 py-1.5 rounded-lg hover:bg-[var(--surface)]"
+      style={{ color: accent }}>
+      <svg width="15" height="15" viewBox="0 0 18 18" fill="none" strokeWidth="2.5" aria-hidden>
+        <circle cx="9" cy="9" r="7" stroke="var(--border-strong)" />
+        <circle cx="9" cy="9" r="7" pathLength="100" stroke="currentColor" transform="rotate(-90 9 9)" strokeDasharray={`${pct} 100`} />
+      </svg>
+      {(!cfg.forceCompact || hud.imminent) && <span className="hidden @[420px]:inline">{label}</span>}
+    </button>
+    <div popover="auto" id={id} ref={panel} role="dialog" aria-label="컨텍스트와 사용량"
+      onToggle={e => setOpen(e.currentTarget.matches(':popover-open'))}
+      className="fixed inset-auto m-0 w-[492px] max-w-[calc(100vw-24px)] overflow-y-auto scroll-thin rounded-2xl border"
+      style={{ background: 'var(--card)', color: 'var(--fg)', borderColor: 'var(--border)', boxShadow: 'var(--shadow-popover)' }}>
+      {open && <TokenDetails data={data} groupId={groupId} tab={tab} ctx={ctx} close={close} />}
+    </div>
+  </>;
+}
+
+function TokenDetails({ data, groupId, tab, ctx, close }: TokenBarWidgetProps & { data: ReturnType<typeof useUsage>; close: () => void }) {
+  const { state, adapterId, sessionId, metrics, ctxTokens, effectiveModel, win, usedPct, hud, isCompacting } = data;
+  const accountQuotaByAdapter = useChatSessionStore(s => s.accountQuotaByAdapter);
+  const legacyAgyQuota = useChatSessionStore(s => s.accountQuota);
+  const loadingThisQuota = useChatSessionStore(s => Boolean(s.loadingQuotaByAdapter[adapterId]));
+  const refreshAccountQuota = useChatSessionStore(s => s.refreshAccountQuota);
+  const running = useChatSessionStore(s => Boolean(s.runningSessions[sessionId]));
+  const [drawerTab, setDrawerTab] = useState<'tools' | 'turns' | 'quota'>('turns');
+  const [quotaDisplayMode, setQuotaDisplayMode] = useState<'used' | 'remaining'>('used');
+  const [agyPoolOverride, setAgyPoolOverride] = useState<'gemini' | 'claude' | null>(null);
+  const quotaView = selectHudQuotaView({ adapterId, model: effectiveModel, accountQuotaByAdapter, legacyAgyQuota, metrics, agyPoolOverride });
+  const accountGroups = quotaView.accountGroups ?? [];
+  const isMultiAccountQuota = accountGroups.length > 1;
+  const activeBuckets = quotaView.buckets;
+  const hasQuota = activeBuckets.length > 0 || accountGroups.some(g => g.buckets.length > 0);
   const autoCompactThreshold = hud.threshold;
   const compactBusy = isCompacting || Boolean(hud.activity);
-  const ago = fmtAgo(metrics?.lastCallAt);
-
+  const supportsQuota = adapterId !== BUILTIN_PLUGIN_IDS.AGENT_PI;
   const turnTokens = metrics?.lastTurnTokens ?? 0;
   const turnCalls = metrics?.lastTurnCalls ?? 0;
   const tps = metrics?.tokPerSec;
   const cum = metrics?.sessionCumulative ?? 0;
   const overallHit = Math.round(metrics?.overallCacheHitPct ?? 0);
 
-  const totalGroups = Object.keys(groups).length;
-  const compact = Boolean(cfg.forceCompact) || boxWidth < 580 || (totalGroups > 1 && invocations === 0);
-
-  const compactQuotaText = (() => {
-    if (!hasQuota) return '';
-    const pctOf = (b: QuotaBucket) => (quotaDisplayMode === 'used' ? bucketUsedPct(b) : 100 - bucketUsedPct(b));
-    if (isMultiAccountQuota) {
-      const parts = accountGroups
-        .map((g, idx) => {
-          const tag = g.accountId || `#${idx + 1}`;
-          const h5 = g.buckets.find((b) => inferBucketWindow(b) === '5h');
-          const wk = g.buckets.find((b) => inferBucketWindow(b) === 'weekly');
-          if (h5 && wk) return `${tag} ${pctOf(h5)}%·${pctOf(wk)}%`;
-          if (g.buckets[0]) return `${tag} ${pctOf(g.buckets[0])}%`;
-          return null;
-        })
-        .filter((s): s is string => Boolean(s));
-      if (parts.length > 0) return `Codex ${parts.join(' | ')}`;
-    }
-    const h5 = activeBuckets.find((b) => inferBucketWindow(b) === '5h');
-    const wk = activeBuckets.find((b) => inferBucketWindow(b) === 'weekly');
-    const shortLbl = quotaView.title.replace(/\s*한도$/, '');
-    if (h5 && wk) return `${shortLbl} ${pctOf(h5)}%·${pctOf(wk)}%`;
-    return `${shortLbl} ${pctOf(activeBuckets[0])}%`;
-  })();
-
   const handleOpenGlobalBand = (e?: React.MouseEvent) => {
     e?.stopPropagation();
-    setDrawerOpen(false);
+    close();
     openGlobalTokenBandPane({ splitIfMissing: false });
   };
 
   const handleCompactClick = () => {
-    setDrawerOpen(false);
+    close();
     void ctx.commands.execute('pane-chat:send-prompt', { groupId, tabId: tab.id, prompt: '/compact' });
   };
 
   const handleNewRoomClick = () => {
-    setDrawerOpen(false);
-    ctx.workspace.openTab('chat', { cwd: state?.cwd, adapterId }, { groupId });
+    close();
+    ctx.workspace.openTab('chat', { cwd: state?.cwd, adapterId, profileId: state.profileId }, { groupId });
   };
 
-  const renderQuotaRow = (b: QuotaBucket, wideReset = false) => {
+  const renderQuotaRow = (b: QuotaBucket) => {
     const unused = b.remainingFraction != null && b.remainingFraction >= 0.9999;
     const used = bucketUsedPct(b);
     const rem = 100 - used;
@@ -175,7 +162,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
     return (
       <div
         key={b.id}
-        className={`grid ${wideReset ? 'grid-cols-[44px_1fr_36px_44px]' : 'grid-cols-[36px_1fr_30px_36px]'} items-center gap-1.5 text-[11px]`}
+        className="grid grid-cols-[44px_1fr_36px_44px] items-center gap-1.5 text-[11px]"
         title={
           unused
             ? `${lbl}: 미사용 (100% 남음)`
@@ -211,89 +198,21 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
     );
   };
 
-  const renderMultiAccountCardRow = (group: (typeof accountGroups)[number], idx: number) => {
-    const tag = group.accountId || `계정${idx + 1}`;
-    const h5 = group.buckets.find((b) => inferBucketWindow(b) === '5h');
-    const wk = group.buckets.find((b) => inferBucketWindow(b) === 'weekly') ?? group.buckets.find((b) => b !== h5);
-    const renderMini = (label: string, b?: QuotaBucket) => {
-      if (!b) {
-        return <span className="text-[10.5px]" style={{ color: 'var(--muted)' }}>{label} -</span>;
-      }
-      const used = bucketUsedPct(b);
-      const rem = 100 - used;
-      const pct = quotaDisplayMode === 'used' ? used : rem;
-      const exhausted = used >= 95;
-      const barColor = exhausted ? 'var(--danger)' : 'var(--fg)';
-      return (
-        <span className="inline-flex items-center gap-1 min-w-0 flex-1">
-          <span className="text-[10px] shrink-0" style={{ color: 'var(--muted)' }}>{label}</span>
-          <span className="track flex-1 min-w-[20px]">
-            <span
-              className="track-fill block h-full"
-              style={{ width: pct === 0 ? '0%' : `${pct}%`, minWidth: pct > 0 ? '2px' : '0px', background: barColor }}
-            />
-          </span>
-          <span
-            className="num text-[10.5px] font-semibold shrink-0"
-            style={{ color: exhausted ? 'var(--danger)' : 'var(--fg)' }}
-          >
-            {pct}%
-          </span>
-        </span>
-      );
-    };
-
-    const tooltip = [
-      group.label,
-      group.subtitle,
-      h5 ? `5시간 ${bucketUsedPct(h5)}% 사용` : null,
-      wk ? `주간 ${bucketUsedPct(wk)}% 사용` : null,
-      group.error ? `오류: ${group.error}` : null,
-    ]
-      .filter(Boolean)
-      .join(' · ');
-
-    return (
-      <div
-        key={group.id}
-        className="flex items-center gap-1.5 text-[11px]"
-        title={tooltip}
-      >
-        <span
-          className="w-[34px] shrink-0 truncate font-semibold text-[10.5px]"
-          style={{ color: 'var(--fg-soft)' }}
-        >
-          {tag}
-        </span>
-        {group.buckets.length > 0 ? (
-          <div className="flex items-center gap-2 flex-1 min-w-0">
-            {renderMini('5h', h5)}
-            {renderMini('주', wk)}
-          </div>
-        ) : (
-          <span className="text-[10.5px] truncate" style={{ color: 'var(--danger)' }}>
-            {group.error || '미조회'}
-          </span>
-        )}
+  return (
+    <div className="px-4 py-3 text-xs space-y-3">
+      <div className="flex items-center justify-between">
+        <strong className="text-sm">컨텍스트 사용량</strong>
+        <button type="button" onClick={close} aria-label="사용량 닫기" className="cursor-pointer p-1 rounded-md hover:bg-[var(--surface)]"><X size={14} /></button>
       </div>
-    );
-  };
-
-  const renderDrawer = () => (
-    <div
-      className="rounded-2xl border px-4 py-3 text-xs space-y-2.5"
-      style={{
-        background: 'var(--card)',
-        borderColor: 'var(--border)',
-        boxShadow: 'var(--shadow-popover)',
-      }}
-    >
+      <div className="track">
+        <span className="track-fill block" style={{ background: 'var(--accent)', width: Math.min(100, usedPct) + '%' }} />
+        <CompactionTick hud={hud} />
+      </div>
       <CompactionDetails hud={hud} />
-      {compact && (
-        <div className="grid grid-cols-2 gap-2 pb-2.5 border-b text-[11px]" style={{ borderColor: 'var(--border)' }}>
+      <div className="grid grid-cols-2 gap-2 pb-2.5 border-b text-[11px]" style={{ borderColor: 'var(--border)' }}>
           <div>
-            <div style={{ color: 'var(--muted)' }}>지금 보내면</div>
-            <div className="num font-bold text-[14px]" style={{ color: cacheBroken ? 'var(--danger)' : 'var(--fg)' }}>
+            <div style={{ color: 'var(--muted)' }}>현재 문맥</div>
+            <div className="num font-bold text-[14px]">
               {fmtKo(ctxTokens)}{' '}
               <span className="font-normal text-[11px]" style={{ color: 'var(--muted)' }}>
                 / {fmtKo(win)} ({usedPct}%)
@@ -322,15 +241,14 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
               </span>
             </div>
           </div>
-        </div>
-      )}
+      </div>
 
-      <div className="flex items-center justify-between gap-2 pb-2 border-b" style={{ borderColor: 'var(--border)' }}>
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b" style={{ borderColor: 'var(--border)' }}>
         <div className="flex items-center gap-4">
           {([
-            ['tools', '도구별 증가'],
-            ['turns', '최근 턴 기록'],
-            ['quota', quotaView.title],
+            ['turns', '최근 대화'],
+            ['tools', '도구'],
+            ...(supportsQuota ? [['quota', '구독 한도'] as const] : []),
           ] as const).map(([key, label]) => (
             <button
               key={key}
@@ -364,14 +282,14 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
             onClick={handleOpenGlobalBand}
             className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer hover:bg-[var(--surface)]"
             style={{ color: 'var(--accent)' }}
-            title="3사 통합 토큰 밴드 페이지 열기 (⌘⇧U)"
+            title="전체 사용량 보기 (⌘⇧U)"
           >
             <span>전체 보드</span>
             <ArrowUpRight size={11} />
           </button>
           <button
             type="button"
-            disabled={compactBusy}
+            disabled={compactBusy || running || !metrics?.invocations}
             onClick={handleCompactClick}
             className="px-2 py-0.5 rounded-md text-[11px] cursor-pointer hover:bg-[var(--surface)] disabled:opacity-50 disabled:cursor-not-allowed"
             style={{ color: compactBusy ? 'var(--accent)' : 'var(--muted)' }}
@@ -383,7 +301,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                   : '수동 /compact 실행'
             }
           >
-            {compactBusy ? '압축 중…' : '/compact'}
+            {compactBusy ? '압축 중…' : '문맥 압축'}
           </button>
           <button
             type="button"
@@ -392,14 +310,6 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
             style={{ color: 'var(--muted)' }}
           >
             새 대화
-          </button>
-          <button
-            type="button"
-            onClick={() => setDrawerOpen(false)}
-            className="px-1.5 py-0.5 rounded-md text-[11px] cursor-pointer hover:bg-[var(--surface)]"
-            style={{ color: 'var(--muted)' }}
-          >
-            ✕
           </button>
         </div>
       </div>
@@ -491,7 +401,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                     )}
                   </div>
                   {group.buckets.length > 0 ? (
-                    group.buckets.map((b) => renderQuotaRow(b, true))
+                    group.buckets.map((b) => renderQuotaRow(b))
                   ) : (
                     <div className="text-[11px]" style={{ color: 'var(--danger)' }}>
                       {group.error || '조회된 한도가 없습니다.'}
@@ -511,7 +421,7 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
                   {quotaDisplayMode === 'used' ? '사용량 % · │ 균등' : '남은량 %'}
                 </span>
               </div>
-              {activeBuckets.map((b) => renderQuotaRow(b, true))}
+              {activeBuckets.map((b) => renderQuotaRow(b))}
             </div>
           )}
           <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--muted)' }}>
@@ -563,338 +473,4 @@ export const TokenBarWidget: React.FC<TokenBarWidgetProps> = ({ groupId, tab, ct
       )}
     </div>
   );
-
-  // Show up to 3 compact rows inside the wide card if Claude has 5h + weekly + model-scoped weekly
-  const visibleCardBuckets = activeBuckets.slice(0, 3);
-
-  return (
-    <div ref={wrapRef} className="space-y-1.5 relative @container">
-      {drawerOpen && <div className="mb-1">{renderDrawer()}</div>}
-      <CompactionNotice hud={hud} ctx={ctx} adapterId={adapterId} sessionId={sessionId} compacting={isCompacting} />
-
-      {compact ? (
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setDrawerOpen((v) => !v)}
-            className="flex-1 min-w-0 h-7 px-3 rounded-xl border flex items-center justify-between gap-2 text-[11.5px] cursor-pointer transition-colors hover:bg-[var(--surface)]"
-            style={{
-              background: 'var(--card)',
-              borderColor: 'var(--border)',
-              color: 'var(--muted)',
-            }}
-            title="클릭해서 상세 토큰·도구별 증가·사용 한도 보기"
-          >
-            <div className="flex items-center gap-2 min-w-0 truncate num">
-              <ProviderIcon adapterId={adapterId} size={13} tone="brand" />
-              {autoCompactThreshold != null && (
-                <span className="track w-11 shrink-0" title={`자동 압축 기준: ${fmtKo(autoCompactThreshold)}토큰`}>
-                  <span className="track-fill block" style={{ width: `${Math.min(100, usedPct)}%` }} />
-                  <CompactionTick hud={hud} />
-                </span>
-              )}
-              {invocations === 0 ? (
-                <>
-                  <span>새 대화 · 0 / {fmtKo(win)}</span>
-                  {compactQuotaText && (
-                    <>
-                      <span style={{ color: 'var(--border-strong)' }}>·</span>
-                      <span style={{ color: 'var(--fg-soft)' }}>{compactQuotaText}</span>
-                    </>
-                  )}
-                </>
-              ) : (
-                <>
-                  <span className="font-semibold" style={{ color: cacheBroken ? 'var(--danger)' : 'var(--fg)' }}>
-                    ctx {fmtKo(ctxTokens)}
-                  </span>
-                  <span>({usedPct}%)</span>
-                  <span style={{ color: 'var(--border-strong)' }}>·</span>
-                  {isCompacting ? (
-                    <span className="font-semibold" style={{ color: 'var(--accent)' }}>
-                      압축 중…
-                    </span>
-                  ) : justCompacted ? (
-                    <span className="font-semibold" style={{ color: 'var(--accent)' }}>
-                      {hitPct > 0 ? `압축됨 · ${hitPct}%` : '압축됨'}
-                    </span>
-                  ) : (
-                    <span style={{ color: cacheBroken ? 'var(--danger)' : undefined }}>캐시 {hitPct}%</span>
-                  )}
-                  {compactQuotaText && (
-                    <>
-                      <span className="hidden @[340px]:inline" style={{ color: 'var(--border-strong)' }}>
-                        ·
-                      </span>
-                      <span className="hidden @[340px]:inline" style={{ color: 'var(--fg-soft)' }}>
-                        {compactQuotaText}
-                      </span>
-                    </>
-                  )}
-                  {tps != null && (
-                    <>
-                      <span className="hidden @[450px]:inline" style={{ color: 'var(--border-strong)' }}>
-                        ·
-                      </span>
-                      <span className="hidden @[450px]:inline">{Math.round(tps)} tok/s</span>
-                    </>
-                  )}
-                  <span className="hidden @[530px]:inline" style={{ color: 'var(--border-strong)' }}>
-                    ·
-                  </span>
-                  <span
-                    className="hidden @[530px]:inline"
-                    style={{ color: heavySession ? 'var(--warn)' : undefined, fontWeight: heavySession ? 600 : 400 }}
-                  >
-                    {heavySession ? '새 방 권장' : `누적 ${fmtKo(cum)}`}
-                  </span>
-                </>
-              )}
-            </div>
-            <span className="shrink-0 opacity-70">{drawerOpen ? <ChevronDown size={13} /> : <ChevronUp size={13} />}</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleOpenGlobalBand}
-            className="h-7 px-2 rounded-xl border inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer shrink-0 transition-colors hover:bg-[var(--surface)]"
-            style={{
-              background: 'var(--card)',
-              borderColor: 'var(--border)',
-              color: 'var(--fg-soft)',
-            }}
-            title="3사 통합 토큰 밴드 보드 열기 (⌘⇧U)"
-          >
-            <span>전체</span>
-            <ArrowUpRight size={11} />
-          </button>
-        </div>
-      ) : (
-        <div className="rounded-[18px] p-1.5" style={{ background: 'var(--surface)' }}>
-          <div
-            role="button"
-            tabIndex={0}
-            onClick={() => setDrawerOpen((v) => !v)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                setDrawerOpen((v) => !v);
-              }
-            }}
-            title="클릭해서 도구별 +토큰 · 최근 턴 · 사용 한도 보기"
-            className="rounded-[13px] border cursor-pointer transition-colors overflow-hidden"
-            style={{
-              background: 'var(--card)',
-              borderColor: 'var(--border)',
-              boxShadow: 'var(--shadow-sm)',
-            }}
-          >
-            <div className="grid grid-cols-[1fr_1fr_1fr_1.52fr]">
-              <div className="px-3.5 py-2.5 min-w-0">
-                <div className="flex items-center justify-between gap-1 text-[11px]" style={{ color: 'var(--muted)' }}>
-                  <span className="truncate">지금 보내면</span>
-                  <span className="num shrink-0 opacity-75">/ {fmtKo(win)}</span>
-                </div>
-                <div
-                  className="num text-[20px] font-bold leading-tight mt-0.5"
-                  style={{ color: cacheBroken ? 'var(--danger)' : 'var(--fg)' }}
-                >
-                  {fmtKo(ctxTokens)}
-                </div>
-                {autoCompactThreshold != null && (
-                  <div className="track my-1.5" title={`자동 압축 기준: ${fmtKo(autoCompactThreshold)}토큰`}>
-                    <div className="track-fill" style={{ width: `${Math.min(100, usedPct)}%` }} />
-                    <CompactionTick hud={hud} />
-                  </div>
-                )}
-                <div
-                  className="text-[11px] mt-0.5 truncate"
-                  style={{
-                    color:
-                      isCompacting || justCompacted
-                        ? 'var(--accent)'
-                        : cacheBroken
-                          ? 'var(--danger)'
-                          : 'var(--muted)',
-                    fontWeight: isCompacting || justCompacted || cacheBroken ? 600 : 400,
-                  }}
-                >
-                  {isCompacting
-                    ? '컨텍스트 압축 중…'
-                    : invocations === 0
-                      ? '새 대화 대기 중'
-                      : justCompacted
-                        ? hitPct > 0
-                          ? `압축됨 · 캐시 ${hitPct}%${ago ? ` · ${ago}` : ''}`
-                          : `압축 완료 · 새 컨텍스트${ago ? ` · ${ago}` : ''}`
-                        : cacheBroken
-                          ? '캐시 깨짐 · 다시 읽음'
-                          : `캐시 ${hitPct}% 적중${ago ? ` · ${ago}` : ''}`}
-                </div>
-              </div>
-
-              <div className="px-3.5 py-2.5 min-w-0 border-l" style={{ borderColor: 'var(--border)' }}>
-                <div className="flex items-center justify-between gap-1 text-[11px]" style={{ color: 'var(--muted)' }}>
-                  <span className="truncate">직전 메시지</span>
-                  {tps != null && <span className="num shrink-0">{Math.round(tps)} tok/s</span>}
-                </div>
-                <div className="num text-[20px] font-bold leading-tight mt-0.5">{fmtKo(turnTokens)}</div>
-                <div className="text-[11px] mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
-                  요청 {turnCalls}회
-                </div>
-              </div>
-
-              <div className="px-3.5 py-2.5 min-w-0 border-l" style={{ borderColor: 'var(--border)' }}>
-                <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                  이 채팅 누적
-                </div>
-                <div className="num text-[20px] font-bold leading-tight mt-0.5">{fmtKo(cum)}</div>
-                <div
-                  className="text-[11px] mt-0.5 truncate"
-                  style={{
-                    color: heavySession ? 'var(--warn)' : 'var(--muted)',
-                    fontWeight: heavySession ? 600 : 400,
-                  }}
-                >
-                  {invocations === 0
-                    ? autoCompactThreshold
-                      ? `자동 압축 ${fmtKo(autoCompactThreshold)}`
-                      : '이 대화 단독'
-                    : heavySession
-                      ? autoCompactThreshold
-                        ? `새 방 권장 · 자동 ${fmtKo(autoCompactThreshold)}`
-                        : `새 방 권장 · ${usedPct}%`
-                      : autoCompactThreshold
-                        ? `여유 · 자동 ${fmtKo(autoCompactThreshold)}`
-                        : `여유 · 전체 ${usedPct}%`}
-                </div>
-              </div>
-
-              <div
-                className="px-3.5 py-2.5 min-w-0 border-l flex flex-col justify-between"
-                style={{ borderColor: 'var(--border)' }}
-              >
-                {hasQuota ? (
-                  <>
-                    <div
-                      className="flex items-center justify-between gap-1 text-[11px] mb-1"
-                      style={{ color: 'var(--muted)' }}
-                    >
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (quotaView.canToggleAgyPool) {
-                            setAgyPoolOverride(quotaView.activeAgyPool === 'gemini' ? 'claude' : 'gemini');
-                          }
-                        }}
-                        className={`inline-flex items-center gap-1.5 truncate text-left font-medium ${quotaView.canToggleAgyPool ? 'cursor-pointer hover:underline' : ''}`}
-                        style={{ color: 'var(--fg-soft)' }}
-                        title={
-                          quotaView.canToggleAgyPool
-                            ? '클릭해서 반중력 Gemini ↔ Claude·GPT 풀 전환'
-                            : quotaView.title
-                        }
-                      >
-                        <ProviderIcon adapterId={adapterId} size={13} tone="brand" />
-                        <span className="truncate">{quotaView.title}</span>
-                      </button>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setQuotaDisplayMode((m) => (m === 'used' ? 'remaining' : 'used'));
-                          }}
-                          className="opacity-80 hover:opacity-100 cursor-pointer"
-                          title="클릭해서 사용량 % ↔ 남은량 % 전환"
-                        >
-                          {quotaDisplayMode === 'used' ? '사용│균등' : '남음%'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleOpenGlobalBand}
-                          className="inline-flex items-center opacity-75 hover:opacity-100 cursor-pointer"
-                          style={{ color: 'var(--accent)' }}
-                          title="3사 통합 토큰 밴드 보드 열기 (⌘⇧U)"
-                        >
-                          <ArrowUpRight size={12} />
-                        </button>
-                      </div>
-                    </div>
-                    <div className={visibleCardBuckets.length > 2 || isMultiAccountQuota ? 'space-y-1' : 'space-y-1.5'}>
-                      {isMultiAccountQuota
-                        ? accountGroups.slice(0, 3).map((g, idx) => renderMultiAccountCardRow(g, idx))
-                        : visibleCardBuckets.map((b) => renderQuotaRow(b, false))}
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="flex items-center justify-between text-[11px] mb-1.5" style={{ color: 'var(--muted)' }}>
-                      <span className="inline-flex items-center gap-1.5 truncate">
-                        <ProviderIcon adapterId={adapterId} size={13} tone="brand" />
-                        <span className="truncate">{quotaView.title}</span>
-                      </span>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void refreshAccountQuota(true, adapterId);
-                          }}
-                          className="inline-flex items-center gap-0.5 opacity-80 hover:opacity-100 cursor-pointer"
-                          title={`${quotaView.title} 불러오기`}
-                        >
-                          <RefreshCw size={10} className={loadingThisQuota ? 'animate-spin' : ''} />
-                          <span>{loadingThisQuota ? '조회중' : '조회'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleOpenGlobalBand}
-                          className="inline-flex items-center opacity-75 hover:opacity-100 cursor-pointer"
-                          style={{ color: 'var(--accent)' }}
-                          title="3사 통합 토큰 밴드 보드 열기 (⌘⇧U)"
-                        >
-                          <ArrowUpRight size={12} />
-                        </button>
-                      </div>
-                    </div>
-                    <div className="space-y-1.5">
-                      <div className="grid grid-cols-[42px_1fr_28px_34px] items-center gap-1 text-[11px]">
-                        <span className="truncate" style={{ color: 'var(--muted)' }}>
-                          컨텍스트
-                        </span>
-                        <div className="track">
-                          <div
-                            className="track-fill"
-                            style={{ width: `${Math.min(100, usedPct)}%`, background: usedPct >= 95 ? 'var(--danger)' : 'var(--fg)' }}
-                          />
-                          <div className="track-tick" style={{ left: '50%' }} />
-                        </div>
-                        <span className="num text-right font-semibold">{Math.round(usedPct)}%</span>
-                        <span className="num text-right truncate" style={{ color: 'var(--muted)' }}>
-                          {fmtKo(win)}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-[42px_1fr_28px_34px] items-center gap-1 text-[11px]">
-                        <span className="truncate" style={{ color: 'var(--muted)' }}>
-                          캐시 절약
-                        </span>
-                        <div className="track">
-                          <div className="track-fill" style={{ width: `${Math.min(100, overallHit)}%` }} />
-                        </div>
-                        <span className="num text-right font-semibold">{overallHit}%</span>
-                        <span className="text-right truncate" style={{ color: 'var(--muted)' }}>
-                          평균
-                        </span>
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-};
+}

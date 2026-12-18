@@ -4,7 +4,7 @@ import { ORCHESTRATOR_PLUGIN_ID } from '../agent-orchestrator/types';
 export interface SidebarWorkspaceConfig extends Record<string, unknown> {
   projectFolders: string[];
   sessionLimit: number;
-  viewMode?: 'projects' | 'orchestration';
+  viewMode?: 'projects' | 'folders' | 'orchestration';
   sidebarDensity?: 'comfortable' | 'compact';
   showWorkspaceDock?: boolean;
   leadOnly?: boolean;
@@ -38,13 +38,14 @@ export const SIDEBAR_WORKSPACE_MANIFEST: PluginManifest = {
     {
       key: 'viewMode',
       label: '사이드바 보기',
-      group: '오케 계층',
+      group: '사이드바 보기',
       type: 'enum',
       widget: 'segmented',
       defaultValue: 'projects',
       options: [
-        { value: 'projects', label: '세션' },
-        { value: 'orchestration', label: '오케 계층' },
+        { value: 'projects', label: '최근' },
+        { value: 'folders', label: '폴더' },
+        { value: 'orchestration', label: '협업' },
       ],
     },
     {
@@ -61,7 +62,7 @@ export const SIDEBAR_WORKSPACE_MANIFEST: PluginManifest = {
     },
     {
       key: 'showWorkspaceDock',
-      label: '작업공간 표시',
+      label: '폴더 탭 표시',
       group: '사이드바 레이아웃',
       type: 'boolean',
       widget: 'toggle',
@@ -70,15 +71,15 @@ export const SIDEBAR_WORKSPACE_MANIFEST: PluginManifest = {
     {
       key: 'leadOnly',
       label: '리드만',
-      group: '오케 계층',
+      group: '사이드바 보기',
       type: 'boolean',
       widget: 'toggle',
       defaultValue: false,
     },
     {
       key: 'autoExpandAttention',
-      label: '막힘 자동펼침',
-      group: '오케 계층',
+      label: '확인이 필요한 대화 자동 펼치기',
+      group: '사이드바 보기',
       type: 'boolean',
       widget: 'toggle',
       defaultValue: true,

@@ -72,7 +72,7 @@ export const paneTerminalManifest: PluginManifest = {
   capabilities: ['process:spawn', 'fs:read'],
   configSchema: paneTerminalConfigSchema,
   contributes: {
-    slots: ['pane.type', 'titlebar.actions', 'settings.section'],
+    slots: ['pane.type', 'settings.section'],
     paneTypes: [{ type: 'terminal', label: '터미널 (zsh)', icon: 'Terminal' }],
     commands: [{ id: 'pane-terminal:new-tab', title: '새 터미널 열기', defaultShortcut: 'Mod+Shift+T' }],
   },

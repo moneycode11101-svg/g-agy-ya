@@ -1,16 +1,78 @@
+import type { SessionSummary } from '../../shared/types';
+import type { WorkspaceProjectRecord } from './types';
 import type { ChatActivityEntry, HierarchyNode } from './orchestrationHierarchy';
 
 export type SessionFeedStatus = 'attention' | 'running' | 'failed' | 'done' | 'idle';
 export type SessionFilterMode = 'all' | 'active' | 'done';
 
 const normalize = (text: string) => text.normalize('NFC').toLowerCase();
-const cleanPath = (path: string) => path.normalize('NFC').replace(/\\/g, '/').replace(/\/+$/, '');
+const cleanPath = (path: string) => path.normalize('NFC').replace(/\\/g, '/').replace(/\/+$/, '') || (path.startsWith('/') ? '/' : '');
 
 interface WorkspaceLike {
   key: string;
   label: string;
   folders: readonly string[];
   resolvedCwd?: string;
+}
+
+export interface MergedProjectGroup extends WorkspaceLike {
+  projectRecord?: WorkspaceProjectRecord;
+  pinnedFolderPath?: string;
+  folders: string[];
+  items: SessionSummary[];
+}
+
+export function folderBasename(dir: string) {
+  const path = cleanPath(dir);
+  return path.split('/').pop() || dir;
+}
+
+export function groupSidebarSessions(
+  sessions: readonly SessionSummary[], projects: readonly WorkspaceProjectRecord[], pinned: readonly string[], home?: string,
+) {
+  const projectGroups: MergedProjectGroup[] = [];
+  const standaloneSessions: SessionSummary[] = [];
+  const byProject = new Map<string, MergedProjectGroup>();
+  const byPath = new Map<string, MergedProjectGroup>();
+  const withoutFolder = new Map<string, MergedProjectGroup>();
+  const register = (group: MergedProjectGroup) => {
+    projectGroups.push(group);
+    if (group.projectRecord) byProject.set(group.projectRecord.id, group);
+    for (const dir of group.folders) {
+      const key = cleanPath(dir);
+      if (!byPath.has(key)) byPath.set(key, group);
+    }
+    return group;
+  };
+  for (const project of projects) {
+    const folders = project.folders.filter(Boolean);
+    register({ key: 'proj:' + project.id, projectRecord: project, label: project.name.normalize('NFC'),
+      folders, resolvedCwd: folders[0], items: [] });
+  }
+  for (const dir of pinned) {
+    const key = cleanPath(dir);
+    const group = byPath.get(key) ?? register({ key: 'pin:' + key, label: folderBasename(dir),
+      folders: [dir], resolvedCwd: dir, items: [] });
+    group.pinnedFolderPath ??= dir;
+  }
+  for (const item of sessions) {
+    const cwd = [item.cwd, item.projectId].find(value => value?.startsWith('/'));
+    const path = cwd && cleanPath(cwd);
+    const label = item.projectLabel?.normalize('NFC') || (cwd && folderBasename(cwd));
+    const registered = byProject.get(item.projectId);
+    if (registered && (!cwd || registered.folders.some(dir => cleanPath(dir) === path))) {
+      registered.items.push(item);
+    } else if (cwd && path && label) {
+      const group = byPath.get(path) ?? register({ key: 'dir:' + path, label, folders: [cwd], resolvedCwd: cwd, items: [] });
+      group.items.push(item);
+    } else if (label) {
+      const key = JSON.stringify([item.adapterId, item.projectId, label]);
+      const group = withoutFolder.get(key) ?? register({ key: 'label:' + key, label, folders: [], items: [] });
+      withoutFolder.set(key, group);
+      group.items.push(item);
+    } else standaloneSessions.push(item);
+  }
+  return { projectGroups, standaloneSessions, pathHints: computeWorkspacePathHints(projectGroups, home) };
 }
 
 export function computeWorkspacePathHints(groups: readonly WorkspaceLike[], homeDir?: string) {

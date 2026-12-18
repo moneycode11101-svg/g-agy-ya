@@ -81,7 +81,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
   const [fadeStart, setFadeStart] = useState(false);
   const [fadeEnd, setFadeEnd] = useState(false);
   const [isOverflowing, setIsOverflowing] = useState(false);
-  const showAllTabs = isOverflowing || group.tabs.length > 1;
+  const showAllTabs = isOverflowing || group.tabs.length > 4;
   const [pickerQuery, setPickerQuery] = useState('');
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
@@ -127,7 +127,11 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
       e.preventDefault();
       strip.scrollLeft += e.deltaY * unit;
     };
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(() => {
+      const active = strip.querySelector('[role=tab][aria-selected=true]');
+      active?.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'instant' });
+      measure();
+    });
     observer.observe(strip);
     strip.addEventListener('scroll', measure);
     strip.addEventListener('wheel', onWheel, { passive: false });
@@ -239,7 +243,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
       items.push(
         {
           type: 'item',
-          label: '새 창 선택 (런처)',
+          label: '도구 선택',
           icon: <LayoutGrid size={13} />,
           onSelect: () => splitGroup(group.id, dir, 'launcher', undefined, side),
         },
@@ -759,7 +763,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
                     type="text"
                     value={pickerQuery}
                     onChange={(e) => setPickerQuery(e.target.value)}
-                    placeholder={newTabOpen ? 'URL 또는 패인 플러그인 검색...' : '전체 탭 검색...'}
+                    placeholder={newTabOpen ? '도구 검색 또는 URL 입력' : '전체 탭 검색'}
                     className="w-full bg-transparent outline-none text-[12px]"
                     style={{ color: 'var(--fg)' }}
                   />
@@ -897,27 +901,8 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
           )}
         </div>
 
-        {/* 우측: 플러그인 탭바 액션 슬롯 + 분할 버튼 + '⋯' 창 작업 메뉴 */}
         <div className="flex items-center gap-0.5 shrink-0 pl-1">
           <SlotOutlet slotId="pane.header.action" groupId={group.id} tab={activeTab} compactError />
-          <button
-            type="button"
-            onClick={() => splitGroup(group.id, 'h')}
-            className={actionButton}
-            style={{ color: 'var(--muted)' }}
-            title="오른쪽으로 분할 (⌘D)"
-          >
-            <Columns2 size={13.5} />
-          </button>
-          <button
-            type="button"
-            onClick={() => splitGroup(group.id, 'v')}
-            className={actionButton}
-            style={{ color: 'var(--muted)' }}
-            title="아래로 분할 (⌘⇧D)"
-          >
-            <Rows2 size={13.5} />
-          </button>
           <button
             type="button"
             onClick={(e) => {
@@ -926,7 +911,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
             }}
             className={actionButton}
             style={{ color: 'var(--muted)' }}
-            title="창 작업"
+            title="화면 분할 및 탭 관리"
             aria-label="창 작업"
           >
             <MoreHorizontal size={14} />

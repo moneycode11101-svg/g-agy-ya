@@ -52,37 +52,17 @@ import {
 } from './types';
 
 import {
-  BranchGlyphIcon, CheckCircleIcon, ComposeIcon, DashedSpinnerIcon, FilterLinesIcon,
+  CheckCircleIcon, ComposeIcon, DashedSpinnerIcon, FilterLinesIcon,
   ShieldAlertIcon, SwarmIcon, WorkspaceGlyph, WorkspacePlusIcon, resolveWorkspaceIconColor,
 } from './SidebarIcons';
 import {
-  computeWorkspacePathHints, partitionFlatSessions, resolveSessionFeedStatus,
+  folderBasename, groupSidebarSessions, partitionFlatSessions, resolveSessionFeedStatus, type MergedProjectGroup,
   type SessionFilterMode,
 } from './sidebarModel';
 
 const iconButton = 'grid place-items-center size-[22px] shrink-0 rounded cursor-pointer hover:bg-[var(--surface-active)] hover:text-[var(--fg)] aria-expanded:bg-[var(--surface-active)]';
 const filterLabels = { all: '전체', active: '활성', done: '완료' };
 const filterCycle = { all: 'active', active: 'done', done: 'all' } as const;
-
-function normalizePathKey(p: string): string {
-  const cleaned = p.trim().replace(/[\\/]+$/, '').normalize('NFC');
-  return cleaned.toLowerCase();
-}
-
-function folderBasename(dir: string): string {
-  const cleaned = dir.trim().replace(/[\\/]+$/, '');
-  return (cleaned.split(/[\\/]/).filter(Boolean).pop() || cleaned).normalize('NFC');
-}
-
-interface MergedProjectGroup {
-  key: string;
-  label: string;
-  projectRecord?: WorkspaceProjectRecord;
-  pinnedFolderPath?: string;
-  folders: string[];
-  resolvedCwd?: string;
-  items: SessionSummary[];
-}
 
 export interface SidebarWorkspaceViewProps {
   ctx: DeskClientContext<SidebarWorkspaceConfig>;
@@ -99,8 +79,11 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   const groups = useLayoutStore((s) => s.groups);
   const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
 
-  const [recentSessions, setRecentSessions] = useState<SessionSummary[]>([]);
-  const orchestration = cfg.viewMode === 'orchestration';
+  const [history, setHistory] = useState<Record<string, SessionSummary[]>>({});
+  const recentSessions = useMemo(() => Object.values(history).flat()
+    .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, sessionLimit), [history, sessionLimit]);
+  const view = !cfg.viewMode || (cfg.viewMode === 'folders' && cfg.showWorkspaceDock === false) ? 'projects' : cfg.viewMode;
+  const orchestration = view === 'orchestration';
   const leadOnly = cfg.leadOnly ?? false;
   const autoExpandAttention = cfg.autoExpandAttention ?? true;
   const snapshot = useActivity<ReturnType<OrchestratorActivityService['getSnapshot']>>(
@@ -168,48 +151,32 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     }
   }, [ctx.rpc]);
 
-  const refreshReqIdRef = useRef(0);
-  const refreshSessions = useCallback(async () => {
-    const requestId = ++refreshReqIdRef.current;
-    setLoadingSessions(true);
-    try {
-      const descriptors = ctx.services
-        .getAll<ClientAgentAdapterDescriptor>('agent-adapter')
-        .map((e) => e.impl)
-        .filter((d): d is ClientAgentAdapterDescriptor => Boolean(d && d.id && d.capabilities?.sessionHistory));
-
-      const adapterIds =
-        descriptors.length > 0 ? descriptors.map((d) => d.id) : [BUILTIN_PLUGIN_IDS.AGENT_AGY];
-
-      const perAdapterLimit = Math.max(12, Math.ceil(sessionLimit / Math.max(1, adapterIds.length)) + 8);
-      const settled = await Promise.allSettled(
-        adapterIds.map(async (adapterId) => {
-          const list = await ctx.rpc.invoke<SessionSummary[]>(agentRpc(adapterId, 'sessions.list'), {
-            limit: perAdapterLimit,
-          });
-          if (!Array.isArray(list)) return [];
-          return list.map((s) => ({ ...s, adapterId: s.adapterId || adapterId }));
-        })
-      );
-
-      const seen = new Set<string>();
-      const merged: SessionSummary[] = [];
-      for (const r of settled) {
-        if (r.status !== 'fulfilled') continue;
-        for (const item of r.value) {
-          const key = `${item.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY}:${item.conversationId}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          merged.push(item);
-        }
-      }
-      merged.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      if (requestId === refreshReqIdRef.current) setRecentSessions(merged.slice(0, sessionLimit));
-    } catch {
-      // keep UI intact if adapters are temporarily unavailable
-    } finally {
-      if (requestId === refreshReqIdRef.current) setLoadingSessions(false);
+  const requests = useRef(new Map<string, symbol>());
+  const refreshSessions = useCallback(async (changed?: Set<string>) => {
+    const ids = ctx.services.getAll<ClientAgentAdapterDescriptor>('agent-adapter')
+      .map(e => e.impl).filter(d => d?.capabilities?.sessionHistory).map(d => d.id);
+    const limit = Math.max(12, Math.ceil(sessionLimit / Math.max(1, ids.length)) + 8);
+    if (!changed) {
+      for (const id of requests.current.keys()) if (!ids.includes(id)) requests.current.delete(id);
+      setHistory(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => ids.includes(id))));
     }
+    setLoadingSessions(true);
+    await Promise.allSettled(ids.map(async adapterId => {
+      if (changed && !changed.has(adapterId)) return;
+      const request = Symbol();
+      requests.current.set(adapterId, request);
+      try {
+        const rows = await ctx.rpc.invoke<SessionSummary[]>(agentRpc(adapterId, 'sessions.list'), {
+          limit, ...(changed && adapterId === 'agent-codex' && { background: true }),
+        });
+        if (requests.current.get(adapterId) !== request || !Array.isArray(rows)) return;
+        const unique = new Map(rows.map(row => [row.conversationId, { ...row, adapterId }]));
+        setHistory(prev => ({ ...prev, [adapterId]: [...unique.values()] }));
+      } finally {
+        if (requests.current.get(adapterId) === request) requests.current.delete(adapterId);
+      }
+    }));
+    setLoadingSessions(requests.current.size > 0);
   }, [ctx.rpc, ctx.services, sessionLimit]);
 
   const refreshAll = useCallback(async () => {
@@ -226,7 +193,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   }, []);
 
   useEffect(() => {
-    void refreshAll();
+    void refreshProjects();
     const unsubProjects = ctx.bus.subscribe<WorkspaceProjectRecord[]>(
       SIDEBAR_WORKSPACE_BUS.PROJECTS_UPDATED,
       (env) => {
@@ -235,24 +202,33 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         } else {
           void refreshProjects();
         }
-        void refreshSessions();
       }
     );
-    let doneTimer: number | undefined;
+    let timer: number | undefined;
+    let refreshAllAdapters = false;
+    const changed = new Set<string>();
+    const schedule = (id?: string) => {
+      if (id) changed.add(id);
+      else refreshAllAdapters = true;
+      if (timer != null) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void refreshSessions(refreshAllAdapters ? undefined : new Set(changed));
+        changed.clear();
+        refreshAllAdapters = false;
+      }, 140);
+    };
     const onDone = ({ payload }: { payload: AgentEvent }) => {
-      if (payload?.type !== 'done') return;
-      window.clearTimeout(doneTimer);
-      doneTimer = window.setTimeout(() => void refreshSessions(), 150);
+      if (payload?.type === 'done') schedule(payload.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY);
     };
     const unsubAgent = ctx.bus.subscribe<AgentEvent>(AGENT_BUS.EVENT, onDone);
     const unsubAgy = ctx.bus.subscribe<AgentEvent>(AGY_BUS.EVENT, onDone);
     const unsubServices = ctx.services.whenAvailable<ClientAgentAdapterDescriptor>(
       'agent-adapter',
-      () => {
-        void refreshSessions();
-        return () => {
-          void refreshSessions();
-        };
+      descriptor => {
+        schedule();
+        const unsubscribe = ctx.bus.subscribe(descriptor.id + ':profiles.updated', () => schedule(descriptor.id));
+        return () => { void unsubscribe(); schedule(); };
       }
     );
     return () => {
@@ -260,8 +236,8 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
       void unsubAgent();
       void unsubAgy();
       unsubServices();
-      window.clearTimeout(doneTimer);
-      refreshReqIdRef.current++;
+      window.clearTimeout(timer);
+      requests.current.clear();
     };
   }, [ctx.bus, ctx.services, refreshAll, refreshProjects, refreshSessions]);
 
@@ -291,105 +267,10 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   const activeChatState = activeTab?.paneType === 'chat' ? (activeTab.state as ChatTabState) : null;
   const activeConvId = activeChatState?.externalSessionId ?? activeChatState?.agyConversationId ?? null;
 
-  const { projectGroups, standaloneSessions, pathHints } = useMemo(() => {
-    const byKey = new Map<string, MergedProjectGroup>();
-    const byProjectId = new Map<string, MergedProjectGroup>();
-    const byFolderKey = new Map<string, MergedProjectGroup>();
-    const byLabelKey = new Map<string, MergedProjectGroup>();
-    const standalone: SessionSummary[] = [];
-
-    const registerEntry = (entry: MergedProjectGroup) => {
-      byKey.set(entry.key, entry);
-      if (entry.projectRecord?.id) {
-        byProjectId.set(entry.projectRecord.id, entry);
-      }
-      for (const f of entry.folders) {
-        const fKey = normalizePathKey(f);
-        if (fKey && !byFolderKey.has(fKey)) {
-          byFolderKey.set(fKey, entry);
-        }
-      }
-      const lKey = entry.label.normalize('NFC').toLowerCase();
-      if (lKey && !byLabelKey.has(lKey)) {
-        byLabelKey.set(lKey, entry);
-      }
-    };
-
-    // 1) Shared Antigravity projects (~/.gemini/config/projects/*.json)
-    for (const proj of sharedProjects) {
-      const label = proj.name.normalize('NFC');
-      const folders = Array.isArray(proj.folders) ? proj.folders : [];
-      registerEntry({
-        key: `proj:${proj.id}`,
-        label,
-        projectRecord: proj,
-        folders,
-        resolvedCwd: folders[0],
-        items: [],
-      });
-    }
-
-    // 2) Legacy pinned projectFolders from plugin config (deduplicated against shared projects)
-    for (const dir of projectFolders) {
-      const fKey = normalizePathKey(dir);
-      const existingByPath = byFolderKey.get(fKey);
-      if (existingByPath) {
-        if (!existingByPath.pinnedFolderPath) existingByPath.pinnedFolderPath = dir;
-        continue;
-      }
-      const label = folderBasename(dir);
-      registerEntry({
-        key: `pin:${fKey || label}`,
-        label,
-        pinnedFolderPath: dir,
-        folders: [dir],
-        resolvedCwd: dir,
-        items: [],
-      });
-    }
-
-    // 3) Attach recent sessions to matching projects (ID -> folder path -> label)
-    for (const s of recentSessions) {
-      const inferredCwd =
-        (s.cwd && s.cwd.startsWith('/') ? s.cwd : undefined) ||
-        (s.projectId && s.projectId.startsWith('/') ? s.projectId : undefined);
-      const projectLabel = s.projectLabel ? s.projectLabel.normalize('NFC') : '';
-
-      let target: MergedProjectGroup | undefined;
-      if (s.projectId && byProjectId.has(s.projectId)) {
-        target = byProjectId.get(s.projectId);
-      }
-      if (!target && inferredCwd) {
-        target = byFolderKey.get(normalizePathKey(inferredCwd));
-      }
-      if (!target && projectLabel) {
-        const named = byLabelKey.get(projectLabel.toLowerCase());
-        if (!inferredCwd || !named?.resolvedCwd || s.projectId === 'default-cli-project') target = named;
-      }
-      if (target) {
-        if (!target.resolvedCwd && inferredCwd) {
-          target.resolvedCwd = inferredCwd;
-        }
-        target.items.push(s);
-      } else if (projectLabel) {
-        const isDefaultCliProject = s.projectId === 'default-cli-project';
-        const entry: MergedProjectGroup = {
-          key: `label:${projectLabel.toLowerCase()}:${normalizePathKey(inferredCwd || '')}`,
-          label: projectLabel,
-          folders: !isDefaultCliProject && inferredCwd ? [inferredCwd] : [],
-          resolvedCwd: inferredCwd,
-          items: [s],
-        };
-        registerEntry(entry);
-      } else {
-        standalone.push(s);
-      }
-    }
-
-    const projectGroups = Array.from(byKey.values());
-    const pathHints = computeWorkspacePathHints(projectGroups, window.deskKernel?.env.homeDir);
-    return { projectGroups, standaloneSessions: standalone, pathHints };
-  }, [recentSessions, sharedProjects, projectFolders]);
+  const { projectGroups, standaloneSessions, pathHints } = useMemo(
+    () => groupSidebarSessions(recentSessions, sharedProjects, projectFolders, window.deskKernel?.env.homeDir),
+    [recentSessions, sharedProjects, projectFolders]
+  );
 
   const toEntry = (sess: SessionSummary, group?: MergedProjectGroup) => {
     const key = conversationKey(sess.adapterId, sess.conversationId);
@@ -408,7 +289,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   }));
   const entries = workspaces.flatMap(group => group.items).concat(standaloneSessions.map(sess => toEntry(sess)));
   const { working, recent, settled } = partitionFlatSessions(entries, {
-    filterMode, query: filterQuery, nowMs: Date.now(),
+    filterMode: view === 'projects' ? filterMode : 'all', query: filterQuery, nowMs: Date.now(),
   });
   const query = filterQuery.trim().normalize('NFC').toLowerCase();
   const matches = new Set([...working, ...recent, ...settled]);
@@ -511,7 +392,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     const isSelected = activeConvId === sess.conversationId && activeAdapter === sessAdapter;
     const badge = getProviderBrandMeta(sessAdapter);
     const provider = <ProviderIcon adapterId={sessAdapter} size={nested ? 13 : 13.5} tone="brand" title={badge.label} />;
-    const hint = workers ? '워커 ' + workers : sess.model || (sess.cwd && folderBasename(sess.cwd));
+    const hint = workers ? '워커 ' + workers : pathHint;
     const mentionPayload: MentionedConversation = {
       conversationId: sess.conversationId,
       title: sess.title,
@@ -583,14 +464,14 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             },
           ]);
         }}
-        className={`group relative flex items-center gap-1 rounded-md px-2 cursor-pointer text-[var(--fg-soft)] hover:bg-[var(--surface-active)] ${nested ? 'h-6' : compact ? 'py-1' : 'py-1.5'}`}
+        className={`group relative flex items-center gap-1 rounded-md px-2 cursor-pointer text-[var(--fg-soft)] hover:bg-[var(--surface-active)] ${nested ? 'h-7' : compact ? 'py-2' : 'py-2.5'}`}
         style={isSelected ? {
           background: 'var(--sidebar-row-active, var(--surface-active))',
           boxShadow: 'var(--sidebar-row-active-shadow, none)',
           color: 'var(--fg)',
           fontWeight: 500,
         } : undefined}
-        title={`[${badge.label}] ${sess.title} · 채팅 입력창으로 드래그해 멘션`}
+        title={[badge.label, sess.title, sess.model, workspacePath].filter(Boolean).join(' · ')}
       >
         <button type="button" aria-current={isSelected || undefined}
           className="min-w-0 flex-1 text-left cursor-pointer">
@@ -604,32 +485,24 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             </span>
           ) : (
             <>
-              <span className="flex items-center gap-1 h-4 text-[10.5px] text-[var(--muted)]">
-                <WorkspaceGlyph name={workspaceLabel} path={workspacePath} size={13} className="shrink-0" />
-                <span className="truncate">{workspaceLabel}</span>
-                {pathHint && <span className="truncate opacity-75">{pathHint}</span>}
-                <span className="ml-auto flex items-center gap-1 shrink-0 tabular-nums group-hover:invisible group-focus-within:invisible"
+              <span className="flex items-center gap-2 text-[12.5px]">
+                {provider}
+                <span className="min-w-0 truncate flex-1 text-[var(--fg)]">{sess.title}</span>
+                <span className="ml-auto flex items-center gap-1 shrink-0 tabular-nums group-hover:invisible group-focus-within:invisible text-[10.5px]"
                   style={{ color: statusColors[status] }}>
                   <StatusIcon status={status} />
                   {status === 'idle' ? fmtAgo(sess.updatedAt) : status === 'attention' ? '승인' : statusLabels[status]}
                 </span>
               </span>
-              <span className={`flex items-center gap-1 text-[var(--fg)] ${compact ? 'text-[12px]' : 'text-[12.5px]'} ${isSelected ? 'font-medium' : ''}`}>
-                <span className="truncate flex-1">{sess.title}</span>
-                {compact && !!workers && <span className="text-[10px] text-[var(--muted)]">{hint}</span>}
-                {compact && provider}
-              </span>
-              {!compact && (
-                <span className="flex items-center justify-between gap-2 text-[10.5px] text-[var(--muted)]">
-                  <span className="truncate">{hint}</span>
-                  {provider}
-                </span>
-              )}
+              {!compact && <span className="mt-1 ml-[22px] flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
+                <span className="truncate">{workspaceLabel}</span>
+                {hint && <span className="truncate opacity-80">· {hint}</span>}
+              </span>}
             </>
           )}
         </button>
         <button type="button" title="옆 창으로 분할 열기"
-          className={`${iconButton} absolute right-1 top-0.5 invisible group-hover:visible group-focus-within:visible`}
+          className={`${iconButton} absolute right-1 top-1.5 invisible group-hover:visible group-focus-within:visible`}
           onClick={event => {
             event.stopPropagation();
             openSession(sess, 'h');
@@ -642,11 +515,15 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-      <div className="shrink-0 px-2.5 pt-0.5 pb-2 border-b border-[var(--border)] relative z-10">
+      <div className="shrink-0 px-3 pt-2 pb-1 relative z-10">
+        <button type="button" className="w-full flex items-center gap-2 mb-2 px-2.5 h-9 rounded-lg text-[13px] font-medium cursor-pointer bg-[var(--surface-active)] hover:bg-[var(--card)]" title="새 채팅 (⌘N)" onClick={() => ctx.workspace.openTab('chat')}>
+          <ComposeIcon size={15} /><span>새 채팅</span>
+          <kbd className="ml-auto font-normal text-[11px] text-[var(--muted)]">⌘N</kbd>
+        </button>
         <div className="flex items-center gap-1 text-[var(--fg-soft)]">
           <div className="flex flex-1 min-w-0 h-7 items-center gap-1.5 px-2 rounded-md border border-[var(--border)] focus-within:border-[var(--border-strong)] text-[var(--muted)]">
             <Search size={12.5} className="shrink-0" />
-            <input ref={filterInputRef} value={filterQuery} placeholder="Search" aria-label="프로젝트·대화 검색"
+            <input ref={filterInputRef} value={filterQuery} placeholder="대화 검색" aria-label="프로젝트·대화 검색"
               className="min-w-0 flex-1 bg-transparent outline-none text-[12px] text-[var(--fg)]"
               onChange={event => setFilterQuery(event.target.value)}
               onKeyDown={event => {
@@ -663,8 +540,8 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                 }}><X size={11} /></button>
             )}
           </div>
-          {!orchestration && (
-            <button type="button" className={`${iconButton} relative`}
+          {view === 'projects' && (
+            <button type="button" className={`${iconButton} relative`} aria-label={`대화 필터 · ${filterLabels[filterMode]}`}
               title={`세션 필터: ${filterLabels[filterMode]} → ${filterLabels[filterCycle[filterMode]]}`}
               onClick={() => setFilterMode(filterCycle[filterMode])}>
               <FilterLinesIcon size={15} />
@@ -714,25 +591,26 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                   <FolderOpen size={13} style={{ color: 'var(--muted)' }} className="shrink-0" />
                   <span className="truncate">기존 폴더 열기...</span>
                 </button>
+                <button type="button" onClick={() => { setProjectMenuOpen(false); void refreshAll(); }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--surface)]">
+                  <RefreshCw size={13} className="text-[var(--muted)]" />목록 새로고침
+                </button>
               </div>
             )}
           </div>
-          <button type="button" className={iconButton} title="새 대화 (⌘N)" onClick={() => ctx.workspace.openTab('chat')}>
-            <ComposeIcon size={15} />
-          </button>
         </div>
-        <div className="mt-2 flex rounded-lg bg-[var(--surface-active)] p-0.5 text-[12px]">
-          {(['projects', 'orchestration'] as const).map(viewMode => (
+        <div className="mt-3 flex gap-1 border-b border-[var(--border)] text-[12px]">
+          {(['projects', 'folders', 'orchestration'] as const).map(viewMode => (viewMode !== 'folders' || cfg.showWorkspaceDock !== false) && (
             <button
               key={viewMode}
               type="button"
-              aria-pressed={(cfg.viewMode ?? 'projects') === viewMode}
+              aria-pressed={view === viewMode}
               onClick={() => void ctx.config.set({ viewMode })}
-              className="flex flex-1 items-center justify-center gap-1 h-7 rounded-md cursor-pointer text-[var(--muted)] hover:text-[var(--fg)] aria-pressed:bg-[var(--card)] aria-pressed:text-[var(--fg)] aria-pressed:shadow-sm"
+              className="flex flex-1 items-center justify-center gap-1 h-8 cursor-pointer text-[var(--muted)] hover:text-[var(--fg)] border-b-2 border-transparent aria-pressed:border-[var(--fg)] aria-pressed:text-[var(--fg)] aria-pressed:font-semibold"
             >
-              {viewMode === 'projects' ? '세션' : (
+              {viewMode === 'projects' ? '최근' : viewMode === 'folders' ? '폴더' : (
                 <>
-                  <BranchGlyphIcon size={12.5} style={{ color: orchestration ? 'var(--accent)' : undefined }} /> 오케 계층
+                  협업
                   {counts.runningCount > 0 && <span className="text-[10px] text-[var(--accent)]" title="실행 중">∙ {counts.runningCount}</span>}
                   {counts.attentionCount > 0 && <span className="desk-orch-chip text-[var(--sig-amber)]" title="승인 필요">{counts.attentionCount}</span>}
                   {counts.failedCount > 0 && <span className="desk-orch-chip text-[var(--sig-red)]" title="실패">{counts.failedCount}</span>}
@@ -746,8 +624,8 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             <button type="button" aria-pressed={leadOnly} className="rounded px-1.5 py-1 cursor-pointer hover:bg-[var(--surface-active)] aria-pressed:bg-[var(--surface-active)] aria-pressed:text-[var(--fg)]"
               onClick={() => void ctx.config.set({ leadOnly: !leadOnly })}>리드만</button>
             <button type="button" aria-pressed={autoExpandAttention} className="rounded px-1.5 py-1 cursor-pointer hover:bg-[var(--surface-active)] aria-pressed:bg-[var(--surface-active)] aria-pressed:text-[var(--fg)]"
-              onClick={() => void ctx.config.set({ autoExpandAttention: !autoExpandAttention })}>막힘 자동펼침</button>
-            <button type="button" onClick={openBoard} title="오케 보드 열기 (⌘⇧O)" aria-label="오케 보드 열기"
+              onClick={() => void ctx.config.set({ autoExpandAttention: !autoExpandAttention })}>승인 대기 펼치기</button>
+            <button type="button" onClick={openBoard} title="협업 보드 열기 (⌘⇧O)" aria-label="협업 보드 열기"
               className="ml-auto rounded-md p-1.5 cursor-pointer hover:bg-[var(--surface-active)] hover:text-[var(--fg)]">
               <SwarmIcon size={14} style={{ color: '#8b5cf6' }} />
             </button>
@@ -777,18 +655,17 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             }}
           />
         </div>
-      ) : (
-        <>
+      ) : view === 'projects' ? (
           <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 py-1.5">
             {working.length > 0 && (
-              <FeedSection label="Working" count={working.length} collapsed={workingCollapsed}
+              <FeedSection label="진행 중" count={working.length} collapsed={workingCollapsed}
                 onToggle={() => setWorkingCollapsed(value => !value)}>
                 {working.map(entry => renderSessionRow(entry))}
               </FeedSection>
             )}
             {recent.map(entry => renderSessionRow(entry))}
             {settled.length > 0 && (
-              <FeedSection label="Settled" count={settled.length} collapsed={settledCollapsed}
+              <FeedSection label="이전 대화" count={settled.length} collapsed={settledCollapsed}
                 onToggle={() => setSettledCollapsed(value => !value)}>
                 {settled.map(entry => renderSessionRow(entry))}
               </FeedSection>
@@ -799,9 +676,8 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
               </div>
             )}
           </div>
-          {cfg.showWorkspaceDock !== false && (
-            <WorkspaceDock count={visibleGroups.length} loading={loadingSessions}
-              onRefresh={() => void refreshAll()} onCreate={() => openProjectModal({ mode: 'create' })}>
+      ) : (
+            <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 py-2">
               {visibleGroups.length === 0 ? (
                 <button
                   type="button"
@@ -1030,9 +906,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                   })}
                 </div>
               )}
-            </WorkspaceDock>
-          )}
-        </>
+            </div>
       )}
     </div>
   );
@@ -1053,72 +927,6 @@ function FeedSection({ label, count, collapsed, onToggle, children }: React.Prop
       </button>
       {!collapsed && children}
     </section>
-  );
-}
-
-const dockHeightKey = 'agy-desk:sidebar-ws-dock-height';
-const clampHeight = (height: number) => Math.max(110, Math.min(380, height));
-
-function WorkspaceDock({ count, loading, onRefresh, onCreate, children }: React.PropsWithChildren<{
-  count: number;
-  loading: boolean;
-  onRefresh: () => void;
-  onCreate: () => void;
-}>) {
-  const [wsDockCollapsed, setCollapsed] = useState(false);
-  const [height, setHeight] = useState(() => {
-    const saved = Number(localStorage.getItem(dockHeightKey) ?? 196);
-    return Number.isFinite(saved) ? clampHeight(saved) : 196;
-  });
-  const [drag, setDrag] = useState<{ y: number; height: number } | null>(null);
-  useEffect(() => {
-    if (!drag) localStorage.setItem(dockHeightKey, String(height));
-  }, [height, drag]);
-
-  return (
-    <>
-      <div className={`desk-sidebar-split-handle ${drag ? 'dragging' : ''}`}
-        role="separator" aria-label="작업공간 높이" aria-orientation="horizontal"
-        aria-valuemin={110} aria-valuemax={380} aria-valuenow={height} tabIndex={wsDockCollapsed ? -1 : 0}
-        style={{ touchAction: 'none', cursor: wsDockCollapsed ? 'default' : 'row-resize' }}
-        onKeyDown={event => {
-          if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
-          event.preventDefault();
-          setHeight(clampHeight(height + (event.key === 'ArrowUp' ? 10 : -10)));
-        }}
-        onPointerDown={event => {
-          if (wsDockCollapsed || event.button !== 0 || !event.isPrimary) return;
-          event.preventDefault();
-          event.currentTarget.setPointerCapture(event.pointerId);
-          setDrag({ y: event.clientY, height });
-        }}
-        onPointerMove={event => {
-          if (drag && event.currentTarget.hasPointerCapture(event.pointerId)) {
-            setHeight(clampHeight(drag.height + drag.y - event.clientY));
-          }
-        }}
-        onLostPointerCapture={() => setDrag(null)}
-      />
-      <section className="flex flex-col shrink-0 min-h-0 max-h-[80%] text-[var(--muted)]"
-        style={{ height: wsDockCollapsed ? 30 : height, background: 'var(--sidebar-dock-bg)' }}>
-        <div className="flex items-center h-[30px] px-2.5 shrink-0 gap-1">
-          <button type="button" aria-expanded={!wsDockCollapsed} onClick={() => setCollapsed(value => !value)}
-            className="flex flex-1 items-center gap-1.5 text-[11px] font-medium cursor-pointer hover:text-[var(--fg)]">
-            {wsDockCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-            작업공간 <span className="tabular-nums">{count}</span>
-          </button>
-          <button type="button" className={iconButton} onClick={onRefresh} title="새로고침">
-            <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
-          </button>
-          <button type="button" className={iconButton} onClick={onCreate} title="새 프로젝트">
-            <Plus size={14} />
-          </button>
-        </div>
-        {!wsDockCollapsed && (
-          <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-1.5 pb-1.5">{children}</div>
-        )}
-      </section>
-    </>
   );
 }
 

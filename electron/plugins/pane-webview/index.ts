@@ -72,7 +72,7 @@ export const paneWebviewManifest: PluginManifest = {
   capabilities: ['electron:webview'],
   configSchema: paneWebviewConfigSchema,
   contributes: {
-    slots: ['pane.type', 'titlebar.actions', 'settings.section'],
+    slots: ['pane.type', 'settings.section'],
     paneTypes: [{ type: 'webview', label: '웹사이트 (브라우저)', icon: 'Globe' }],
     commands: [
       { id: 'pane-webview:new-tab', title: '새 웹사이트 탭 열기', defaultShortcut: 'Mod+T' },

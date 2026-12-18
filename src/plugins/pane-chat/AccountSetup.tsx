@@ -147,11 +147,19 @@ function AccountSetup({ ctx, request, close }: { ctx: Context; request: Request;
           sendKey: key, pendingMessageMode: mode,
         });
         const { callbacks, runningSessions, queuedPromptsBySession } = useChatSessionStore.getState();
+        const focused = initial ? ctx.workspace.getFocusedTab() : null;
+        if (focused?.tab.paneType === 'chat' && focused.tab.state.welcome === true) {
+          ctx.workspace.convertTab(focused.groupId, focused.tab.id, 'chat', {
+            adapterId: engine, profileId: selected?.id, inheritCwd: false, cwd: folder || undefined,
+          });
+        }
         const sid = request.sessionId;
         const target = sid && callbacks?.findTabBySessionId(sid);
         if (sid && target && target.state.adapterId === engine && !target.state.externalSessionId &&
             !target.state.agyConversationId && !runningSessions[sid] && !queuedPromptsBySession[sid]?.length) {
-          callbacks?.updateTabStateBySession(sid, { profileId: selected?.id });
+          if (selected && target.state.profileId !== selected.id) {
+            callbacks?.updateTabStateBySession(sid, { profileId: selected.id, model: 'default', effort: 'default' });
+          }
         }
         ctx.ui.toast('새 채팅의 기본 설정을 저장했습니다.', 'info');
       } else if (initial) await ctx.config.set({ setupDismissed: true });

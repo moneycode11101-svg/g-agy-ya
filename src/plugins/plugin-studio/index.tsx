@@ -32,6 +32,8 @@ const SidebarStudioEntryButton: React.FC = () => {
     ? Object.values(snapshot.plugins).filter((p) => p.origin === 'local-dev').length
     : 0;
 
+  if (!isStudioFocused && !errorCount && !localCount) return null;
+
   return (
     <button
       type="button"
@@ -62,6 +64,8 @@ const TitlebarVisualControls: React.FC = () => {
   const studioOpen = usePluginStudioUiStore((s) => s.studioOpen);
   const toggleStudio = usePluginStudioUiStore((s) => s.toggleStudio);
   const setStudioOpen = usePluginStudioUiStore((s) => s.setStudioOpen);
+
+  if (!studioOpen && !xrayActive) return null;
 
   const hasError = snapshot
     ? Object.values(snapshot.plugins).some(

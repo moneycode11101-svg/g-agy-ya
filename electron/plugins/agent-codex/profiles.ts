@@ -29,6 +29,7 @@ export class CodexProfiles {
   private readonly workersDir: string;
   private readonly bridges = new Map<string, CodexPluginBridge>();
   private readonly tabs = new Map<string, CodexProfile>();
+  private readonly history = new Map<string, { limit: number; at: number; result: ReturnType<CodexPluginBridge['listSessions']> }>();
   private readonly readers = new Map<CodexPluginBridge, number>();
   private login?: { bridge: CodexPluginBridge; tab?: string; home: string };
   private quota?: CodexQuotaService;
@@ -75,6 +76,7 @@ export class CodexProfiles {
 
   private forward(profile: CodexProfile, event: AgentEvent) {
     if (event.type === 'auth_cleared') return;
+    if (event.type === 'session_init' || event.type === 'done') this.history.delete(profile.id);
     if ('tabSessionId' in event && event.tabSessionId && this.tabs.get(event.tabSessionId)?.id !== profile.id) return;
     if (event.type === 'session_init') {
       event = { ...event, agyConversationId: sessionId(profile, event.agyConversationId) };
@@ -174,9 +176,16 @@ export class CodexProfiles {
     return client.isAlive ? client : null;
   }
 
-  async listSessions(limit: number) {
-    const lists = await Promise.all(this.profiles().map(async profile => {
-      const items = await this.read(profile, b => b.listSessions(limit));
+  async listSessions(limit: number, background = false) {
+    const profiles = this.profiles();
+    for (const id of this.history.keys()) if (!profiles.some(p => p.id === id)) this.history.delete(id);
+    const lists = await Promise.all(profiles.map(async profile => {
+      let entry = this.history.get(profile.id);
+      if (!background || !entry || entry.limit < limit || Date.now() - entry.at > 300_000) {
+        entry = { limit, at: Date.now(), result: this.read(profile, b => b.listSessions(limit)) };
+        this.history.set(profile.id, entry);
+      }
+      const items = await entry.result;
       return items.map(item => ({
         ...item, conversationId: sessionId(profile, item.conversationId),
         title: '[' + profile.label + '] ' + item.title,
@@ -250,6 +259,7 @@ export class CodexProfiles {
   }
 
   onConfigChanged() {
+    this.history.clear();
     for (const b of this.bridges.values()) b.onConfigChanged();
   }
 
@@ -261,5 +271,6 @@ export class CodexProfiles {
     for (const b of this.bridges.values()) b.dispose();
     this.bridges.clear();
     this.tabs.clear();
+    this.history.clear();
   }
 }

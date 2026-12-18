@@ -49,9 +49,8 @@ export const runtimeContextInspectorClientPlugin: ClientPluginModule<RuntimeCont
         typeof tab.state?.adapterId === 'string' && tab.state.adapterId
           ? tab.state.adapterId
           : BUILTIN_PLUGIN_IDS.AGENT_AGY;
-      const proj =
-        snapshot?.runtimeAssetsByAdapter?.[tabAdapterId] ??
-        snapshot?.runtimeAssetsByAdapter?.[BUILTIN_PLUGIN_IDS.AGENT_AGY];
+      if (tabAdapterId === 'agent-pi') return null;
+      const proj = tab.state?.profileId ? undefined : snapshot?.runtimeAssetsByAdapter?.[tabAdapterId];
       const totalTokens = proj ? proj.totals.ruleTokens + proj.totals.skillTokens + proj.totals.mcpTokens : 0;
       const skillCount = proj ? proj.assets.filter((a) => a.kind === 'skill' && a.enabled).length : 0;
       const tabCwd = typeof tab.state?.cwd === 'string' ? tab.state.cwd : undefined;
@@ -66,13 +65,13 @@ export const runtimeContextInspectorClientPlugin: ClientPluginModule<RuntimeCont
               { groupId, split: 'h' }
             )
           }
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] cursor-pointer transition-colors hover:bg-[var(--surface)]"
+          className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)]"
           style={{ color: 'var(--muted)' }}
-          title="클릭해서 Layer 2 런타임 자산(스킬·규칙·MCP) 인스펙터를 옆 창으로 열기"
+          title={proj ? `스킬·규칙·MCP · ${fmtKo(totalTokens)} 토큰` : '스킬·규칙·MCP 보기'}
         >
-          <Layers size={11} />
+          <Layers size={15} />
           <span className="num">
-            {proj ? `${fmtKo(totalTokens)} tok · 스킬 ${skillCount}` : '런타임 자산'}
+            런타임 자산{proj ? ` · 스킬 ${skillCount}` : ''}
           </span>
         </button>
       );
@@ -132,11 +131,10 @@ export const runtimeContextInspectorClientPlugin: ClientPluginModule<RuntimeCont
       Component: PaneView,
     });
 
-    // 3) Live badge inside chat composer (`chat:composer-badge`)
     ctx.slots.register('pane.widget', {
       id: 'runtime-context-badge',
       targetPaneType: 'chat',
-      anchor: PANE_WIDGET_ANCHORS.CHAT_COMPOSER_BADGE,
+      anchor: PANE_WIDGET_ANCHORS.CHAT_COMPOSER_TOOLS,
       order: 10,
       Component: ComposerRuntimeBadge,
     });

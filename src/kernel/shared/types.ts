@@ -34,6 +34,8 @@ export const BUILTIN_PLUGIN_IDS = {
 export const PANE_WIDGET_ANCHORS = {
   CHAT_ABOVE_COMPOSER: 'chat:above-composer',
   CHAT_COMPOSER_BADGE: 'chat:composer-badge',
+  CHAT_COMPOSER_TOOLS: 'chat:composer-tools',
+  CHAT_COMPOSER_STATUS: 'chat:composer-status',
   CHAT_FOOTER: 'chat:footer',
 } as const;
 
@@ -811,6 +813,7 @@ export interface SlotContributionMap {
 
 export interface CommandDefinition {
   readonly id: string;
+  readonly requiresArgs?: boolean;
   readonly title: string;
   readonly pluginId?: string;
   readonly shortcut?: string; // e.g. 'Mod+N', 'Mod+Shift+X'

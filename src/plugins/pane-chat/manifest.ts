@@ -40,7 +40,8 @@ export const PANE_CHAT_MANIFEST: PluginManifest = {
     BUILTIN_PLUGIN_IDS.AGENT_CODEX,
     BUILTIN_PLUGIN_IDS.AGENT_PI,
   ],
-  provides: ['pane:chat', `widget-anchor:${PANE_WIDGET_ANCHORS.CHAT_ABOVE_COMPOSER}`, `widget-anchor:${PANE_WIDGET_ANCHORS.CHAT_COMPOSER_BADGE}`],
+  provides: ['pane:chat', `widget-anchor:${PANE_WIDGET_ANCHORS.CHAT_ABOVE_COMPOSER}`, `widget-anchor:${PANE_WIDGET_ANCHORS.CHAT_COMPOSER_BADGE}`,
+    `widget-anchor:${PANE_WIDGET_ANCHORS.CHAT_COMPOSER_TOOLS}`, `widget-anchor:${PANE_WIDGET_ANCHORS.CHAT_COMPOSER_STATUS}`],
   capabilities: [],
   configSchema: [
     {

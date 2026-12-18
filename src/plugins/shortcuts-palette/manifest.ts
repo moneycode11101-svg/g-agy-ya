@@ -15,7 +15,7 @@ export const shortcutsPaletteManifest: PluginManifest = {
     client: './src/plugins/shortcuts-palette/index.tsx',
   },
   contributes: {
-    slots: ['overlay.layer', 'settings.section'],
+    slots: ['titlebar.actions', 'overlay.layer', 'settings.section'],
     commands: [{ id: 'palette:open', title: '커맨드 팔레트 열기', defaultShortcut: 'Mod+K' }],
   },
 };

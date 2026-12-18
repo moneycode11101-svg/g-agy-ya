@@ -1,4 +1,5 @@
 import React from 'react';
+import { useProfileLabel, watchProfiles } from './useChatProfiles';
 import { registerAccountSetup } from './AccountSetup';
 import { sessionProfile, supportsProfiles } from '../../shared/chatProfiles';
 import { ProviderIcon, getProviderBrandMeta } from '../../components/ProviderIcon';
@@ -24,7 +25,7 @@ import {
 import type { AgentEvent, ChatMode, OrchestrationMode, SessionSummary } from '../../shared/types';
 import { loadSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
 import { ORCHESTRATOR_PLUGIN_ID, ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
-import { ChatPaneView } from './ChatPaneView';
+import { ChatPaneView, chatDrafts } from './ChatPaneView';
 import { bindSessionTabs } from './SessionTabs';
 import { useChatSessionStore, type ChatSessionStoreState, type ChatTabState } from './chatStore';
 import { PANE_CHAT_MANIFEST, type PaneChatConfig } from './manifest';
@@ -153,10 +154,15 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
     ? raw.addDirs.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
     : undefined;
 
+  const profileId = externalSessionId ? sessionProfile(adapterId, externalSessionId) :
+    typeof raw.profileId === 'string' ? raw.profileId :
+    adapterId === 'agent-codex' && typeof raw.codexProfileId === 'string' ? raw.codexProfileId :
+    restoring ? undefined : config.defaultProfiles?.[adapterId];
   const adapterModels = useChatSessionStore.getState().availableModelsByAdapter[adapterId] ?? [];
   const rawModel = typeof raw.model === 'string' && raw.model && raw.model !== 'default' ? raw.model : undefined;
   const rawEffort = typeof raw.effort === 'string' && raw.effort && raw.effort !== 'default' ? raw.effort : undefined;
-  const resolved = resolveConcreteModelSelection({
+  const resolved = supportsProfiles(adapterId) && !externalSessionId && !rawModel ?
+    { model: 'default', effort: rawEffort || 'default' } : resolveConcreteModelSelection({
     models: adapterModels,
     currentModel: rawModel,
     currentEffort: rawEffort,
@@ -191,11 +197,7 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
   return {
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : uid('sess'),
     adapterId,
-    ...(supportsProfiles(adapterId) && {
-      profileId: externalSessionId ? sessionProfile(adapterId, externalSessionId) :
-        typeof raw.profileId === 'string' ? raw.profileId :
-        adapterId === 'agent-codex' && typeof raw.codexProfileId === 'string' ? raw.codexProfileId : config.defaultProfiles?.[adapterId],
-    }),
+    ...(supportsProfiles(adapterId) && { profileId }),
     externalSessionId,
     agyConversationId: externalSessionId,
     cwd: typeof raw.cwd === 'string' && raw.cwd ? raw.cwd : getDefaultCwd(ctx),
@@ -210,6 +212,7 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
     ...(moonshotBoostPinned ? { moonshotBoostPinned: true } : {}),
     source: raw.source === 'cli' || raw.source === 'app' || raw.source === 'new' ? raw.source : 'new',
     initialPrompt,
+    ...(!restoring && !config.setupComplete && !config.setupDismissed && !Object.keys(raw).length && { welcome: true }),
   };
 }
 
@@ -270,6 +273,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
       },
     });
     ctx.scope.onDispose(() => {
+      chatDrafts.clear();
       useChatSessionStore.getState().setCallbacks(null);
     }, 'pane-chat:store-callbacks');
 
@@ -293,12 +297,17 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
     syncAdapters();
     ctx.services.whenAvailable<ClientAgentAdapterDescriptor>('agent-adapter', (desc) => {
       syncAdapters();
+      const stop = desc?.id && supportsProfiles(desc.id) ? watchProfiles(ctx, desc.id) : undefined;
       if (desc?.id) {
-        void useChatSessionStore.getState().refreshAccountQuota(false, desc.id);
-        void useChatSessionStore.getState().refreshModels(false, desc.id);
-        void useChatSessionStore.getState().refreshRuntimeInfo(desc.id);
+        const store = useChatSessionStore.getState();
+        if (desc.capabilities?.quota) void store.refreshAccountQuota(false, desc.id);
+        if (!supportsProfiles(desc.id)) {
+          void store.refreshModels(false, desc.id);
+          void store.refreshRuntimeInfo(desc.id);
+        }
       }
       return () => {
+        stop?.();
         syncAdapters();
       };
     });
@@ -354,21 +363,20 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
 
     const ChatTabBadge: React.FC<{ tab: PaneTabRecord<ChatTabState>; active: boolean }> = ({ tab }) => {
       const running = useChatSessionStore((s) => Boolean(s.runningSessions[tab.state?.sessionId]));
-      if (!running) return null;
-
       const adapterId = tab.state?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
-      return (
-        <span
-          className="w-1.5 h-1.5 rounded-full motion-safe:animate-pulse shrink-0"
-          style={{ background: getProviderBrandMeta(adapterId).brandColor }}
-          title="응답 생성 중"
-        />
-      );
+      const external = tab.state?.externalSessionId || tab.state?.agyConversationId;
+      const id = external ? sessionProfile(adapterId, external) : tab.state?.profileId;
+      const label = useProfileLabel(adapterId, id);
+      return <>
+        {id && <span className="desk-account" title={label || '계정 확인 필요'}>{label || '?'}</span>}
+        {running && <span className="w-1.5 h-1.5 rounded-full motion-safe:animate-pulse shrink-0"
+          style={{ background: getProviderBrandMeta(adapterId).brandColor }} title="응답 생성 중" />}
+      </>;
     };
 
     ctx.panes.registerType<ChatTabState>({
       type: 'chat',
-      label: '새 채팅 (반중력·Claude·Codex·Pi)',
+      label: '새 채팅',
       description: '반중력 · Claude Code · Codex · Pi 멀티 엔진 대화',
       icon: MessageSquare,
       accentColor: '#3b82f6',
@@ -415,7 +423,10 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         if (q === 'codex' || q === 'gpt' || q === 'openai') {
           return { score: 110, label: '새 채팅 (Codex CLI)', init: { adapterId: 'agent-codex' } };
         }
-        if (q === 'chat' || q === '채팅' || q === 'agy' || q === '반중력') {
+        if (q === 'chat' || q === '채팅') {
+          return { score: 100, label: '새 채팅', init: {} };
+        }
+        if (q === 'agy' || q === '반중력') {
           return { score: 100, label: '새 채팅 (반중력)', init: { adapterId: 'agent-agy' } };
         }
         return null;
@@ -432,6 +443,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
       onTabDispose: async (tab) => {
         const sid = tab.state?.sessionId;
         if (!sid) return;
+        chatDrafts.delete(sid);
         const adapterId = tab.state?.adapterId || 'agent-agy';
         try {
           await ctx.rpc.invoke(agentRpc(adapterId, 'sessions.unwatch'), { tabSessionId: sid });
@@ -467,26 +479,22 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
       },
     });
 
-    ctx.commands.register({
-      id: 'pane-chat:new-claude-chat',
-      title: '새 Claude Code 채팅 탭',
-      run: (args) => {
-        const init = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
-        ctx.workspace.openTab('chat', { ...init, adapterId: BUILTIN_PLUGIN_IDS.AGENT_CLAUDE });
-      },
-    });
-
-    ctx.commands.register({
-      id: 'pane-chat:new-codex-chat',
-      title: '새 Codex 채팅 탭',
-      run: (args) => {
-        const init = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
-        ctx.workspace.openTab('chat', { ...init, adapterId: BUILTIN_PLUGIN_IDS.AGENT_CODEX });
-      },
-    });
+    for (const [engine, label] of [['claude', 'Claude Code'], ['codex', 'Codex'], ['pi', 'Pi']]) {
+      const adapterId = 'agent-' + engine;
+      ctx.commands.register({
+        id: `pane-chat:new-${engine}-chat`,
+        title: `새 ${label} 채팅`,
+        when: () => useChatSessionStore.getState().availableAdapters.some(a => a.id === adapterId),
+        run: args => {
+          const init = args && typeof args === 'object' ? args : {};
+          ctx.workspace.openTab('chat', { ...init, adapterId });
+        },
+      });
+    }
 
     ctx.commands.register({
       id: 'pane-chat:send-prompt',
+      requiresArgs: true,
       title: '채팅 프롬프트 전송',
       run: async (args) => {
         const req = args as { groupId?: string; tabId?: string; prompt?: string } | undefined;
@@ -504,6 +512,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
 
     ctx.commands.register({
       id: 'pane-chat:sync-session',
+      requiresArgs: true,
       title: '대화 세션 동기화',
       run: (args) => {
         const sid = (args as { sessionId?: unknown } | undefined)?.sessionId;
@@ -513,6 +522,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
 
     ctx.commands.register({
       id: 'pane-chat:open-session',
+      requiresArgs: true,
       title: '기존 대화 세션 열기',
       run: async (args) => {
         const req = args as { summary: SessionSummary; split?: boolean | SplitDir; targetGroupId?: string } | undefined;

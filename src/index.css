@@ -145,6 +145,7 @@ body,
 }
 
 .desk-tab-strip {
+  width: max-content;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -167,7 +168,8 @@ body,
 
 .desk-tab {
   box-sizing: border-box;
-  flex: 0 1 168px;
+  flex: 0 1 auto;
+  padding-inline: 10px;
   min-width: 92px;
   max-width: 196px;
   height: 28px;
@@ -176,11 +178,37 @@ body,
 }
 
 .desk-tab[data-active="true"] {
-  flex: 0 1 188px;
+  flex: 0 1 auto;
   min-width: 136px;
   background: var(--card);
   color: var(--fg);
   box-shadow: var(--shadow-tab);
+}
+
+.desk-tab:has(.desk-account) {
+  min-width: min(145px, 100%);
+  flex-basis: auto;
+  max-width: 228px;
+}
+
+.desk-account {
+  display: inline-block;
+  flex: none;
+  max-width: 60px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--fg-soft);
+  background: var(--surface-active);
+}
+
+.desk-tab[data-active="true"] .desk-account {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
 }
 
 .desk-tab[data-pinned="true"] {

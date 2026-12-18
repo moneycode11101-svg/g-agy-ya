@@ -44,7 +44,7 @@ async function loadPaneManifests(): Promise<Record<string, PluginManifest>> {
 
 const panes = await loadPaneManifests();
 for (const name of ['paneTerminal', 'paneWebview', 'paneGitDiff']) {
-  test(`${name} host and client agree on titlebar contributions without a sidebar`, () => {
+  test(`${name} host and client keep tools in the pane picker and settings`, () => {
     const host = panes[`${name}Manifest`];
     const client = panes[`${name}ClientManifest`];
     // Only the host resolves the webview's default download folder.
@@ -56,7 +56,7 @@ for (const name of ['paneTerminal', 'paneWebview', 'paneGitDiff']) {
       Object.assign(dir, { defaultValue: resolve(homedir(), 'Downloads') });
     }
     assert.deepEqual(host, expected);
-    assert.deepEqual(host.contributes?.slots, ['pane.type', 'titlebar.actions', 'settings.section']);
+    assert.deepEqual(host.contributes?.slots, ['pane.type', 'settings.section']);
   });
 }
 

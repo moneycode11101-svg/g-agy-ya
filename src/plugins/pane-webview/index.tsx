@@ -139,7 +139,7 @@ export const paneWebviewClientManifest: PluginManifest = {
   capabilities: ['electron:webview'],
   configSchema,
   contributes: {
-    slots: ['pane.type', 'titlebar.actions', 'settings.section'],
+    slots: ['pane.type', 'settings.section'],
     paneTypes: [{ type: 'webview', label: '웹사이트 (브라우저)', icon: 'Globe' }],
     commands: [
       { id: 'pane-webview:new-tab', title: '새 웹사이트 탭 열기', defaultShortcut: 'Mod+T' },
@@ -478,6 +478,7 @@ export const paneWebviewClient: ClientPluginModule = {
     // Global `link:open` command (when pane-webview is OFF, callers fall back to kernel:shell:open-external)
     ctx.commands.register({
       id: 'link:open',
+      requiresArgs: true,
       title: '링크 열기 (웹뷰/외부)',
       run: async (args) => {
         const url = typeof args === 'string' ? args : (args as { url?: string } | undefined)?.url;
@@ -498,23 +499,6 @@ export const paneWebviewClient: ClientPluginModule = {
       run: () => {
         ctx.workspace.openTab('webview', { url: getDefaultUrl() });
       },
-    });
-
-    ctx.slots.register('titlebar.actions', {
-      id: 'quick-split',
-      zone: 'right',
-      order: 22,
-      Component: () => (
-        <button
-          type="button"
-          onClick={() => ctx.workspace.openTab('webview', { url: getDefaultUrl() }, { split: 'h' })}
-          className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag"
-          style={{ color: 'var(--muted)' }}
-          title="오른쪽에 웹뷰 분할 (새 탭: ⌘T)"
-        >
-          <Globe size={14.5} />
-        </button>
-      ),
     });
 
     const WebviewSettingsPanel: React.FC = () => {

@@ -203,6 +203,8 @@ const TitlebarUpdateControl: React.FC = () => {
           : `새 패치 ${snap?.aheadCount || 1}건 적용 후 바로 재시작`
         : '업데이트 상세 확인';
 
+  if (!showUpdatePill && !open) return null;
+
   return (
     <>
       <div ref={anchorWrapRef} className="inline-flex items-center gap-0.5 app-no-drag shrink-0">

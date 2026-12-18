@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import test from 'node:test';
 import { createElement } from 'react';
 import {
-  computeWorkspacePathHints, partitionFlatSessions, resolveSessionFeedStatus, type FlatSessionLike,
+  computeWorkspacePathHints, groupSidebarSessions, partitionFlatSessions, resolveSessionFeedStatus, type FlatSessionLike,
 } from '../src/plugins/sidebar-workspace/sidebarModel';
 import type { HierarchyNode } from '../src/plugins/sidebar-workspace/orchestrationHierarchy';
 import {
@@ -13,6 +13,24 @@ import {
 } from '../src/plugins/sidebar-workspace/SidebarIcons';
 
 const { renderToStaticMarkup } = createRequire(resolve('package.json'))('react-dom/server') as typeof import('react-dom/server');
+
+test('same-named folders and missing paths never inherit another session directory', () => {
+  const conversation = (id: string, cwd?: string, projectId = 'default-cli-project') => ({
+    source: 'cli' as const, updatedAt: 1, model: 'test', currentContext: 0, projectId, projectLabel: 'studio',
+    adapterId: 'agent-codex', title: id, cwd, conversationId: id,
+  });
+  const { projectGroups, pathHints } = groupSidebarSessions([
+    conversation('one', '/work/studio'), conversation('two', '/cut/studio'), conversation('three'),
+    conversation('four', '/work/studio/'), conversation('five', '/Work/studio', 'studio'),
+    conversation('six', '/work/addon', 'studio'),
+  ], [{ id: 'studio', name: 'studio', updatedAt: 0, folders: ['/work/studio', '/work/addon'] }], ['/work/studio/']);
+  assert.deepEqual(projectGroups.map(g => [g.resolvedCwd, g.items.map(s => s.conversationId)]), [
+    ['/work/studio', ['one', 'four', 'six']], ['/cut/studio', ['two']], [undefined, ['three']], ['/Work/studio', ['five']],
+  ]);
+  assert.equal(new Set(projectGroups.map(g => g.key)).size, 4);
+  assert.equal(pathHints['dir:/cut/studio'], '/cut');
+  assert.equal(projectGroups[0].pinnedFolderPath, '/work/studio/');
+});
 
 test('duplicate workspace labels use the shortest distinguishing parent', () => {
   const groups = [

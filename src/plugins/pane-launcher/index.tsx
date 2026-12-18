@@ -117,20 +117,12 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
 
     return (
       <div
-        className="flex-1 min-h-0 overflow-y-auto scroll-thin flex items-start @[420px]:items-center justify-center p-3.5 @[420px]:p-6 @container"
+        className="flex-1 min-h-0 overflow-y-auto scroll-thin flex justify-center p-3.5 @[420px]:p-6 @container"
         style={{ background: 'var(--bg)' }}
         onContextMenu={handleContextMenu}
       >
-        <div className="w-full max-w-[480px] space-y-4 @[420px]:space-y-5">
-          <div className="space-y-1">
-            <h2 className="text-[16px] font-semibold tracking-tight" style={{ color: 'var(--fg)' }}>
-              이 분할 창에 무엇을 열까요?
-            </h2>
-            <p className="text-[12.5px]" style={{ color: 'var(--muted)' }}>
-              활성화된 패인 플러그인 {registeredPanes.length}종 중 선택하거나 검색·URL을 입력하세요.
-            </p>
-          </div>
-
+        <div className="w-full min-w-0 max-w-[392px] my-auto space-y-3">
+          <h2 className="text-[18px] font-semibold tracking-tight">도구 선택</h2>
           <form onSubmit={handleSubmitOmnibox} className="relative">
             <div
               className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl border transition-colors focus-within:border-[var(--accent)]"
@@ -142,8 +134,8 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
                 type="text"
                 value={omnibox}
                 onChange={(e) => setOmnibox(e.target.value)}
-                placeholder="패인 이름, 명령어(term, studio), 또는 URL 입력..."
-                className="flex-1 bg-transparent outline-none text-[13px]"
+                placeholder="도구 검색 또는 URL 입력"
+                aria-label="도구 검색" className="min-w-0 flex-1 bg-transparent outline-none text-[13px]"
                 style={{ color: 'var(--fg)' }}
               />
               {q && (
@@ -187,49 +179,23 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
             </div>
           )}
 
-          {/* 동적 패인 플러그인 카드 그리드 (내장 + 로컬 마운트 플러그인 자동 반영) */}
-          <div className="grid grid-cols-1 @[360px]:grid-cols-2 gap-2.5">
-            {filteredPanes.map((pane) => {
+          <div className="space-y-0.5">
+            {filteredPanes.filter(pane => !omniboxMatches.some(m => m.pane.type === pane.type)).map(pane => {
               const Icon = pane.icon;
-              const accent = pane.accentColor || 'var(--accent)';
               return (
-                <button
-                  key={pane.type}
-                  type="button"
+                <button key={pane.type} type="button" title={pane.description}
                   onClick={() => convertTab(groupId, tab.id, pane.type, { cwd })}
-                  className="group text-left rounded-xl border p-3.5 cursor-pointer transition-all hover:border-[var(--border-strong)] hover:bg-[var(--surface)]"
-                  style={{ background: 'var(--card)', borderColor: 'var(--border)', boxShadow: 'var(--shadow-sm)' }}
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <span
-                      className="w-8 h-8 rounded-lg flex items-center justify-center"
-                      style={{
-                        background: `color-mix(in srgb, ${accent} 13%, transparent)`,
-                        color: accent,
-                      }}
-                    >
-                      <Icon size={16} />
-                    </span>
-                    {pane.shortcut && (
-                      <span className="text-[10.5px] font-mono" style={{ color: 'var(--muted)' }}>
-                        {pane.shortcut}
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[13px] font-semibold truncate" style={{ color: 'var(--fg)' }}>
-                    {pane.label}
-                  </div>
-                  <div className="text-[11.5px] mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
-                    {pane.description || pane.ownerPluginId || pane.type}
-                  </div>
+                  className="flex w-full items-center gap-3 px-3 py-2.5 rounded-lg text-left text-[13px] cursor-pointer hover:bg-[var(--surface)] focus-visible:bg-[var(--surface)]">
+                  <span className="shrink-0 text-[var(--muted)]"><Icon size={15} /></span>
+                  <span className="truncate">{pane.label}</span>
+                  {pane.shortcut && <kbd className="ml-auto text-[11px] text-[var(--muted)]">{pane.shortcut}</kbd>}
                 </button>
               );
             })}
           </div>
-
-          {filteredPanes.length === 0 && (
+          {filteredPanes.length === 0 && !omniboxMatches.length && (
             <div className="text-center py-4 text-[12px]" style={{ color: 'var(--muted)' }}>
-              일치하는 활성 패인 플러그인이 없습니다.
+              일치하는 도구가 없습니다.
             </div>
           )}
         </div>

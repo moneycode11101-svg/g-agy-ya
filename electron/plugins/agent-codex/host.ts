@@ -158,8 +158,8 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
     ctx.rpc.handle<{ name: string }>(CODEX_RPC.ADD_PROFILE, payload =>
       bridge.startLogin(undefined, typeof payload?.name === 'string' ? payload.name.trim() : '').finally(profilesChanged)
     );
-    ctx.rpc.handle<{ limit?: number } | undefined>(CODEX_RPC.SESSIONS_LIST, (payload) =>
-      adapterService.listSessions(payload?.limit ?? 30)
+    ctx.rpc.handle<{ limit?: number; background?: boolean } | undefined>(CODEX_RPC.SESSIONS_LIST, (payload) =>
+      bridge.listSessions(payload?.limit ?? 30, payload?.background === true)
     );
     ctx.rpc.handle<{ conversationId: string }>(CODEX_RPC.SESSIONS_LOAD, (payload) =>
       adapterService.loadSession(payload.conversationId)
