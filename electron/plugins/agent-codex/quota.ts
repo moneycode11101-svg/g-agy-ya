@@ -131,6 +131,18 @@ export function readCodexAuthMeta(homePath: string): CodexAuthMeta {
   }
 }
 
+export function isCodexWorkerHome(folder: string): boolean {
+  try {
+    if (!fs.lstatSync(folder).isDirectory()) return false;
+    const auth = fs.lstatSync(path.join(folder, 'auth.json'));
+    if (!auth.isFile() || auth.nlink !== 1) return false;
+    const paths = ['sessions', 'archived_sessions', 'config.toml', 'state_5.sqlite'];
+    return !paths.some(p => fs.lstatSync(path.join(folder, p), { throwIfNoEntry: false })?.isSymbolicLink());
+  } catch {
+    return false;
+  }
+}
+
 function parseTrailingNumber(name: string): number | null {
   const m = /(\d+)$/.exec(name);
   return m ? Number(m[1]) : null;
@@ -171,24 +183,13 @@ export function discoverCodexQuotaAccounts(opts?: {
 
   const workerAccounts: DiscoveredCodexAccount[] = [];
   try {
-    if (fs.existsSync(workersDir)) {
+    if (fs.lstatSync(workersDir, { throwIfNoEntry: false })?.isDirectory()) {
       const entries = fs.readdirSync(workersDir, { withFileTypes: true });
       const dirNames: string[] = [];
       for (const ent of entries) {
         if (ent.name.startsWith('.')) continue;
         const full = path.join(workersDir, ent.name);
-        let isDir = ent.isDirectory();
-        if (!isDir && ent.isSymbolicLink()) {
-          try {
-            isDir = fs.statSync(full).isDirectory();
-          } catch {
-            isDir = false;
-          }
-        }
-        if (!isDir) continue;
-        if (fs.existsSync(path.join(full, 'auth.json'))) {
-          dirNames.push(ent.name);
-        }
+        if (isCodexWorkerHome(full)) dirNames.push(ent.name);
       }
 
       dirNames.sort((a, b) => {
@@ -404,6 +405,7 @@ export class CodexQuotaService {
   private ephemeralReleaseTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly getClient: () => CodexQuotaClientLike;
+  private readonly liveClient?: (home: string) => CodexQuotaClientLike | null;
   private readonly getConfig?: () => Readonly<Partial<CodexPluginConfig>>;
   private readonly onEphemeralProbeFinished?: () => void;
   private readonly discoverAccountsFn: () => DiscoveredCodexAccount[];
@@ -417,6 +419,7 @@ export class CodexQuotaService {
   constructor(opts: {
     getClient: () => CodexQuotaClientLike;
     getConfig?: () => Readonly<Partial<CodexPluginConfig>>;
+    liveClient?: (home: string) => CodexQuotaClientLike | null;
     onEphemeralProbeFinished?: () => void;
     discoverAccounts?: () => DiscoveredCodexAccount[];
     createProbeClient?: (clientOpts: {
@@ -429,6 +432,7 @@ export class CodexQuotaService {
   }) {
     this.getClient = opts.getClient;
     this.getConfig = opts.getConfig;
+    this.liveClient = opts.liveClient;
     this.onEphemeralProbeFinished = opts.onEphemeralProbeFinished;
     this.persistCache = opts.persistCache !== false;
     this.discoverAccountsFn =
@@ -507,6 +511,7 @@ export class CodexQuotaService {
 
     let target: DiscoveredCodexAccount | undefined;
     if (!multiMode) {
+      if (sourceCodexHome && discovered[0]?.homePath !== activeHome) return;
       target = discovered[0];
     } else {
       target = discovered.find((a) => path.resolve(a.homePath) === activeHome);
@@ -779,10 +784,10 @@ export class CodexQuotaService {
           discovered.map((acct) =>
             this.probeAccount(acct, true, {
               cliPath,
-              reuseBridgeClient:
+              reuseBridgeClient: this.liveClient?.(acct.homePath) ?? (
                 liveBridgeClient && path.resolve(acct.homePath) === activeBridgeHome
                   ? liveBridgeClient
-                  : null,
+                  : null),
             })
           )
         );

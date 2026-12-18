@@ -93,6 +93,7 @@ export interface AgentDelegationMetadata {
 }
 
 export interface AgentSendPromptRequest {
+  codexProfileId?: string;
   tabSessionId: string;
   /** External provider session / thread ID (`agyConversationId` kept as alias for backward compat) */
   agyConversationId: string | null;

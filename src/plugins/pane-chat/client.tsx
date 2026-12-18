@@ -1,4 +1,5 @@
 import React from 'react';
+import { codexSessionProfile } from '../agent-codex/types';
 import { ProviderIcon, getProviderBrandMeta } from '../../components/ProviderIcon';
 import { MessageSquare } from 'lucide-react';
 import {
@@ -187,6 +188,9 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
   return {
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : uid('sess'),
     adapterId,
+    ...(adapterId === 'agent-codex' && {
+      codexProfileId: codexSessionProfile(externalSessionId) ?? (typeof raw.codexProfileId === 'string' ? raw.codexProfileId : undefined),
+    }),
     externalSessionId,
     agyConversationId: externalSessionId,
     cwd: typeof raw.cwd === 'string' && raw.cwd ? raw.cwd : getDefaultCwd(ctx),
@@ -386,6 +390,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
             moonshotBoost: s.moonshotBoost,
             moonshotBoostPinned: s.moonshotBoostPinned,
             adapterId: s.adapterId,
+            codexProfileId: s.codexProfileId,
           },
           ctx
         );

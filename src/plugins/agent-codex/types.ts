@@ -57,7 +57,28 @@ export const FALLBACK_CODEX_MODELS: CodexModelOption[] = [
   },
 ];
 
+export interface CodexProfile {
+  id: string;
+  label: string;
+  homePath: string;
+  email: string | null;
+  planTier: string | null;
+}
+
+export function codexSessionProfile(value?: string | null) {
+  return value?.startsWith('cx1:') ? value.split(':', 2)[1] || 'invalid' : undefined;
+}
+
+export function parseCodexSession(value?: string | null) {
+  if (!value?.startsWith('cx1:')) return { threadId: value || null, profileId: undefined };
+  const match = /^cx1:([a-f0-9]{24}):([^:]+)$/.exec(value);
+  if (!match) throw new Error('Codex 세션 식별자가 올바르지 않습니다.');
+  return { profileId: match[1], threadId: match[2] };
+}
+
 export const CODEX_RPC = {
+  PROFILES: 'agent-codex:profiles.list',
+  ADD_PROFILE: 'agent-codex:profiles.add',
   SESSIONS_LIST: 'agent-codex:sessions.list',
   SESSIONS_LOAD: 'agent-codex:sessions.load',
   SESSIONS_WATCH: 'agent-codex:sessions.watch',
@@ -77,6 +98,7 @@ export const CODEX_RPC = {
 
 export const CODEX_BUS = {
   EVENT: 'agent-codex:event',
+  PROFILES_UPDATED: 'agent-codex:profiles.updated',
   QUOTA_UPDATED: 'agent-codex:quota.updated',
   ASSETS_UPDATED: 'agent-codex:assets.updated',
 } as const;

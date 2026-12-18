@@ -76,6 +76,13 @@ export function buildCodexSpawnEnv(opts: { codexHome?: string }): Record<string,
   // CRITICAL (t3code gotcha): expand ~ explicitly and set originator BEFORE initialize
   // so Codex doesn't overwrite models_cache.json with a bare CLI catalog.
   env.CODEX_HOME = resolveCodexHome(opts.codexHome);
+  if (env.CODEX_HOME !== resolveCodexHome() || path.basename(path.dirname(env.CODEX_HOME)) === '.codex-workers') {
+    for (const key of [
+      'CODEX_SQLITE_HOME', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_ACCESS_TOKEN',
+      'CODEX_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_APP_TOOLS_PIPE_PATH',
+      'CODEX_MCP_PARENT_BINDING', 'CODEX_MCP_PARENT_PID',
+    ]) delete env[key];
+  }
   env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE = 'agy-desk';
 
   env.PATH = buildAugmentedPath(env.PATH || '');

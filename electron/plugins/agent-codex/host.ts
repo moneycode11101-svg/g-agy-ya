@@ -15,14 +15,13 @@ import {
   ORCHESTRATOR_SERVICE_TOKEN,
   type OrchestratorHostService,
 } from '../../../src/plugins/agent-orchestrator/types';
-import { CodexPluginBridge } from './bridge';
+import { CodexProfiles } from './profiles';
 import { CodexQuotaService } from './quota';
-import { resolveCodexHome } from './rpcClient';
 import { CodexRuntimeAssetProvider } from './runtimeAssets';
 
 export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
   activate(ctx: DeskHostContext<CodexPluginConfig>) {
-    const bridge = new CodexPluginBridge({
+    const bridge = new CodexProfiles({
       getConfig: () => ctx.config.get(),
       emit: (ev) => {
         ctx.bus.publish(CODEX_BUS.EVENT, ev);
@@ -31,14 +30,19 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
     });
 
     const quota = new CodexQuotaService({
-      getClient: () => bridge.getClient(),
+      getClient: () => bridge.primary.getClient(),
+      liveClient: home => bridge.liveClient(home),
       getConfig: () => ctx.config.get(),
       onEphemeralProbeFinished: () => {
-        bridge.releaseIdleClientIfUnused();
+        bridge.releaseIdle();
       },
     });
     bridge.attachQuotaService(quota);
-    ctx.scope.onDispose(ctx.config.onChange(() => bridge.onConfigChanged()), 'agent-codex:automation-config');
+    const profilesChanged = () => ctx.bus.publish(CODEX_BUS.PROFILES_UPDATED, {});
+    ctx.scope.onDispose(ctx.config.onChange(() => {
+      bridge.onConfigChanged();
+      profilesChanged();
+    }), 'agent-codex:automation-config');
 
     const assetProvider = new CodexRuntimeAssetProvider({
       getCodexHome: () => String(ctx.config.get().codexHome || ''),
@@ -112,15 +116,15 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
         }
         return bridge.sendPrompt(enriched);
       },
-      cancelTurn: (tabSessionId) => bridge.cancelTurn(tabSessionId),
+      cancelTurn: (tabSessionId) => bridge.forTab(tabSessionId)?.cancelTurn(tabSessionId) ?? Promise.resolve(),
       closeSession: (tabSessionId) => bridge.closeSession(tabSessionId),
-      getActiveTurnId: (tabSessionId) => bridge.getActiveTurnId(tabSessionId),
-      startCliLogin: () => bridge.startCliLogin(),
-      cancelCliLogin: () => bridge.cancelCliLogin(),
+      getActiveTurnId: (tabSessionId) => bridge.forTab(tabSessionId)?.getActiveTurnId(tabSessionId) ?? null,
+      startCliLogin: () => bridge.startLogin(),
+      cancelCliLogin: () => bridge.cancelLogin(),
       respondPermission: (tabSessionId, requestId, optionId) =>
-        bridge.respondPermission(tabSessionId, requestId, optionId),
+        bridge.forTab(tabSessionId)?.respondPermission(tabSessionId, requestId, optionId) ?? false,
       respondQuestion: (tabSessionId, requestId, answers) =>
-        bridge.respondQuestion(tabSessionId, requestId, answers),
+        bridge.forTab(tabSessionId)?.respondQuestion(tabSessionId, requestId, answers) ?? false,
       listSessions: (limit = 30) => bridge.listSessions(limit),
       loadSession: (conversationId) => bridge.loadSession(conversationId),
       getQuota: async (force = false) => {
@@ -132,16 +136,16 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
         }
         return quota.fetchLiveQuota(false);
       },
-      listModels: (force = false) => bridge.listModels(force),
+      listModels: (force = false) => bridge.read(bridge.resolve(), b => b.listModels(force)),
       getRuntimeInfo: () => {
-        const meta = quota.getAccountMeta();
+        const profile = bridge.resolve();
         return {
           appVersion: ctx.host.appVersion,
-          cliVersion: bridge.detectVersion(),
+          cliVersion: bridge.primary.detectVersion(),
           hostname: os.hostname(),
-          email: meta.email,
-          planTier: meta.planTier,
-          homePath: resolveCodexHome(String(ctx.config.get().codexHome || '')),
+          email: profile.email,
+          planTier: profile.planTier,
+          homePath: profile.homePath,
         };
       },
       scanRuntimeAssets: (cwd) => assetProvider.scanAssets(cwd),
@@ -150,6 +154,10 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
     ctx.services.provide('agent-adapter:codex', adapterService);
     ctx.services.provide('agent-adapter', adapterService);
 
+    ctx.rpc.handle<void>(CODEX_RPC.PROFILES, () => bridge.profiles());
+    ctx.rpc.handle<{ name: string }>(CODEX_RPC.ADD_PROFILE, payload =>
+      bridge.startLogin(undefined, typeof payload?.name === 'string' ? payload.name.trim() : '').finally(profilesChanged)
+    );
     ctx.rpc.handle<{ limit?: number } | undefined>(CODEX_RPC.SESSIONS_LIST, (payload) =>
       adapterService.listSessions(payload?.limit ?? 30)
     );
@@ -165,17 +173,17 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
     ctx.rpc.handle<{ tabSessionId: string; cancelAutoResumeAt?: number }>(CODEX_RPC.PROMPT_CANCEL, (payload) => {
       if ('cancelAutoResumeAt' in payload) {
         // A stale HUD click must never interrupt a newer turn.
-        bridge.cancelAutoResume(payload.tabSessionId, payload.cancelAutoResumeAt);
+        bridge.forTab(payload.tabSessionId)?.cancelAutoResume(payload.tabSessionId, payload.cancelAutoResumeAt);
         return;
       }
       return adapterService.cancelTurn(payload.tabSessionId);
     });
     ctx.rpc.handle<{ tabSessionId?: string; methodId?: string } | undefined, { ok: boolean; error?: string }>(
       CODEX_RPC.AUTH_LOGIN,
-      async () => await bridge.startCliLogin()
+      payload => bridge.startLogin(payload?.tabSessionId).finally(profilesChanged)
     );
-    ctx.rpc.handle<{ tabSessionId?: string } | undefined, boolean>(CODEX_RPC.AUTH_CANCEL, () =>
-      bridge.cancelCliLogin()
+    ctx.rpc.handle<{ tabSessionId?: string } | undefined, boolean>(CODEX_RPC.AUTH_CANCEL, payload =>
+      bridge.cancelLogin(payload?.tabSessionId)
     );
     ctx.rpc.handle<{ tabSessionId: string; requestId: string; optionId: string | null }, boolean>(
       CODEX_RPC.PERMISSION_RESPOND,
@@ -188,12 +196,14 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
     ctx.rpc.handle<{ force?: boolean } | undefined>(CODEX_RPC.QUOTA_GET, (payload) =>
       adapterService.getQuota(Boolean(payload?.force))
     );
-    ctx.rpc.handle<{ force?: boolean } | undefined>(CODEX_RPC.MODELS_LIST, (payload) =>
-      adapterService.listModels(Boolean(payload?.force))
+    ctx.rpc.handle<{ force?: boolean; profileId?: string } | undefined>(CODEX_RPC.MODELS_LIST, (payload) =>
+      bridge.read(bridge.resolve(payload?.profileId), b => b.listModels(Boolean(payload?.force)))
     );
     ctx.rpc.handle<void>(CODEX_RPC.RUNTIME_INFO, () => adapterService.getRuntimeInfo());
-    ctx.rpc.handle<{ cwd?: string } | undefined>(CODEX_RPC.ASSETS_SCAN, (payload) =>
-      assetProvider.scanAssets(payload?.cwd)
-    );
+    ctx.rpc.handle<{ cwd?: string; profileId?: string } | undefined>(CODEX_RPC.ASSETS_SCAN, payload => {
+      if (!payload?.profileId) return assetProvider.scanAssets(payload?.cwd);
+      const profile = bridge.resolve(payload.profileId);
+      return new CodexRuntimeAssetProvider({ getCodexHome: () => profile.homePath }).scanAssets(payload.cwd);
+    });
   },
 };

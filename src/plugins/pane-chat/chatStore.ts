@@ -24,7 +24,7 @@ import type {
 import { saveSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
 import { FALLBACK_AGY_MODELS } from '../agent-agy/types';
 import { FALLBACK_CLAUDE_MODELS } from '../agent-claude/types';
-import { FALLBACK_CODEX_MODELS } from '../agent-codex/types';
+import { codexSessionProfile, FALLBACK_CODEX_MODELS } from '../agent-codex/types';
 import {
   buildAuthFailureMessage,
   buildAuthRequestErrorMessage,
@@ -92,6 +92,7 @@ export interface QueuedPromptItem {
 }
 
 export interface ChatTabState extends Record<string, unknown> {
+  codexProfileId?: string;
   sessionId: string;
   adapterId: string;
   externalSessionId: string | null;
@@ -654,6 +655,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             tabSessionId: sid,
             agyConversationId: convId,
             externalSessionId: convId,
+            ...(adapterId === 'agent-codex' && { codexProfileId: state.codexProfileId }),
             prompt: trimmed,
             cwd: state.cwd,
             addDirs: state.addDirs,
@@ -798,6 +800,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           tabSessionId: sid,
           agyConversationId: convId,
           externalSessionId: convId,
+          ...(adapterId === 'agent-codex' && { codexProfileId: state.codexProfileId }),
           prompt: trimmed,
           cwd: state.cwd,
           addDirs: state.addDirs,
@@ -1030,7 +1033,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         set((prev) => {
           const nextAuth = { ...prev.authPrompts };
           for (const sid of Object.keys(nextAuth)) {
-            if (resolveAdapterForSession(cbs, sid) === adapterId) {
+            if (adapterId === 'agent-codex' ? sid === tabSessionId : resolveAdapterForSession(cbs, sid) === adapterId) {
               delete nextAuth[sid];
             }
           }
@@ -1251,6 +1254,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       cbs?.updateTabStateBySession(sid, {
         ...(ev.adapterId ? { adapterId: ev.adapterId } : {}),
         externalSessionId: ev.agyConversationId,
+        ...(ev.adapterId === 'agent-codex' && { codexProfileId: codexSessionProfile(ev.agyConversationId) }),
         agyConversationId: ev.agyConversationId,
         ...(ev.model ? { model: ev.model } : {}),
         source: 'cli',

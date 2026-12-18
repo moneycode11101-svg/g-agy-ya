@@ -376,6 +376,7 @@ interface PendingQuestion {
  * with ZERO Effect-TS and ZERO T3 telemetry/cloud calls.
  */
 export class CodexPluginBridge {
+  private readonly profileValid: () => boolean;
   private readonly getConfig: () => Readonly<CodexPluginConfig>;
   private readonly emit: (ev: AgentEvent) => void;
   private readonly createClient?: (opts: CodexRpcClientFactoryOpts) => CodexAppServerClient;
@@ -408,6 +409,7 @@ export class CodexPluginBridge {
 
   constructor(opts: {
     getConfig: () => Readonly<CodexPluginConfig>;
+    profileValid?: () => boolean;
     emit: (ev: AgentEvent) => void;
     createClient?: (factoryOpts: CodexRpcClientFactoryOpts) => CodexAppServerClient;
     /** Idle thread reclamation timeout in ms (default 10m; 0 disables idle reaping). */
@@ -417,6 +419,7 @@ export class CodexPluginBridge {
     recoveryDelayMs?: number;
   }) {
     this.getConfig = opts.getConfig;
+    this.profileValid = opts.profileValid ?? (() => true);
     this.emit = opts.emit;
     this.createClient = opts.createClient;
     this.idleCompactionDelayMs = opts.idleCompactionDelayMs;
@@ -471,6 +474,7 @@ export class CodexPluginBridge {
 
     this.activeLoginPromise = new Promise<{ ok: boolean; error?: string }>((resolve) => {
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       let errBuf = '';
       const finish = (res: { ok: boolean; error?: string }) => {
         if (settled) return;
@@ -502,7 +506,7 @@ export class CodexPluginBridge {
       }
 
       this.activeLoginProc = proc;
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         try {
           proc.kill('SIGTERM');
         } catch {
@@ -878,17 +882,17 @@ export class CodexPluginBridge {
     }
   }
 
-  respondPermission(_tabSessionId: string, requestId: string, optionId: string | null): boolean {
+  respondPermission(tabSessionId: string, requestId: string, optionId: string | null): boolean {
     const p = this.pendingPermissions.get(requestId);
-    if (!p) return false;
+    if (p?.tabSessionId !== tabSessionId) return false;
     this.pendingPermissions.delete(requestId);
     p.resolve(optionId);
     return true;
   }
 
-  respondQuestion(_tabSessionId: string, requestId: string, answers: Record<string, string | string[]> | null): boolean {
+  respondQuestion(tabSessionId: string, requestId: string, answers: Record<string, string | string[]> | null): boolean {
     const q = this.pendingQuestions.get(requestId);
-    if (!q) return false;
+    if (q?.tabSessionId !== tabSessionId) return false;
     this.pendingQuestions.delete(requestId);
     q.resolve(answers);
     return true;
@@ -898,6 +902,12 @@ export class CodexPluginBridge {
     const state = this.tabToThread.get(tabSessionId);
     if (!state || !state.turnStarted || !state.activeTurnId) return null;
     return state.activeTurnId;
+  }
+
+  busyForLogin(): boolean {
+    return this.dispatching.size > 0 || this.resuming.size > 0 ||
+      this.pendingPermissions.size > 0 || this.pendingQuestions.size > 0 ||
+      [...this.tabToThread.values()].some(s => s.activeTurnId || s.pendingTurnStart || s.isCompacting);
   }
 
   getActiveThreadCount(): number {
@@ -937,7 +947,7 @@ export class CodexPluginBridge {
       !!state.auto.params && !!this.client?.isAlive &&
       this.clientConfigKey === `${cfg.cliPath || ''}\0${cfg.codexHome || ''}` &&
       !state.auto.disposed && !state.auto.writerUnconfirmed && !state.auto.compact && !state.interrupting && !state.activeTurnId &&
-      !state.pendingTurnStart && !state.turnStarted && !state.isCompacting && !this.hasPendingInteraction(state.tabSessionId);
+      !state.pendingTurnStart && !state.turnStarted && !state.isCompacting && !this.hasPendingInteraction(state.tabSessionId) && this.profileValid();
   }
 
   private idleEnabled(state: ActiveThreadState): boolean {
@@ -1258,7 +1268,7 @@ export class CodexPluginBridge {
     if (remembered && remembered.threadId === requestedThreadId && remembered.profile !== profile) {
       return { ok: false, error: 'Codex 프로필이 바뀌었습니다. 기존 계정에서 대화를 다시 열어 주세요.' };
     }
-    const current = () => this.dispatching.get(req.tabSessionId) === ticket;
+    const current = () => this.dispatching.get(req.tabSessionId) === ticket && this.profileValid();
     // Cancel before the first await: the reset deadline may already be queued.
     const previous = this.tabToThread.get(req.tabSessionId);
     if (previous) {
@@ -1723,7 +1733,7 @@ export class CodexPluginBridge {
     if (method === 'account/rateLimits/updated') {
       const rl = params.rateLimits as Record<string, unknown> | undefined;
       if (rl) {
-        this.quota?.applySparseUpdate(rl);
+        this.quota?.applySparseUpdate(rl, resolveCodexHome(this.getConfig().codexHome));
         const nowMs = Date.now();
         for (const st of this.tabToThread.values()) {
           if (st.activeTurnId || st.pendingTurnStart) {
@@ -2228,7 +2238,10 @@ export class CodexPluginBridge {
       }))
       .sort((a, b) => b.deltaTokens - a.deltaTokens || b.count - a.count);
 
-    const qSnap = this.quota?.getCachedSnapshot() || { buckets: [], updatedAt: null };
+    const snapshot = this.quota?.getCachedSnapshot();
+    const qSnap = (snapshot?.accounts
+      ? snapshot.accounts.find(a => a.homePath === resolveCodexHome(this.getConfig().codexHome))
+      : snapshot) ?? { buckets: [], updatedAt: null };
 
     const metrics: SessionMetrics = {
       conversationId: state.threadId,
