@@ -40,10 +40,10 @@ function createCoreEmptyTab(): PaneTabRecord {
   };
 }
 
-function createFallbackTab(): PaneTabRecord {
+function createFallbackTab(cwd?: unknown): PaneTabRecord {
   const launcherDef = useSlotRegistry.getState().paneTypes['launcher'];
   if (launcherDef) {
-    const created = launcherDef.createDefaultState();
+    const created = launcherDef.createDefaultState(typeof cwd === 'string' && cwd ? { cwd } : undefined);
     return {
       id: uid('tab'),
       paneType: launcherDef.type,
@@ -471,7 +471,10 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
         delete groups[groupId];
         if (focusedGroupId === groupId) focusedGroupId = firstGroupId(layout);
       } else {
-        if (!tabs.length) tabs.push(createFallbackTab());
+        if (!tabs.length) {
+          const last = removed.find(t => t.id === group.activeTabId) ?? removed[0];
+          tabs.push(createFallbackTab(last.state.cwd));
+        }
         const active = tabs.find((tab) => tab.id === group.activeTabId)
           ?? tabs.find((tab) => tab.id === anchorId)
           ?? tabs[tabs.length - 1];
@@ -749,7 +752,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
           nextLayout = pruned;
           delete nextGroups[fromGroupId];
         } else {
-          const fresh = createFallbackTab();
+          const fresh = createFallbackTab(moving.state.cwd);
           nextGroups[fromGroupId] = { id: fromGroupId, activeTabId: fresh.id, tabs: [fresh] };
         }
       } else {

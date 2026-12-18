@@ -1250,14 +1250,14 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
         : []),
       {
         type: 'item',
-        label: '오른쪽으로 분할 (새 창 선택)',
+        label: '오른쪽으로 분할 (프로젝트 보기)',
         icon: <Columns2 size={13} />,
         shortcut: '⌘D',
         onSelect: () => splitGroup(groupId, 'h', registeredPaneTypes['launcher'] ? 'launcher' : 'chat'),
       },
       {
         type: 'item',
-        label: '아래로 분할 (새 창 선택)',
+        label: '아래로 분할 (프로젝트 보기)',
         icon: <Rows2 size={13} />,
         shortcut: '⌘⇧D',
         onSelect: () => splitGroup(groupId, 'v', registeredPaneTypes['launcher'] ? 'launcher' : 'chat'),

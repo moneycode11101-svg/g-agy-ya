@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Columns2, LayoutGrid, Rows2, Search, Trash2 } from 'lucide-react';
+import { ArrowRight, Columns2, FolderTree, Rows2, Search, Trash2 } from 'lucide-react';
 import {
   useLayoutStore,
   useSlotRegistry,
@@ -9,6 +9,8 @@ import {
   type PaneComponentProps,
   type PaneTypeDefinition,
 } from '../../kernel/client';
+import { ProjectOverview } from './ProjectOverview';
+import { quickPanes } from './types';
 import { paneLauncherManifest } from './manifest';
 
 export interface LauncherTabState extends Record<string, unknown> {
@@ -18,7 +20,7 @@ export interface LauncherTabState extends Record<string, unknown> {
 export { paneLauncherManifest };
 
 function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponentProps<LauncherTabState>> {
-  return function DynamicLauncherPane({ groupId, tab }) {
+  return function DynamicLauncherPane({ groupId, tab, updateState, updateTabMeta }) {
     const convertTab = useLayoutStore((s) => s.convertTab);
     const splitGroup = useLayoutStore((s) => s.splitGroup);
     const closeSplitPane = useLayoutStore((s) => s.closeSplitPane);
@@ -42,12 +44,15 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
     }, [getEntries, paneSlotEntries]);
 
     const cwd = typeof tab.state.cwd === 'string' && tab.state.cwd ? tab.state.cwd : window.deskKernel?.env.homeDir || '/';
+    useEffect(() => {
+      if (tab.title === '새 창 선택') updateTabMeta({ title: projectTitle(cwd) });
+    }, [tab.title, cwd, updateTabMeta]);
     const totalGroups = Object.keys(groups).length;
     const q = omnibox.trim();
     const qLower = q.toLowerCase();
 
     const filteredPanes = useMemo(() => {
-      if (!qLower) return registeredPanes;
+      if (!qLower) return quickPanes(registeredPanes);
       return registeredPanes.filter(
         (p) =>
           p.label.toLowerCase().includes(qLower) ||
@@ -121,8 +126,8 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
         style={{ background: 'var(--bg)' }}
         onContextMenu={handleContextMenu}
       >
-        <div className="w-full min-w-0 max-w-[392px] my-auto space-y-3">
-          <h2 className="text-[18px] font-semibold tracking-tight">도구 선택</h2>
+        <div className="w-full min-w-0 max-w-[600px] pt-2 @[420px]:pt-6 space-y-3">
+          <h2 className="sr-only">프로젝트 보기</h2>
           <form onSubmit={handleSubmitOmnibox} className="relative">
             <div
               className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl border transition-colors focus-within:border-[var(--accent)]"
@@ -179,13 +184,13 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
             </div>
           )}
 
-          <div className="space-y-0.5">
+          <div className={q ? 'space-y-0.5' : 'grid grid-cols-1 @[340px]:grid-cols-2 gap-1'}>
             {filteredPanes.filter(pane => !omniboxMatches.some(m => m.pane.type === pane.type)).map(pane => {
               const Icon = pane.icon;
               return (
                 <button key={pane.type} type="button" title={pane.description}
                   onClick={() => convertTab(groupId, tab.id, pane.type, { cwd })}
-                  className="flex w-full items-center gap-3 px-3 py-2.5 rounded-lg text-left text-[13px] cursor-pointer hover:bg-[var(--surface)] focus-visible:bg-[var(--surface)]">
+                  className="flex min-w-0 w-full items-center gap-2 px-2.5 py-2 rounded-lg text-left text-[13px] cursor-pointer hover:bg-[var(--surface)] focus-visible:bg-[var(--surface)]">
                   <span className="shrink-0 text-[var(--muted)]"><Icon size={15} /></span>
                   <span className="truncate">{pane.label}</span>
                   {pane.shortcut && <kbd className="ml-auto text-[11px] text-[var(--muted)]">{pane.shortcut}</kbd>}
@@ -193,6 +198,12 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
               );
             })}
           </div>
+          {!q && <ProjectOverview key={cwd} ctx={ctx} cwd={cwd} choose={async () => {
+            const dir = await ctx.rpc.invoke<string | null>('kernel:dialog:pick-dir').catch(() => null);
+            if (!dir) return;
+            updateState({ cwd: dir });
+            updateTabMeta({ title: projectTitle(dir) });
+          }} />}
           {filteredPanes.length === 0 && !omniboxMatches.length && (
             <div className="text-center py-4 text-[12px]" style={{ color: 'var(--muted)' }}>
               일치하는 도구가 없습니다.
@@ -204,19 +215,24 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
   };
 }
 
+function projectTitle(cwd: unknown) {
+  const folder = typeof cwd === 'string' && cwd !== window.deskKernel?.env.homeDir && cwd.split('/').filter(Boolean).pop();
+  return folder ? folder.normalize('NFC') : '프로젝트';
+}
+
 export const paneLauncherClient: ClientPluginModule = {
   activate(ctx) {
     ctx.panes.registerType<LauncherTabState>({
       type: 'launcher',
-      label: '새 창 선택',
-      description: '분할 창 런처',
-      icon: LayoutGrid,
+      label: '프로젝트 보기',
+      description: '폴더 구조 · 지침 · 스킬 · 의존성',
+      icon: FolderTree,
       keepAlive: 'never',
       showInLauncher: false,
-      showInOmnibox: false,
+      showInOmnibox: true,
       order: 1,
       createDefaultState: (init) => ({
-        title: '새 창 선택',
+        title: projectTitle(init?.cwd),
         state: {
           cwd: typeof init?.cwd === 'string' ? init.cwd : window.deskKernel?.env.homeDir || '/',
         },
@@ -226,7 +242,7 @@ export const paneLauncherClient: ClientPluginModule = {
 
     ctx.commands.register({
       id: 'pane-launcher:split-right',
-      title: '오른쪽으로 분할 (새 창 선택)',
+      title: '오른쪽으로 분할 (프로젝트 보기)',
       shortcut: 'Mod+D',
       run: () => {
         const focused = useLayoutStore.getState().focusedGroupId;
@@ -236,7 +252,7 @@ export const paneLauncherClient: ClientPluginModule = {
 
     ctx.commands.register({
       id: 'pane-launcher:split-down',
-      title: '아래로 분할 (새 창 선택)',
+      title: '아래로 분할 (프로젝트 보기)',
       shortcut: 'Mod+Shift+D',
       run: () => {
         const focused = useLayoutStore.getState().focusedGroupId;

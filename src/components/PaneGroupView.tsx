@@ -1,3 +1,4 @@
+import { quickPanes } from '../plugins/pane-launcher/types';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -105,7 +106,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
     void paneSlotEntries;
     return getEntries('pane.type')
       .map((e) => e.contribution as unknown as PaneTypeDefinition)
-      .filter((p) => p.type !== 'launcher' && p.showInOmnibox !== false);
+      .filter((p) => p.showInOmnibox !== false);
   }, [getEntries, paneSlotEntries]);
 
   const measure = useCallback(() => {
@@ -239,17 +240,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
 
   const buildSplitSubmenu = (dir: 'h' | 'v', side: 'before' | 'after' = 'after'): ContextMenuItem[] => {
     const items: ContextMenuItem[] = [];
-    if (paneTypesMap['launcher']) {
-      items.push(
-        {
-          type: 'item',
-          label: '도구 선택',
-          icon: <LayoutGrid size={13} />,
-          onSelect: () => splitGroup(group.id, dir, 'launcher', undefined, side),
-        },
-        { type: 'separator' }
-      );
-    }
     for (const pane of registeredPanes) {
       const Icon = pane.icon;
       items.push({
@@ -431,7 +421,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
   }, [q, registeredPanes]);
 
   const filteredQuickPanes = useMemo(() => {
-    if (!qLower) return registeredPanes;
+    if (!qLower) return quickPanes(registeredPanes);
     return registeredPanes.filter(
       (p) =>
         p.label.toLowerCase().includes(qLower) ||
@@ -449,7 +439,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
   const handleNewTabOmniboxSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!q) {
-      if (registeredPanes[0]) handleQuickCreate(registeredPanes[0].type);
+      if (filteredQuickPanes[0]) handleQuickCreate(filteredQuickPanes[0].type);
       return;
     }
     if (omniboxMatches.length > 0) {

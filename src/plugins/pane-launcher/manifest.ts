@@ -5,21 +5,23 @@ export const paneLauncherManifest: PluginManifest = {
   name: '분할 창 런처',
   version: '1.0.0',
   apiVersion: '^1.0.0',
-  description: '활성화된 모든 패인 플러그인을 동적으로 나열·검색하는 새 분할 창 런처',
+  description: '폴더 트리, 지침, 스킬과 의존성을 보고 도구를 엽니다.',
   layer: 'app',
   category: 'pane',
-  icon: 'LayoutGrid',
+  icon: 'FolderTree',
   impactClass: 'instant',
   defaultEnabled: true,
+  capabilities: ['fs:read'],
   entry: {
+    host: './electron/plugins/pane-launcher/index.ts',
     client: './src/plugins/pane-launcher/index.tsx',
   },
   contributes: {
     slots: ['pane.type'],
-    paneTypes: [{ type: 'launcher', label: '새 창 선택', icon: 'LayoutGrid' }],
+    paneTypes: [{ type: 'launcher', label: '프로젝트 보기', icon: 'FolderTree' }],
     commands: [
-      { id: 'pane-launcher:split-right', title: '오른쪽으로 분할 (새 창 선택)', defaultShortcut: 'Mod+D' },
-      { id: 'pane-launcher:split-down', title: '아래로 분할 (새 창 선택)', defaultShortcut: 'Mod+Shift+D' },
+      { id: 'pane-launcher:split-right', title: '오른쪽으로 분할 (프로젝트 보기)', defaultShortcut: 'Mod+D' },
+      { id: 'pane-launcher:split-down', title: '아래로 분할 (프로젝트 보기)', defaultShortcut: 'Mod+Shift+D' },
     ],
   },
 };

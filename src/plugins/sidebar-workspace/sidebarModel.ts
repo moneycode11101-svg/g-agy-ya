@@ -2,6 +2,43 @@ import type { SessionSummary } from '../../shared/types';
 import type { WorkspaceProjectRecord } from './types';
 import type { ChatActivityEntry, HierarchyNode } from './orchestrationHierarchy';
 
+import type { ChatTabState } from '../pane-chat/chatStore';
+
+interface OpenChat {
+  groupId: string;
+  tabId: string;
+  title: string;
+  state: ChatTabState;
+}
+
+export function sidebarSessions(history: readonly SessionSummary[], tabs: readonly OpenChat[]) {
+  const key = (adapter: string | undefined, id: string) => JSON.stringify([adapter || 'agent-agy', id]);
+  const stored = new Map(history.map(item => [key(item.adapterId, item.conversationId), item]));
+  const open = new Map<SessionSummary, OpenChat>();
+  const rows: SessionSummary[] = [];
+  const seen = new Set<string>();
+  for (const tab of tabs) {
+    const state = tab.state;
+    const external = state.externalSessionId ?? state.agyConversationId;
+    const id = external || 'draft:' + tab.tabId;
+    const k = key(state.adapterId, id);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const saved = external ? stored.get(k) : undefined;
+    const cwd = state.cwd || saved?.cwd;
+    const item: SessionSummary = {
+      conversationId: id, adapterId: state.adapterId, cwd, source: saved?.source ?? 'app',
+      title: tab.title || saved?.title || '새 채팅', model: state.model || saved?.model || '',
+      projectId: saved?.projectId || cwd || '', projectLabel: state.projectLabel || saved?.projectLabel || '',
+      updatedAt: saved?.updatedAt ?? 0, currentContext: saved?.currentContext ?? 0,
+    };
+    open.set(item, tab);
+    rows.push(item);
+  }
+  for (const [id, saved] of stored) if (!seen.has(id)) rows.push(saved);
+  return { rows, open };
+}
+
 export type SessionFeedStatus = 'attention' | 'running' | 'failed' | 'done' | 'idle';
 export type SessionFilterMode = 'all' | 'active' | 'done';
 

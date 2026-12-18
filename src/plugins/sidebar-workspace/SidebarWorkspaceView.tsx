@@ -6,7 +6,9 @@ import {
   ChevronRight,
   Columns2,
   Copy,
+  Folder,
   FolderOpen,
+  FolderTree,
   FolderPlus,
   MessageSquare,
   Pencil,
@@ -53,10 +55,10 @@ import {
 
 import {
   CheckCircleIcon, ComposeIcon, DashedSpinnerIcon, FilterLinesIcon,
-  ShieldAlertIcon, SwarmIcon, WorkspaceGlyph, WorkspacePlusIcon, resolveWorkspaceIconColor,
+  ShieldAlertIcon, SwarmIcon, WorkspacePlusIcon,
 } from './SidebarIcons';
 import {
-  folderBasename, groupSidebarSessions, partitionFlatSessions, resolveSessionFeedStatus, type MergedProjectGroup,
+  folderBasename, groupSidebarSessions, sidebarSessions, partitionFlatSessions, resolveSessionFeedStatus, type MergedProjectGroup,
   type SessionFilterMode,
 } from './sidebarModel';
 
@@ -82,7 +84,8 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   const [history, setHistory] = useState<Record<string, SessionSummary[]>>({});
   const recentSessions = useMemo(() => Object.values(history).flat()
     .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, sessionLimit), [history, sessionLimit]);
-  const view = !cfg.viewMode || (cfg.viewMode === 'folders' && cfg.showWorkspaceDock === false) ? 'projects' : cfg.viewMode;
+  const view = cfg.viewMode === 'orchestration' ? 'orchestration'
+    : cfg.viewMode === 'recent' || cfg.showWorkspaceDock === false ? 'recent' : 'folders';
   const orchestration = view === 'orchestration';
   const leadOnly = cfg.leadOnly ?? false;
   const autoExpandAttention = cfg.autoExpandAttention ?? true;
@@ -90,7 +93,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     ctx.services, 'orchestrator:activity', null
   );
   const chat = useActivity(ctx.services, 'chat:activity', EMPTY_CHAT);
-  const { hierarchy, activities } = useMemo(() => {
+  const { hierarchy, activities, sessions } = useMemo(() => {
     const tabs = Object.values(groups).flatMap(group =>
       group.tabs.filter(tab => tab.paneType === 'chat').map(tab => ({
         groupId: group.id, tabId: tab.id, title: tab.title, state: tab.state as ChatTabState,
@@ -114,7 +117,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     const hierarchy = buildOrchestrationHierarchy(
       recentSessions, tabs, snapshot?.tasks ?? [], chat, snapshot?.enabled ? snapshot.mode : undefined
     );
-    return { hierarchy, activities };
+    return { hierarchy, activities, sessions: sidebarSessions(recentSessions, tabs) };
   }, [groups, recentSessions, snapshot, chat]);
   const { counts } = hierarchy;
   const openBoard = () => {
@@ -133,6 +136,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   const [settledCollapsed, setSettledCollapsed] = useState(true);
   const [filterQuery, setFilterQuery] = useState('');
   const [collapsedKeys, setCollapsedKeys] = useState<Record<string, boolean>>({});
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
 
   const projectMenuWrapRef = useRef<HTMLDivElement | null>(null);
@@ -268,28 +272,31 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   const activeConvId = activeChatState?.externalSessionId ?? activeChatState?.agyConversationId ?? null;
 
   const { projectGroups, standaloneSessions, pathHints } = useMemo(
-    () => groupSidebarSessions(recentSessions, sharedProjects, projectFolders, window.deskKernel?.env.homeDir),
-    [recentSessions, sharedProjects, projectFolders]
+    () => groupSidebarSessions(sessions.rows, sharedProjects, projectFolders, window.deskKernel?.env.homeDir),
+    [sessions.rows, sharedProjects, projectFolders]
   );
 
   const toEntry = (sess: SessionSummary, group?: MergedProjectGroup) => {
     const key = conversationKey(sess.adapterId, sess.conversationId);
     const hierarchyNode = hierarchy.byConversation.get(key);
+    const tab = sessions.open.get(sess);
     return {
-      ...sess, sess,
+      ...sess, sess, tab,
       workspaceLabel: group?.label || (sess.cwd ? folderBasename(sess.cwd) : '독립 세션'),
       workspacePath: group?.resolvedCwd || sess.cwd,
       pathHint: group && pathHints[group.key],
       workers: hierarchyNode?.totalTasks,
-      status: resolveSessionFeedStatus({ activity: activities.get(key), hierarchyNode }),
+      status: resolveSessionFeedStatus({ activity: tab ? chat[tab.state.sessionId] : activities.get(key), hierarchyNode }),
     };
   };
-  const workspaces = projectGroups.map(group => ({
+  const workspaces = [...projectGroups, ...(standaloneSessions.length ? [{
+    key: 'other', label: '기타 대화', folders: [], items: standaloneSessions,
+  } as MergedProjectGroup] : [])].map(group => ({
     ...group, items: group.items.map(sess => toEntry(sess, group)),
   }));
-  const entries = workspaces.flatMap(group => group.items).concat(standaloneSessions.map(sess => toEntry(sess)));
+  const entries = workspaces.flatMap(group => group.items);
   const { working, recent, settled } = partitionFlatSessions(entries, {
-    filterMode: view === 'projects' ? filterMode : 'all', query: filterQuery, nowMs: Date.now(),
+    filterMode: view === 'recent' ? filterMode : 'all', query: filterQuery, nowMs: Date.now(),
   });
   const query = filterQuery.trim().normalize('NFC').toLowerCase();
   const matches = new Set([...working, ...recent, ...settled]);
@@ -382,6 +389,11 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   };
 
   const openSession = (summary: SessionSummary, split: boolean | SplitDir = false) => {
+    const open = sessions.open.get(summary);
+    if (open && !split) {
+      ctx.workspace.focusTab(open.groupId, open.tabId);
+      return;
+    }
     void ctx.commands.execute('pane-chat:open-session', { summary, split });
   };
 
@@ -389,7 +401,10 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     const { sess, status, workspaceLabel, workspacePath, pathHint, workers } = entry;
     const sessAdapter = sess.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
     const activeAdapter = activeChatState?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
-    const isSelected = activeConvId === sess.conversationId && activeAdapter === sessAdapter;
+    const isSelected = (!!entry.tab && activeTab?.id === entry.tab.tabId) ||
+      (activeConvId === sess.conversationId && activeAdapter === sessAdapter);
+    const transient = entry.tab && !entry.tab.state.externalSessionId && !entry.tab.state.agyConversationId;
+    const time = entry.tab ? '열림' : fmtAgo(sess.updatedAt);
     const badge = getProviderBrandMeta(sessAdapter);
     const provider = <ProviderIcon adapterId={sessAdapter} size={nested ? 13 : 13.5} tone="brand" title={badge.label} />;
     const hint = workers ? '워커 ' + workers : pathHint;
@@ -403,7 +418,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     return (
       <div
         key={`${sessAdapter}:${sess.conversationId}`}
-        draggable
+        draggable={!transient}
         onDragStart={(e) => {
           e.dataTransfer.effectAllowed = 'copy';
           e.dataTransfer.setData(SIDEBAR_CONVERSATION_MIME, JSON.stringify(mentionPayload));
@@ -412,6 +427,13 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         onClick={() => openSession(sess, false)}
         onContextMenu={(e) => {
           e.preventDefault();
+          if (transient) {
+            ctx.ui.showContextMenu(e.clientX, e.clientY, [
+              { type: 'item', label: '탭 보기', icon: <MessageSquare size={13} />, onSelect: () => openSession(sess) },
+              { type: 'item', label: '제목 복사', icon: <Copy size={13} />, onSelect: () => void navigator.clipboard.writeText(sess.title) },
+            ]);
+            return;
+          }
           ctx.ui.showContextMenu(e.clientX, e.clientY, [
             {
               type: 'item',
@@ -464,7 +486,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             },
           ]);
         }}
-        className={`group relative flex items-center gap-1 rounded-md px-2 cursor-pointer text-[var(--fg-soft)] hover:bg-[var(--surface-active)] ${nested ? 'h-7' : compact ? 'py-2' : 'py-2.5'}`}
+        className={`group relative flex items-center gap-1 rounded-md px-2 cursor-pointer text-[var(--fg-soft)] hover:bg-[var(--surface-active)] ${nested ? compact ? 'h-7' : 'h-[31px]' : compact ? 'py-2' : 'py-2.5'}`}
         style={isSelected ? {
           background: 'var(--sidebar-row-active, var(--surface-active))',
           boxShadow: 'var(--sidebar-row-active-shadow, none)',
@@ -476,11 +498,11 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
         <button type="button" aria-current={isSelected || undefined}
           className="min-w-0 flex-1 text-left cursor-pointer">
           {nested ? (
-            <span className="flex items-center gap-1.5 text-[11.5px]">
-              {provider}
-              <span className="truncate">{sess.title}</span>
-              <span className="ml-auto shrink-0 group-hover:invisible group-focus-within:invisible" style={{ color: statusColors[status] }}>
-                <StatusIcon status={status} />
+            <span className="flex items-center gap-2 text-[12.5px]">
+              <span className="min-w-0 truncate">{sess.title}</span>
+              <span className={'ml-auto text-[10.5px] tabular-nums shrink-0 ' + (transient ? '' : 'group-hover:invisible group-focus-within:invisible')}
+                style={{ color: statusColors[status] }}>
+                {status === 'idle' ? time : <StatusIcon status={status} />}
               </span>
             </span>
           ) : (
@@ -491,7 +513,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                 <span className="ml-auto flex items-center gap-1 shrink-0 tabular-nums group-hover:invisible group-focus-within:invisible text-[10.5px]"
                   style={{ color: statusColors[status] }}>
                   <StatusIcon status={status} />
-                  {status === 'idle' ? fmtAgo(sess.updatedAt) : status === 'attention' ? '승인' : statusLabels[status]}
+                  {status === 'idle' ? time : status === 'attention' ? '승인' : statusLabels[status]}
                 </span>
               </span>
               {!compact && <span className="mt-1 ml-[22px] flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
@@ -501,14 +523,14 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             </>
           )}
         </button>
-        <button type="button" title="옆 창으로 분할 열기"
+        {!transient && <button type="button" title="옆 창으로 분할 열기"
           className={`${iconButton} absolute right-1 top-1.5 invisible group-hover:visible group-focus-within:visible`}
           onClick={event => {
             event.stopPropagation();
             openSession(sess, 'h');
           }}>
           <Columns2 size={12.5} />
-        </button>
+        </button>}
       </div>
     );
   };
@@ -540,7 +562,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                 }}><X size={11} /></button>
             )}
           </div>
-          {view === 'projects' && (
+          {view === 'recent' && (
             <button type="button" className={`${iconButton} relative`} aria-label={`대화 필터 · ${filterLabels[filterMode]}`}
               title={`세션 필터: ${filterLabels[filterMode]} → ${filterLabels[filterCycle[filterMode]]}`}
               onClick={() => setFilterMode(filterCycle[filterMode])}>
@@ -599,25 +621,27 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             )}
           </div>
         </div>
-        <div className="mt-3 flex gap-1 border-b border-[var(--border)] text-[12px]">
-          {(['projects', 'folders', 'orchestration'] as const).map(viewMode => (viewMode !== 'folders' || cfg.showWorkspaceDock !== false) && (
-            <button
-              key={viewMode}
-              type="button"
-              aria-pressed={view === viewMode}
-              onClick={() => void ctx.config.set({ viewMode })}
-              className="flex flex-1 items-center justify-center gap-1 h-8 cursor-pointer text-[var(--muted)] hover:text-[var(--fg)] border-b-2 border-transparent aria-pressed:border-[var(--fg)] aria-pressed:text-[var(--fg)] aria-pressed:font-semibold"
-            >
-              {viewMode === 'projects' ? '최근' : viewMode === 'folders' ? '폴더' : (
-                <>
-                  협업
-                  {counts.runningCount > 0 && <span className="text-[10px] text-[var(--accent)]" title="실행 중">∙ {counts.runningCount}</span>}
-                  {counts.attentionCount > 0 && <span className="desk-orch-chip text-[var(--sig-amber)]" title="승인 필요">{counts.attentionCount}</span>}
-                  {counts.failedCount > 0 && <span className="desk-orch-chip text-[var(--sig-red)]" title="실패">{counts.failedCount}</span>}
-                </>
-              )}
-            </button>
-          ))}
+        <div className="mt-3 flex h-7 items-center text-[12px] text-[var(--muted)]">
+          <button type="button" title="목록 보기 변경" aria-label="목록 보기 변경" className="flex items-center gap-1 rounded-md px-1.5 h-6 font-medium hover:bg-[var(--surface-active)] cursor-pointer"
+            onClick={e => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              ctx.ui.showContextMenu(rect.left, rect.bottom, [
+                ...(['folders', 'recent', 'orchestration'] as const)
+                  .filter(v => v !== 'folders' || cfg.showWorkspaceDock !== false)
+                  .map(viewMode => ({
+                    type: 'item' as const, label: (viewMode === 'folders' ? '프로젝트' : viewMode === 'recent' ? '최근 대화' : '협업') + (viewMode === view ? '  ✓' : ''),
+                    onSelect: () => void ctx.config.set({ viewMode }),
+                  })),
+              ]);
+            }}>
+            {view === 'folders' ? '프로젝트' : view === 'recent' ? '최근 대화' : '협업'}
+            <ChevronDown size={12} />
+          </button>
+          {(counts.runningCount + counts.attentionCount > 0) && <button type="button" onClick={openBoard}
+            className="ml-auto flex items-center gap-1.5 cursor-pointer text-[11px]">
+            {counts.attentionCount > 0 && <span className="text-[var(--sig-amber)]">승인 {counts.attentionCount}</span>}
+            {counts.runningCount > 0 && <span>진행 {counts.runningCount}</span>}
+          </button>}
         </div>
         {orchestration && (
           <div className="mt-1.5 flex items-center gap-1 text-[11px] text-[var(--muted)]">
@@ -655,7 +679,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             }}
           />
         </div>
-      ) : view === 'projects' ? (
+      ) : view === 'recent' ? (
           <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 py-1.5">
             {working.length > 0 && (
               <FeedSection label="진행 중" count={working.length} collapsed={workingCollapsed}
@@ -696,6 +720,8 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                     const targetCwd = pg.resolvedCwd || pg.folders[0];
                     const extraDirs = pg.folders.length > 1 ? pg.folders.slice(1) : [];
                     const isCollapsed = Boolean(collapsedKeys[pg.key]) && !query;
+                    const showAll = expandedKeys[pg.key] || !!query;
+                    const shown = pg.items.filter((item, i) => showAll || i < 5 || item.tab || item.status === 'running' || item.status === 'attention');
                     const openNewChatInProject = (split?: SplitDir) => {
                       const paneChatCfg = usePluginConfigStore.getState().configsByPlugin[
                         BUILTIN_PLUGIN_IDS.PANE_CHAT
@@ -739,6 +765,10 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                                 icon: <Columns2 size={13} />,
                                 onSelect: () => openNewChatInProject('h'),
                               },
+                              ...(targetCwd ? [{
+                                type: 'item' as const, label: '프로젝트 보기', icon: <FolderTree size={13} />,
+                                onSelect: () => ctx.workspace.openTab('launcher', { cwd: targetCwd }),
+                              }] : []),
                               { type: 'separator' },
                               ...(pg.projectRecord
                                 ? [
@@ -815,18 +845,11 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                             aria-expanded={pg.items.length > 0 ? !isCollapsed : undefined}
                             className="flex flex-1 items-center gap-2 min-w-0 text-left cursor-pointer"
                           >
-                            <span className="flex items-center gap-1 shrink-0 text-[var(--muted)]">
-                              {pg.items.length > 0 && (
-                                isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />
-                              )}
-                              <span
-                                className="grid place-items-center w-[19px] h-[19px] rounded-[5px] shrink-0"
-                                style={{
-                                  background: `color-mix(in srgb, ${resolveWorkspaceIconColor(pg.label, targetCwd)} 13%, transparent)`,
-                                }}
-                              >
-                                <WorkspaceGlyph name={pg.label} path={targetCwd} size={12.5} />
-                              </span>
+                            <span className="flex w-4 justify-center shrink-0 text-[var(--muted)]">
+                              <Folder size={14} className={pg.items.length ? 'group-hover:hidden group-focus-within:hidden' : ''} />
+                              {pg.items.length > 0 && <span className="hidden group-hover:block group-focus-within:block">
+                                {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                              </span>}
                             </span>
                             <span
                               className="truncate"
@@ -843,44 +866,12 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                               style={{ background: attention ? 'var(--sig-amber)' : 'var(--fg-soft)' }} />}
                           </button>
 
-                          {pg.items.length > 0 && (
-                            <span className="text-[10.5px] num px-1 rounded bg-[var(--surface)] text-[var(--muted)] group-hover:hidden group-focus-within:hidden">
-                              {pg.items.length}
-                            </span>
-                          )}
-                          <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
-                            {pg.projectRecord && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  openProjectModal({ mode: 'edit', project: pg.projectRecord });
-                                }}
-                                className="grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer"
-                                style={{ color: 'var(--muted)' }}
-                                title="프로젝트 편집"
-                              >
-                                <Pencil size={11} />
-                              </button>
-                            )}
-                            {(pg.projectRecord || pg.pinnedFolderPath) && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (pg.projectRecord) {
-                                    void handleDeleteProject(pg.projectRecord, pg.pinnedFolderPath);
-                                  } else if (pg.pinnedFolderPath) {
-                                    void handleRemovePinnedFolder(pg.pinnedFolderPath);
-                                  }
-                                }}
-                                className="grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer"
-                                style={{ color: 'var(--muted)' }}
-                                title={pg.projectRecord ? '프로젝트 삭제' : '프로젝트 목록에서 제거'}
-                              >
-                                <Trash2 size={11} />
-                              </button>
-                            )}
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            {targetCwd && <button type="button" title="프로젝트 보기" aria-label={pg.label + ' 프로젝트 보기'}
+                              className="invisible group-hover:visible group-focus-within:visible grid place-items-center w-5 h-5 rounded hover:bg-[var(--card)] cursor-pointer text-[var(--muted)]"
+                              onClick={e => { e.stopPropagation(); ctx.workspace.openTab('launcher', { cwd: targetCwd }); }}>
+                              <FolderTree size={13} />
+                            </button>}
                             <button
                               type="button"
                               onClick={(e) => {
@@ -898,7 +889,12 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                         </div>
                         {!isCollapsed && pg.items.length > 0 && (
                           <div className="ml-3 pl-2 border-l space-y-0.5" style={{ borderColor: 'var(--border)' }}>
-                            {pg.items.map(item => renderSessionRow(item, true))}
+                            {shown.map(item => renderSessionRow(item, true))}
+                            {!query && (shown.length < pg.items.length || showAll) && <button type="button"
+                              className="text-[11px] text-[var(--muted)] px-2 py-1 hover:text-[var(--fg)] cursor-pointer"
+                              onClick={() => setExpandedKeys(prev => ({ ...prev, [pg.key]: !showAll }))}>
+                              {showAll ? '접기' : '대화 ' + (pg.items.length - shown.length) + '개 더 보기'}
+                            </button>}
                           </div>
                         )}
                       </div>

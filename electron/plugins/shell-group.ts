@@ -1,5 +1,5 @@
 import type { BuiltinPluginPackage } from '../../src/kernel/shared/types';
-import { paneLauncherManifest } from '../../src/plugins/pane-launcher/manifest';
+import { paneLauncherHostPackage } from './pane-launcher';
 import { shortcutsPaletteManifest } from '../../src/plugins/shortcuts-palette/manifest';
 import { themeAppearanceManifest } from '../../src/plugins/theme-appearance/manifest';
 import { appUpdaterHostPackage } from './app-updater';
@@ -20,7 +20,7 @@ export const SHELL_HOST_PLUGINS: readonly BuiltinPluginPackage[] = [
   paneTerminalHostPackage,
   paneGitDiffHostPackage,
   paneArtifactHostPackage,
-  { manifest: paneLauncherManifest },
+  paneLauncherHostPackage,
   { manifest: themeAppearanceManifest },
   notifyFeedbackHostPackage,
   macosSystemShellHostPackage,

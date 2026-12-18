@@ -4,7 +4,7 @@ import { ORCHESTRATOR_PLUGIN_ID } from '../agent-orchestrator/types';
 export interface SidebarWorkspaceConfig extends Record<string, unknown> {
   projectFolders: string[];
   sessionLimit: number;
-  viewMode?: 'projects' | 'folders' | 'orchestration';
+  viewMode?: 'projects' | 'recent' | 'folders' | 'orchestration';
   sidebarDensity?: 'comfortable' | 'compact';
   showWorkspaceDock?: boolean;
   leadOnly?: boolean;
@@ -41,10 +41,10 @@ export const SIDEBAR_WORKSPACE_MANIFEST: PluginManifest = {
       group: '사이드바 보기',
       type: 'enum',
       widget: 'segmented',
-      defaultValue: 'projects',
+      defaultValue: 'folders',
       options: [
-        { value: 'projects', label: '최근' },
-        { value: 'folders', label: '폴더' },
+        { value: 'folders', label: '프로젝트' },
+        { value: 'recent', label: '최근' },
         { value: 'orchestration', label: '협업' },
       ],
     },
