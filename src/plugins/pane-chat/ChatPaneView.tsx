@@ -4,6 +4,7 @@ import { sessionProfile, supportsProfiles } from '../../shared/chatProfiles';
 import { PI_MODELS } from '../agent-pi/manifest';
 import { FALLBACK_CODEX_MODELS } from '../agent-codex/types';
 import { ChatIdentity } from './ChatIdentity';
+import { PiUsageDialog } from './PiUsageDialog';
 import {
   AlertTriangle,
   ArrowRight,
@@ -123,6 +124,7 @@ const PI_MODES: typeof MODE_OPTIONS = [
 ];
 
 function translatePermissionOption(opt: { optionId: string; name: string; kind?: string }): string {
+  if (opt.optionId.startsWith('video:')) return opt.name;
   const k = (opt.kind || opt.optionId || '').toLowerCase();
   if (k.includes('allow_always') || opt.name.toLowerCase().includes('always')) return '이 세션에서 항상 허용';
   if (k.includes('allow_once') || k === 'allow' || opt.name.toLowerCase() === 'allow') return '허용';
@@ -195,6 +197,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const isCompacting = useChatSessionStore((s) => Boolean(s.compactingSessions[sessionId]));
   const authPrompt = useChatSessionStore((s) => s.authPrompts[sessionId]);
   const permissionPrompt = useChatSessionStore((s) => s.permissionPrompts[sessionId]);
+  const choosingVideoAccount = permissionPrompt?.toolName === 'video_view' && adapterId === 'agent-pi';
   const questionPrompt = useChatSessionStore((s) => s.questionPrompts[sessionId]);
   const notices = useChatSessionStore((s) => s.noticesBySession[sessionId]);
   const errorText = useChatSessionStore((s) => s.errorsBySession[sessionId]);
@@ -264,6 +267,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   }, [sessionId, input, attachedImages, attachedLinks, mentionedConversations]);
   const [adminPolicy, setAdminPolicy] = useState<AdminPolicySnapshot | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [usageSession, setUsageSession] = useState<string>();
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
@@ -1334,6 +1338,10 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       onDrop={(e) => void handleDrop(e)}
       onContextMenu={handlePaneContextMenu}
     >
+      {pi && usageSession === sessionId && (
+        <PiUsageDialog metrics={metrics} running={isRunning} label={accounts.current?.label}
+          onDismiss={() => setUsageSession(undefined)} />
+      )}
       {dragOverlayKind && (
         <div
           className="pointer-events-none absolute inset-2 z-40 rounded-2xl border-2 border-dashed flex items-center justify-center transition-all"
@@ -1567,13 +1575,13 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   <ShieldAlert size={15} className="shrink-0 mt-0.5" style={{ color: 'var(--warn)' }} />
                   <div className="min-w-0">
                     <div className="font-semibold flex items-center gap-1.5 flex-wrap">
-                      <span>도구 실행 승인 요청</span>
-                      <span
+                      <span>{choosingVideoAccount ? permissionPrompt.title : '도구 실행 승인 요청'}</span>
+                      {!choosingVideoAccount && <span
                         className="font-mono text-[10.5px] px-1.5 py-0.5 rounded-md font-normal"
                         style={{ background: 'var(--surface)', color: 'var(--muted)' }}
                       >
                         {permissionPrompt.toolName}
-                      </span>
+                      </span>}
                     </div>
                     <div className="mt-0.5 font-mono text-[11.5px] break-all" style={{ color: 'var(--fg-soft)' }}>
                       {permissionPrompt.argsSummary || permissionPrompt.title}
@@ -1601,7 +1609,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   const isReject =
                     (opt.kind || opt.optionId).toLowerCase().includes('reject') ||
                     (opt.kind || opt.optionId).toLowerCase().includes('deny');
-                  const isPrimary = idx === 0 && !isReject;
+                  const isPrimary = idx === 0 && !isReject && !choosingVideoAccount;
                   return (
                     <button
                       key={opt.optionId}
@@ -1625,14 +1633,14 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     </button>
                   );
                 })}
-                <button
+                {!choosingVideoAccount && <button
                   type="button"
                   onClick={() => void respondPermission(sessionId, permissionPrompt.requestId, null)}
                   className="px-2.5 py-1.5 rounded-lg text-[11.5px] cursor-pointer hover:bg-[var(--surface)]"
                   style={{ color: 'var(--muted)' }}
                 >
                   취소
-                </button>
+                </button>}
               </div>
             </div>
           )}
@@ -2418,6 +2426,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     }}
                     onOpenUsage={() => {
                       setModelMenuOpen(false);
+                      if (pi) return setUsageSession(sessionId);
                       if (ctx.panes.getType('token-band')) {
                         void ctx.commands.execute('hud-token-bar:open-global', { splitIfMissing: true });
                       } else {

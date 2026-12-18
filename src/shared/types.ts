@@ -124,6 +124,9 @@ export interface ToolDeltaSummary {
 export interface TurnHistoryItem {
   invocation: number;
   contextAtCall: number;
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   cacheHitPct: number;
   outputTokens: number;
   tokPerSec: number | null;
@@ -169,7 +172,23 @@ export interface AccountQuotaSnapshot {
   error?: string;
 }
 
+export interface PiSessionStats {
+  /** Pi SDK counters. Cache hits and writes are not part of the input field. */
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  compactions: number;
+  folded: number;
+  toolCalls: number;
+  toolErrors: number;
+  tools: Array<{ name: string; count: number; errors: number; elapsedMs: number; timed: number }>;
+  /** Registrations are billed separately by the chosen Codex account. */
+  video: { files: number; input: number; output: number; cacheRead: number };
+}
+
 export interface SessionMetrics {
+  piStats?: PiSessionStats;
   contextEstimated?: boolean;
   /** Effective threshold in tokens, not a percentage or a window override. */
   autoCompactThreshold?: number;

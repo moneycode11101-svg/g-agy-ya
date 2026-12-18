@@ -26,13 +26,17 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.ok(moduleDir);
   const aiUrl = pathToFileURL(path.join(moduleDir, '@earendil-works/pi-ai/dist/index.js')).href;
   const media = pi.ffmpeg && pi.media ? pi.media : undefined;
+  const trace = path.join(root, 'requests.jsonl');
+  fs.mkdirSync(path.join(root, '.pi'));
+  fs.writeFileSync(path.join(root, '.pi', 'APPEND_SYSTEM.md'), 'unexpected-project-prompt');
   const fakeSdk = path.join(root, 'offline.mjs');
   fs.writeFileSync(fakeSdk, `
     export * from ${JSON.stringify(sdkUrl)};
     import { ModelRuntime as Runtime } from ${JSON.stringify(sdkUrl)};
     import { createFauxCore, fauxAssistantMessage as msg, fauxToolCall as call } from ${JSON.stringify(aiUrl)};
     import { convertResponsesMessages, prepareResponsesPrompt } from ${JSON.stringify(new URL('api/openai-responses-shared.js', aiUrl).href)};
-    import { getCurrentTools } from ${JSON.stringify(new URL('utils/transcript.js', aiUrl).href)};
+    import { appendFileSync } from 'node:fs';
+    import { getCurrentTools, getCurrentSystemPrompt } from ${JSON.stringify(new URL('utils/transcript.js', aiUrl).href)};
     export class ModelRuntime {
       static async create(options) {
         const runtime = await Runtime.create(options);
@@ -48,9 +52,11 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
             last: context.messages.at(-1).toolName,
           }));
         };
+        const load = () => msg([call('load_tools', { groups: ['edit'] })], { stopReason: 'toolUse' });
         const responses = [
+          load(),
           msg([call('write', { path: 'refused.txt', content: 'blocked' })], { stopReason: 'toolUse' }),
-          msg('declined'),
+          msg('declined'), load(),
           msg([call('write', { path: 'approved.txt', content: 'approved' })], { stopReason: 'toolUse' }),
           context => msg(context.messages.some(m => m.content?.[0]?.text === 'declined') ? 'resumed' : 'missing'),
           ...(${!!media} ? [
@@ -77,7 +83,14 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
           inspect,
         ];
         model.setResponses(responses);
-        runtime.streamSimple = model.streamSimple;
+        runtime.streamSimple = (selected, context, opts) => {
+          const { requestTools, input } = prepareResponsesPrompt(selected, context, new Set(['openai-codex']), selected.compat);
+          appendFileSync(${JSON.stringify(trace)}, JSON.stringify({
+            prompt: getCurrentSystemPrompt(context.messages), tools: getCurrentTools(context.messages).map(t => t.name),
+            wire: [...requestTools, ...input.filter(x => x.type === 'additional_tools').flatMap(x => x.tools)].map(t => t.name),
+          }) + '\\n');
+          return model.streamSimple(selected, context, opts);
+        };
         runtime.completeSimple = async () => msg('independent', { usage: { input: 2, output: 4, cacheRead: 0, cacheWrite: 0 } });
         return runtime;
       }
@@ -139,12 +152,27 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.equal(history.length, 1);
   const loaded = await loadPiSession(accounts, request.agyConversationId!);
   assert.deepEqual(loaded.messages.map(m => m.text), ['A', 'declined', 'B', 'resumed']);
-  assert.equal(loaded.metrics?.invocations, 4);
-  assert.equal(loaded.metrics?.lastTurnCalls, 2);
+  assert.equal(loaded.metrics?.invocations, 6);
+  assert.equal(loaded.metrics?.lastTurnCalls, 3);
+  assert.equal(loaded.metrics?.piStats?.toolCalls, 4);
+  assert.equal(loaded.metrics?.piStats?.toolErrors, 1);
+  assert.deepEqual(loaded.metrics?.piStats?.tools.map(tool => [tool.name, tool.count]), [['load_tools', 2], ['write', 2]]);
+  const readTrace = () => fs.readFileSync(trace, 'utf8').trim().split('\n').map(s => JSON.parse(s));
+  const requests = readTrace();
+  assert.equal(requests.length, 6);
+  for (const [i, row] of requests.entries()) {
+    assert.match(row.prompt, /running inside pi/);
+    assert.ok(row.prompt.includes(root));
+    assert.ok(!row.prompt.includes('unexpected-project-prompt'));
+    assert.deepEqual(row.tools.sort(), i % 3 === 0 ? ['load_tools'] : ['edit', 'load_tools', 'write']);
+    // Pi's incremental tool declarations retain older names on the wire.
+    assert.ok(row.tools.every((name: string) => row.wire.includes(name)));
+    assert.ok(row.wire.every((name: string) => ['load_tools', 'edit', 'write'].includes(name)));
+  }
   assert.equal(loaded.metrics?.autoCompactThreshold, loaded.metrics!.contextWindow - 16384);
   assert.equal(loaded.metrics?.isAutoCompactEnabled, true);
   assert.deepEqual(loaded.metrics, events.filter(e => e.type === 'metrics').at(-1)?.metrics);
-  assert.equal(loaded.metrics?.recentTurns[0].invocation, 4);
+  assert.equal(loaded.metrics?.recentTurns[0].invocation, 6);
   events.length = 0;
   assert.ok((await bridge.send({ ...request, prompt: '/compact' })).ok);
   assert.equal((await waitFor('done')).exitCode, 1);
@@ -162,6 +190,8 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
     assert.equal(done.exitCode, 0, done.error);
     const tools = events.filter(event => event.type === 'tool_result');
     assert.equal(tools.length, 4);
+    assert.match(readTrace()[6].prompt, /running inside pi/);
+    assert.deepEqual(readTrace()[6].tools.sort(), ['audio_read', 'load_tools', 'video_read']);
     assert.deepEqual(tools.filter(tool => tool.isError).map(tool => tool.output), []);
     const text = events.filter(e => e.type === 'text_delta').map(e => e.delta).join('');
     assert.deepEqual(JSON.parse(text), ['omitted', 'omitted', ['input_text', 'input_image', 'input_image'], ['input_text', 'input_audio']]);

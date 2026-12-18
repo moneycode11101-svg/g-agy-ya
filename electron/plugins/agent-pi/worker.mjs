@@ -5,6 +5,8 @@ import { createServer } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { contextTool, mediaTools, officialEntry, resourceTools } from './runtimeTools.mjs';
+import { routerDefinition, toolGroups } from './router.mjs';
 import { PiUsage } from './usage.ts';
 import { isSubscriptionModel, loadSubscriptionModels, provider } from './catalog.mjs';
 import { createClock, createReview, modeInstructions, reasoningPayload, reasoningPlan } from './reasoning.mjs';
@@ -68,6 +70,10 @@ function summary(input) {
 }
 
 export function toolPolicy(roots, mode, name, input) {
+  if (name === 'get_metadata' || name === 'video_view') {
+    if (name === 'video_view' && !input.path && /^video-[a-f0-9-]{36}$/.test(input.source_ref)) return 'allow';
+    return !input.source_ref && input.path && contained(roots.slice(0, 1), input.path) ? 'allow' : 'deny';
+  }
   if (readonly.includes(name) || media.includes(name)) {
     return contained(media.includes(name) ? roots.slice(0, 1) : roots, input.path ?? '.', name === 'grep' || name === 'find') ? 'allow' : 'deny';
   }
@@ -83,7 +89,7 @@ export function trimDuplicateMedia(payload) {
   if (!Array.isArray(payload?.input)) return payload;
   const calls = new Map();
   for (const item of payload.input) {
-    if (item?.type === 'function_call' && media.includes(item.name) &&
+    if (item?.type === 'function_call' && (media.includes(item.name) || item.name === 'video_view') &&
         typeof item.call_id === 'string' && typeof item.arguments === 'string') {
       calls.set(item.call_id, item);
     }
@@ -135,11 +141,12 @@ export function prepareInput(message, options, mediaEntry) {
     if ((video || audio) && !mediaEntry) throw Error('media');
     const sound = modelId === 'gpt-6.3-astra';
     if (audio && !sound) throw Error('audio');
-    const tools = video ? (sound ? media : ['video_read']) : audio ? ['audio_read'] : ['read'];
+    const official = sound && video && /\.(mp4|webm)$/i.test(real) && officialEntry(mediaEntry);
+    const tools = official ? ['video_view'] : video ? (sound ? media : ['video_read']) : audio ? ['audio_read'] : ['read'];
     files.push({ path: local ? path.relative(cwd, real) : real, tools });
   }
   const prompt = files.length ? [message.prompt, '[첨부 파일] ' + JSON.stringify(files)].filter(Boolean).join('\n\n') : message.prompt;
-  return { prompt, images };
+  return { prompt, images, preload: [...new Set(files.flatMap(file => file.tools))] };
 }
 
 export async function openChat(sdk, modelRuntime, options, approve, emit) {
@@ -161,30 +168,72 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   const modeTools = clock?.tools ?? (review ? [review.tool] : []);
   const settingsManager = sdk.SettingsManager.inMemory({ transport: 'auto', cacheWarming: 'off', retry: { enabled: false } });
   const roots = [cwd, ...addDirs];
-  const tools = [...readonly, ...modeTools.map(tool => tool.name)];
-  if (mediaEntry) tools.push('video_read', ...(modelId === 'gpt-6.3-astra' ? ['audio_read'] : []));
-  if (['auto', 'turbo', 'accept-edits'].includes(mode)) tools.push(...editing, 'bash');
+  const audio = modelId === 'gpt-6.3-astra';
+  const log = (kind, data) => {
+    const customType = 'desk.pi.' + kind;
+    sessionManager.appendCustomEntry(customType, data);
+    const metrics = usage.record({ type: 'custom', customType, data });
+    if (metrics) emit({ type: 'metrics', metrics });
+  };
+  const mediaRuntime = mediaEntry ? await mediaTools(mediaEntry, audio, id, {
+    authorize: ({ file: source, profiles, size, unavailable }) => approve({
+      toolName: 'video_view', input: { path: source, size }, profiles, unavailable,
+    }),
+    record: stats => log('video', { usage: stats, timestamp: Date.now() }),
+  }) : undefined;
+  const groups = toolGroups(mode, !!mediaEntry, audio, modeTools, mediaRuntime?.official);
+  const router = routerDefinition(groups);
+  const tools = [router.name, ...Object.values(groups).flat()];
+  const history = file ? sessionManager.getBranch() : [];
+  const memory = contextTool(history, data => log('fold', data));
+  const resources = resourceTools(cwd, approve);
+  let required = [];
+  let active = new Set([router.name]);
+  let enable;
+  const begin = names => { required = names; };
   const resourceLoader = new sdk.DefaultResourceLoader({
     cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true,
-    noThemes: true, noPromptTemplates: true, additionalExtensionPaths: mediaEntry ? [mediaEntry] : [],
-    systemPrompt: 'You are a coding assistant in a local workspace. Use the enabled tools when needed. ' +
-      'Respect the user’s language and scope. Ask before destructive actions. Working directory: ' + cwd +
-      (mode === 'plan' ? '\nPlan only. Do not modify anything.' : ''),
+    noThemes: true, noPromptTemplates: true, appendSystemPrompt: [], systemPrompt: '',
     extensionFactories: [pi => {
-      for (const tool of modeTools) pi.registerTool(tool);
+      enable = names => {
+        const next = new Set([...active, ...names]);
+        if ([...next].some(name => !tools.includes(name))) throw Error('Tool unavailable');
+        if (next.size === active.size) return;
+        pi.setActiveTools([...next]);
+        active = next;
+      };
+      pi.registerTool({ ...router, async execute(_id, input) {
+        if (!Array.isArray(input.groups) || !input.groups.length || input.groups.some(key => !Object.hasOwn(groups, key))) {
+          throw Error('Select an available group.');
+        }
+        const names = [...new Set(input.groups.flatMap(key => groups[key]))];
+        enable(names);
+        return { content: [{ type: 'text', text: 'Available: ' + names.join(', ') }], details: {} };
+      } });
+      for (const tool of [...modeTools, ...resources, memory.tool, ...(mediaRuntime?.tools ?? [])]) pi.registerTool(tool);
+      pi.on('session_shutdown', () => mediaRuntime?.clear());
+      pi.on('context', event => ({ messages: memory.project(event.messages) }));
       pi.on('before_agent_start', event => {
         clock?.begin();
         review?.begin();
-        const extra = modeInstructions(plan);
-        if (extra) return { systemPrompt: event.systemPrompt + '\n\n' + extra };
+        active = new Set([router.name, ...modeTools.map(tool => tool.name), ...required]);
+        event.systemPromptOptions.selectedTools = [...active];
+        pi.setActiveTools([...active]);
+        // Keep Pi's own prompt and workspace. Extra policy text is conditional on the selected mode.
+        event.systemPromptOptions.appendSystemPrompt = [
+          mode === 'plan' ? 'Read and plan only. Do not make changes.' : '',
+          modeInstructions(plan),
+        ].filter(Boolean).join('\n');
+        if (addDirs.length) event.systemPromptOptions.sections.additional_workspaces = JSON.stringify(addDirs);
       });
       pi.on('before_provider_request', event => {
-        const payload = mediaEntry ? trimDuplicateMedia(event.payload) : event.payload;
+        const payload = mediaRuntime ? trimDuplicateMedia(mediaRuntime.attach(event.payload)) : event.payload;
         if (payload?.model !== modelId || !Array.isArray(payload.input)) return payload;
         return reasoningPayload(payload, plan, clock);
       });
       pi.on('tool_call', async event => {
-        if (modeTools.some(tool => tool.name === event.toolName)) return;
+        if (!active.has(event.toolName)) return { block: true, reason: 'Load the tool first.' };
+        if ([router.name, memory.tool.name, ...resources.map(tool => tool.name), ...modeTools.map(tool => tool.name)].includes(event.toolName)) return;
         try {
           const action = toolPolicy(roots, mode, event.toolName, event.input);
           if (action === 'allow' || (action === 'ask' && await approve(event))) return;
@@ -200,29 +249,30 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   });
   try {
     await session.bindExtensions({});
-    session.setActiveToolsByName(tools);
-    const active = session.getActiveToolNames();
-    if (tools.some(name => !active.includes(name)) || active.some(name => !tools.includes(name))) throw Error('extensions');
+    session.setActiveToolsByName([router.name]);
+    if (session.getActiveToolNames().join() !== router.name ||
+      tools.some(name => !session.getToolDefinition(name))) throw Error('extensions');
     if (session.thinkingLevel !== plan.thinkingLevel) throw Error('effort');
-    if (file) for (const row of sessionManager.getBranch()) usage.record(row);
+    for (const row of history) usage.record(row);
     const { enabled, reserveTokens } = settingsManager.getCompactionSettings(model);
     const limits = { size: model.contextWindow, reserve: reserveTokens, enabled, model: modelId };
-    const context = data => {
-      const customType = 'desk.pi.context';
-      sessionManager.appendCustomEntry(customType, data);
-      const metrics = usage.record({ type: 'custom', customType, data });
-      if (metrics) emit({ type: 'metrics', metrics });
-    };
+    const context = data => log('context', data);
     if (Object.entries(limits).some(([key, value]) => usage.limits?.[key] !== value)) context(limits);
+    const started = new Map();
     let opened = Boolean(file);
     session.subscribe(event => {
       if (event.type === 'message_update') {
         const part = event.assistantMessageEvent;
         if (part.type === 'text_delta' || part.type === 'thinking_delta') emit({ type: part.type, delta: part.delta });
       } else if (event.type === 'tool_execution_start') {
+        started.set(event.toolCallId, performance.now());
         emit({ type: 'tool_use', tool: { id: event.toolCallId, name: event.toolName,
           argsSummary: summary(event.args), status: 'running', startedAt: Date.now() } });
       } else if (event.type === 'tool_execution_end') {
+        const start = started.get(event.toolCallId);
+        started.delete(event.toolCallId);
+        log('tool', { toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError,
+          elapsedMs: start === undefined ? undefined : Math.max(0, Math.round(performance.now() - start)) });
         const output = event.result?.content?.filter(item => item.type === 'text').map(item => item.text).join('\n') ?? '';
         emit({ type: 'tool_result', toolId: event.toolCallId, isError: event.isError, output: output.slice(0, 4000) });
       } else if (event.type === 'message_end') {
@@ -246,7 +296,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         emit({ type: 'turn_state', phase: success ? 'compacted' : event.willRetry ? 'retrying' : 'idle' });
       }
     });
-    return { session, clock };
+    return { session, clock, begin, enable: names => enable(names) };
   } catch (error) {
     session.dispose();
     throw error;
@@ -314,11 +364,23 @@ function startWorker() {
     const approve = event => new Promise(resolve => {
       if (current.cancelled) return resolve(false);
       const requestId = randomUUID();
-      current.pending.set(requestId, resolve);
+      const profiles = event.toolName === 'video_view' ? event.profiles : undefined;
+      const size = profiles && (event.input.size < 1048576
+        ? Math.ceil(event.input.size / 1024) + ' KiB' : (event.input.size / 1048576).toFixed(1) + ' MiB');
+      const choices = profiles
+        ? profiles.map(name => ({ optionId: 'video:' + name, name: name + ' 계정으로 등록', kind: 'allow_once' }))
+        : [{ optionId: 'once', name: '이번만 허용', kind: 'allow_once' }];
+      current.pending.set(requestId, option => {
+        const match = choices.find(c => c.optionId === option);
+        resolve(profiles ? (match && match.optionId.slice(6)) : !!match);
+      });
       emit({ type: 'permission_request', request: {
-        requestId, toolName: event.toolName, title: 'Pi · ' + event.toolName + ' 실행 허용',
-        argsSummary: summary(event.input), rawInput: JSON.stringify(event.input, null, 2).slice(0, 50000),
-        options: [{ optionId: 'once', name: '이번만 허용', kind: 'allow_once' }, { optionId: 'deny', name: '거절', kind: 'reject_once' }],
+        requestId, toolName: event.toolName, title: profiles ? '공식 영상 분석 · Codex 계정 선택' : 'Pi · ' + event.toolName + ' 실행 허용',
+        argsSummary: profiles ? (event.unavailable ? event.unavailable + ' 계정에 영상 도구가 없어 업로드하지 않았습니다. 다른 계정을 선택하세요.\n' : '') +
+          path.relative(options.cwd, event.input.path) + ' · ' + size +
+          ' · OpenAI에 파일 전체를 업로드하며 등록에 선택한 Codex 구독을 사용합니다.' : summary(event.input),
+        rawInput: JSON.stringify(event.input, null, 2).slice(0, 50000),
+        options: [...choices, { optionId: 'deny', name: '거절', kind: 'reject_once' }],
       } });
     });
     current.approve = approve;
@@ -340,6 +402,7 @@ function startWorker() {
       clearTimeout(entry.timeout);
       const session = entry.session;
       current.session = session;
+      entry.begin(input.preload);
       if (current.cancelled) return;
       if (options.file) emit({ type: 'opened' });
       if (/^\/compact(?:\s|$)/.test(prompt)) {
@@ -368,7 +431,9 @@ function startWorker() {
       send({ type: 'done', tab, turn, result: current.cancelled ? 'cancelled' : result });
     }
   };
-  process.on('disconnect', () => process.exit(0));
+  const shutdown = () => { for (const tab of sessions.keys()) release(tab); process.exit(0); };
+  process.once('disconnect', shutdown);
+  process.once('SIGTERM', shutdown);
   process.on('message', message => {
     const current = turns.get(message.tab);
     if (message.type === 'init') init(message).catch(() => send({ type: 'failed' }));
@@ -392,6 +457,7 @@ function startWorker() {
       if (!current?.session?.isStreaming || current.cancelled || message.turn !== current.turn) return reply(false);
       Promise.resolve().then(() => {
         const input = current.prepare(message);
+        if (input.preload.length) sessions.get(message.tab)?.enable(input.preload);
         return current.session.steer(input.prompt, input.images);
       }).then(() => {
         if (turns.get(message.tab) === current) sessions.get(message.tab)?.clock?.wake();
@@ -399,7 +465,7 @@ function startWorker() {
       }, () => reply(false));
     }
     if (message.type === 'answer') {
-      current?.pending.get(message.requestId)?.(message.allow);
+      current?.pending.get(message.requestId)?.(message.option ?? (message.allow ? 'once' : null));
       current?.pending.delete(message.requestId);
     }
     if (message.type === 'cancel' && current) {

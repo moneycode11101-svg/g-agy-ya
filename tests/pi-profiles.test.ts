@@ -173,6 +173,15 @@ test('three Pi profiles start on demand, isolate events and route steering, perm
   assert.equal(bridge.respond('t0', 'same', 'once'), true);
   assert.equal(bridge.respond('t0', 'same', 'once'), false);
   assert.equal(children[0].calls.at(-1).allow, true);
+  const video = { type: 'permission_request', request: { requestId: 'clip',
+    options: [{ optionId: 'video:alpha' }, { optionId: 'deny' }] } };
+  children[0].output({ ...spoof, event: video });
+  assert.equal(bridge.respond('t0', 'clip', 'once'), false);
+  assert.equal(bridge.respond('t0', 'clip', 'video:beta'), false);
+  assert.equal(bridge.respond('t1', 'clip', 'video:alpha'), false);
+  assert.equal(bridge.respond('t0', 'clip', 'video:alpha'), true);
+  assert.equal(children[0].calls.at(-1).option, 'video:alpha');
+  assert.equal(bridge.respond('t0', 'clip', 'video:alpha'), false);
   assert.equal((await bridge.send({ ...requests[0], profileId: ids[1] })).ok, false);
   assert.equal((await bridge.startLogin('alpha', ids[0])).ok, false);
   assert.ok((await bridge.send(request(ids[0], 'next'))).ok);

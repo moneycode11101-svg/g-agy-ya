@@ -291,8 +291,9 @@ export class PiBridge {
   respond(sid: string, requestId: string, option: string | null) {
     const active = this.tabs.get(sid)?.active;
     if (!active || active.stopped || active.permissions[0]?.requestId !== requestId) return false;
+    if (option && active.permissions[0].options && !active.permissions[0].options.some(item => item.optionId === option)) return false;
     active.permissions.shift();
-    active.runner.child.send({ type: 'answer', tab: sid, requestId, allow: option === 'once' });
+    active.runner.child.send({ type: 'answer', tab: sid, requestId, allow: option === 'once', option });
     this.emit(sid, { type: 'permission_cleared', tabSessionId: sid, requestId });
     const request = active.permissions[0];
     if (request) this.emit(sid, { type: 'permission_request', tabSessionId: sid, request });

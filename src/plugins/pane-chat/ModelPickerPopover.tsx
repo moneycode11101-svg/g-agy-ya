@@ -807,6 +807,15 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
             </div>
           )}
 
+          {!isUsageView && !isLegacyView && pi && (
+            <div className="border-t mt-1.5 pt-1.5" style={{ borderColor: 'var(--border)' }}>
+              <button type="button" onClick={onOpenUsage} onMouseEnter={() => setActiveFamilyId(null)}
+                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-[12px] cursor-pointer hover:bg-[var(--surface)]"
+                style={{ color: 'var(--fg-soft)' }}>
+                <BarChart3 size={13} /><span>대화 사용량</span>
+              </button>
+            </div>
+          )}
           {!isUsageView && !isLegacyView && !pi && (
             <div className="border-t mt-1.5 pt-1.5 space-y-1" style={{ borderColor: 'var(--border)' }}>
               <button
