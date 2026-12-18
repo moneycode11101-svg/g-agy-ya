@@ -21,13 +21,17 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
 }, async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'desk-pi-sdk-')));
   const sdkUrl = pathToFileURL(pi.sdk!).href;
-  const aiUrl = new URL('../node_modules/@earendil-works/pi-ai/dist/providers/faux.js', sdkUrl).href;
+  const moduleDir = [path.join(path.dirname(pi.sdk!), '..', 'node_modules'), path.join(path.dirname(pi.sdk!), '../../..')]
+    .find(dir => fs.existsSync(path.join(dir, '@earendil-works/pi-ai/dist/index.js')));
+  assert.ok(moduleDir);
+  const aiUrl = pathToFileURL(path.join(moduleDir, '@earendil-works/pi-ai/dist/index.js')).href;
   const media = pi.ffmpeg && pi.media ? pi.media : undefined;
   const fakeSdk = path.join(root, 'offline.mjs');
   fs.writeFileSync(fakeSdk, `
     export * from ${JSON.stringify(sdkUrl)};
     import { ModelRuntime as Runtime } from ${JSON.stringify(sdkUrl)};
     import { createFauxCore, fauxAssistantMessage as msg, fauxToolCall as call } from ${JSON.stringify(aiUrl)};
+    import { convertResponsesMessages } from ${JSON.stringify(new URL('api/openai-responses-shared.js', aiUrl).href)};
     export class ModelRuntime {
       static async create(options) {
         const runtime = await Runtime.create(options);
@@ -37,8 +41,24 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
           msg('declined'),
           msg([call('write', { path: 'approved.txt', content: 'approved' })], { stopReason: 'toolUse' }),
           context => msg(context.messages.some(m => m.content?.[0]?.text === 'declined') ? 'resumed' : 'missing'),
-          msg([call('video_read', { path: 'clip.mp4' }), call('audio_read', { path: 'clip.mp4' })], { stopReason: 'toolUse' }),
-          msg('media done'),
+          ...(${!!media} ? [
+            context => {
+              const text = context.messages.at(-1).content[0].text;
+              const [video] = JSON.parse(text.split('[첨부 파일] ')[1]);
+              return msg([...video.tools, ...video.tools].map((name, i) => call(name, { path: video.path }, {
+                id: 'call_media' + i + '|fc_result' + i,
+              })), { stopReason: 'toolUse' });
+            },
+            async (context, opts, _, model) => {
+              const input = convertResponsesMessages(model, context, new Set(['openai-codex']));
+              const payload = await opts.onPayload({input}, model);
+              const parts = payload.input.filter(p => p.type === 'function_call_output').slice(-4);
+              return msg(JSON.stringify(parts.map(item => Array.isArray(item.output) ? item.output.map(p => p.type) : item.output.startsWith('Identical media') ? 'omitted' : item.output.slice(0, 90))));
+            },
+          ] : []),
+          msg('long prompt'),
+          msg('prior summary'),
+          msg('after summary'),
         ];
         model.setResponses(responses);
         runtime.streamSimple = model.streamSimple;
@@ -102,6 +122,17 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.equal(history.length, 1);
   const loaded = await loadPiSession(accounts, request.agyConversationId!);
   assert.deepEqual(loaded.messages.map(m => m.text), ['A', 'declined', 'B', 'resumed']);
+  assert.equal(loaded.metrics?.invocations, 4);
+  assert.equal(loaded.metrics?.lastTurnCalls, 2);
+  assert.equal(loaded.metrics?.autoCompactThreshold, loaded.metrics!.contextWindow - 16384);
+  assert.equal(loaded.metrics?.isAutoCompactEnabled, true);
+  assert.deepEqual(loaded.metrics, events.filter(e => e.type === 'metrics').at(-1)?.metrics);
+  assert.equal(loaded.metrics?.recentTurns[0].invocation, 4);
+  events.length = 0;
+  assert.ok((await bridge.send({ ...request, prompt: '/compact' })).ok);
+  assert.equal((await waitFor('done')).exitCode, 1);
+  assert.ok(!events.some(e => e.type === 'turn_state' && e.phase === 'compacted'));
+  assert.deepEqual((await loadPiSession(accounts, request.agyConversationId!)).metrics, loaded.metrics);
   if (media) {
     const made = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=128x96:d=1',
       '-f', 'lavfi', '-i', 'sine=frequency=400:duration=1', '-c:v', 'mpeg4', '-c:a', 'aac', 'clip.mp4'], {
@@ -109,13 +140,35 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
     });
     assert.equal(made.status, 0);
     events.length = 0;
-    assert.ok((await bridge.send({ ...request, prompt: 'C' })).ok);
+    assert.ok((await bridge.send({ ...request, prompt: 'C', images: [path.join(root, 'clip.mp4')] })).ok);
     const done = await waitFor('done');
     assert.equal(done.exitCode, 0, done.error);
     const tools = events.filter(event => event.type === 'tool_result');
-    assert.equal(tools.length, 2);
-    assert.ok(tools.every(tool => !tool.isError));
+    assert.equal(tools.length, 4);
+    assert.deepEqual(tools.filter(tool => tool.isError).map(tool => tool.output), []);
+    const text = events.filter(e => e.type === 'text_delta').map(e => e.delta).join('');
+    assert.deepEqual(JSON.parse(text), ['omitted', 'omitted', ['input_text', 'input_image', 'input_image'], ['input_text', 'input_audio']]);
     assert.ok(tools.every(tool => tool.output.length < 4096));
   }
+  const send = async (prompt: string) => {
+    events.length = 0;
+    assert.ok((await bridge.send({ ...request, prompt })).ok);
+    const result = await waitFor('done');
+    assert.equal(result.exitCode, 0, result.error);
+    const metrics = events.filter(e => e.type === 'metrics').at(-1)?.metrics;
+    assert.ok(metrics);
+    assert.deepEqual((await loadPiSession(accounts, request.agyConversationId!)).metrics, metrics);
+    return metrics;
+  };
+  const before = await send('x'.repeat(82000));
+  const compact = await send('/compact');
+  assert.deepEqual(events.filter(e => e.type === 'turn_state').map(e => e.phase), ['compacting', 'compacted']);
+  assert.equal(compact.contextEstimated, true);
+  assert.equal(compact.recentTurns[0].compacted, true);
+  assert.ok(compact.sessionCumulative > before.sessionCumulative);
+  const after = await send('resume');
+  assert.equal(after.contextEstimated, false);
+  assert.equal(after.recentTurns[0].cacheMiss, false);
+  assert.equal(after.invocations, compact.invocations + 1);
   assert.equal(fs.existsSync(path.join(accounts.profile(profileId).homePath, 'auth.json')), false);
 });

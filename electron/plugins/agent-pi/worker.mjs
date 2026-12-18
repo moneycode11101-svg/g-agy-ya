@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { PiUsage } from './usage.ts';
 
 const provider = 'openai-codex';
 const readonly = ['read', 'ls', 'grep', 'find'];
@@ -32,15 +35,30 @@ export function credentials(initial, save) {
   };
 }
 
-function contained(roots, file) {
+function within(root, target) {
+  const relative = path.relative(root, target);
+  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+}
+
+function reserved(file, recursive = false) {
+  const home = os.homedir();
+  const relative = path.relative(home, file).toLowerCase();
+  if (/^\.(?:codex(?:-[^/]+)?|pi\/agent|gemini\/antigravity\/plugin-data\/agent-pi)(?:\/|$)/.test(relative)) return true;
+  if (recursive && (within(file, home) || within(file, path.join(home, '.pi', 'agent')) ||
+      within(file, path.join(home, '.gemini', 'antigravity', 'plugin-data', 'agent-pi')))) return true;
+  return false;
+}
+
+function contained(roots, file, recursive) {
   if (typeof file !== 'string' || file.startsWith('~') || file.startsWith('@')) return false;
   let check = path.resolve(roots[0], file);
+  if (reserved(check, recursive)) return false;
   while (!fs.lstatSync(check, { throwIfNoEntry: false })) {
     if (path.dirname(check) === check) return false;
     check = path.dirname(check);
   }
   const resolved = fs.realpathSync(check);
-  return roots.some(root => resolved === root || resolved.startsWith(root + path.sep));
+  return !reserved(resolved, recursive) && roots.some(root => within(root, resolved));
 }
 
 function summary(input) {
@@ -49,7 +67,7 @@ function summary(input) {
 
 export function toolPolicy(roots, mode, name, input) {
   if (readonly.includes(name) || media.includes(name)) {
-    return contained(roots, input.path ?? '.') ? 'allow' : 'deny';
+    return contained(media.includes(name) ? roots.slice(0, 1) : roots, input.path ?? '.', name === 'grep' || name === 'find') ? 'allow' : 'deny';
   }
   if (!['auto', 'turbo', 'accept-edits'].includes(mode)) return 'deny';
   if (name === 'bash') return 'ask';
@@ -59,15 +77,67 @@ export function toolPolicy(roots, mode, name, input) {
   return 'deny';
 }
 
-function attachments(images) {
-  let total = 0;
-  return (images ?? []).map(file => {
-    const stat = fs.lstatSync(file);
-    const mimeType = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }[path.extname(file).toLowerCase()];
-    total += stat.size;
-    if (!path.isAbsolute(file) || !stat.isFile() || !mimeType || total > 20000000) throw Error('image');
-    return { type: 'image', data: fs.readFileSync(file, 'base64'), mimeType };
-  });
+export function trimDuplicateMedia(payload) {
+  if (!Array.isArray(payload?.input)) return payload;
+  const calls = new Map();
+  for (const item of payload.input) {
+    if (item?.type === 'function_call' && media.includes(item.name) &&
+        typeof item.call_id === 'string' && typeof item.arguments === 'string') {
+      calls.set(item.call_id, item);
+    }
+  }
+  if (calls.size < 2) return payload;
+  const latest = new Map();
+  let input;
+  for (let i = payload.input.length - 1; i >= 0; i--) {
+    const item = payload.input[i];
+    if (item?.role === 'user') latest.clear();
+    if (item?.type !== 'function_call_output' || !Array.isArray(item.output)) continue;
+    const call = calls.get(item.call_id);
+    if (!call) continue;
+    const kind = call.name === 'audio_read' ? 'input_audio' : 'input_image';
+    if (!item.output.some(part => part?.type === kind)) continue;
+    const key = call.name + ':' + call.arguments;
+    const next = latest.get(key);
+    if (next && next.call_id !== item.call_id && isDeepStrictEqual(item.output, next.output)) {
+      input ??= payload.input.slice();
+      input[i] = { ...item, output: 'Identical media included in the later ' + call.name + ' result.' };
+    } else {
+      latest.set(key, item);
+    }
+  }
+  return input ? { ...payload, input } : payload;
+}
+
+export function prepareInput(message, options, mediaEntry) {
+  const { cwd, addDirs, modelId } = options;
+  const images = [];
+  const files = [];
+  let bytes = 0;
+  for (const file of message.images ?? []) {
+    if (typeof file !== 'string' || !path.isAbsolute(file) ||
+        !fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw Error('attachment');
+    const real = fs.realpathSync(file);
+    if (reserved(real)) throw Error('attachment');
+    const mimeType = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }[path.extname(real).toLowerCase()];
+    if (mimeType) {
+      bytes += fs.statSync(real).size;
+      if (bytes > 20000000) throw Error('image');
+      images.push({ type: 'image', data: fs.readFileSync(real, 'base64'), mimeType });
+      continue;
+    }
+    const video = /\.(mp4|m4v|mov|mkv|webm|avi|flv|mpg|mpeg)$/i.test(real);
+    const audio = /\.(mp3|aac|wav|m4a|flac|ogg|opus|aiff?|caf|ac3)$/i.test(real);
+    const local = within(cwd, real);
+    if (!local && (video || audio || !addDirs.some(dir => within(dir, real)))) throw Error('attachment');
+    if ((video || audio) && !mediaEntry) throw Error('media');
+    const sound = modelId === 'gpt-6.3-astra';
+    if (audio && !sound) throw Error('audio');
+    const tools = video ? (sound ? media : ['video_read']) : audio ? ['audio_read'] : ['read'];
+    files.push({ path: local ? path.relative(cwd, real) : real, tools });
+  }
+  const prompt = files.length ? [message.prompt, '[첨부 파일] ' + JSON.stringify(files)].filter(Boolean).join('\n\n') : message.prompt;
+  return { prompt, images };
 }
 
 export async function openChat(sdk, modelRuntime, options, approve, emit) {
@@ -86,13 +156,16 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
     systemPrompt: 'You are a coding assistant in a local workspace. Use the enabled tools when needed. ' +
       'Respect the user’s language and scope. Ask before destructive actions. Working directory: ' + cwd +
       (mode === 'plan' ? '\nPlan only. Do not modify anything.' : ''),
-    extensionFactories: [pi => pi.on('tool_call', async event => {
-      try {
-        const action = toolPolicy(roots, mode, event.toolName, event.input);
-        if (action === 'allow' || (action === 'ask' && await approve(event))) return;
-      } catch {}
-      return { block: true, reason: 'Workspace permission denied' };
-    })],
+    extensionFactories: [pi => {
+      if (mediaEntry) pi.on('before_provider_request', event => trimDuplicateMedia(event.payload));
+      pi.on('tool_call', async event => {
+        try {
+          const action = toolPolicy(roots, mode, event.toolName, event.input);
+          if (action === 'allow' || (action === 'ask' && await approve(event))) return;
+        } catch {}
+        return { block: true, reason: 'Workspace permission denied' };
+      });
+    }],
   });
   await resourceLoader.reload();
   if (resourceLoader.getExtensions().errors.length) throw Error('extensions');
@@ -106,6 +179,18 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
     session.setActiveToolsByName(tools);
     const active = session.getActiveToolNames();
     if (tools.some(name => !active.includes(name)) || active.some(name => !tools.includes(name))) throw Error('extensions');
+    const usage = new PiUsage(options.conversationId);
+    if (file) for (const row of sessionManager.getBranch()) usage.record(row);
+    const { enabled, reserveTokens } = settingsManager.getCompactionSettings(model);
+    const limits = { size: model.contextWindow, reserve: reserveTokens, enabled, model: modelId };
+    const context = data => {
+      const customType = 'desk.pi.context';
+      sessionManager.appendCustomEntry(customType, data);
+      const metrics = usage.record({ type: 'custom', customType, data });
+      if (metrics) emit({ type: 'metrics', metrics });
+    };
+    if (Object.entries(limits).some(([key, value]) => usage.limits?.[key] !== value)) context(limits);
+    let opened = Boolean(file);
     session.subscribe(event => {
       if (event.type === 'message_update') {
         const part = event.assistantMessageEvent;
@@ -116,11 +201,25 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
       } else if (event.type === 'tool_execution_end') {
         const output = event.result?.content?.filter(item => item.type === 'text').map(item => item.text).join('\n') ?? '';
         emit({ type: 'tool_result', toolId: event.toolCallId, isError: event.isError, output: output.slice(0, 4000) });
-      } else if (event.type === 'message_end' && event.message.role === 'assistant') {
-        const { input, cacheRead, cacheWrite, output } = event.message.usage;
-        emit({ type: 'tokens', input, cacheRead, cacheWrite, output, size: model.contextWindow });
-      } else if (event.type === 'auto_compaction_start' || event.type === 'auto_compaction_end') {
-        emit({ type: 'turn_state', phase: event.type === 'auto_compaction_start' ? 'compacting' : 'compacted' });
+      } else if (event.type === 'message_end') {
+        if (!opened && event.message.role === 'user') {
+          queueMicrotask(() => {
+            if (!opened && session.sessionFile && fs.existsSync(session.sessionFile)) {
+              opened = true;
+              emit({ type: 'opened' });
+            }
+          });
+        }
+        const metrics = usage.record({ type: 'message', message: event.message });
+        if (metrics) emit({ type: 'metrics', metrics });
+      } else if (event.type === 'compaction_start') {
+        emit({ type: 'turn_state', phase: 'compacting' });
+      } else if (event.type === 'compaction_end') {
+        const success = event.result && !event.aborted;
+        if (success) {
+          context({ ...limits, estimate: event.result.estimatedTokensAfter, usage: event.result.usage, timestamp: Date.now() });
+        }
+        emit({ type: 'turn_state', phase: success ? 'compacted' : event.willRetry ? 'retrying' : 'idle' });
       }
     });
     return session;
@@ -190,7 +289,9 @@ function startWorker() {
     current.approve = approve;
     let result;
     try {
-      const input = attachments(images);
+      if (/^\/compact(?:\s|$)/.test(prompt) && images?.length) throw Error('compact');
+      current.prepare = value => prepareInput(value, options, mediaEntry);
+      const input = current.prepare(message);
       const key = JSON.stringify([options.id, options.cwd, options.addDirs, options.mode, options.modelId, options.effort]);
       const cached = sessions.get(tab);
       if (cached && cached.key !== key) release(tab);
@@ -204,28 +305,25 @@ function startWorker() {
       const session = entry.session;
       current.session = session;
       if (current.cancelled) return;
-      emit({ type: 'opened' });
+      if (options.file) emit({ type: 'opened' });
       if (/^\/compact(?:\s|$)/.test(prompt)) {
         if (!options.file) throw Error('compact');
-        emit({ type: 'turn_state', phase: 'compacting' });
         try {
           await session.compact(prompt.slice(8).trim() || undefined);
           emit({ type: 'text_delta', delta: '대화 문맥을 압축했습니다.' });
         } catch {
           throw Error('compact');
-        } finally {
-          emit({ type: 'turn_state', phase: 'compacted' });
         }
         return;
       }
-      await session.prompt(prompt, { images: input });
+      await session.prompt(input.prompt, { images: input.images });
       const last = session.messages.at(-1);
       if (last?.stopReason === 'error') {
         result = /401|403|oauth|login|authentication|invalid_grant/i.test(last.errorMessage) ? 'login' :
           /429|usage_limit|rate limit/i.test(last.errorMessage) ? 'limit' : 'provider';
       }
     } catch (error) {
-      result = ['model', 'compact', 'image', 'workspace', 'extensions', 'subscription'].includes(error?.message) ? error.message : 'runtime';
+      result = ['model', 'compact', 'image', 'attachment', 'audio', 'media', 'workspace', 'extensions', 'subscription'].includes(error?.message) ? error.message : 'runtime';
     } finally {
       const entry = sessions.get(tab);
       if (current.cancelled || result) release(tab);
@@ -252,7 +350,10 @@ function startWorker() {
     if (message.type === 'steer') {
       const reply = ok => send({ type: 'steered', key: message.key, ok });
       if (!current?.session?.isStreaming || current.cancelled || message.turn !== current.turn) return reply(false);
-      Promise.resolve().then(() => current.session.steer(message.prompt, attachments(message.images))).then(() => reply(true), () => reply(false));
+      Promise.resolve().then(() => {
+        const input = current.prepare(message);
+        return current.session.steer(input.prompt, input.images);
+      }).then(() => reply(true), () => reply(false));
     }
     if (message.type === 'answer') {
       current?.pending.get(message.requestId)?.(message.allow);

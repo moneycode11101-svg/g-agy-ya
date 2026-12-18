@@ -6,10 +6,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { credentials, prepareInput, toolPolicy, trimDuplicateMedia } from '../electron/plugins/agent-pi/worker.mjs';
 import { PiAccounts, type Subscription } from '../electron/plugins/agent-pi/accounts';
 import { PiBridge } from '../electron/plugins/agent-pi/bridge';
 import { listPiSessions, loadPiSession, sessionsDir } from '../electron/plugins/agent-pi/history';
+import { PiUsage } from '../electron/plugins/agent-pi/usage';
 import { workerEnv } from '../electron/plugins/agent-pi/runtime';
 import type { AgentEvent } from '../src/shared/types';
 import type { AgentSendPromptRequest } from '../src/shared/agentProtocol';
@@ -121,7 +122,10 @@ test('three Pi profiles start on demand, isolate events and route steering, perm
     assert.equal(turn, starts[i].turnId);
     assert.ok(child.calls[0].dir.startsWith(accounts.profile(ids[i]).homePath + path.sep));
     child.output({ type: 'event', tab, turn, event: { type: 'opened' } });
-    child.output({ type: 'event', tab, turn, event: { type: 'tokens', input: 400, cacheRead: 100, cacheWrite: 0, output: 8, size: 1000 } });
+    const meter = new PiUsage(child.calls[0].conversationId);
+    const metrics = meter.record({ type: 'message', message: { role: 'assistant', timestamp: 100,
+      usage: { input: 400, cacheRead: 100, cacheWrite: 0, output: 8 } } });
+    child.output({ type: 'event', tab, turn, event: { type: 'metrics', metrics } });
   }
   const opened = events.filter(event => event.type === 'session_init');
   assert.equal(new Set(opened.map(event => event.agyConversationId)).size, 3);
@@ -202,9 +206,83 @@ test('Pi resumes only the requested account and transcript, and refuses moved pa
   assert.equal((await bridge.send(request(other, 'linked'))).ok, false);
 });
 
+test('Pi keeps the latest identical media and retains motion, timing, sound and user boundaries', () => {
+  for (const name of ['video_read', 'audio_read']) {
+    const type = name === 'video_read' ? 'input_image' : 'input_audio';
+    const call = (id: string, data = 'original', start = 0, caption = '0–1') => [
+      { type: 'function_call', call_id: id, name, arguments: JSON.stringify({ path: 'take.mp4', start }) },
+      { type: 'function_call_output', call_id: id, output: [{ type: 'input_text', text: caption }, { type, data }] },
+    ];
+    const payload = { input: [...call('first'), ...call('second')] };
+    const saved = structuredClone(payload);
+    const reduced = trimDuplicateMedia(payload);
+    assert.equal(reduced.input[1].call_id, 'first');
+    assert.equal(typeof reduced.input[1].output, 'string');
+    assert.deepEqual(reduced.input[3], payload.input[3]);
+    assert.deepEqual(payload, saved);
+    assert.equal(trimDuplicateMedia(reduced), reduced);
+    for (const later of [call('b', 'originaL'), call('b', 'original', 1), call('b', 'original', 0, '1–2'),
+      [{ role: 'user', content: 'repeat' }, ...call('b')], [{ type: 'function_call_output', call_id: 'other', output: 'missing audio' }]]) {
+      const keep = { input: [...call('a'), ...later] };
+      assert.equal(trimDuplicateMedia(keep), keep);
+    }
+  }
+});
+
+test('Pi counts cache writes once, preserves cold starts and weights cache hits by input volume', () => {
+  const meter = new PiUsage('test');
+  meter.record({ type: 'custom', customType: 'desk.pi.context', data: { size: 180000, enabled: true, reserve: 16384, model: 'demo' } });
+  const add = (input: number, cacheRead: number, stopReason = 'stop') => meter.record({ type: 'message', message: {
+    role: 'assistant', timestamp: 123, stopReason, usage: { input, cacheRead, cacheWrite: 10, output: 8 },
+  } });
+  assert.equal(add(9990, 0)?.recentTurns[0].cacheMiss, false);
+  assert.equal(add(80, 10)?.overallCacheHitPct, 0);
+  assert.equal(add(0, 0, 'aborted'), undefined);
+  assert.equal(add(0, 0, 'error'), undefined);
+  assert.equal(meter.metrics?.invocations, 2);
+  assert.equal(meter.metrics?.sessionCumulative, 10106);
+  assert.equal(meter.metrics?.lastTurnTokens, 10106);
+  assert.equal(meter.metrics?.autoCompactThreshold, 163616);
+  meter.record({ type: 'message', message: { role: 'user', timestamp: 124 } });
+  assert.equal(add(4000, 3000)?.lastTurnTokens, 4018);
+  assert.deepEqual(meter.metrics?.recentTurns.map(row => row.invocation), [3, 2, 1]);
+});
+
+test('Pi attachments carry bounded images and scoped media paths without transferring the full clip', t => {
+  const { root } = fixture(t);
+  const cwd = path.join(root, 'project');
+  fs.mkdirSync(cwd);
+  const files = ['still.png', 'movie "1".mp4', 'voice.wav', 'main.ts'].map(name => path.join(cwd, name));
+  for (const file of files) fs.writeFileSync(file, 'fixture');
+  const options = { cwd, addDirs: [], modelId: 'gpt-6.3-astra' };
+  const msg = { prompt: 'Compare', images: files };
+  const result = prepareInput(msg, options, true);
+  assert.deepEqual(result.images, [{ type: 'image', data: Buffer.from('fixture').toString('base64'), mimeType: 'image/png' }]);
+  assert.deepEqual(JSON.parse(result.prompt.split('[첨부 파일] ')[1]), [
+    { path: 'movie "1".mp4', tools: ['video_read', 'audio_read'] },
+    { path: 'voice.wav', tools: ['audio_read'] },
+    { path: 'main.ts', tools: ['read'] },
+  ]);
+  assert.throws(() => prepareInput(msg, options, false), /media/);
+  assert.throws(() => prepareInput(msg, { ...options, modelId: 'other' }, true), /audio/);
+  const outside = path.join(root, 'outside.mp4');
+  fs.writeFileSync(outside, 'fixture');
+  const linked = path.join(cwd, 'link.mp4');
+  fs.symlinkSync(outside, linked);
+  for (const file of [outside, linked, '../movie.mp4']) {
+    assert.throws(() => prepareInput({ ...msg, images: [file] }, { ...options, addDirs: [root] }, true), /attachment/);
+  }
+  for (const relative of ['.codex', '.codex-misc-app', '.codex-workers', '.pi/agent', '.gemini/antigravity/plugin-data/agent-pi']) {
+    for (const tool of ['read', 'write', 'edit', 'ls', 'grep', 'find']) {
+      assert.equal(toolPolicy([os.homedir()], 'accept-edits', tool, { path: relative + '/unused' }), 'deny');
+    }
+  }
+  assert.equal(toolPolicy([os.homedir()], 'strict', 'grep', { path: '.' }), 'deny');
+  assert.equal(toolPolicy([os.homedir()], 'strict', 'ls', { path: '.' }), 'allow');
+});
+
 test('Pi worker rejects foreign provider updates, disables ambient credentials and enforces tool boundaries', async t => {
   const { root } = fixture(t);
-  const { credentials, toolPolicy } = await import(pathToFileURL(path.resolve('electron/plugins/agent-pi/worker.mjs')).href);
   const active = subscription('alpha');
   const store = credentials(active, () => {});
   assert.equal(await store.read('another'), undefined);

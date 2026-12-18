@@ -4,12 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AgentSendPromptRequest, AgentSendPromptResult } from '../../../src/shared/agentProtocol';
 import type { ChatProfile } from '../../../src/shared/chatProfiles';
-import type { AgentEvent, PermissionPrompt, SessionMetrics } from '../../../src/shared/types';
+import type { AgentEvent, PermissionPrompt } from '../../../src/shared/types';
 import { PI_MODELS } from '../../../src/plugins/agent-pi/manifest';
 import { PiAccounts } from './accounts';
 import { conversationFile, parsePiSession, sessionsDir } from './history';
 import { launchPi, PiLogin, type Launch, type Output } from './process';
-import { addUsage } from './usage';
 
 interface Runner {
   child: ChildProcess;
@@ -24,7 +23,6 @@ interface Turn {
   id: string;
   model: string;
   runner: Runner;
-  first: boolean;
   start?: () => void;
   permissions: PermissionPrompt[];
   stopped?: NodeJS.Timeout;
@@ -38,7 +36,6 @@ interface Tab {
   conversationId: string;
   opened: boolean;
   active?: Turn;
-  metrics?: SessionMetrics;
 }
 
 const failures: Record<string, string> = {
@@ -46,6 +43,9 @@ const failures: Record<string, string> = {
   compact: '압축할 기록이 부족하거나 요약에 실패했습니다. 기존 기록은 그대로 유지됩니다.',
   workspace: '기록에 저장된 작업 폴더가 다릅니다. 원래 폴더에서 다시 열어 주세요.',
   image: '지원하는 로컬 이미지 파일을 선택해 주세요. 첨부 합계는 20MB까지입니다.',
+  attachment: '첨부 경로를 확인해 주세요. 영상과 음성은 현재 작업 폴더 안의 원본 파일을 선택해 주세요.',
+  media: '영상을 보거나 원음을 들으려면 mm 확장과 ffmpeg, ffprobe가 필요합니다. 계정 관리에서 설치 상태를 확인해 주세요.',
+  audio: '원음을 들으려면 GPT-6.3 Astra를 선택해 주세요.',
   extensions: 'Pi 도구를 불러오지 못했습니다. 설치된 mm 확장과 SDK 버전을 확인해 주세요.',
   model: '이 Pi 설치에서 선택한 구독 모델을 찾을 수 없습니다.',
   login: 'Pi 구독 인증이 만료되었습니다. 계정 관리에서 이 프로필로 다시 로그인해 주세요.',
@@ -142,10 +142,8 @@ export class PiBridge {
     if (event.type === 'opened') {
       tab.opened = true;
       this.emit(sid, { type: 'session_init', tabSessionId: sid, agyConversationId: tab.conversationId, model: active.model });
-    } else if (event.type === 'tokens') {
-      tab.metrics = addUsage(tab.metrics, tab.conversationId, active.model, event, active.first);
-      active.first = false;
-      this.emit(sid, { type: 'metrics', tabSessionId: sid, metrics: tab.metrics });
+    } else if (event.type === 'metrics') {
+      if (event.metrics.conversationId === tab.conversationId) this.emit(sid, event);
     } else if (event.type === 'permission_request') {
       if (active.permissions.push(event.request) === 1) this.emit(sid, event);
     } else if (['turn_state', 'text_delta', 'thinking_delta', 'tool_use', 'tool_result'].includes(event.type)) {
@@ -229,13 +227,13 @@ export class PiBridge {
       const turn = randomUUID();
       const tab: Tab = bound ?? { cwd, profileId, conversationId, opened: !!parsed };
       this.tabs.set(sid, tab);
-      const active: Turn = { id: turn, model, first: true, runner, permissions: [] };
+      const active: Turn = { id: turn, model, runner, permissions: [] };
       tab.active = active;
       active.start = () => {
         active.start = undefined;
         runner.child.send({
           type: 'run', turn, tab: sid, cwd, addDirs, prompt: req.prompt, images: req.images,
-          id, dir, file, modelId: model, mode: req.mode, effort: req.effort || 'medium',
+          id, conversationId, dir, file, modelId: model, mode: req.mode, effort: req.effort || 'medium',
         });
       };
       if (runner.ready) active.start();

@@ -170,6 +170,7 @@ export interface AccountQuotaSnapshot {
 }
 
 export interface SessionMetrics {
+  contextEstimated?: boolean;
   /** Effective threshold in tokens, not a percentage or a window override. */
   autoCompactThreshold?: number;
   isAutoCompactEnabled?: boolean;

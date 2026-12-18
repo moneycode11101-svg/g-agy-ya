@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ChatProfile } from '../../../src/shared/chatProfiles';
 import type { ChatMessage, SessionSummary } from '../../../src/shared/types';
+import { PiUsage } from './usage';
 import { privateDirectory, requireRegularFile, type PiAccounts } from './accounts';
 
 const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
@@ -48,6 +49,7 @@ async function transcript(entry: Entry, preview: boolean) {
     source: 'app', title: '[' + profile.label + '] ', projectId: '', projectLabel: '',
     updatedAt: Math.round(modified), currentContext: 0, model: '',
   };
+  const usage = new PiUsage(summary.conversationId);
   const stream = fs.createReadStream(requireRegularFile(file), { encoding: 'utf8' });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
@@ -61,6 +63,7 @@ async function transcript(entry: Entry, preview: boolean) {
         summary.cwd = summary.projectId = row.cwd;
         summary.projectLabel = path.basename(row.cwd);
       }
+      if (!preview) usage.record(row);
       if (row.type === 'model_change') summary.model = row.modelId;
       if (row.type !== 'message') continue;
       const { role, content, timestamp } = row.message;
@@ -76,7 +79,7 @@ async function transcript(entry: Entry, preview: boolean) {
   }
   if (!summary.cwd) throw new Error('Pi 대화 파일이 비어 있습니다.');
   summary.title += messages.find(message => message.role === 'user')?.text.slice(0, 80) || 'Pi';
-  return { messages, summary };
+  return { messages, summary, metrics: usage.metrics ?? null };
 }
 
 export async function listPiSessions(accounts: PiAccounts, limit: number) {
@@ -94,6 +97,6 @@ export async function loadPiSession(accounts: PiAccounts, conversationId: string
   const { id, profileId } = parsePiSession(conversationId);
   const profile = accounts.profile(profileId);
   const file = conversationFile(profile, id);
-  const { messages } = await transcript({ file, profile, id, modified: 0 }, false);
-  return { messages, metrics: null };
+  const { messages, metrics } = await transcript({ file, profile, id, modified: 0 }, false);
+  return { messages, metrics };
 }

@@ -46,7 +46,7 @@ function useUsage(tab: PaneTabRecord) {
   const ctxTokens = metrics?.currentContext ?? 0;
   const win = metrics?.contextWindow || inferDefaultContextWindow(adapterId, effectiveModel);
   const usedPct =
-    metrics?.usedPct != null
+    metrics?.contextWindow && metrics.usedPct != null
       ? metrics.usedPct
       : win > 0
         ? Number(((ctxTokens / win) * 100).toFixed(1))
@@ -78,7 +78,7 @@ export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
   if (!metrics && !isCompacting) return null;
   const pct = Math.min(100, Math.max(0, Math.round(usedPct)));
   const label = isCompacting ? '압축 중' : ctxTokens && !pct ? '<1%' : pct + '%';
-  const title = `컨텍스트 ${label} · ${fmtKo(ctxTokens)} / ${fmtKo(win)} 토큰`;
+  const title = `컨텍스트 ${metrics?.contextEstimated ? '약 ' : ''}${label} · ${fmtKo(ctxTokens)} / ${fmtKo(win)} 토큰`;
   const accent = hud.imminent || pct >= 90 ? 'var(--warn)' : pct >= (cfg.newRoomWarnPct ?? 35) ? 'var(--accent)' : 'var(--muted)';
   return <>
     <button type="button" aria-label={title} title={title} popoverTarget={id} aria-expanded={open}
@@ -211,7 +211,7 @@ function TokenDetails({ data, groupId, tab, ctx, close }: TokenBarWidgetProps & 
       <CompactionDetails hud={hud} />
       <div className="grid grid-cols-2 gap-2 pb-2.5 border-b text-[11px]" style={{ borderColor: 'var(--border)' }}>
           <div>
-            <div style={{ color: 'var(--muted)' }}>현재 문맥</div>
+            <div style={{ color: 'var(--muted)' }}>현재 문맥{metrics?.contextEstimated ? ' · 압축 후 추정' : ''}</div>
             <div className="num font-bold text-[14px]">
               {fmtKo(ctxTokens)}{' '}
               <span className="font-normal text-[11px]" style={{ color: 'var(--muted)' }}>

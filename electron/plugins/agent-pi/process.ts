@@ -4,14 +4,13 @@ import type { AgentEvent } from '../../../src/shared/types';
 import type { ChatProfile } from '../../../src/shared/chatProfiles';
 import { type PiAccounts, type Subscription, privateDirectory } from './accounts';
 import { discoverPi, workerEnv } from './runtime';
-import type { PiUsage } from './usage';
 
 export type Output =
   | { type: 'ready' | 'failed' }
   | { type: 'browser'; url: string }
   | { type: 'save'; credential: Subscription; key: string }
   | { type: 'steered'; key: string; ok: boolean }
-  | { type: 'event'; tab: string; turn: string; event: AgentEvent | PiUsage | { type: 'opened' } }
+  | { type: 'event'; tab: string; turn: string; event: AgentEvent | { type: 'opened' } }
   | { type: 'done'; tab: string; turn: string; result?: string };
 
 export type Launch = (directory: string, login: boolean, credential?: Subscription) => ChildProcess;
