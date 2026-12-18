@@ -31,11 +31,23 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
     export * from ${JSON.stringify(sdkUrl)};
     import { ModelRuntime as Runtime } from ${JSON.stringify(sdkUrl)};
     import { createFauxCore, fauxAssistantMessage as msg, fauxToolCall as call } from ${JSON.stringify(aiUrl)};
-    import { convertResponsesMessages } from ${JSON.stringify(new URL('api/openai-responses-shared.js', aiUrl).href)};
+    import { convertResponsesMessages, prepareResponsesPrompt } from ${JSON.stringify(new URL('api/openai-responses-shared.js', aiUrl).href)};
+    import { getCurrentTools } from ${JSON.stringify(new URL('utils/transcript.js', aiUrl).href)};
     export class ModelRuntime {
       static async create(options) {
         const runtime = await Runtime.create(options);
         const model = createFauxCore({tokensPerSecond: 100000});
+        const inspect = async (context, opts, _, selected) => {
+          const { input } = prepareResponsesPrompt(selected, context, new Set(['openai-codex']), selected.compat);
+          const payload = await opts.onPayload({ model: selected.id, input, reasoning: { effort: opts.reasoning } });
+          const tools = getCurrentTools(context.messages).map(t => t.name);
+          return msg(JSON.stringify({
+            wire: payload.reasoning.effort,
+            budget: payload.input.some(x => typeof x.content === 'string' && x.content.includes('Current task deadline')),
+            clock: tools.includes('clock_now'), review: tools.includes('delegate_review'),
+            last: context.messages.at(-1).toolName,
+          }));
+        };
         const responses = [
           msg([call('write', { path: 'refused.txt', content: 'blocked' })], { stopReason: 'toolUse' }),
           msg('declined'),
@@ -59,9 +71,14 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
           msg('long prompt'),
           msg('prior summary'),
           msg('after summary'),
+          msg([call('clock_now', {})], { stopReason: 'toolUse' }), inspect,
+          inspect,
+          msg([call('delegate_review', { question: 'test' })], { stopReason: 'toolUse' }), inspect,
+          inspect,
         ];
         model.setResponses(responses);
         runtime.streamSimple = model.streamSimple;
+        runtime.completeSimple = async () => msg('independent', { usage: { input: 2, output: 4, cacheRead: 0, cacheWrite: 0 } });
         return runtime;
       }
     }
@@ -170,5 +187,23 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.equal(after.contextEstimated, false);
   assert.equal(after.recentTurns[0].cacheMiss, false);
   assert.equal(after.invocations, compact.invocations + 1);
+  for (const [effort, wire, tool] of [
+    ['persistent', 'disabled', 'clock_now'], ['low', 'low', ''],
+    ['ultra', 'xhigh', 'delegate_review'], ['max', 'max', ''],
+  ]) {
+    request.effort = effort;
+    await send('mode ' + effort);
+    const actual = JSON.parse(events.filter(e => e.type === 'text_delta').map(e => e.delta).join(''));
+    assert.deepEqual(actual, {
+      wire, budget: effort === 'persistent', clock: effort === 'persistent', review: effort === 'ultra',
+      ...(tool && { last: tool }),
+    });
+    const outputs = events.filter(e => e.type === 'tool_result');
+    if (tool) {
+      assert.equal(outputs.length, 1);
+      assert.equal(outputs[0].isError, false, outputs[0].output);
+      if (tool === 'delegate_review') assert.equal(outputs[0].output, 'independent');
+    }
+  }
   assert.equal(fs.existsSync(path.join(accounts.profile(profileId).homePath, 'auth.json')), false);
 });

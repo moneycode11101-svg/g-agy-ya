@@ -32,6 +32,7 @@ export interface ModelPickerPopoverProps {
   currentModel: string;
   currentEffort?: string;
   refreshingModels: boolean;
+  modelNotice?: string;
   onRefreshModels: () => void;
   onSelectModel: (modelValue: string, effort?: string) => void;
   onOpenUsage: () => void;
@@ -72,6 +73,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   currentModel,
   currentEffort,
   refreshingModels,
+  modelNotice,
   onRefreshModels,
   onSelectModel,
   onOpenUsage,
@@ -119,6 +121,12 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   }, [quotaBuckets]);
 
   const hasLegacySection = legacyFamilies.length > 0;
+  const pi = adapterId === 'agent-pi';
+  const modeHint = (effort?: string) => {
+    if (effort === 'persistent') return '장기 작업 · 시간 예산 자동 갱신';
+    if (effort === 'ultra' && pi) return '독립 검토 최대 2회 · 추가 사용';
+    if (effort === 'ultra' && adapterId === 'agent-codex') return '필요할 때 작업 자동 위임';
+  };
 
   const activeModelFamily = useMemo(() => {
     if (currentModel && currentModel !== 'default') {
@@ -143,10 +151,10 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     (fam: ModelFamilyGroup): string => {
       if (!fam.isEffortSubmenu) return '';
       const raw = currentEffort && currentEffort !== 'default' ? currentEffort.toLowerCase() : '';
-      if (raw && fam.variants.some((v) => v.effort === raw)) return raw;
+      if (raw && (pi || fam.variants.some((v) => v.effort === raw))) return raw;
       return fam.defaultVariantEffort || fam.variants[0]?.effort || '';
     },
-    [currentEffort]
+    [currentEffort, pi]
   );
 
   const [viewMode, setViewMode] = useState<'latest' | 'legacy' | 'usage'>('latest');
@@ -212,7 +220,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
 
   const expandedFamily = useMemo(() => {
     if (!activeFamilyId || isUsageView) return null;
-    const fam = visibleFamilies.find((f) => f.id === activeFamilyId) || null;
+    const fam = visibleFamilies.find((f) => f.id === activeFamilyId) || visibleFamilies[0];
     return fam && fam.variants.length > 1 ? fam : null;
   }, [activeFamilyId, isUsageView, visibleFamilies]);
 
@@ -290,14 +298,15 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     computeMainPosition();
   }, [open, computeMainPosition, visibleFamilies.length, isLegacyView]);
 
-  // Reset list scroll and recompute submenu synchronously when switching latest <-> legacy view
+  // Hovering a different row must not scroll a long catalog back to its first row.
+  useLayoutEffect(() => {
+    if (open && listRef.current) listRef.current.scrollTop = 0;
+  }, [open, isLegacyView]);
+
   useLayoutEffect(() => {
     if (!open || !mainPos) return;
-    if (listRef.current) {
-      listRef.current.scrollTop = 0;
-    }
     computeSubPosition();
-  }, [open, mainPos, expandedFamily, isLegacyView, computeSubPosition]);
+  }, [open, mainPos, expandedFamily, isLegacyView, computeSubPosition, modelNotice]);
 
   // Clamp submenu top against its actual rendered height on initial mount
   useLayoutEffect(() => {
@@ -560,7 +569,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
           ) : (
             <div className="px-2.5 py-1.5 flex items-center justify-between gap-2">
               <span className="text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
-                {hasLegacySection ? '최신 모델' : '모델'}
+                {modelNotice || (pi && refreshingModels ? '구독 모델 확인 중…' : hasLegacySection ? '최신 모델' : '모델')}
               </span>
               <div className="flex items-center gap-1">
                 <span className="text-[10px] font-mono" style={{ color: 'var(--muted)' }}>
@@ -589,6 +598,9 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
               className="space-y-0.5 overflow-y-auto scroll-thin"
               style={{ maxHeight: mainPos.maxListHeight }}
             >
+              {pi && !visibleFamilies.length && <p className="px-2.5 py-2 text-xs text-[var(--muted)]">
+                이 계정에서 사용할 수 있는 Pi 모델이 없습니다.
+              </p>}
               {visibleFamilies.map((fam) => {
               const isSelectedFamily = activeModelFamily?.id === fam.id;
               const effectiveEffort = resolveEffectiveEffort(fam);
@@ -621,7 +633,8 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                     }}
                     onClick={() => {
                       if (!hasMultiple || !isInlineMode) {
-                        onSelectModel(fam.defaultVariantValue, fam.defaultVariantEffort);
+                        const keep = isSelectedFamily && fam.variants.some(v => v.effort === effectiveEffort);
+                        onSelectModel(fam.defaultVariantValue, keep ? effectiveEffort : fam.defaultVariantEffort);
                       } else {
                         setActiveFamilyId(isExpanded ? null : fam.id);
                       }
@@ -649,7 +662,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                           {shownTier}
                         </span>
                       )}
-                      {fam.badge && (
+                      {fam.badge && !(pi && fam.badge.label === '최신') && (
                         <span
                           className="text-[10px] px-1.5 py-[1px] rounded-full shrink-0"
                           style={{
@@ -683,6 +696,8 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                           <button
                             key={v.key}
                             type="button"
+                            title={modeHint(v.effort)}
+                            aria-pressed={active}
                             onClick={() => onSelectModel(v.value, v.effort)}
                             className="px-2 py-0.5 rounded-md text-[11px] cursor-pointer transition-colors"
                             style={{
@@ -792,7 +807,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
             </div>
           )}
 
-          {!isUsageView && !isLegacyView && (
+          {!isUsageView && !isLegacyView && !pi && (
             <div className="border-t mt-1.5 pt-1.5 space-y-1" style={{ borderColor: 'var(--border)' }}>
               <button
                 type="button"
@@ -880,11 +895,14 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
               {expandedFamily.name}
             </div>
             <div className="text-[10px]" style={{ color: 'var(--muted)' }}>
-              {expandedFamily.id === 'orchestrator' ? '백엔드 모델 선택' : '추론 강도 선택'}
+              {expandedFamily.id === 'orchestrator' ? '백엔드 모델 선택' :
+                expandedFamily.variants.some(v => modeHint(v.effort)) ? '추론 강도 및 모드' : '추론 강도 선택'}
             </div>
           </div>
 
+          <div className="space-y-0.5 overflow-y-auto scroll-thin" style={{ maxHeight: 'calc(100vh - 80px)' }}>
           {expandedFamily.variants.map((v) => {
+            const hint = modeHint(v.effort);
             const isExpandedSelected = activeModelFamily?.id === expandedFamily.id;
             const expandedEffectiveEffort = resolveEffectiveEffort(expandedFamily);
             const active =
@@ -896,6 +914,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
               <button
                 key={v.key}
                 type="button"
+                aria-pressed={active}
                 onClick={() => onSelectModel(v.value, v.effort)}
                 className="w-full text-left px-2.5 py-1.5 rounded-xl text-xs cursor-pointer transition-colors hover:bg-[var(--surface)] flex items-center justify-between gap-2"
                 style={{
@@ -904,11 +923,15 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                   color: 'var(--fg)',
                 }}
               >
-                <span className="truncate">{v.tierLabel || v.rawLabel}</span>
+                <span className="min-w-0">
+                  <span className="block truncate">{v.tierLabel || v.rawLabel}</span>
+                  {hint && <span className="block text-[10px] leading-4 font-normal text-[var(--muted)]">{hint}</span>}
+                </span>
                 {active && <Check size={12} className="shrink-0" />}
               </button>
             );
           })}
+          </div>
         </div>
       )}
     </>,

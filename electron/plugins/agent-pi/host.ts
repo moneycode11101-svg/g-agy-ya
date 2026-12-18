@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { HostPluginModule } from '../../../src/kernel/shared/types';
 import { AGENT_BUS, type AgentSendPromptRequest } from '../../../src/shared/agentProtocol';
-import { PI_ADAPTER, PI_MODELS, type PiStatus } from '../../../src/plugins/agent-pi/manifest';
+import { PI_ADAPTER, type PiStatus } from '../../../src/plugins/agent-pi/manifest';
 import { PiAccounts } from './accounts';
 import { PiBridge } from './bridge';
 import { listPiSessions, loadPiSession } from './history';
@@ -38,7 +38,8 @@ export const agentPiHostPlugin: HostPluginModule = {
     ctx.rpc.handle('agent-pi:sessions.watch', () => null);
     ctx.rpc.handle('agent-pi:sessions.unwatch', () => {});
     ctx.rpc.handle<{ tabSessionId: string }>('agent-pi:sessions.close', input => bridge.close(input.tabSessionId));
-    ctx.rpc.handle('agent-pi:models.list', () => PI_MODELS);
+    ctx.rpc.handle<{ profileId?: string; live?: boolean; force?: boolean }>('agent-pi:models.list',
+      input => bridge.models(input?.profileId, input?.live, input?.force));
     ctx.rpc.handle('agent-pi:quota.get', () => ({ adapterId: PI_ADAPTER.id, buckets: [], updatedAt: null }));
     ctx.rpc.handle('agent-pi:runtime.info', () => ({
       appVersion: ctx.host.appVersion, cliVersion: discoverPi().version || '미설치', hostname: os.hostname(),

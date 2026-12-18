@@ -11,9 +11,9 @@ type Limits = { size: number; reserve: number; enabled: boolean; model: string }
 
 type Entry =
   | { type: 'message'; message: { role: string; stopReason?: string; usage?: Usage; model?: string; timestamp: number } }
-  | { type: 'custom'; customType: string; data: Limits & { estimate?: number; usage?: Usage; timestamp?: number } };
+  | { type: 'custom'; customType: string; data: Partial<Limits> & { estimate?: number; usage?: Usage; timestamp?: number } };
 
-const tokens = (value: number) => Number.isSafeInteger(value) && value >= 0;
+const tokens = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 export class PiUsage {
   metrics?: SessionMetrics;
@@ -28,11 +28,27 @@ export class PiUsage {
   }
 
   record(entry: Entry) {
+    if (entry.type === 'custom' && entry.customType === 'desk.pi.review') {
+      // A separate reviewer consumes subscription tokens but has its own context.
+      const usage = entry.data?.usage;
+      const prior = this.metrics;
+      if (!prior || !usage || ![usage.input, usage.output, usage.cacheRead, usage.cacheWrite].every(tokens)) return;
+      const spent = usage.input + usage.cacheWrite + usage.output;
+      this.cached += usage.cacheRead;
+      this.received += usage.input + usage.cacheWrite + usage.cacheRead;
+      this.metrics = {
+        ...prior, invocations: prior.invocations + 1, lastTurnCalls: prior.lastTurnCalls + 1,
+        lastTurnOutput: prior.lastTurnOutput + usage.output, lastTurnTokens: prior.lastTurnTokens + spent,
+        sessionCumulative: prior.sessionCumulative + spent,
+        overallCacheHitPct: this.received ? Math.round(100 * this.cached / this.received) : 0,
+      };
+      return this.metrics;
+    }
     if (entry.type === 'custom' && entry.customType === 'desk.pi.context') {
       const data = entry.data;
       if (!data || !tokens(data.size) || !data.size || !tokens(data.reserve) ||
           typeof data.enabled !== 'boolean' || typeof data.model !== 'string') return;
-      this.limits = data;
+      this.limits = { size: data.size, reserve: data.reserve, enabled: data.enabled, model: data.model };
       if (data.estimate !== undefined && tokens(data.estimate)) {
         return this.update(data.usage, data.model, data.timestamp, data.estimate);
       }

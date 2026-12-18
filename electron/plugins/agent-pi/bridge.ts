@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { AgentSendPromptRequest, AgentSendPromptResult } from '../../../src/shared/agentProtocol';
 import type { ChatProfile } from '../../../src/shared/chatProfiles';
 import type { AgentEvent, PermissionPrompt } from '../../../src/shared/types';
-import { PI_MODELS } from '../../../src/plugins/agent-pi/manifest';
+import { PI_MODELS, piSelection, type PiModel } from '../../../src/plugins/agent-pi/models';
 import { PiAccounts } from './accounts';
 import { conversationFile, parsePiSession, sessionsDir } from './history';
 import { launchPi, PiLogin, type Launch, type Output } from './process';
@@ -16,6 +16,7 @@ interface Runner {
   ready: boolean;
   idle?: NodeJS.Timeout;
   boot?: NodeJS.Timeout;
+  catalog?: { key: string; promise: Promise<PiModel[]>; finish: (items?: PiModel[]) => void };
   steering: Map<string, (ok: boolean) => void>;
 }
 
@@ -48,6 +49,7 @@ const failures: Record<string, string> = {
   audio: '원음을 들으려면 GPT-6.3 Astra를 선택해 주세요.',
   extensions: 'Pi 도구를 불러오지 못했습니다. 설치된 mm 확장과 SDK 버전을 확인해 주세요.',
   model: '이 Pi 설치에서 선택한 구독 모델을 찾을 수 없습니다.',
+  effort: '선택한 모델에서 이 추론 모드를 쓸 수 없습니다. 모델 목록을 새로고침하고 다시 선택해 주세요.',
   login: 'Pi 구독 인증이 만료되었습니다. 계정 관리에서 이 프로필로 다시 로그인해 주세요.',
   subscription: '구독 정보가 바뀌었습니다. Pi 계정을 확인해 주세요.',
   limit: 'ChatGPT 구독 사용량 한도에 도달했습니다.',
@@ -65,6 +67,7 @@ function directory(input: string) {
 
 export class PiBridge {
   private readonly runners = new Map<string, Runner>();
+  private readonly catalogs = new Map<string, { at: number; items: PiModel[] }>();
   private readonly tabs = new Map<string, Tab>();
   readonly login: PiLogin;
 
@@ -85,6 +88,7 @@ export class PiBridge {
     try {
       if (this.login.pending || (id && this.busy(id))) return { ok: false, error: '이 계정의 작업이나 로그인이 진행 중입니다.' };
       const profile = id ? this.accounts.profile(id) : undefined;
+      if (id) this.catalogs.delete(id);
       const runner = id && this.runners.get(id);
       if (runner) this.stop(runner);
       return this.login.start(name, profile);
@@ -95,6 +99,45 @@ export class PiBridge {
 
   private busy(profileId: string) {
     return [...this.tabs.values()].some(tab => tab.active && tab.profileId === profileId);
+  }
+
+  // Restoring tabs does not start Pi or unlock the keychain. Only an explicit
+  // picker open/refresh performs discovery, shared across tabs of this account.
+  async models(id?: string, live = false, force = false): Promise<PiModel[]> {
+    if (!id) return PI_MODELS;
+    const profile = this.accounts.profile(id);
+    const cached = this.catalogs.get(id);
+    if (!live && !force) return cached?.items ?? PI_MODELS;
+    if (!force && cached && Date.now() - cached.at < 300_000) return cached.items;
+    if (this.login.activeProfile === id) throw Error(failures.busy);
+    const runner = this.runner(profile);
+    if (runner.catalog) return runner.catalog.promise;
+    const key = randomUUID();
+    let finish!: (items?: PiModel[]) => void;
+    const promise = new Promise<PiModel[]>((resolve, reject) => {
+      const timer = setTimeout(() => finish(), 15_000);
+      finish = items => {
+        if (runner.catalog?.key !== key) return;
+        clearTimeout(timer);
+        runner.catalog = undefined;
+        if (items) {
+          this.catalogs.set(id, { items, at: Date.now() });
+          resolve(items);
+        } else reject(Error('구독 모델 목록을 갱신하지 못했습니다.'));
+        this.scheduleIdle(runner);
+      };
+    });
+    runner.catalog = { key, promise, finish };
+    if (runner.ready) runner.child.send({ type: 'models', key });
+    return promise;
+  }
+
+  private scheduleIdle(runner: Runner) {
+    const id = runner.profile.id;
+    if (this.runners.get(id) !== runner || runner.catalog || this.busy(id)) return;
+    clearTimeout(runner.idle);
+    runner.idle = setTimeout(() => this.stop(runner), 60000);
+    runner.idle.unref();
   }
 
   private runner(profile: ChatProfile): Runner {
@@ -115,7 +158,10 @@ export class PiBridge {
       if (message.type === 'ready') {
         clearTimeout(runner.boot);
         runner.ready = true;
+        if (runner.catalog) child.send({ type: 'models', key: runner.catalog.key });
         for (const { active } of this.tabs.values()) if (active?.runner === runner) active.start?.();
+      } else if (message.type === 'models') {
+        if (runner.catalog?.key === message.key) runner.catalog.finish(message.items);
       } else if (message.type === 'save') {
         try {
           this.accounts.save(profile.label, message.credential, profile.id);
@@ -162,15 +208,13 @@ export class PiBridge {
     const cancelled = stopped || result === 'cancelled';
     const error = !cancelled && result ? failures[result] ?? failures.runtime : undefined;
     this.emit(sid, { type: 'done', tabSessionId: sid, exitCode: cancelled ? 130 : error ? 1 : 0, error });
-    if (!this.busy(tab.profileId) && this.runners.get(tab.profileId) === runner) {
-      runner.idle = setTimeout(() => this.stop(runner), 60000);
-      runner.idle.unref();
-    }
+    this.scheduleIdle(runner);
   }
 
   private stop(runner: Runner) {
     if (this.runners.get(runner.profile.id) !== runner) return;
     this.runners.delete(runner.profile.id);
+    runner.catalog?.finish();
     clearTimeout(runner.idle);
     clearTimeout(runner.boot);
     for (const resolve of runner.steering.values()) resolve(false);
@@ -221,8 +265,8 @@ export class PiBridge {
       const dir = sessionsDir(profile);
       const file = parsed || bound?.opened ? conversationFile(profile, id) : undefined;
       if (!file && /^\/compact(?:\s|$)/.test(req.prompt)) throw new Error(failures.compact);
-      const model = !req.model || req.model === 'default' ? PI_MODELS[0].value : req.model;
-      if (!PI_MODELS.some(item => item.value === model)) throw new Error(failures.model);
+      const { model: selected, effort } = piSelection(this.catalogs.get(profileId)?.items ?? PI_MODELS, req.model, req.effort);
+      const model = selected.value;
       const runner = this.runner(profile);
       const turn = randomUUID();
       const tab: Tab = bound ?? { cwd, profileId, conversationId, opened: !!parsed };
@@ -233,13 +277,14 @@ export class PiBridge {
         active.start = undefined;
         runner.child.send({
           type: 'run', turn, tab: sid, cwd, addDirs, prompt: req.prompt, images: req.images,
-          id, conversationId, dir, file, modelId: model, mode: req.mode, effort: req.effort || 'medium',
+          id, conversationId, dir, file, modelId: model, mode: req.mode, effort,
+          multiAgentEffort: selected.multiAgentEffort, persistentBudget: selected.persistentBudget,
         });
       };
       if (runner.ready) active.start();
       return { ok: true, turnId: turn };
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : failures.runtime };
+      return { ok: false, error: error instanceof Error ? failures[error.message] ?? error.message : failures.runtime };
     }
   }
 
@@ -278,12 +323,13 @@ export class PiBridge {
     tab.active?.cancelDone?.();
     this.tabs.delete(sid);
     const runner = this.runners.get(tab.profileId);
-    if (runner && !this.busy(tab.profileId)) this.stop(runner);
+    if (runner && !runner.catalog && !this.busy(tab.profileId)) this.stop(runner);
     else if (runner?.ready) runner.child.send({ type: 'release', tab: sid });
   }
 
   dispose() {
     this.login.cancel();
+    this.catalogs.clear();
     for (const tab of this.tabs.values()) {
       clearTimeout(tab.active?.stopped);
       tab.active?.cancelDone?.();

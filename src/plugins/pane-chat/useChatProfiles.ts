@@ -38,22 +38,36 @@ export function useChatProfiles(
   adapter: string | undefined, selected: string | undefined, cwd: string,
 ) {
   const result = useDirectory(s => adapter ? s[adapter] : undefined);
-  const [models, setModels] = useState<{ id: string; items: AgentModelOption[] }>();
+  const [models, setModels] = useState<{ key: string; items: AgentModelOption[] }>();
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelNotice, setModelNotice] = useState('');
   const [assets, setAssets] = useState<{ id: string; cwd: string; items: RuntimeAssetsProjection['assets'] }>();
-  const [revision, refresh] = useState(0);
+  const [request, setRequest] = useState<{ key: string; force: boolean }>();
   const [error, setError] = useState('');
   const profiles = result?.rows ?? [];
   const profile = profiles.find(p => p.id === selected);
   const id = profile?.id;
+  const key = adapter + ':' + id;
   useEffect(() => {
     setError('');
+    setModelNotice('');
+    setLoadingModels(false);
     if (!id) return;
     let live = true;
-    void ctx.rpc.invoke<AgentModelOption[]>(adapter + ':models.list', { profileId: id, force: revision > 0 })
-      .then(items => { if (live) setModels({ id, items }); })
-      .catch(() => { if (live) setError('이 계정의 모델 목록을 불러오지 못했습니다.'); });
+    const query = request?.key === key ? request : undefined;
+    setLoadingModels(true);
+    void ctx.rpc.invoke<AgentModelOption[]>(adapter + ':models.list', {
+      profileId: id, force: !!query?.force, ...(adapter === 'agent-pi' && { live: !!query }),
+    })
+      .then(items => { if (live) setModels({ key, items }); })
+      .catch(() => {
+        if (!live) return;
+        if (adapter === 'agent-pi') setModelNotice('구독 확인 실패 · 저장된 목록');
+        else setError('이 계정의 모델 목록을 불러오지 못했습니다.');
+      })
+      .finally(() => { if (live) setLoadingModels(false); });
     return () => { live = false; };
-  }, [id, ctx.rpc, revision, adapter]);
+  }, [id, key, ctx.rpc, request, adapter]);
 
   useEffect(() => {
     if (!id || adapter !== 'agent-codex') return;
@@ -67,8 +81,9 @@ export function useChatProfiles(
   return {
     profiles, current: profile,
     error: result?.error || error || (selected && result && !profile ? '기존 계정이나 프로필 경로를 확인해 주세요.' : ''),
-    models: id && models?.id === id ? models.items : undefined,
+    models: id && models?.key === key ? models.items : undefined,
+    loadingModels, modelNotice,
     assets: id && assets?.id === id && assets.cwd === cwd ? assets.items : undefined,
-    refresh: () => refresh(n => n + 1),
+    refresh: (force = true) => setRequest({ key, force }),
   };
 }

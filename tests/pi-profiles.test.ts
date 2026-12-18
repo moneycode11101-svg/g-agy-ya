@@ -192,6 +192,35 @@ test('three Pi profiles start on demand, isolate events and route steering, perm
   assert.equal(children[3].calls[0].tab, 'new');
 });
 
+test('Pi catalog is passive on restore and live results are scoped to a single profile and worker', async t => {
+  const { accounts, bridge, children, request } = fixture(t);
+  const a = accounts.save('alpha', subscription('a'));
+  const b = accounts.save('bravo', subscription('b'));
+  assert.ok((await bridge.models(a))[0].supportedEfforts.includes('persistent'));
+  assert.equal(children.length, 0);
+  const first = bridge.models(a, true);
+  const shared = bridge.models(a, true);
+  const second = bridge.models(b, true);
+  for (const child of children) child.output({ type: 'ready' });
+  assert.equal(children[0].calls.length, 1);
+  const items = [{ value: 'gpt-6.3-astra', supportedEfforts: ['low'], defaultEffort: 'low' }];
+  children[1].output({ type: 'models', key: children[0].calls[0].key, items });
+  children[0].output({ type: 'models', key: children[0].calls[0].key, items });
+  children[1].output({ type: 'models', key: children[1].calls[0].key, items: [{ ...items[0], supportedEfforts: ['medium'] }] });
+  assert.deepEqual(await first, items);
+  assert.deepEqual(await shared, items);
+  assert.deepEqual((await second)[0].supportedEfforts, ['medium']);
+  assert.deepEqual(await bridge.models(a, true), items);
+  assert.equal(children[0].calls.length, 1);
+  assert.equal((await bridge.send({ ...request(a, 'a'), effort: 'persistent' })).ok, false);
+  assert.equal((await bridge.send(request(b, 'b'))).ok, true);
+  assert.equal(children[1].calls[1].effort, 'medium');
+  const refresh = bridge.models(a, true, true);
+  children[0].emit('exit');
+  await assert.rejects(refresh);
+  assert.deepEqual(await bridge.models(a), items);
+});
+
 test('Pi resumes only the requested account and transcript, and refuses moved paths, links and foreign IDs', async t => {
   const { accounts, bridge, root, children, request } = fixture(t);
   const id = accounts.save('alpha', subscription('alpha'));

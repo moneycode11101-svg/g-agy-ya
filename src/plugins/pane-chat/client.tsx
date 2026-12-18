@@ -170,7 +170,8 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
     preferredEffort: adapterCfg.defaultEffort,
   });
   const model = resolved.model;
-  const effort = resolved.effort;
+  // The adapter-wide preview can be older than this account's catalog.
+  const effort = supportsProfiles(adapterId) && rawModel && rawEffort ? rawEffort : resolved.effort;
 
   const orchDefaults = getOrchestratorDefaults();
   const savedOrchPref = externalSessionId ? loadSessionOrchestrationPref(externalSessionId) : null;

@@ -2,11 +2,13 @@ import { fork, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import type { AgentEvent } from '../../../src/shared/types';
 import type { ChatProfile } from '../../../src/shared/chatProfiles';
+import type { PiModel } from '../../../src/plugins/agent-pi/models';
 import { type PiAccounts, type Subscription, privateDirectory } from './accounts';
 import { discoverPi, workerEnv } from './runtime';
 
 export type Output =
   | { type: 'ready' | 'failed' | 'callback_unavailable' }
+  | { type: 'models'; key: string; items?: PiModel[] }
   | { type: 'browser'; url: string }
   | { type: 'save'; credential: Subscription; key: string }
   | { type: 'steered'; key: string; ok: boolean }

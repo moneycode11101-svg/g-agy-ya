@@ -85,6 +85,7 @@ import {
   formatModelDisplayLabel,
   groupModelsIntoFamilies,
   resolveConcreteModelSelection,
+  TIER_KO as EFFORT_LABELS,
   type SlashCommandItem,
 } from './modelCatalog';
 import { selectHudQuotaView } from '../hud-token-bar/quotaModel';
@@ -98,15 +99,6 @@ interface MentionFileEntry {
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const EMPTY_QUEUE: QueuedPromptItem[] = [];
-
-const EFFORT_LABELS: Record<string, string> = {
-  low: '낮음',
-  medium: '보통',
-  high: '높음',
-  xhigh: '매우 높음',
-  max: '최대',
-  ultra: '울트라',
-};
 
 export const chatDrafts = new Map<string, {
   input: string;
@@ -219,6 +211,10 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   );
   const profileCatalog = profiled && (!!profileId || !externalSessionId);
   const availableModels = profileCatalog ? accounts.models ?? (isCodex ? FALLBACK_CODEX_MODELS : PI_MODELS) : sharedModels;
+  const pi = adapterId === 'agent-pi';
+  const piSelectionMissing = pi && !!accounts.models && !!state.model && state.model !== 'default' &&
+    !accounts.models.some(m => m.value === state.model &&
+      (!state.effort || state.effort === 'default' || m.supportedEfforts?.includes(state.effort)));
   const accountQuotaByAdapter = useChatSessionStore((s) => s.accountQuotaByAdapter);
   const legacyAgyQuota = useChatSessionStore((s) => s.accountQuota);
   const runtimeInfoByAdapter = useChatSessionStore((s) => s.runtimeInfoByAdapter);
@@ -867,6 +863,10 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       ctx.ui.toast('이 계정의 모델 목록을 확인 중입니다.', 'info');
       return;
     }
+    if (!isRunning && piSelectionMissing) {
+      ctx.ui.toast('현재 구독에서 사용할 모델과 추론 모드를 다시 선택해 주세요.', 'warn');
+      return;
+    }
     const ta = textareaRef.current;
 
     // Flush active macOS dictation / multi-word IME composition BEFORE reading `ta.value`
@@ -1176,7 +1176,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
         title: 'Codex · ' + (accounts.current?.label ?? '계정 확인 필요') }
     : combinedQuota;
 
-  const currentModelLabel = formatModelDisplayLabel(
+  const currentModelLabel = piSelectionMissing ? '모델 다시 선택' : formatModelDisplayLabel(
     state.model,
     availableModels,
     currentAdapter?.shortLabel || (adapterId === 'agent-claude' ? 'Claude' : adapterId === 'agent-codex' ? 'Codex' : 'agy')
@@ -1184,7 +1184,9 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const modelHasEmbeddedTier = Boolean(
     state.model && state.model !== 'default' && /-(low|medium|high|xhigh|max)$/i.test(state.model)
   );
-  const displayedEffort = activeModelFamily?.isEffortSubmenu
+  const displayedEffort = adapterId === 'agent-pi' && state.effort && state.effort !== 'default'
+    ? state.effort
+    : activeModelFamily?.isEffortSubmenu
     ? state.effort &&
       state.effort !== 'default' &&
       activeModelFamily.variants.some((v) => v.effort === state.effort)
@@ -1193,10 +1195,9 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     : !activeModelFamily && !modelHasEmbeddedTier && state.effort && state.effort !== 'default'
       ? state.effort
       : '';
-  const currentEffortSuffix = displayedEffort
+  const currentEffortSuffix = !piSelectionMissing && displayedEffort
     ? ` · ${EFFORT_LABELS[displayedEffort] || displayedEffort}`
     : '';
-  const pi = adapterId === 'agent-pi';
   const modes = pi ? PI_MODES : MODE_OPTIONS;
   const mode = pi && state.mode === 'turbo' ? 'accept-edits' : state.mode;
   const currentModeLabel = modes.find(m => m.value === mode)?.label || '실행 모드';
@@ -2371,6 +2372,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                       e.stopPropagation();
                       setModeMenuOpen(false);
                       setPlusMenuOpen(false);
+                      if (!modelMenuOpen && pi && profileId) accounts.refresh(false);
                       setModelMenuOpen((prev) => {
                         const next = !prev;
                         if (next) {
@@ -2401,7 +2403,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     modelFamilies={modelFamilies}
                     currentModel={state.model}
                     currentEffort={state.effort}
-                    refreshingModels={refreshingModels}
+                    refreshingModels={refreshingModels || accounts.loadingModels}
+                    modelNotice={pi ? !profileId ? '계정 선택 전 · 기본 목록' : accounts.modelNotice : undefined}
                     onRefreshModels={() => void handleRefreshModels()}
                     onSelectModel={requestSwitchModel}
                     quotaBuckets={hudQuotaView.buckets}

@@ -6,8 +6,9 @@ import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { PiUsage } from './usage.ts';
+import { isSubscriptionModel, loadSubscriptionModels, provider } from './catalog.mjs';
+import { createClock, createReview, modeInstructions, reasoningPayload, reasoningPlan } from './reasoning.mjs';
 
-const provider = 'openai-codex';
 const readonly = ['read', 'ls', 'grep', 'find'];
 const editing = ['edit', 'write'];
 const media = ['video_read', 'audio_read'];
@@ -142,13 +143,25 @@ export function prepareInput(message, options, mediaEntry) {
 }
 
 export async function openChat(sdk, modelRuntime, options, approve, emit) {
-  const { cwd, agentDir, id, dir, file, mediaEntry, modelId, effort, mode, addDirs } = options;
+  const { cwd, agentDir, id, dir, file, mediaEntry, modelId, mode, addDirs } = options;
   const model = modelRuntime.getModel(provider, modelId);
-  if (model?.provider !== provider || model.api !== 'openai-codex-responses' ||
-      model.baseUrl !== 'https://chatgpt.com/backend-api') throw Error('model');
+  if (!isSubscriptionModel(model) || model.id !== modelId) throw Error('model');
+  const plan = reasoningPlan(model, options);
+  const clock = plan.budget && createClock(plan.budget);
+  const usage = new PiUsage(options.conversationId);
+  const sessionManager = file ? sdk.SessionManager.open(file, dir) : sdk.SessionManager.create(cwd, dir, { id });
+  if (sessionManager.getSessionId() !== id || sessionManager.getCwd() !== cwd) throw Error('workspace');
+  const review = plan.reviewers && createReview(modelRuntime, model, plan, result => {
+    const customType = 'desk.pi.review';
+    const data = { usage: result };
+    sessionManager.appendCustomEntry(customType, data);
+    const metrics = usage.record({ type: 'custom', customType, data });
+    if (metrics) emit({ type: 'metrics', metrics });
+  });
+  const modeTools = clock?.tools ?? (review ? [review.tool] : []);
   const settingsManager = sdk.SettingsManager.inMemory({ transport: 'auto', cacheWarming: 'off', retry: { enabled: false } });
   const roots = [cwd, ...addDirs];
-  const tools = [...readonly];
+  const tools = [...readonly, ...modeTools.map(tool => tool.name)];
   if (mediaEntry) tools.push('video_read', ...(modelId === 'gpt-6.3-astra' ? ['audio_read'] : []));
   if (['auto', 'turbo', 'accept-edits'].includes(mode)) tools.push(...editing, 'bash');
   const resourceLoader = new sdk.DefaultResourceLoader({
@@ -158,8 +171,20 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
       'Respect the user’s language and scope. Ask before destructive actions. Working directory: ' + cwd +
       (mode === 'plan' ? '\nPlan only. Do not modify anything.' : ''),
     extensionFactories: [pi => {
-      if (mediaEntry) pi.on('before_provider_request', event => trimDuplicateMedia(event.payload));
+      for (const tool of modeTools) pi.registerTool(tool);
+      pi.on('before_agent_start', event => {
+        clock?.begin();
+        review?.begin();
+        const extra = modeInstructions(plan);
+        if (extra) return { systemPrompt: event.systemPrompt + '\n\n' + extra };
+      });
+      pi.on('before_provider_request', event => {
+        const payload = mediaEntry ? trimDuplicateMedia(event.payload) : event.payload;
+        if (payload?.model !== modelId || !Array.isArray(payload.input)) return payload;
+        return reasoningPayload(payload, plan, clock);
+      });
       pi.on('tool_call', async event => {
+        if (modeTools.some(tool => tool.name === event.toolName)) return;
         try {
           const action = toolPolicy(roots, mode, event.toolName, event.input);
           if (action === 'allow' || (action === 'ask' && await approve(event))) return;
@@ -170,17 +195,15 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   });
   await resourceLoader.reload();
   if (resourceLoader.getExtensions().errors.length) throw Error('extensions');
-  const sessionManager = file ? sdk.SessionManager.open(file, dir) : sdk.SessionManager.create(cwd, dir, { id });
-  if (sessionManager.getSessionId() !== id || sessionManager.getCwd() !== cwd) throw Error('workspace');
   const { session } = await sdk.createAgentSession({
-    cwd, agentDir, modelRuntime, model, thinkingLevel: effort, resourceLoader, sessionManager, settingsManager, tools,
+    cwd, agentDir, modelRuntime, model, thinkingLevel: plan.thinkingLevel, resourceLoader, sessionManager, settingsManager, tools,
   });
   try {
     await session.bindExtensions({});
     session.setActiveToolsByName(tools);
     const active = session.getActiveToolNames();
     if (tools.some(name => !active.includes(name)) || active.some(name => !tools.includes(name))) throw Error('extensions');
-    const usage = new PiUsage(options.conversationId);
+    if (session.thinkingLevel !== plan.thinkingLevel) throw Error('effort');
     if (file) for (const row of sessionManager.getBranch()) usage.record(row);
     const { enabled, reserveTokens } = settingsManager.getCompactionSettings(model);
     const limits = { size: model.contextWindow, reserve: reserveTokens, enabled, model: modelId };
@@ -223,7 +246,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         emit({ type: 'turn_state', phase: success ? 'compacted' : event.willRetry ? 'retrying' : 'idle' });
       }
     });
-    return session;
+    return { session, clock };
   } catch (error) {
     session.dispose();
     throw error;
@@ -265,6 +288,7 @@ function startWorker() {
   const agentDir = process.env.PI_CODING_AGENT_DIR;
   let sdk;
   let runtime;
+  let store;
   let mediaEntry;
   const save = credential => new Promise((resolve, reject) => {
     const key = randomUUID();
@@ -274,8 +298,9 @@ function startWorker() {
   const init = async message => {
     sdk = await import(pathToFileURL(message.sdk).href);
     mediaEntry = message.media;
+    store = credentials(message.credential, save);
     runtime = await sdk.ModelRuntime.create({
-      credentials: credentials(message.credential, save), modelsPath: null,
+      credentials: store, modelsPath: null,
       allowModelNetwork: false, refreshOnCreate: false,
     });
     if (message.login) await login(runtime, send);
@@ -302,13 +327,14 @@ function startWorker() {
       if (/^\/compact(?:\s|$)/.test(prompt) && images?.length) throw Error('compact');
       current.prepare = value => prepareInput(value, options, mediaEntry);
       const input = current.prepare(message);
-      const key = JSON.stringify([options.id, options.cwd, options.addDirs, options.mode, options.modelId, options.effort]);
+      const key = JSON.stringify([options.id, options.cwd, options.addDirs, options.mode, options.modelId,
+        options.effort, options.multiAgentEffort, options.persistentBudget]);
       const cached = sessions.get(tab);
       if (cached && cached.key !== key) release(tab);
       if (!sessions.has(tab)) {
-        const session = await openChat(sdk, runtime, { ...options, agentDir, mediaEntry },
+        const chat = await openChat(sdk, runtime, { ...options, agentDir, mediaEntry },
           event => turns.get(tab)?.approve(event) ?? false, event => turns.get(tab)?.emit(event));
-        sessions.set(tab, { key, session });
+        sessions.set(tab, { key, ...chat });
       }
       const entry = sessions.get(tab);
       clearTimeout(entry.timeout);
@@ -333,7 +359,7 @@ function startWorker() {
           /429|usage_limit|rate limit/i.test(last.errorMessage) ? 'limit' : 'provider';
       }
     } catch (error) {
-      result = ['model', 'compact', 'image', 'attachment', 'audio', 'media', 'workspace', 'extensions', 'subscription'].includes(error?.message) ? error.message : 'runtime';
+      result = ['model', 'effort', 'compact', 'image', 'attachment', 'audio', 'media', 'workspace', 'extensions', 'subscription'].includes(error?.message) ? error.message : 'runtime';
     } finally {
       const entry = sessions.get(tab);
       if (current.cancelled || result) release(tab);
@@ -346,6 +372,10 @@ function startWorker() {
   process.on('message', message => {
     const current = turns.get(message.tab);
     if (message.type === 'init') init(message).catch(() => send({ type: 'failed' }));
+    if (message.type === 'models') {
+      const reply = items => send({ type: 'models', key: message.key, items });
+      void loadSubscriptionModels(runtime, store).then(reply, () => reply());
+    }
     if (message.type === 'saved') {
       const pending = writes.get(message.key);
       writes.delete(message.key);
@@ -363,7 +393,10 @@ function startWorker() {
       Promise.resolve().then(() => {
         const input = current.prepare(message);
         return current.session.steer(input.prompt, input.images);
-      }).then(() => reply(true), () => reply(false));
+      }).then(() => {
+        if (turns.get(message.tab) === current) sessions.get(message.tab)?.clock?.wake();
+        reply(true);
+      }, () => reply(false));
     }
     if (message.type === 'answer') {
       current?.pending.get(message.requestId)?.(message.allow);

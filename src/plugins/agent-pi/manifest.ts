@@ -1,13 +1,8 @@
 import { BUILTIN_PLUGIN_IDS, KERNEL_API_VERSION, type PluginManifest } from '../../kernel/shared/types';
-import type { AgentModelOption, ClientAgentAdapterDescriptor } from '../../shared/agentProtocol';
+import type { ClientAgentAdapterDescriptor } from '../../shared/agentProtocol';
+import { PI_MODELS } from './models';
 
-export const PI_MODELS: AgentModelOption[] = [
-  { value: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', isDefault: true },
-  { value: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' },
-  { value: 'gpt-6.2-astra', label: 'GPT-6.2 Astra' },
-].map(model => ({
-  ...model, supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'medium',
-}));
+export { PI_MODELS };
 
 export const PI_ADAPTER: ClientAgentAdapterDescriptor = {
   id: BUILTIN_PLUGIN_IDS.AGENT_PI,
