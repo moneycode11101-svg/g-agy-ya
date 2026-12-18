@@ -40,13 +40,16 @@ import { useContextMenuStore, type ContextMenuItem } from '../store/contextMenuS
 interface PaneGroupViewProps {
   group: PaneGroupRecord;
   focused: boolean;
+  top?: boolean;
+  start?: React.ReactNode;
+  end?: React.ReactNode;
 }
 
 type DropZone = SplitDirection | 'center' | null;
 
 const actionButton = 'h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors';
 
-export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) => {
+export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, top, start, end }) => {
   const sidebarOpen = useLayoutStore((s) => s.sidebarOpen);
   const layout = useLayoutStore((s) => s.layout);
   const groups = useLayoutStore((s) => s.groups);
@@ -525,10 +528,11 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
           setDraggedTab(null);
           setTabDropTargetId(null);
         }}
-        className="h-9 shrink-0 px-1.5 border-b flex items-center justify-between gap-1 select-none"
+        className={`${top ? 'h-11 app-drag' : 'h-9'} shrink-0 px-1.5 border-b flex items-center justify-between gap-1 select-none`}
         style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}
         data-desk-slot="pane.header.action"
       >
+        {start}
         {/* 좌측: 탭 목록 + '+' 동적 옴니박스 피커 */}
         <div className="flex items-center gap-0.5 min-w-0 flex-1">
           <div
@@ -537,7 +541,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
             aria-label="패인 탭"
             data-fade-start={fadeStart}
             data-fade-end={fadeEnd}
-            className="desk-tab-strip flex items-center gap-0.5 min-w-0 p-0.5"
+            className="desk-tab-strip app-no-drag flex items-center gap-0.5 min-w-0 p-0.5"
           >
             {group.tabs.map((tab, idx) => {
               const isActive = tab.id === activeTab?.id;
@@ -688,7 +692,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
           </div>
 
           {/* '+' 동적 새 탭 옴니박스 피커 */}
-          <div className="relative shrink-0 ml-0.5">
+          <div className="relative shrink-0 ml-0.5 app-no-drag">
             <button
               ref={plusBtnRef}
               type="button"
@@ -715,7 +719,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
               title="전체 탭"
               aria-label={`전체 탭 ${group.tabs.length}개`}
               aria-expanded={picker === 'tabs'}
-              className="h-7 px-1.5 inline-flex items-center gap-0.5 rounded-md text-[11px] num text-[var(--muted)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)] cursor-pointer transition-colors shrink-0"
+              className="app-no-drag h-7 px-1.5 inline-flex items-center gap-0.5 rounded-md text-[11px] num text-[var(--muted)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)] cursor-pointer transition-colors shrink-0"
               onClick={() => {
                 setPickerQuery('');
                 setPicker(picker === 'tabs' ? null : 'tabs');
@@ -891,7 +895,8 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused }) 
           )}
         </div>
 
-        <div className="flex items-center gap-0.5 shrink-0 pl-1">
+        <div className="flex items-center app-no-drag gap-0.5 shrink-0 pl-1">
+          {end}
           <SlotOutlet slotId="pane.header.action" groupId={group.id} tab={activeTab} compactError />
           <button
             type="button"

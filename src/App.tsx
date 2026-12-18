@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Folder, PanelLeft, RotateCcw, ShieldAlert } from 'lucide-react';
+import { PanelLeft, RotateCcw, ShieldAlert } from 'lucide-react';
 import { GlobalContextMenu } from './components/ContextMenu';
 import { SplitTree } from './components/SplitTree';
 import {
@@ -60,7 +60,6 @@ export const App: React.FC = () => {
   const layout = useLayoutStore((s) => s.layout);
   const groups = useLayoutStore((s) => s.groups);
   const sidebarOpen = useLayoutStore((s) => s.sidebarOpen);
-  const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
   const resetLayout = useLayoutStore((s) => s.resetLayout);
   const sidebarEntries = useSlotRegistry((s) => s.bySlot['sidebar.section']);
@@ -155,18 +154,28 @@ export const App: React.FC = () => {
   const isMac = bridge ? bridge.env.platform === 'darwin' : navigator.platform.toLowerCase().includes('mac');
   const isSafeMode = Boolean(bridge?.env.safeMode);
 
-  const focusedGrp = groups[focusedGroupId];
-  const focusedTab = focusedGrp?.tabs.find((t) => t.id === focusedGrp.activeTabId) || focusedGrp?.tabs[0];
-  const rawProjectLabel = (
-    typeof focusedTab?.state?.projectLabel === 'string' && focusedTab.state.projectLabel
-      ? focusedTab.state.projectLabel
-      : typeof focusedTab?.state?.cwd === 'string' && focusedTab.state.cwd
-        ? focusedTab.state.cwd.split('/').filter(Boolean).pop() || 'Home'
-        : '제제이야'
-  ).normalize('NFC');
   const splitCount = Object.keys(groups).length;
   const hasSidebarSections = (sidebarEntries?.length || 0) > 0;
   const showSidebar = sidebarOpen && hasSidebarSections;
+  const windowButtons = (
+    <div className="flex items-center h-full shrink-0" style={{ paddingLeft: isMac ? 78 : 6 }}>
+      <div className="flex items-center app-no-drag">
+        {hasSidebarSections && <button type="button" onClick={toggleSidebar}
+          className="grid size-7 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-active)] cursor-pointer"
+          aria-label="사이드바 토글" title="사이드바 토글 (⌘B)"><PanelLeft size={15} /></button>}
+        <SlotOutlet slotId="titlebar.actions" zone="left" compactError />
+      </div>
+    </div>
+  );
+  const windowActions = (
+    <div className="flex items-center app-no-drag gap-0.5 shrink-0 empty:hidden">
+      <SlotOutlet slotId="titlebar.actions" zone="center" compactError />
+      <SlotOutlet slotId="titlebar.actions" zone="right" compactError />
+      {splitCount > 1 && <button type="button" onClick={() => void resetLayout()}
+        className="grid size-7 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-active)] cursor-pointer"
+        title="단일 화면으로 복귀"><RotateCcw size={14} /></button>}
+    </div>
+  );
 
   return (
     <div
@@ -178,6 +187,7 @@ export const App: React.FC = () => {
         <div
           className="h-8 shrink-0 px-3 border-b flex items-center justify-between gap-2 text-[12px]"
           style={{
+            paddingLeft: isMac ? '84px' : undefined,
             background: 'color-mix(in srgb, var(--warn) 14%, var(--card))',
             borderColor: 'color-mix(in srgb, var(--warn) 40%, var(--border))',
             color: 'var(--fg)',
@@ -241,66 +251,6 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Zero-Feature 44px 단일 미니멀 타이틀바 (모든 기능 버튼은 `titlebar.actions` 슬롯에서 주입) */}
-      <header
-        className="h-11 shrink-0 flex items-center select-none app-drag border-b"
-        style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
-      >
-        <div
-          className={`h-full flex items-center justify-between px-3 shrink-0 transition-all ${
-            showSidebar ? 'w-[260px] border-r' : 'w-auto'
-          }`}
-          style={{
-            background: showSidebar ? 'var(--sidebar)' : 'var(--bg)',
-            borderColor: 'var(--border)',
-            paddingLeft: isMac ? '78px' : '12px',
-          }}
-        >
-          <div className="flex items-center gap-1 app-no-drag">
-            {hasSidebarSections && (
-              <button
-                type="button"
-                onClick={toggleSidebar}
-                className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
-                style={{ color: 'var(--muted)' }}
-                title="사이드바 토글 (⌘B)"
-              >
-                <PanelLeft size={15} />
-              </button>
-            )}
-            <SlotOutlet slotId="titlebar.actions" zone="left" compactError />
-          </div>
-          {showSidebar && <span className="text-[13px] font-semibold tracking-tight px-2">제제이야</span>}
-        </div>
-
-        <div className="flex-1 min-w-0 px-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-1.5 text-[13px] min-w-0">
-            <Folder size={14} className="shrink-0 text-[var(--muted)]" />
-            <span className="min-w-0 truncate font-medium" title={typeof focusedTab?.state?.cwd === 'string' ? focusedTab.state.cwd : rawProjectLabel}>
-              {rawProjectLabel}
-            </span>
-            <div className="app-no-drag flex items-center gap-1 shrink-0 empty:hidden">
-              <SlotOutlet slotId="titlebar.actions" zone="center" compactError />
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1 app-no-drag shrink-0">
-            <SlotOutlet slotId="titlebar.actions" zone="right" compactError />
-            {splitCount > 1 && (
-              <button
-                type="button"
-                onClick={() => void resetLayout()}
-                className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface)] cursor-pointer transition-colors"
-                style={{ color: 'var(--muted)' }}
-                title="단일 화면으로 복귀"
-              >
-                <RotateCcw size={14} />
-              </button>
-            )}
-          </div>
-        </div>
-      </header>
-
       {/* 바디: 빈 사이드바 슬롯 컨테이너 + Data-Agnostic 분할 트리 */}
       <div className="flex-1 min-h-0 flex">
         {showSidebar && (
@@ -309,6 +259,10 @@ export const App: React.FC = () => {
             style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}
             data-desk-slot="sidebar.section"
           >
+            <header className="h-11 app-drag shrink-0 flex items-center pr-4 justify-between">
+              {windowButtons}
+              <span className="text-[13px] font-semibold tracking-tight">제제이야</span>
+            </header>
             <div className="empty:hidden px-2.5 pt-2 pb-1.5 shrink-0">
               <SlotOutlet slotId="sidebar.section" zone="top" />
             </div>
@@ -323,7 +277,7 @@ export const App: React.FC = () => {
 
         <main className="flex-1 min-w-0 min-h-0 flex">
           {bootPhase === 'hydrated' ? (
-            <SplitTree node={layout} />
+            <SplitTree node={layout} top start={!showSidebar && windowButtons} end={windowActions} />
           ) : (
             <div className="flex-1 flex items-center justify-center text-[12px]" style={{ color: 'var(--muted)' }}>
               워크스페이스 커널 준비 중...

@@ -4,9 +4,12 @@ import { PaneGroupView } from './PaneGroupView';
 
 interface SplitTreeProps {
   node: LayoutNode;
+  top?: boolean;
+  start?: React.ReactNode;
+  end?: React.ReactNode;
 }
 
-export const SplitTree: React.FC<SplitTreeProps> = ({ node }) => {
+export const SplitTree: React.FC<SplitTreeProps> = ({ node, top, start, end }) => {
   const groups = useLayoutStore((s) => s.groups);
   const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
   const setSplitRatio = useLayoutStore((s) => s.setSplitRatio);
@@ -17,7 +20,7 @@ export const SplitTree: React.FC<SplitTreeProps> = ({ node }) => {
   if (node.type === 'leaf') {
     const group = groups[node.groupId];
     if (!group) return null;
-    return <PaneGroupView group={group} focused={focusedGroupId === group.id} />;
+    return <PaneGroupView top={top} start={start} end={end} group={group} focused={focusedGroupId === group.id} />;
   }
 
   const handleMouseDown = (e: React.MouseEvent) => {
@@ -56,14 +59,14 @@ export const SplitTree: React.FC<SplitTreeProps> = ({ node }) => {
       className={`flex-1 min-w-0 min-h-0 flex ${node.dir === 'h' ? 'flex-row' : 'flex-col'}`}
     >
       <div className="min-w-0 min-h-0 flex" style={{ flex: `${node.ratio} 1 0%` }}>
-        <SplitTree node={node.a} />
+        <SplitTree node={node.a} top={top} start={start} end={node.dir === 'v' && end} />
       </div>
       <div
         onMouseDown={handleMouseDown}
         className={`${node.dir === 'h' ? 'split-handle-h' : 'split-handle-v'} ${dragging ? 'dragging' : ''}`}
       />
       <div className="min-w-0 min-h-0 flex" style={{ flex: `${1 - node.ratio} 1 0%` }}>
-        <SplitTree node={node.b} />
+        <SplitTree node={node.b} top={top && node.dir === 'h'} end={node.dir === 'h' && end} />
       </div>
     </div>
   );

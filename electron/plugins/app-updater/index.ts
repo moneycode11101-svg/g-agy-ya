@@ -1,4 +1,5 @@
-import { app, shell } from 'electron';
+import { app, BrowserWindow, shell } from 'electron';
+import { planPatch, applyPatch, type GitPatch, type Git } from './gitPatch';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -10,6 +11,7 @@ import {
   APP_UPDATER_BUS,
   APP_UPDATER_RPC,
   compareCounts,
+  canPrepareAutomatically,
   manualUpdateReason,
   type AppUpdaterConfig,
   type AppUpdaterStateSnapshot,
@@ -20,7 +22,7 @@ import {
 const DEFAULT_REPO_SLUG = 'moneycode11101-svg/g-agy-ya';
 const DEFAULT_BRANCH = 'main';
 const SAFE_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const SAFE_BRANCH_RE = /^[A-Za-z0-9_./-]+$/;
+const SAFE_BRANCH_RE = /^(?!.*\.\.)[\w][A-Za-z0-9_./-]*$/;
 
 function resolveRepoRoot(): string {
   const candidates = [
@@ -58,7 +60,7 @@ function computeBuildFingerprint(repoRoot: string): string | null {
     const webIndexPath = path.join(repoRoot, 'dist', 'index.html');
     const hasMain = fs.existsSync(mainCjsPath);
     const hasWeb = fs.existsSync(webIndexPath);
-    if (!hasMain && !hasWeb) return null;
+    if (!hasMain || !hasWeb || !fs.existsSync(preloadCjsPath)) return null;
 
     const hash = crypto.createHash('sha1');
     if (hasMain) {
@@ -202,6 +204,7 @@ function sanitizeConfig(raw: Partial<AppUpdaterConfig>): AppUpdaterConfig {
       : 60;
   return {
     autoCheckOnStart: raw.autoCheckOnStart !== false,
+    autoPrepare: raw.autoPrepare !== false,
     checkIntervalMinutes: interval,
     repoSlug: slug,
     branch,
@@ -211,6 +214,9 @@ function sanitizeConfig(raw: Partial<AppUpdaterConfig>): AppUpdaterConfig {
 export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
   activate(ctx) {
     const repoRoot = resolveRepoRoot();
+    const git: Git = (args, timeout) => runCmd('git', args, repoRoot, timeout);
+    let pending: GitPatch | null = null;
+    let autoAttempt: string | null = null;
     const isGitRepo = fs.existsSync(path.join(repoRoot, '.git'));
     const initialCfg = sanitizeConfig(ctx.config.get());
     const bootBuildFingerprint = computeBuildFingerprint(repoRoot);
@@ -250,6 +256,10 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
     let offWindowFocus: Disposer | null = null;
 
     const emitState = (patch: Partial<AppUpdaterStateSnapshot>) => {
+      if (patch.updateSource !== undefined && patch.updateSource !== 'remote') {
+        pending = null;
+        state = { ...state, canMerge: false, manualReason: undefined, targetBranch: undefined, localOnlyCount: 0 };
+      }
       state = { ...state, ...patch };
       if (!disposed) {
         ctx.bus.publish(APP_UPDATER_BUS.STATE_UPDATED, state);
@@ -262,7 +272,6 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
       setTimeout(() => {
         app.relaunch();
         app.quit();
-        setTimeout(() => app.exit(0), 2500);
       }, 80);
     };
 
@@ -309,11 +318,12 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
             const [headRes, branchRes, dirtyRes] = await Promise.all([
               runCmd('git', ['rev-parse', 'HEAD'], repoRoot, 4_000),
               runCmd('git', ['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, 4_000),
-              runCmd('git', ['status', '--porcelain', '--untracked-files=no'], repoRoot, 4_000),
+              runCmd('git', ['status', '--porcelain', '--untracked-files=normal'], repoRoot, 4_000),
             ]);
             if (headRes.ok) headFullSha = headRes.stdout.trim();
             if (branchRes.ok) currentBranch = branchRes.stdout.trim();
-            if (dirtyRes.ok) dirtyWorkingTree = dirtyRes.stdout.trim().length > 0;
+            dirtyWorkingTree = !dirtyRes.ok || dirtyRes.stdout.trim().length > 0;
+            if (applying || disposed || state.status === 'updating') return false;
           }
 
           const headShortSha = headFullSha ? headFullSha.slice(0, 7) : state.currentSha;
@@ -508,21 +518,22 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
             const [headRes, branchRes, dirtyRes] = await Promise.all([
               runCmd('git', ['rev-parse', 'HEAD'], repoRoot, 5_000),
               runCmd('git', ['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, 5_000),
-              runCmd('git', ['status', '--porcelain', '--untracked-files=no'], repoRoot, 5_000),
+              runCmd('git', ['status', '--porcelain', '--untracked-files=normal'], repoRoot, 5_000),
             ]);
 
             const localFullSha = headRes.ok ? headRes.stdout.trim() : '';
             if (localFullSha && !bootFullSha) bootFullSha = localFullSha;
             const currentSha = localFullSha ? localFullSha.slice(0, 7) : null;
             const currentBranch = branchRes.ok ? branchRes.stdout.trim() : null;
-            const dirtyWorkingTree = dirtyRes.ok ? dirtyRes.stdout.trim().length > 0 : false;
+            const dirtyWorkingTree = !dirtyRes.ok || dirtyRes.stdout.trim().length > 0;
+            pending = null;
 
             const fetchRes = await runCmd('git', ['fetch', 'origin', cfg.branch, '--quiet'], repoRoot, 14_000);
             if (fetchRes.ok) {
-              const targetRef = `origin/${cfg.branch}`;
+              const targetRef = 'refs/remotes/origin/' + cfg.branch;
               const [countRes, remoteShaRes, logRes] = await Promise.all([
                 runCmd('git', ['rev-list', '--left-right', '--count', `HEAD...${targetRef}`], repoRoot, 5_000),
-                runCmd('git', ['rev-parse', '--short', targetRef], repoRoot, 5_000),
+                runCmd('git', ['rev-parse', targetRef], repoRoot, 5_000),
                 runCmd(
                   'git',
                   ['log', `HEAD..${targetRef}`, '--pretty=format:%h%x1f%s%x1f%cr', '--max-count=10'],
@@ -532,7 +543,12 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
               ]);
 
               const { aheadCount, localOnlyCount } = compareCounts(countRes.ok ? countRes.stdout : '');
-              const remoteSha = remoteShaRes.ok ? remoteShaRes.stdout.trim() : null;
+              const remoteFull = remoteShaRes.ok ? remoteShaRes.stdout.trim() : '';
+              const remoteSha = remoteFull.slice(0, 7) || null;
+              if (aheadCount > 0 && currentBranch === cfg.branch && !dirtyWorkingTree) {
+                pending = await planPatch(git, cfg.branch, localFullSha, remoteFull, localOnlyCount > 0, cfg.repoSlug);
+              }
+              if (applying || disposed) return state;
               const commits = logRes.ok ? parseGitLogLines(logRes.stdout) : [];
 
               if (aheadCount === 0 && hadLocalCommit) {
@@ -544,7 +560,10 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
                 mode: 'git',
                 status: aheadCount > 0 ? 'update-available' : 'up-to-date',
                 updateSource: aheadCount > 0 ? 'remote' : null,
-                updateKey: aheadCount > 0 ? `remote:${remoteSha || aheadCount}` : null,
+                updateKey: aheadCount > 0 ? 'remote:' + localFullSha + ':' + remoteFull : null,
+                canMerge: pending?.merge && !pending.manualReason,
+                manualReason: pending?.manualReason,
+                targetBranch: cfg.branch,
                 currentVersion,
                 currentBranch,
                 currentSha,
@@ -557,6 +576,11 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
                 error: null,
                 lastCheckedAt: new Date().toISOString(),
               });
+              if (!manual && pending?.canAutoPrepare && canPrepareAutomatically(state, cfg.autoPrepare)
+                && state.updateKey && state.updateKey !== autoAttempt && state.updateKey !== state.dismissedRemoteKey && !disposed) {
+                autoAttempt = state.updateKey;
+                await applyGitUpdate({ expectedKey: state.updateKey });
+              }
               return state;
             }
 
@@ -577,6 +601,8 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
                   currentBranch,
                   currentSha,
                   remoteSha: cmp.remoteSha,
+                  targetBranch: cfg.branch, canMerge: false,
+                  manualReason: '원격 정보만 확인됐습니다. Git 연결을 확인하고 다시 확인을 누르세요.',
                   aheadCount: cmp.aheadCount,
                   localOnlyCount: cmp.localOnlyCount,
                   commits: cmp.commits,
@@ -672,21 +698,22 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
       return inFlightCheck;
     };
 
-    const applyGitUpdate = async (opts?: { autoRelaunch?: boolean }): Promise<{ ok: boolean; error?: string }> => {
-      if (applying) return { ok: false, error: '이미 업데이트가 진행 중입니다.' };
-      if (state.status === 'ready-to-restart') {
-        relaunchApp();
-        return { ok: true };
+    type Apply = { expectedKey?: string; confirmedMerge?: boolean };
+    const applyGitUpdate = async (opts: Apply): Promise<{ ok: boolean; error?: string }> => {
+      if (applying || disposed) return { ok: false, error: '업데이트 상태를 다시 확인하세요.' };
+      if (state.status !== 'update-available' || !state.updateKey || opts.expectedKey !== state.updateKey) {
+        return { ok: false, error: '패치가 바뀌었습니다. 다시 확인하세요.' };
       }
       if (!isGitRepo) {
         await shell.openExternal(state.releaseUrl);
         return { ok: true };
       }
-
-      const cfg = getCfg();
       const reason = manualUpdateReason(state);
       if (reason) return { ok: false, error: reason };
       const isLocalCommitOnly = state.updateSource === 'local-commit';
+      const plan = pending;
+      const cfg = getCfg();
+      const targetKey = state.updateKey;
       applying = true;
       const setStage = (applyStage: UpdateApplyStage, progressText: string) => {
         emitState({
@@ -699,39 +726,23 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
 
       try {
         let diffBaseSha = bootFullSha || '';
-
         if (!isLocalCommitOnly) {
-          // Safety guard 1: never clobber dirty tracked edits when pulling remote
-          const dirtyRes = await runCmd('git', ['status', '--porcelain', '--untracked-files=no'], repoRoot, 5_000);
-          if (dirtyRes.ok && dirtyRes.stdout.trim().length > 0) {
-            const msg =
-              '로컬에 커밋되지 않은 수정사항이 있어 자동 업데이트를 중단했습니다. 변경사항을 정리한 뒤 다시 시도하세요.';
-            emitState({ status: 'error', dirtyWorkingTree: true, applyStage: null, progressText: null, error: msg });
-            return { ok: false, error: msg };
+          if (!plan || plan.branch !== cfg.branch) throw Error('패치 대상을 다시 확인하세요.');
+          setStage('pulling', plan.merge ? '기존 커밋을 보존하며 병합 중…' : '확인한 패치를 적용하는 중…');
+          await applyPatch(git, plan, !!opts.confirmedMerge);
+          diffBaseSha ||= plan.base;
+          if (plan.docsOnly && diffBaseSha === plan.base) {
+            bootFullSha = plan.merge ? (await git(['rev-parse', 'HEAD'])).stdout.trim() : plan.target;
+            emitState({ status: 'up-to-date', updateSource: null, updateKey: null, currentSha: bootFullSha.slice(0, 7),
+              remoteSha: plan.target.slice(0, 7), aheadCount: 0, commits: [], applyStage: null,
+              progressText: '문서 패치를 적용했습니다. 다시 시작할 필요가 없습니다.', error: null, lastCheckedAt: new Date().toISOString() });
+            return { ok: true };
           }
-
-          // Safety guard 2: only fast-forward when on the tracked branch
-          const branchRes = await runCmd('git', ['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, 5_000);
-          const curBranch = branchRes.ok ? branchRes.stdout.trim() : '';
-          if (curBranch !== cfg.branch) {
-            const msg = `현재 "${curBranch || 'detached'}" 브랜치에 있습니다. "${cfg.branch}" 브랜치로 전환한 뒤 업데이트해 주세요.`;
-            emitState({ status: 'error', currentBranch: curBranch || null, applyStage: null, progressText: null, error: msg });
-            return { ok: false, error: msg };
-          }
-
-          const prevHeadRes = await runCmd('git', ['rev-parse', 'HEAD'], repoRoot, 5_000);
-          diffBaseSha = prevHeadRes.ok ? prevHeadRes.stdout.trim() : '';
-
-          setStage('fetching', '최신 패치를 가져오는 중 (git fetch)…');
-          const fetchRes = await runCmd('git', ['fetch', 'origin', cfg.branch, '--quiet'], repoRoot, 20_000);
-          if (!fetchRes.ok) {
-            throw new Error(fetchRes.error || 'git fetch 실패');
-          }
-
-          setStage('pulling', '새 패치를 적용하는 중 (git pull --ff-only)…');
-          const pullRes = await runCmd('git', ['pull', '--ff-only', 'origin', cfg.branch], repoRoot, 30_000);
-          if (!pullRes.ok) {
-            throw new Error(pullRes.error || 'git pull --ff-only 실패 (로컬 커밋이 분기되었을 수 있습니다)');
+        } else {
+          const current = await git(['rev-parse', 'HEAD']);
+          const dirt = await git(['status', '--porcelain', '--untracked-files=normal']);
+          if (!dirt.ok || dirt.stdout.trim() || !current.ok || 'local-commit:' + current.stdout.trim() !== targetKey) {
+            throw Error('빌드할 커밋이나 파일이 바뀌었습니다. 다시 확인하세요.');
           }
         }
 
@@ -739,10 +750,9 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
         let needsNpmInstall = false;
         if (diffBaseSha) {
           const diffRes = await runCmd('git', ['diff', '--name-only', `${diffBaseSha}..HEAD`], repoRoot, 5_000);
-          if (diffRes.ok) {
-            const changed = diffRes.stdout.split('\n').map((s) => s.trim());
-            needsNpmInstall = changed.includes('package.json') || changed.includes('package-lock.json');
-          }
+          if (!diffRes.ok) throw Error('빌드에 필요한 변경 내역을 확인할 수 없습니다.');
+          const changed = diffRes.stdout.split('\n').map(s => s.trim());
+          needsNpmInstall = changed.includes('package.json') || changed.includes('package-lock.json');
         }
 
         const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -763,24 +773,7 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
         const newShaRes = await runCmd('git', ['rev-parse', '--short', 'HEAD'], repoRoot, 5_000);
         const newSha = newShaRes.ok ? newShaRes.stdout.trim() : state.remoteSha;
         const freshFp = computeBuildFingerprint(repoRoot);
-
-        if (opts?.autoRelaunch) {
-          emitState({
-            status: 'updating',
-            updateSource: isLocalCommitOnly ? 'local-build' : 'remote',
-            updateKey: freshFp ? `local-build:${freshFp}` : state.updateKey,
-            currentVersion: readPackageVersion(repoRoot),
-            currentSha: newSha,
-            remoteSha: newSha,
-            aheadCount: 0,
-            applyStage: 'restarting',
-            progressText: '빌드 완료 — 제제이야를 다시 시작하는 중…',
-            error: null,
-            lastCheckedAt: new Date().toISOString(),
-          });
-          relaunchApp();
-          return { ok: true };
-        }
+        if (!freshFp) throw Error('빌드 산출물이 완전하지 않습니다. 다시 빌드하세요.');
 
         emitState({
           status: 'ready-to-restart',
@@ -827,13 +820,15 @@ export const appUpdaterHost: HostPluginModule<AppUpdaterConfig> = {
     ctx.rpc.handle<void, AppUpdaterStateSnapshot>(APP_UPDATER_RPC.GET_STATE, () => state);
     ctx.rpc.handle<{ manual?: boolean } | undefined, AppUpdaterStateSnapshot>(
       APP_UPDATER_RPC.CHECK,
-      async (payload) => await checkForUpdates(payload?.manual !== false)
+      async () => await checkForUpdates(true)
     );
-    ctx.rpc.handle<{ autoRelaunch?: boolean } | undefined, { ok: boolean; error?: string }>(
-      APP_UPDATER_RPC.APPLY,
-      async (payload) => await applyGitUpdate({ autoRelaunch: Boolean(payload?.autoRelaunch) })
+    const isMainWindow = (id: number) => BrowserWindow.getAllWindows().some(w => !w.isDestroyed() && w.webContents.id === id);
+    ctx.rpc.handle<Apply, { ok: boolean; error?: string }>(
+      APP_UPDATER_RPC.APPLY, (payload, caller) => isMainWindow(caller.webContentsId)
+        ? applyGitUpdate(payload || {}) : { ok: false, error: '앱 창에서만 업데이트할 수 있습니다.' }
     );
-    ctx.rpc.handle<void, { ok: boolean }>(APP_UPDATER_RPC.RELAUNCH, () => {
+    ctx.rpc.handle<void, { ok: boolean }>(APP_UPDATER_RPC.RELAUNCH, (_, caller) => {
+      if (!isMainWindow(caller.webContentsId) || applying || state.status !== 'ready-to-restart') return { ok: false };
       relaunchApp();
       return { ok: true };
     });

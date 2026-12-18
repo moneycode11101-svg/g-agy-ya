@@ -303,9 +303,9 @@ export function registerAccountSetup(ctx: Context) {
     run: args => show?.((args || {}) as Request),
   });
   ctx.slots.register('overlay.layer', { id: 'pane-chat:setup', zLayer: 'modal', order: 90, Component: Overlay });
-  ctx.slots.register('titlebar.actions', {
-    id: 'pane-chat:account-button', zone: 'right', order: 14,
-    Component: () => <button className="acct-launch" aria-label="계정 관리" title="계정 관리 · 시작 설정" onClick={open}><UsersRound size={15} /></button>,
+  ctx.slots.register('sidebar.section', {
+    id: 'pane-chat:account-button', zone: 'footer', order: 1,
+    Component: () => <button className="acct-launch" aria-label="계정 관리" title="계정 관리 · 시작 설정" onClick={open}><UsersRound size={14} />계정 관리</button>,
   });
   ctx.slots.register('settings.section', {
     id: 'pane-chat-accounts', group: '에이전트 · 모델', title: '계정 관리', order: 1, icon: UsersRound,

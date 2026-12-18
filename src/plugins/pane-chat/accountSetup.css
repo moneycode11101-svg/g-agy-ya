@@ -155,7 +155,7 @@
 .acct footer .acct-link { align-self: center; }
 .acct .acct-primary, .acct-launch-settings { padding: 9px 17px; color: white; background: var(--accent); min-height: 36px; }
 .acct .acct-primary:not(:disabled):hover, .acct-launch-settings:hover { background: color-mix(in srgb, var(--accent) 90%, black); }
-.acct-launch { width: 29px; height: 29px; color: var(--muted); }
+.acct-launch { width: auto; height: 29px; padding: 0 7px; font-size: 12px; gap: 6px; white-space: nowrap; color: var(--fg-soft); margin-right: auto; }
 .acct-launch-settings { font-size: 13px; }
 
 @media (max-width: 690px) {

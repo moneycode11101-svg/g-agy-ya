@@ -292,21 +292,6 @@ export const shortcutsPaletteClient: ClientPluginModule = {
       run: () => usePaletteStore.getState().togglePalette(),
     });
 
-    ctx.slots.register('titlebar.actions', {
-      id: 'command-launch',
-      zone: 'right',
-      order: 13,
-      Component: () => (
-        <button type="button" aria-label="명령 검색" title={`명령 검색 (${formatShortcutLabel('Mod+K')})`}
-          onClick={() => usePaletteStore.getState().openPalette()}
-          className="h-7 inline-flex items-center gap-2 rounded-lg px-2 text-xs cursor-pointer text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--fg)]">
-          <Search size={14} />
-          <span className="hidden lg:inline">명령 검색</span>
-          <kbd className="hidden lg:inline text-[11px]">{formatShortcutLabel('Mod+K')}</kbd>
-        </button>
-      ),
-    });
-
     ctx.slots.register('overlay.layer', {
       id: 'command-palette',
       zLayer: 'popover',

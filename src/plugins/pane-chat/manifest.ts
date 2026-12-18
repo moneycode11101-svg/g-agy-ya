@@ -137,7 +137,7 @@ export const PANE_CHAT_MANIFEST: PluginManifest = {
     },
   ],
   contributes: {
-    slots: ['pane.type', 'settings.section', 'overlay.layer', 'titlebar.actions'],
+    slots: ['pane.type', 'settings.section', 'overlay.layer', 'sidebar.section'],
     paneTypes: [{ type: 'chat', label: '새 채팅', icon: 'message-square' }],
     commands: [{ id: 'pane-chat:new-chat', title: '새 채팅 탭', defaultShortcut: 'Mod+N' }],
   },
