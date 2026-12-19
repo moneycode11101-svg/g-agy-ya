@@ -139,11 +139,11 @@ export const AGENT_AGY_MANIFEST: PluginManifest = {
     {
       key: 'idleCompactionEnabled',
       label: '유휴 상태에서 압축',
-      description: '대화를 멈춘 동안 캐시 만료 전에 자동으로 압축합니다.',
+      description: '클라이언트 타이머 유휴 압축은 캐시 생존 구간에서 역효과가 날 수 있어 기본 꺼짐입니다.',
       group: '컨텍스트 자동 압축 (Gemini)',
       type: 'boolean',
       widget: 'toggle',
-      defaultValue: true,
+      defaultValue: false,
     },
     {
       key: 'idleCompactionMinTokens',

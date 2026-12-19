@@ -2048,7 +2048,7 @@ export class AgyPluginBridge {
   private idleEligible(b: TabSessionBinding): boolean {
     const cfg = this.getConfig();
     const auto = resolveAutoCompactConfig(cfg);
-    return cfg.idleCompactionEnabled !== false && auto.enabled && !b.compactedSinceLastTurn &&
+    return cfg.idleCompactionEnabled === true && auto.enabled && !b.compactedSinceLastTurn &&
       !b.autoCompactCircuitTripped && b.lastObservedContextTokens >= resolveAgyIdleSettings(cfg).minTokens &&
       isGeminiAutoCompactEligible(b.model || cfg.defaultModel, b.lastObservedContextWindow, auto.thresholdTokens);
   }
@@ -2148,7 +2148,7 @@ export class AgyPluginBridge {
       autoCompactThreshold: eligible ? auto.thresholdTokens : undefined,
       isAutoCompactEnabled: enabled,
       precomputeCompactionEnabled: undefined,
-      idleCompactionEnabled: enabled && cfg.idleCompactionEnabled !== false,
+      idleCompactionEnabled: enabled && cfg.idleCompactionEnabled === true,
       compactRecoveryState: m?.background?.kind === 'idle' ? 'idle_compacting' :
         m?.background?.kind === 'post_turn' ? 'post_turn_compacting' : m?.recovery.state ?? 'idle',
       limitAutoResumeAt: m?.limit.scheduledAt ?? null,

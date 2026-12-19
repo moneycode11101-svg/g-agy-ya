@@ -1552,10 +1552,12 @@ describe('Gemini 250K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
 
     const enabledField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'autoCompactEnabled');
     const thresholdField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'autoCompactThresholdK');
+    const idleEnabledField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'idleCompactionEnabled');
     const idleMinField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'idleCompactionMinTokens');
     const idleMinutesField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'idleCompactionMinutes');
     assert.equal(enabledField?.defaultValue, true);
     assert.equal(thresholdField?.defaultValue, 250);
+    assert.equal(idleEnabledField?.defaultValue, false);
     assert.equal(idleMinField?.defaultValue, 160_000);
     assert.equal(idleMinutesField?.defaultValue, 8);
     assert.equal(isCompactSlashCommand('/compact'), true);
@@ -2899,7 +2901,7 @@ describe('Modern AGY maintenance with fake ACP', () => {
   });
 
   it('lets scheduled idle compaction finish before a shorter daemon TTL, then resumes the same ID', async t => {
-    const { send, events, calls, prompts } = setup(t, { idleCompactionMinutes: 0.002 }, 30, { idleTtlMs: 40 });
+    const { send, events, calls, prompts } = setup(t, { idleCompactionEnabled: true, idleCompactionMinutes: 0.002 }, 30, { idleTtlMs: 40 });
     await send('HEAVY_220000');
     await waitFor(() => calls().find(c => c.method === 'session/close'));
     const requests = calls().filter(c => c.method === 'session/prompt' || c.method === 'session/close');
@@ -2913,7 +2915,7 @@ describe('Modern AGY maintenance with fake ACP', () => {
   });
 
   it('executes an idle compact without a second visible turn', async t => {
-    const { events, send, prompts } = setup(t, { idleCompactionMinutes: 0.001 });
+    const { events, send, prompts } = setup(t, { idleCompactionEnabled: true, idleCompactionMinutes: 0.001 });
     await send('HEAVY_220000');
     await waitFor(() => events.find(e => e.type === 'metrics' && e.metrics.compactRecoveryState === 'idle_compacting'));
     await waitFor(() => events.find(e => e.type === 'usage_delta' && e.used < 40_000));
