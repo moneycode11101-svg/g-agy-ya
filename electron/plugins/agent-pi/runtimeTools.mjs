@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { completeText, pageResult, previewResult, resultPolicy } from './resultPages.mjs';
 
 const json = (data, details = {}) => ({ content: [{ type: 'text', text: JSON.stringify(data) }], details });
 const params = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -10,22 +11,26 @@ const keyOf = value => createHash('sha256').update(value).digest('hex').slice(0,
 
 const repeatable = new Set(['read', 'ls', 'find', 'grep', 'bash']);
 
-// An exact line replacement keeps both values visible. Refuse ambiguous or
-// expensive patches. A second change always establishes a new full copy.
-function changedLine(before, after, name) {
+// The first full result stays in place. State exact old and new values and
+// re-anchor on the next edit instead of asking the model to apply patch chains.
+function changedLines(before, after, name, sparse) {
   if (before.includes('\r') || after.includes('\r')) return;
   const old = before.split('\n');
   const lines = after.split('\n');
   if (old.length !== lines.length) return;
-  let index = -1;
+  const changes = [];
   for (let i = 0; i < old.length; i++) {
     if (old[i] === lines[i]) continue;
-    if (index !== -1) return;
-    index = i;
+    if (changes.length >= (sparse ? 6 : 1) || !old[i].trim() || !lines[i].trim() ||
+        old.indexOf(old[i]) !== old.lastIndexOf(old[i]) || (sparse && old.includes(lines[i]))) return;
+    changes.push([i + 1, old[i], lines[i]]);
   }
-  if (index < 0 || !old[index].trim() || !lines[index].trim() || old.indexOf(old[index]) !== old.lastIndexOf(old[index])) return;
-  const change = '[Same ' + name + ' arguments. Only line ' + (index + 1) + ' changed from ' +
-    JSON.stringify(old[index]) + ' to ' + JSON.stringify(lines[index]) + '.]';
+  if (!changes.length) return;
+  const [[line, from, to]] = changes;
+  const patch = changes.length === 1
+    ? 'Only line ' + line + ' changed from ' + JSON.stringify(from) + ' to ' + JSON.stringify(to)
+    : 'Only these lines changed [line, old, new]: ' + JSON.stringify(changes);
+  const change = '[Same ' + name + ' arguments. ' + patch + '.]';
   if (change.length * 4 < after.length) return change;
 }
 
@@ -57,8 +62,8 @@ export function projectRepeatedResults(messages) {
     const key = call.name + ':' + JSON.stringify(call.arguments);
     const [part] = message.content ?? [];
     const previous = visible.get(key);
-    if (message.isError || message.details?.truncation || message.details?.fullOutputPath ||
-        message.content?.length !== 1 || part?.type !== 'text' || typeof part.text !== 'string' || part.text.length < 512) {
+    const details = message.details;
+    if (!completeText(message) || details?.deskResult === 'page' || part.text.length < 512) {
       visible.delete(key);
       continue;
     }
@@ -67,7 +72,7 @@ export function projectRepeatedResults(messages) {
       if (previous.text === part.text) {
         text = '[Identical to last ' + call.name + ' result for these arguments.]';
       } else if (!previous.patched) {
-        text = changedLine(previous.text, part.text, call.name);
+        text = changedLines(previous.text, part.text, call.name, details?.deskResult === 'changes');
         if (text) visible.set(key, { text: part.text, index: previous.index, patched: true });
       }
     }
@@ -201,9 +206,11 @@ export function contextTool(previous, record) {
     }
   }
   let index = new Map();
+  let pages = new Map();
   return {
     project(messages) {
       const eligible = new Map();
+      const snapshots = new Map();
       const projected = messages.map(message => {
         if (message.role !== 'toolResult' || typeof message.toolCallId !== 'string' ||
           ['manage_context', 'load_tools'].includes(message.toolName) || !Array.isArray(message.content)) return message;
@@ -211,18 +218,33 @@ export function contextTool(previous, record) {
         const chars = message.content.reduce((n, p) => n + (p.type === 'text' ? p.text?.length ?? 0 : 0), 0);
         const media = message.content.some(p => p.type === 'image') || message.toolName === 'audio_read' || message.toolName === 'video_view';
         eligible.set(id, { id, name: message.toolName, chars, media, folded: folded.has(id) });
-        if (!folded.has(id)) return message;
+        if (!folded.has(id)) {
+          if (message.details?.deskResult !== 'page' || resultPolicy(message) !== 'page') return message;
+          const text = message.content[0].text;
+          snapshots.set(id, text);
+          eligible.get(id).preview = true;
+          return { ...message, content: [{ type: 'text', text: previewResult(text, id) }] };
+        }
         return { ...message, content: [{ type: 'text', text: '[Folded ' + id + '. Restore with manage_context.]' }] };
       });
       index = eligible;
+      pages = snapshots;
       return projected;
     },
     tool: {
       name: 'manage_context', label: '작업 문맥 정리',
-      description: 'List prior tool results by size, fold unneeded results, or restore a folded result by ID. No chat messages or local files are deleted. May reduce prefix cache reuse.',
-      parameters: params({ action: { type: 'string', enum: ['list', 'fold', 'restore'] },
-        ids: { type: 'array', items: { type: 'string' }, maxItems: 24 } }, ['action']),
-      async execute(_id, { action, ids = [] }) {
+      description: 'Page one preview by ID and optional literal query or zero-based offset. Follow next for more. List results, fold or restore by ID. Folding changes cached history.',
+      parameters: params({ action: { type: 'string', enum: ['list', 'fold', 'restore', 'page'] },
+        ids: { type: 'array', items: { type: 'string' }, maxItems: 24 },
+        offset: { type: 'integer', minimum: 0 }, query: { type: 'string', maxLength: 200 } }, ['action']),
+      async execute(_id, { action, ids = [], offset, query }) {
+        if (action === 'page') {
+          const id = ids?.[0];
+          if (!Array.isArray(ids) || ids.length !== 1 || folded.has(id) || !pages.has(id)) {
+            throw Error('Choose one visible preview ID from this conversation.');
+          }
+          return json(pageResult(pages.get(id), offset ?? 0, query ?? ''));
+        }
         if (action === 'list') return json([...index.values()].sort((a, b) =>
           Number(b.folded) - Number(a.folded) || Number(b.media) - Number(a.media) || b.chars - a.chars).slice(0, 60));
         if (!['fold', 'restore'].includes(action) || !ids.length || !ids.every(id => index.has(id))) throw Error('List results and select valid IDs first.');

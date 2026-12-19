@@ -96,6 +96,16 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
           },
           () => use('manage_context', { action: 'restore', ids: [foldId] }),
           msg('replayed'),
+          use('read', { path: 'long-output.txt' }),
+          context => {
+            const value = context.messages.find(m => m.role === 'toolResult' && m.toolName === 'read').content[0].text;
+            const id = value.match(/[a-f0-9]{16}/)?.[0];
+            if (!id || value.includes('marked=183') || !getCurrentTools(context.messages).some(t => t.name === 'manage_context')) {
+              return msg('no preview');
+            }
+            return use('manage_context', { action: 'page', ids: [id], query: 'marked=' });
+          },
+          context => msg(context.messages.at(-1).content[0].text.includes('marked=183') ? 'via page' : 'no match'),
         ];
         model.setResponses(responses);
         runtime.streamSimple = (selected, context, opts) => {
@@ -310,5 +320,22 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
     assert.deepEqual(row.prefix.slice(0, enabled.prefix.length), enabled.prefix);
   }
   assert.deepEqual(restored.prefix.slice(0, list.prefix.length), list.prefix);
+  fs.writeFileSync(path.join(root, 'long-output.txt'), 'p'.repeat(6700) + 'marked=183' + 'q'.repeat(6900));
+  events.length = 0;
+  assert.ok((await bridge.send({ ...request, tabSessionId: 'large', agyConversationId: null, prompt: 'inspect' })).ok);
+  const completed = await waitFor('done');
+  assert.equal(completed.exitCode, 0, completed.error);
+  const [empty, previewed, paged] = readTrace().slice(-3);
+  assert.deepEqual(empty.tools.sort(), core);
+  assert.match(previewed.reads[0], /^\[Preview/);
+  assert.ok(previewed.wire.includes('manage_context'));
+  assert.deepEqual(previewed.prefix.slice(0, empty.prefix.length), empty.prefix);
+  assert.deepEqual(paged.prefix.slice(0, previewed.prefix.length), previewed.prefix);
+  assert.equal(paged.prompt, empty.prompt);
+  const lookup = events.filter(e => e.type === 'tool_result');
+  assert.equal(lookup.length, 2);
+  assert.match(lookup[1].output, /marked=183/);
+  const saved = await loadPiSession(accounts, (await waitFor('session_init')).agyConversationId!);
+  assert.equal(saved.messages.at(-1)?.text, 'via page');
   assert.equal(fs.existsSync(path.join(accounts.profile(profileId).homePath, 'auth.json')), false);
 });

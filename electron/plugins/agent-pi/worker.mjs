@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { contextTool, mediaTools, officialEntry, projectRepeatedResults, resourceTools } from './runtimeTools.mjs';
+import { resultPolicy } from './resultPages.mjs';
 import { deferredPrompt, initialTools, projectToolLoads, routerDefinition, sessionTools, toolGroups } from './router.mjs';
 import { PiUsage } from './usage.ts';
 import { isSubscriptionModel, loadSubscriptionModels, provider } from './catalog.mjs';
@@ -266,6 +267,14 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         const payload = mediaRuntime ? trimDuplicateMedia(mediaRuntime.attach(event.payload)) : event.payload;
         if (payload?.model !== modelId || !Array.isArray(payload.input)) return payload;
         return reasoningPayload(payload, plan, clock);
+      });
+      pi.on('tool_result', event => {
+        const policy = resultPolicy(event);
+        if (!policy) return;
+        // Make retrieval available in the very next request. No tool call,
+        // network fetch, extra model, or local file is needed to load it.
+        if (policy === 'page') enable([memory.tool.name]);
+        return { details: { ...event.details, deskResult: policy } };
       });
       pi.on('tool_call', async event => {
         if (!active.has(event.toolName)) return { block: true, reason: 'Load the tool first.' };
