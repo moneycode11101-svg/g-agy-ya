@@ -269,7 +269,7 @@ const TitlebarUpdateControl: React.FC = () => {
         createPortal(
           <div
             ref={popoverRef}
-            className="fixed z-[95] w-[360px] max-w-[calc(100vw-24px)] rounded-2xl border overflow-hidden text-[12px]"
+            className="fixed z-[95] w-[404px] max-w-[calc(100vw-24px)] rounded-2xl border overflow-hidden text-[12px]"
             style={{
               right: `${pos.right}px`,
               top: `${pos.top}px`,
@@ -502,35 +502,35 @@ const TitlebarUpdateControl: React.FC = () => {
 
               {/* Footer Actions */}
               <div className="flex items-center justify-between gap-2 pt-1">
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     disabled={isChecking || isUpdating}
                     onClick={() => void invokeCheck(true)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11.5px] cursor-pointer hover:bg-[var(--surface)] disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11.5px] whitespace-nowrap cursor-pointer hover:bg-[var(--surface)] disabled:opacity-50"
                     style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--fg-soft)' }}
                   >
-                    <RefreshCw size={11} className={isChecking ? 'animate-spin' : ''} />
+                    <RefreshCw size={11} className={isChecking ? 'animate-spin shrink-0' : 'shrink-0'} />
                     <span>다시 확인</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => void invokeOpenExternal(snap?.mode === 'release' ? snap.releaseUrl : snap?.repoUrl)}
-                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11.5px] cursor-pointer hover:bg-[var(--surface)]"
+                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11.5px] whitespace-nowrap cursor-pointer hover:bg-[var(--surface)]"
                     style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--muted)' }}
                     title="GitHub 저장소 열기"
                   >
-                    <ExternalLink size={11} />
+                    <ExternalLink size={11} className="shrink-0" />
                     <span>GitHub</span>
                   </button>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 shrink-0">
                   {(snap?.status === 'update-available' || isReadyToRestart) && (
                     <button
                       type="button"
                       onClick={() => void invokeDismiss()}
-                      className="px-2 py-1.5 rounded-lg text-[11px] cursor-pointer hover:bg-[var(--surface)]"
+                      className="px-2 py-1.5 rounded-lg text-[11px] whitespace-nowrap cursor-pointer hover:bg-[var(--surface)]"
                       style={{ color: 'var(--muted)' }}
                     >
                       나중에
@@ -540,22 +540,22 @@ const TitlebarUpdateControl: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => void invokeApply(snap.mode === 'git')}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] font-semibold cursor-pointer hover:brightness-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap cursor-pointer hover:brightness-95 disabled:opacity-45 disabled:cursor-not-allowed"
                       style={{ background: 'var(--accent)', color: '#fff' }}
                     >
                       <span>{snap.mode === 'git' ? '다시 시작하여 업데이트' : '다운로드'}</span>
-                      <ArrowRight size={12} strokeWidth={2.3} />
+                      <ArrowRight size={12} strokeWidth={2.3} className="shrink-0" />
                     </button>
                   )}
                   {isReadyToRestart && (
                     <button
                       type="button"
                       onClick={() => void invokeRelaunch()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] font-semibold cursor-pointer hover:brightness-95"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap cursor-pointer hover:brightness-95"
                       style={{ background: 'var(--accent)', color: '#fff' }}
                     >
                       <span>다시 시작하여 업데이트</span>
-                      <ArrowRight size={12} strokeWidth={2.3} />
+                      <ArrowRight size={12} strokeWidth={2.3} className="shrink-0" />
                     </button>
                   )}
                 </div>
