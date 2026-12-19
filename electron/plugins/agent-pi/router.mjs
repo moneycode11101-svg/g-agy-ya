@@ -72,7 +72,7 @@ export function sessionTools(groups, messages) {
   return new Set([...initialTools(groups), ...restored]);
 }
 
-// On replay, keep a successful, standalone load and its result adjacent and
+// On replay, keep a successful standalone call and its result adjacent and
 // end the batch at the tool result (an implicit cache boundary). Otherwise Pi
 // sends the new declarations AFTER the result and pays for them again on the
 // next request. Only move the matching declaration, never a permission change,
@@ -84,9 +84,16 @@ export function projectToolLoads(messages) {
     if (update.role !== 'system' || !update.toolsAdded?.length || update.toolsRemoved?.length ||
         update.content?.length || Object.keys(update.sections ?? {}).some(key => key !== 'tools' && key !== 'rules')) continue;
     const result = messages[i - 1];
-    const names = result.details?.enabledTools;
-    if (result.role !== 'toolResult' || result.toolName !== 'load_tools' || result.isError ||
-        !Array.isArray(names) || !update.toolsAdded.every(tool => names.includes(tool.name))) continue;
+    if (result.role !== 'toolResult' || result.isError) continue;
+    if (result.toolName === 'load_tools') {
+      const names = result.details?.enabledTools;
+      if (!Array.isArray(names) || !update.toolsAdded.every(tool => names.includes(tool.name))) continue;
+    } else {
+      // A preview can itself enable the local page reader. Only anchor the
+      // exact declaration activated by this call, never another tool.
+      if (result.details?.deskContextAdded !== true || !['match', 'page'].includes(result.details.deskResult) ||
+          update.toolsAdded.length !== 1 || update.toolsAdded[0].name !== 'manage_context') continue;
+    }
     const call = messages[i - 2];
     if (call.role !== 'assistant' || !Array.isArray(call.content)) continue;
     const actions = call.content.filter(block => block.type === 'toolCall');

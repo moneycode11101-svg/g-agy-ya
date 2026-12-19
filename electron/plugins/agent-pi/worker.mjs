@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { contextTool, mediaTools, officialEntry, projectRepeatedResults, resourceTools } from './runtimeTools.mjs';
-import { resultPolicy } from './resultPages.mjs';
+import { resultPolicy, withLineSelection } from './resultPages.mjs';
 import { deferredPrompt, initialTools, projectToolLoads, routerDefinition, sessionTools, toolGroups } from './router.mjs';
 import { PiUsage } from './usage.ts';
 import { isSubscriptionModel, loadSubscriptionModels, provider } from './catalog.mjs';
@@ -222,6 +222,9 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         active = next;
         if (notify) reportContext();
       };
+      if (groups.shell && sdk.createBashToolDefinition) {
+        pi.registerTool(withLineSelection(sdk.createBashToolDefinition(cwd)));
+      }
       pi.registerTool({ ...router, prepareLoadout: deferred.prepareLoadout, async execute(_id, input) {
         if (!Array.isArray(input.groups) || !input.groups.length || input.groups.some(key => !Object.hasOwn(groups, key))) {
           throw Error('Select an available group.');
@@ -273,8 +276,13 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         if (!policy) return;
         // Make retrieval available in the very next request. No tool call,
         // network fetch, extra model, or local file is needed to load it.
-        if (policy === 'page') enable([memory.tool.name]);
-        return { details: { ...event.details, deskResult: policy } };
+        const details = { ...event.details, deskResult: policy };
+        if ((policy === 'page' || policy === 'match') && !active.has(memory.tool.name)) {
+          enable([memory.tool.name]);
+          details.deskContextAdded = true;
+        }
+        if (policy === 'match') details.deskMatch = event.input.match;
+        return { details };
       });
       pi.on('tool_call', async event => {
         if (!active.has(event.toolName)) return { block: true, reason: 'Load the tool first.' };

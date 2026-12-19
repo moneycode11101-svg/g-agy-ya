@@ -95,6 +95,28 @@ test('Pi anchors only confirmed tool additions and preserves the saved transcrip
   ]) assert.equal(projectToolLoads(batch), batch);
 });
 
+test('Pi anchors the page reader only for results that activated it', () => {
+  const update = { role: 'system', toolsAdded: [{ name: 'manage_context' }] };
+  for (const [name, deskResult] of [['bash', 'match'], ['read', 'page']]) {
+    const action = { type: 'toolCall', name, id: 'single' };
+    const call = { role: 'assistant', content: [action] };
+    const result = { role: 'toolResult', toolName: name, toolCallId: action.id,
+      details: { deskResult, deskContextAdded: true } };
+    const requests = [call, result, update];
+    const saved = structuredClone(requests);
+    assert.deepEqual(projectToolLoads(requests), [update, call, result]);
+    assert.deepEqual(requests, saved);
+    for (const batch of [
+      [call, { ...result, details: { deskResult } }, update],
+      [call, { ...result, isError: true }, update],
+      [call, { ...result, details: { deskResult: 'changes', deskContextAdded: true } }, update],
+      [call, result, { ...update, toolsAdded: [{ name: 'bash' }] }],
+      [call, result, { ...update, toolsAdded: [...update.toolsAdded, { name: 'edit' }] }],
+      [{ ...call, content: [action, { ...action, id: 'parallel' }] }, result, update],
+    ]) assert.equal(projectToolLoads(batch), batch);
+  }
+});
+
 test('Pi only offers available groups and cannot place files from a second root in official video tools', t => {
   const { root, cwd } = workspace(t);
   const groups = toolGroups('plan', true, true, [], true);

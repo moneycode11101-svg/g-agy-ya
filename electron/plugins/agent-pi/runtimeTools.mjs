@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { completeText, pageResult, previewResult, resultPolicy } from './resultPages.mjs';
+import { completeText, pageResult, previewResult, resultPolicy, selectedLines } from './resultPages.mjs';
 
 const json = (data, details = {}) => ({ content: [{ type: 'text', text: JSON.stringify(data) }], details });
 const params = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -63,7 +63,7 @@ export function projectRepeatedResults(messages) {
     const [part] = message.content ?? [];
     const previous = visible.get(key);
     const details = message.details;
-    if (!completeText(message) || details?.deskResult === 'page' || part.text.length < 512) {
+    if (!completeText(message) || details?.deskResult === 'page' || details?.deskResult === 'match' || part.text.length < 512) {
       visible.delete(key);
       continue;
     }
@@ -219,11 +219,22 @@ export function contextTool(previous, record) {
         const media = message.content.some(p => p.type === 'image') || message.toolName === 'audio_read' || message.toolName === 'video_view';
         eligible.set(id, { id, name: message.toolName, chars, media, folded: folded.has(id) });
         if (!folded.has(id)) {
-          if (message.details?.deskResult !== 'page' || resultPolicy(message) !== 'page') return message;
-          const text = message.content[0].text;
+          const kind = message.details?.deskResult;
+          if (kind !== 'page' && kind !== 'match') return message;
+          const text = message.content[0]?.text;
+          let view;
+          if (kind === 'match') {
+            if (message.toolName !== 'bash' || !completeText(message)) return message;
+            const lines = selectedLines(text, message.details.deskMatch);
+            if (!lines) return message;
+            view = '[Matching lines only. Full result: manage_context action="page" ids=["' + id + '"].]\n' + lines;
+          } else {
+            if (resultPolicy(message) !== 'page') return message;
+            view = previewResult(text, id);
+          }
           snapshots.set(id, text);
           eligible.get(id).preview = true;
-          return { ...message, content: [{ type: 'text', text: previewResult(text, id) }] };
+          return { ...message, content: [{ type: 'text', text: view }] };
         }
         return { ...message, content: [{ type: 'text', text: '[Folded ' + id + '. Restore with manage_context.]' }] };
       });

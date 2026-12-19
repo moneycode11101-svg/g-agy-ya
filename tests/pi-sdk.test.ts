@@ -106,6 +106,14 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
             return use('manage_context', { action: 'page', ids: [id], query: 'marked=' });
           },
           context => msg(context.messages.at(-1).content[0].text.includes('marked=183') ? 'via page' : 'no match'),
+          use('bash', { command: 'cat lookup.txt', match: 'target=' }),
+          context => {
+            const value = context.messages.find(m => m.role === 'toolResult' && m.toolName === 'bash').content[0].text;
+            const id = value.match(/[a-f0-9]{16}/)?.[0];
+            if (!id || !value.includes('target=42') || value.includes('other=93')) return msg('bad selection');
+            return use('manage_context', { action: 'page', ids: [id], query: 'other=' });
+          },
+          context => msg(context.messages.at(-1).content[0].text.includes('other=93') ? 'found both' : 'missing'),
         ];
         model.setResponses(responses);
         runtime.streamSimple = (selected, context, opts) => {
@@ -116,6 +124,7 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
             tail: input.slice(-2).map(x => x.type || x.role),
             prefix: input.map(x => createHash('sha256').update(JSON.stringify(x)).digest('hex')),
             wire: wire.map(t => t.name),
+            lineSelection: wire.find(t => t.name === 'bash')?.parameters?.properties?.match,
             guidelines: wire.filter(t => ['edit', 'write'].includes(t.name)).map(t => t.description).join(' '),
             reads: context.messages.filter(m => m.role === 'toolResult' && m.toolName === 'read').map(m => m.content[0].text.slice(0, 10)),
           }) + '\\n');
@@ -329,6 +338,7 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.deepEqual(empty.tools.sort(), core);
   assert.match(previewed.reads[0], /^\[Preview/);
   assert.ok(previewed.wire.includes('manage_context'));
+  assert.deepEqual(previewed.tail, ['function_call', 'function_call_output']);
   assert.deepEqual(previewed.prefix.slice(0, empty.prefix.length), empty.prefix);
   assert.deepEqual(paged.prefix.slice(0, previewed.prefix.length), previewed.prefix);
   assert.equal(paged.prompt, empty.prompt);
@@ -337,5 +347,25 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.match(lookup[1].output, /marked=183/);
   const saved = await loadPiSession(accounts, (await waitFor('session_init')).agyConversationId!);
   assert.equal(saved.messages.at(-1)?.text, 'via page');
+  fs.writeFileSync(path.join(root, 'lookup.txt'), 'row\n'.repeat(260) + 'target=42\nother=93\n');
+  events.length = 0;
+  assert.ok((await bridge.send({ ...request, tabSessionId: 'match', agyConversationId: null, prompt: 'lookup' })).ok);
+  const { request: permission } = await waitFor('permission_request');
+  assert.equal(permission.toolName, 'bash');
+  assert.ok(bridge.respond('match', permission.requestId, 'once'));
+  const matched = await waitFor('done');
+  assert.equal(matched.exitCode, 0, matched.error);
+  const [opened, selected, retrieved] = readTrace().slice(-3);
+  assert.ok((opened.lineSelection?.anyOf ?? [opened.lineSelection]).some((s: any) => s?.type === 'string'));
+  assert.ok(selected.wire.includes('manage_context'));
+  assert.deepEqual(selected.tail, ['function_call', 'function_call_output']);
+  assert.deepEqual(retrieved.prefix.slice(0, selected.prefix.length), selected.prefix);
+  assert.equal(opened.prompt, preview);
+  const rows = events.filter(e => e.type === 'tool_result');
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].output, /target=42\nother=93/);
+  assert.match(rows[1].output, /other=93/);
+  const focused = await loadPiSession(accounts, (await waitFor('session_init')).agyConversationId!);
+  assert.equal(focused.messages.at(-1)?.text, 'found both');
   assert.equal(fs.existsSync(path.join(accounts.profile(profileId).homePath, 'auth.json')), false);
 });

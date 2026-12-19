@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { contextTool, projectRepeatedResults } from '../electron/plugins/agent-pi/runtimeTools.mjs';
-import { pageResult, resultPolicy } from '../electron/plugins/agent-pi/resultPages.mjs';
+import { pageResult, resultPolicy, selectedLines, withLineSelection } from '../electron/plugins/agent-pi/resultPages.mjs';
 
 const long = 'a'.repeat(1023) + '💫' + 'b'.repeat(3070) + '🚀' + 'c'.repeat(3000) +
   '티켓=Y47\r\n' + 'd'.repeat(6000) + '\r\n' + 'e'.repeat(1030);
@@ -24,7 +24,7 @@ test('page only new, unbounded, complete text from supported tools', () => {
     { toolName: 'video_view' }, { isError: true }, { parentToolCallId: 'parent' },
     { structuredContent: 'different' }, { toolName: 'bash', structuredContent: { output: long, truncated: true, exit_code: 0 } },
     { content: [{ type: 'text', text: long }, { type: 'image' }] },
-    ...['fullOutputPath', 'truncation', 'matchLimitReached', 'resultLimitReached', 'entryLimitReached', 'linesTruncated']
+    ...['fullOutputPath', 'fullOutputError', 'truncation', 'matchLimitReached', 'resultLimitReached', 'entryLimitReached', 'linesTruncated']
       .map(field => ({ details: { [field]: true } })),
   ]) assert.equal(resultPolicy(result(long, extra)), undefined);
 });
@@ -82,6 +82,53 @@ test('Pi result pages round-trip UTF-16 and CRLF without accessing disk, other t
   resumed.project([{ role: 'compactionSummary' }]);
   await assert.rejects(call(resumed, page));
   assert.equal(pageResult('abc\r\ndef', 4).text, '\r\ndef');
+});
+
+test('literal output selection is opt-in, complete and reversible without rerunning the command', async () => {
+  const shell = { name: 'bash', parameters: { properties: { command: { type: 'string' } }, required: ['command'] },
+    execute: () => 'untouched' };
+  const wrapped = withLineSelection(shell);
+  assert.equal(shell.execute, wrapped.execute);
+  assert.equal(wrapped.parameters.properties.match.type, 'string');
+  assert.equal(Object.hasOwn(shell.parameters.properties, 'match'), false);
+  assert.equal(wrapped.parameters.required, shell.parameters.required);
+  assert.equal(withLineSelection(wrapped), wrapped);
+
+  const line = '찾기 [x].* = 173';
+  const text = 'item\n'.repeat(200) + line + '\r\n' + 'omit\n'.repeat(12) + line + '\n';
+  const input = { command: 'cat report', match: '[x].*' };
+  const raw = result(text, { toolName: 'bash', input });
+  assert.equal(resultPolicy(raw), 'match');
+  assert.equal(resultPolicy({ ...raw, input: { command: input.command } }), 'changes');
+  assert.equal(resultPolicy({ ...raw, toolName: 'read' }), 'changes');
+  assert.equal(resultPolicy({ ...raw, isError: true }), undefined);
+  assert.equal(resultPolicy({ ...raw, details: { truncation: {} } }), undefined);
+  assert.equal(selectedLines(text, input.match), line + '\r\n' + line);
+  for (const miss of ['item', 'omit', 'missing', 'x'.repeat(129), '\n', ' ', null, 7]) {
+    assert.equal(selectedLines(text, miss), undefined);
+  }
+  assert.equal(selectedLines(line, input.match), undefined);
+  const message = result(text, { toolName: 'bash', details: { deskResult: 'match', deskMatch: input.match } });
+  const memory = contextTool([], () => {});
+  const view = memory.project([message])[0].content[0].text;
+  assert.match(view, /^\[Matching lines only/);
+  assert.equal(view.split(line).length, 3);
+  assert.ok(!view.includes('omit'));
+  assert.equal(message.content[0].text, text);
+  const id = view.match(/[a-f0-9]{16}/)[0];
+  const read = async (args: object) => JSON.parse((await memory.tool.execute('p', {
+    action: 'page', ids: [id], ...args,
+  })).content[0].text);
+  assert.equal((await read({})).text, text);
+  const hit = await read({ query: '찾기' });
+  assert.equal(hit.text, line + '\r\n');
+  const later = await read({ query: '찾기', offset: hit.next });
+  assert.equal(later.text, line + '\n');
+  assert.equal(later.next, null);
+  assert.equal(pageResult('start\nabc\ndef', 0, 'start').text, 'start\n');
+  assert.equal(pageResult('start\nabc\ndef', 0, 'bc\nd').text, 'abc\ndef');
+  assert.equal(memory.project([raw])[0], raw);
+  await assert.rejects(read({}));
 });
 
 test('sparse updates are reversible, bounded and never modify a previous request', () => {

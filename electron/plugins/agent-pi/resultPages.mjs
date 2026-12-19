@@ -9,17 +9,42 @@ export function completeText(event) {
   const { toolName, content, details, structuredContent: data } = event;
   const text = content?.[0]?.text;
   return pageable.has(toolName) && !event.isError && !event.parentToolCallId &&
-    !details?.truncation && !details?.fullOutputPath && !details?.matchLimitReached &&
+    !details?.truncation && !details?.fullOutputPath && !details?.fullOutputError && !details?.matchLimitReached &&
     !details?.entryLimitReached && !details?.resultLimitReached && !details?.linesTruncated &&
     content?.length === 1 && content[0]?.type === 'text' && typeof text === 'string' &&
     (data == null || (toolName === 'read' && data === text) ||
       (toolName === 'bash' && data.exit_code === 0 && !data.truncated && data.output === text));
 }
 
+// Extend the built-in schema only. Pi still runs the original command with
+// its own timeout, approval path, working directory and output accumulator.
+export function withLineSelection(tool) {
+  const { parameters } = tool;
+  if (parameters.properties.match) return tool;
+  const match = { type: 'string', maxLength: 128,
+    description: 'For lookups, set a literal substring to see matching output lines. Full result remains searchable.' };
+  return { ...tool, parameters: { ...parameters, properties: { ...parameters.properties, match } } };
+}
+
+export function selectedLines(text, query) {
+  if (typeof query !== 'string' || !query.trim() || query.length > 128 || /[\r\n]/.test(query) ||
+      text.length < 512 || text.includes('\0')) return;
+  const lines = [];
+  for (const line of text.split('\n')) {
+    if (!line.includes(query)) continue;
+    if (lines.length === 8 || line.length > 1600) return;
+    lines.push(line);
+  }
+  const value = lines.join('\n');
+  if (value && value.length <= 1600 && value.length * 4 < text.length) return value;
+}
+
 export function resultPolicy(event) {
   if (!completeText(event) || (event.toolName === 'read' &&
       (event.input?.offset != null || event.input?.limit != null))) return;
-  const size = event.content[0].text.length;
+  const text = event.content[0].text;
+  if (event.toolName === 'bash' && selectedLines(text, event.input?.match)) return 'match';
+  const size = text.length;
   if (size > minChars) return 'page';
   if (size >= 1024) return 'changes';
 }
@@ -46,8 +71,18 @@ export function pageResult(text, offset = 0, query = '') {
       typeof query !== 'string' || query.length > 200) throw Error('Invalid offset or query.');
   const match = query ? text.indexOf(query, offset) : offset;
   if (match === -1) return { found: false, total: text.length };
-  const start = boundary(text, query ? Math.max(0, match - 512) : offset);
-  const end = boundary(text, query ? match + query.length + 512 : start + pageSize);
+  let start = boundary(text, offset);
+  let end = boundary(text, start + pageSize);
+  if (query) {
+    const last = match + query.length;
+    const newline = text.indexOf('\n', last - 1);
+    start = match ? text.lastIndexOf('\n', match - 1) + 1 : 0;
+    end = newline === -1 ? text.length : newline + 1;
+    if (end - start > 1024) {
+      start = boundary(text, Math.max(start, match - 512));
+      end = boundary(text, Math.min(end, last + 512));
+    }
+  }
   return {
     start, total: text.length, next: end < text.length ? end : null,
     ...(query ? { match } : {}), text: text.slice(start, end),
