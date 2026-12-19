@@ -229,6 +229,22 @@ export function TokenNotice({ groupId, tab, ctx }: TokenBarWidgetProps) {
   );
 }
 
+function useLastTurnSpeed(sessionId: string, metrics: ReturnType<typeof useUsage>['metrics']) {
+  const elapsed = useChatSessionStore(s => {
+    const last = s.messagesBySession[sessionId]?.at(-1);
+    if (last?.role !== 'assistant' || last.streaming || !last.endedAt || !metrics?.lastCallAt ||
+        metrics.lastCallAt < last.createdAt || metrics.lastCallAt > last.endedAt) return 0;
+    return last.endedAt - last.createdAt;
+  });
+  return metrics?.tokPerSec ?? (elapsed > 0 && metrics?.lastTurnOutput
+    ? metrics.lastTurnOutput * 1000 / elapsed : null);
+}
+
+function formatHitPct(pct?: number | null): string {
+  const val = Math.max(0, Math.min(100, pct ?? 0));
+  return Number.isInteger(val) ? `${val}%` : `${val.toFixed(1)}%`;
+}
+
 function TokenBand({
   data,
   quotaView,
@@ -257,14 +273,7 @@ function TokenBand({
     : quotaView.buckets.map(bucket => ({ bucket, account: '' }));
   const pi = metrics?.piStats;
   const total = pi ? pi.input + pi.cacheWrite + pi.output + pi.cacheRead : undefined;
-  const elapsed = useChatSessionStore(s => {
-    const last = s.messagesBySession[sessionId]?.at(-1);
-    if (last?.role !== 'assistant' || last.streaming || !last.endedAt || !metrics?.lastCallAt ||
-        metrics.lastCallAt < last.createdAt || metrics.lastCallAt > last.endedAt) return 0;
-    return last.endedAt - last.createdAt;
-  });
-  const speed = metrics?.tokPerSec ?? (elapsed > 0 && metrics?.lastTurnOutput
-    ? metrics.lastTurnOutput * 1000 / elapsed : null);
+  const speed = useLastTurnSpeed(sessionId, metrics);
 
   const cell1 = 'flex flex-col justify-between gap-0.5 min-w-0 pl-3 @[440px]:pl-3.5 pr-2.5 @[440px]:pr-3 pb-2 @[580px]:pb-0';
   const cell2 = 'flex flex-col justify-between gap-0.5 min-w-0 pl-2.5 @[440px]:pl-3 pr-3 @[440px]:pr-3.5 @[580px]:pr-3 pb-2 @[580px]:pb-0 border-l border-[var(--border)]';
@@ -431,8 +440,15 @@ function TokenBand({
 
 export function TokenBarWidget({ tab, ctx }: TokenBarWidgetProps) {
   const data = useUsage(tab);
-  const { adapterId, effectiveModel, metrics, ctxTokens, win, hud } = data;
-  const { drawer, quotaView, label, compact, used, accent } = useQuotaAndDisplay(data, tab, ctx);
+  const { adapterId, sessionId, effectiveModel, metrics, ctxTokens, win, hud, isCompacting } = data;
+  const { drawer, quotaView, label, compact, accent } = useQuotaAndDisplay(data, tab, ctx);
+  const speed = useLastTurnSpeed(sessionId, metrics);
+  const invocations = metrics?.invocations ?? 0;
+  const { justCompacted, cacheBroken } = resolveTokenBarCacheStatus(metrics);
+  const accountGroups = quotaView.accountGroups ?? [];
+  const isMultiAccountQuota = accountGroups.length > 1;
+  const activeBuckets = quotaView.buckets;
+  const hasQuota = activeBuckets.length > 0 || accountGroups.some((g) => g.buckets.length > 0);
   const bandRef = useRef<HTMLDivElement>(null);
   const [, setNowTick] = useState(0);
 
@@ -509,6 +525,86 @@ export function TokenBarWidget({ tab, ctx }: TokenBarWidgetProps) {
     });
   };
 
+  const renderCompactQuota = () => {
+    if (!hasQuota) return null;
+    const pctOf = (b: QuotaBucket) =>
+      drawer.quotaDisplayMode === 'used' ? bucketUsedPct(b) : 100 - bucketUsedPct(b);
+    const isDanger = (b: QuotaBucket) => bucketUsedPct(b) >= 95;
+    const modeTag = drawer.quotaDisplayMode === 'remaining' ? ' 남음' : '';
+
+    if (isMultiAccountQuota) {
+      return (
+        <span className="hidden @[340px]:inline-flex items-center gap-1.5 shrink-0">
+          <span className="h-3 w-px bg-[var(--border-strong)] shrink-0" aria-hidden />
+          {accountGroups.slice(0, 2).map((g, idx) => {
+            const tag = g.accountId || `#${idx + 1}`;
+            const h5 = g.buckets.find((b) => inferBucketWindow(b) === '5h');
+            const wk = g.buckets.find((b) => inferBucketWindow(b) === 'weekly');
+            const danger = Boolean((h5 && isDanger(h5)) || (wk && isDanger(wk)));
+            return (
+              <React.Fragment key={g.id}>
+                {idx > 0 && <span className="text-[var(--border-strong)]">·</span>}
+                <span className="inline-flex items-center gap-1">
+                  <span className="text-[var(--muted)]">{tag}</span>
+                  <strong
+                    className="font-semibold"
+                    style={{ color: danger ? 'var(--danger)' : 'var(--fg)' }}
+                  >
+                    {h5 && wk
+                      ? `${pctOf(h5)}%·${pctOf(wk)}%`
+                      : g.buckets[0]
+                        ? `${pctOf(g.buckets[0])}%`
+                        : '—'}
+                  </strong>
+                </span>
+              </React.Fragment>
+            );
+          })}
+        </span>
+      );
+    }
+
+    const h5 = activeBuckets.find((b) => inferBucketWindow(b) === '5h');
+    const wk = activeBuckets.find((b) => inferBucketWindow(b) === 'weekly');
+    const items = h5 && wk
+      ? [
+          { b: h5, short: '5h', full: '5시간' },
+          { b: wk, short: '주', full: '주간' },
+        ]
+      : activeBuckets.slice(0, 2).map((b) => ({
+          b,
+          short: bucketWindowLabel(b),
+          full: bucketWindowLabel(b),
+        }));
+
+    return (
+      <span className="hidden @[320px]:inline-flex items-center gap-1.5 shrink-0">
+        <span className="h-3 w-px bg-[var(--border-strong)] shrink-0" aria-hidden />
+        {items.map((item, idx) => (
+          <React.Fragment key={item.b.id}>
+            {idx > 0 && <span className="text-[var(--border-strong)]">·</span>}
+            <span
+              className="inline-flex items-center gap-1"
+              title={`${quotaView.title} ${item.full}: ${bucketUsedPct(item.b)}% 사용 (${100 - bucketUsedPct(item.b)}% 남음)`}
+            >
+              <span className="text-[var(--muted)]">
+                <span className="@[460px]:hidden">{item.short}</span>
+                <span className="hidden @[460px]:inline">{item.full}</span>
+              </span>
+              <strong
+                className="font-semibold"
+                style={{ color: isDanger(item.b) ? 'var(--danger)' : 'var(--fg)' }}
+              >
+                {pctOf(item.b)}%
+              </strong>
+            </span>
+          </React.Fragment>
+        ))}
+        {modeTag && <span className="hidden @[520px]:inline text-[var(--muted)] text-[10.5px]">{modeTag.trim()}</span>}
+      </span>
+    );
+  };
+
   const bandTitle = `클릭해서 상세 토큰·도구별 증가·사용 한도 보기 · ${metrics?.contextEstimated ? '약 ' : ''}${fmtKo(ctxTokens)} / ${fmtKo(win)} (${label})`;
 
   return (
@@ -536,28 +632,89 @@ export function TokenBarWidget({ tab, ctx }: TokenBarWidgetProps) {
       }}
     >
       {compact ? (
-        <div className="flex items-center gap-2 pl-3 @[440px]:pl-3.5 pr-1.5 h-8 text-[11.5px] whitespace-nowrap">
-          <span className="font-medium text-[var(--fg-soft)] shrink-0">토큰</span>
-          <span className="text-[var(--fg)] font-medium shrink-0">
-            {metrics?.contextEstimated && '약 '}{fmtKo(ctxTokens)}
-            <span className="hidden @[320px]:inline font-normal text-[var(--muted)]"> / {fmtKo(win)}</span>
-          </span>
-          <span className="track flex-1 min-w-[32px]" aria-hidden>
-            <span className="track-fill block" style={{ width: used + '%', background: accent }} />
-            <CompactionTick hud={hud} />
-          </span>
-          <span className="font-semibold shrink-0" style={{ color: accent }}>{label}</span>
-          <span className="hidden @[440px]:inline border-l border-[var(--border)] pl-2 shrink-0">
-            누적 {fmtKo(metrics?.sessionCumulative)}
-          </span>
-          <span className="hidden @[540px]:inline shrink-0">
-            캐시 {metrics?.invocations ? metrics.overallCacheHitPct + '%' : '—'}
-          </span>
-          <span className="inline-flex items-center gap-0.5 shrink-0 ml-0.5">
+        <div className="flex items-center gap-2 pl-3 @[440px]:pl-3.5 pr-1.5 h-[34px] text-[11.5px] whitespace-nowrap">
+          <div className="flex items-center gap-2 min-w-0 overflow-hidden">
+            <ProviderIcon adapterId={adapterId} size={13} tone="brand" className="shrink-0" />
+            {invocations === 0 ? (
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <span className="font-medium text-[var(--fg-soft)]">새 대화</span>
+                <span className="text-[var(--border-strong)]">·</span>
+                <span className="text-[var(--muted)]">
+                  <strong className="font-semibold text-[var(--fg)]">0</strong> / {metrics?.contextWindow ? '' : '약 '}{fmtKo(win)}
+                </span>
+              </span>
+            ) : (
+              <>
+                <span className="inline-flex items-center gap-1 shrink-0">
+                  <strong
+                    className="font-semibold"
+                    style={{
+                      color: cacheBroken
+                        ? 'var(--danger)'
+                        : hud.imminent
+                          ? 'var(--warn)'
+                          : 'var(--fg)',
+                    }}
+                  >
+                    {metrics?.contextEstimated && '약 '}{fmtKo(ctxTokens)}
+                  </strong>
+                  <span
+                    className="text-[11px] font-medium"
+                    style={{ color: hud.imminent ? 'var(--warn)' : 'var(--muted)' }}
+                  >
+                    {label}
+                  </span>
+                </span>
+                <span className="text-[var(--border-strong)] shrink-0">·</span>
+                {isCompacting ? (
+                  <span className="font-semibold shrink-0" style={{ color: 'var(--accent)' }}>
+                    압축 중…
+                  </span>
+                ) : justCompacted ? (
+                  <span className="font-semibold shrink-0" style={{ color: 'var(--accent)' }}>
+                    {(metrics?.lastCacheHitPct ?? 0) > 0
+                      ? `압축됨 ${formatHitPct(metrics?.lastCacheHitPct)}`
+                      : '압축됨'}
+                  </span>
+                ) : cacheBroken ? (
+                  <span className="font-semibold shrink-0" style={{ color: 'var(--danger)' }}>
+                    캐시 깨짐
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 shrink-0">
+                    <span className="text-[var(--muted)]">캐시</span>
+                    <strong className="font-semibold text-[var(--fg)]">
+                      {formatHitPct(metrics?.lastCacheHitPct)}
+                    </strong>
+                  </span>
+                )}
+              </>
+            )}
+            {renderCompactQuota()}
+            {invocations > 0 && speed != null && (
+              <span className="hidden @[480px]:inline-flex items-center gap-1 shrink-0">
+                <span className="text-[var(--border-strong)]">·</span>
+                <strong className="font-semibold text-[var(--fg)]">
+                  {metrics?.tokPerSec == null ? '≈' : ''}{Math.round(speed)}
+                </strong>
+                <span className="text-[var(--muted)]">tok/s</span>
+              </span>
+            )}
+            {invocations > 0 && (
+              <span className="hidden @[560px]:inline-flex items-center gap-1 shrink-0">
+                <span className="text-[var(--border-strong)]">·</span>
+                <span className="text-[var(--muted)]">누적</span>
+                <strong className="font-semibold text-[var(--fg)]">
+                  {fmtKo(metrics?.sessionCumulative)}
+                </strong>
+              </span>
+            )}
+          </div>
+          <span className="ml-auto inline-flex items-center gap-0.5 shrink-0">
             <button
               type="button"
               aria-label="토큰 밴드 펼치기"
-              title="토큰 밴드 펼치기"
+              title="4열 밴드로 펼치기"
               onMouseDown={e => e.preventDefault()}
               onClick={toggleCompact}
               className={`grid size-6 place-items-center rounded-md text-[var(--muted)] transition-colors cursor-pointer hover:text-[var(--fg)] hover:bg-[var(--surface-active)] ${FOCUS_RING}`}
@@ -640,14 +797,7 @@ function TokenDetails({
   const hasCompactionInfo =
     hud.auto != null || hud.idle != null || hud.precompute != null || hud.threshold != null;
 
-  const elapsed = useChatSessionStore(s => {
-    const last = s.messagesBySession[sessionId]?.at(-1);
-    if (last?.role !== 'assistant' || last.streaming || !last.endedAt || !metrics?.lastCallAt ||
-        metrics.lastCallAt < last.createdAt || metrics.lastCallAt > last.endedAt) return 0;
-    return last.endedAt - last.createdAt;
-  });
-  const tps = metrics?.tokPerSec ?? (elapsed > 0 && metrics?.lastTurnOutput
-    ? metrics.lastTurnOutput * 1000 / elapsed : null);
+  const tps = useLastTurnSpeed(sessionId, metrics);
 
   const handleCompactClick = () => {
     close();
