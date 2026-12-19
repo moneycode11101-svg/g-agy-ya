@@ -60,6 +60,90 @@ export function TokenNotice({ tab, ctx }: TokenBarWidgetProps) {
   return <CompactionNotice hud={hud} ctx={ctx} adapterId={adapterId} sessionId={sessionId} compacting={isCompacting} />;
 }
 
+function TokenBand({ data, label, accent }: {
+  data: ReturnType<typeof useUsage>;
+  label: string;
+  accent: string;
+}) {
+  const { adapterId, effectiveModel, metrics, sessionId, ctxTokens, win, usedPct, hud } = data;
+  const accountQuotaByAdapter = useChatSessionStore(s => s.accountQuotaByAdapter);
+  const legacyAgyQuota = useChatSessionStore(s => s.accountQuota);
+  const quota = selectHudQuotaView({ adapterId, model: effectiveModel, metrics, accountQuotaByAdapter, legacyAgyQuota });
+  const groups = quota.accountGroups ?? [];
+  const rows = groups.length > 1
+    ? groups.flatMap(g => g.buckets.slice(0, 1).map(bucket => ({ bucket, account: g.label })))
+    : quota.buckets.map(bucket => ({ bucket, account: '' }));
+  const pi = metrics?.piStats;
+  const total = pi ? pi.input + pi.cacheWrite + pi.output + pi.cacheRead : undefined;
+  const elapsed = useChatSessionStore(s => {
+    const last = s.messagesBySession[sessionId]?.at(-1);
+    if (last?.role !== 'assistant' || last.streaming || !last.endedAt || !metrics?.lastCallAt ||
+        metrics.lastCallAt < last.createdAt || metrics.lastCallAt > last.endedAt) return 0;
+    return last.endedAt - last.createdAt;
+  });
+  const speed = metrics?.tokPerSec ?? (elapsed > 0 && metrics?.lastTurnOutput
+    ? metrics.lastTurnOutput * 1000 / elapsed : null);
+  const cell = 'flex flex-col gap-0.5 min-w-0 bg-[var(--card)] px-3 py-2.5';
+  const value = 'text-[20px] font-bold leading-tight text-[var(--fg)]';
+  return (
+    <span className="grid grid-cols-2 @[580px]:grid-cols-[1.12fr_1.08fr_1fr_1.25fr] gap-px rounded-[13px] border border-[var(--border)] bg-[var(--border)] overflow-hidden shadow-sm">
+      <span className={cell}>
+        <span className="flex justify-between flex-wrap">지금 보내면 <span>/ {metrics?.contextWindow ? '' : '약 '}{fmtKo(win)}</span></span>
+        <span className="flex items-baseline justify-between">
+          <strong className={value}>{metrics?.contextEstimated && '약 '}{fmtKo(ctxTokens)}</strong>
+          <span style={{ color: accent }}>{label}</span>
+        </span>
+        <span className="track block my-1">
+          <span className="track-fill block" style={{ width: Math.max(0, Math.min(100, usedPct)) + '%', background: accent }} />
+          <CompactionTick hud={hud} />
+        </span>
+        <span>{metrics?.invocations ? `캐시 ${metrics.lastCacheHitPct}% 적중` : '새 대화 대기 중'}</span>
+      </span>
+      <span className={cell}>
+        <span className="flex justify-between flex-wrap">직전 메시지
+          <span className="font-medium text-[var(--fg-soft)]" title={metrics?.tokPerSec == null && speed != null ? '도구 대기 시간을 포함한 평균 출력 속도' : undefined}>
+            {speed == null ? '—' : (metrics?.tokPerSec == null ? '≈' : '') + Math.round(speed)} tok/s
+          </span>
+        </span>
+        <strong className={value}>{fmtKo(metrics?.lastTurnTokens)}</strong>
+        <span className="mt-auto">요청 {metrics?.lastTurnCalls ?? 0}회 · 출력 {fmtKo(metrics?.lastTurnOutput)}</span>
+      </span>
+      <span className={cell}>
+        <span>이 채팅 누적</span>
+        <strong className={value}>{fmtKo(metrics?.sessionCumulative)}</strong>
+        <span className="mt-auto">누적 캐시 적중 {metrics?.invocations ? metrics.overallCacheHitPct + '%' : '—'}</span>
+      </span>
+      <span className={cell + " justify-between"}>
+        {rows.length ? <>
+          <span>{quota.title} · 사용</span>
+          {rows.slice(0, 2).map(({ bucket: b, account }) => {
+            const pct = bucketUsedPct(b);
+            const tick = computePaceTickPct(inferBucketWindow(b), b.resetTime, b.resetInSeconds);
+            return (
+              <span key={account + b.id} className="flex items-center gap-2" title={fmtReset(b.resetInSeconds, b.resetTime)}>
+                <span className="max-w-1/2 truncate">{account && account + ' · '}{bucketWindowLabel(b)}</span>
+                <span className="track flex-1">
+                  <span className="track-fill block" style={{ width: pct + '%', background: pct >= 95 ? 'var(--danger)' : undefined }} />
+                  {tick != null && <span className="track-tick" style={{ left: tick + '%' }} />}
+                </span>
+                <strong className="text-[var(--fg)]">{pct}%</strong>
+              </span>
+            );
+          })}
+        </> : total != null || !metrics?.invocations ? <>
+          <span>총 토큰</span>
+          <strong className={value}>{fmtKo(total)}</strong>
+          <span className="mt-auto">캐시 읽기 {fmtKo(pi?.cacheRead)} 포함</span>
+        </> : <>
+          <span>총 요청</span>
+          <strong className={value}>{metrics.invocations}회</strong>
+          <span className="mt-auto">최근 캐시 읽기 {fmtKo(metrics.lastCacheRead)}</span>
+        </>}
+      </span>
+    </span>
+  );
+}
+
 export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
   const data = useUsage(tab);
   const { metrics, ctxTokens, win, usedPct, hud, isCompacting } = data;
@@ -83,30 +167,30 @@ export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
   const title = `컨텍스트 ${metrics?.contextEstimated ? '약 ' : ''}${label} · ${fmtKo(ctxTokens)} / ${fmtKo(win)} 토큰`;
   const accent = hud.imminent || pct >= 90 ? 'var(--warn)' : pct >= (cfg.newRoomWarnPct ?? 35) ? 'var(--accent)' : 'var(--fg-soft)';
   return <>
-    <button type="button" aria-label={title} title={title} popoverTarget={id} aria-expanded={open}
+    <button type="button" aria-label={compact ? title : undefined} title={title} popoverTarget={id} aria-expanded={open}
       onClick={event => {
         const el = panel.current;
         if (!el || open) return;
-        const { right, top } = event.currentTarget.getBoundingClientRect();
+        const { right, top, bottom } = event.currentTarget.getBoundingClientRect();
         el.style.right = Math.max(12, Math.min(innerWidth - right, innerWidth - 504)) + 'px';
-        el.style.bottom = Math.max(12, innerHeight - top + 8) + 'px';
-        el.style.maxHeight = Math.max(120, top - 20) + 'px';
+        const below = innerHeight - bottom > top;
+        el.style.top = below ? bottom + 8 + 'px' : 'auto';
+        el.style.bottom = below ? 'auto' : innerHeight - top + 8 + 'px';
+        el.style.maxHeight = Math.max(120, Math.max(top, innerHeight - bottom) - 20) + 'px';
       }}
-      className="flex items-center w-full min-w-0 gap-2 px-2 py-1.5 rounded-lg text-[11.5px] text-[var(--muted)] cursor-pointer hover:bg-[var(--surface)] num">
-      <span className="shrink-0 font-medium text-[var(--fg-soft)]">토큰</span>
-      {!compact && <span className="shrink-0">{metrics?.contextEstimated && '약 '}{fmtKo(ctxTokens)} / {!metrics?.contextWindow && '약 '}{fmtKo(win)}</span>}
-      <span className="relative flex-1 h-1.5 rounded-full bg-[var(--surface-active)] overflow-hidden" aria-hidden>
-        <span className="absolute inset-y-0 left-0 rounded-full" style={{
-          width: used + '%', minWidth: used > 0 ? 2 : 0, background: pct >= 90 || hud.imminent ? accent : 'var(--accent)',
-        }} />
-        {hud.thresholdPct != null && <span className="absolute inset-y-0 w-px bg-[var(--muted)]" style={{ left: hud.thresholdPct + '%' }} />}
-      </span>
-      <span className="shrink-0 font-medium" style={{ color: accent }}>{label}</span>
-      {!compact && metrics && <>
-        <span className="hidden @[490px]:inline border-l border-[var(--border)] pl-2">최근 {fmtKo(metrics.lastTurnTokens)}</span>
-        <span className="hidden @[590px]:inline">캐시 {metrics.overallCacheHitPct}%</span>
-      </>}
-      <ArrowUpRight size={13} className="shrink-0" />
+      className={compact ? "flex items-center w-full min-w-0 gap-2 px-2 py-1.5 rounded-lg text-[11.5px] text-[var(--muted)] cursor-pointer hover:bg-[var(--surface)] num"
+        : "@container block w-full rounded-[18px] p-1.5 bg-[var(--surface)] hover:bg-[var(--surface-active)] text-left text-[11px] text-[var(--muted)] cursor-pointer num"}>
+      {compact ? <>
+        <span className="shrink-0 font-medium text-[var(--fg-soft)]">토큰</span>
+        <span className="relative flex-1 h-1.5 rounded-full bg-[var(--surface-active)] overflow-hidden" aria-hidden>
+          <span className="absolute inset-y-0 left-0 rounded-full" style={{
+            width: used + '%', minWidth: used > 0 ? 2 : 0, background: pct >= 90 || hud.imminent ? accent : 'var(--accent)',
+          }} />
+          {hud.thresholdPct != null && <span className="absolute inset-y-0 w-px bg-[var(--muted)]" style={{ left: hud.thresholdPct + '%' }} />}
+        </span>
+        <span className="shrink-0 font-medium" style={{ color: accent }}>{label}</span>
+        <ArrowUpRight size={13} className="shrink-0" />
+      </> : <TokenBand data={data} label={label} accent={accent} />}
     </button>
     <div popover="auto" id={id} ref={panel} role="dialog" aria-label="컨텍스트와 사용량"
       onToggle={e => setOpen(e.currentTarget.matches(':popover-open'))}
