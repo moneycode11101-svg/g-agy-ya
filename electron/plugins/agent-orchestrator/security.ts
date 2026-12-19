@@ -16,6 +16,7 @@ export const CHAT_MODE_RANK: Readonly<Record<ChatMode, number>> = Object.freeze(
 });
 
 const KNOWN_MCP_TOOLS: ReadonlySet<string> = new Set<McpToolName>([
+  'load_orchestrator_tools',
   'orchestrator_capabilities',
   'delegate_task',
   'delegate_parallel',

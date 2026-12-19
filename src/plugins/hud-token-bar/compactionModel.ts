@@ -19,7 +19,7 @@ export function resolveCompactionHud(
   // Preserve the AGY policy for new tabs before their first metrics event.
   const gemini = agy && !/claude|gpt|\bo[134]\b/i.test(model) && (/gemini/i.test(model) || windowTokens >= 500_000);
   const k = Number(config?.autoCompactThresholdK);
-  const legacyK = Number.isFinite(k) && k > 0 ? Math.min(500, Math.max(150, Math.round(k >= 10_000 ? k / 1000 : k))) : 400;
+  const legacyK = Number.isFinite(k) && k > 0 ? Math.min(500, Math.max(150, Math.round(k >= 10_000 ? k / 1000 : k))) : 250;
   const fallback = gemini && legacyK * 1000 < windowTokens ? legacyK * 1000 : undefined;
   const raw = metrics?.autoCompactThreshold ?? fallback;
   const valid = raw != null && Number.isFinite(raw) && raw > 0 && raw <= windowTokens;

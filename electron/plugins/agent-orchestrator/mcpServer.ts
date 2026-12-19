@@ -26,6 +26,56 @@ export interface McpToolDefinition {
   readonly inputSchema: Record<string, unknown>;
 }
 
+export const ORCHESTRATOR_CORE_TOOLS: readonly McpToolName[] = [
+  'delegate_task',
+  'delegate_parallel',
+  'wait_tasks',
+  'task_status',
+  'task_cancel',
+  'send_message',
+  'load_orchestrator_tools',
+];
+
+export const ORCHESTRATOR_LAZY_TOOL_GROUPS: Readonly<Record<'diagnostics' | 'sessions', readonly McpToolName[]>> = Object.freeze({
+  diagnostics: ['orchestrator_capabilities', 'list_tasks'],
+  sessions: [
+    'start_session',
+    'hand_off_to_session',
+    'list_sessions',
+    'get_session',
+    'list_events',
+    'search_session_transcripts',
+  ],
+});
+
+export function resolveInitialVisibleTools(depth: number, maxDepth: number): readonly McpToolName[] {
+  if (depth <= 0) return ORCHESTRATOR_CORE_TOOLS;
+  if (depth >= maxDepth) return ['send_message', 'task_status'];
+  return ['delegate_task', 'delegate_parallel', 'wait_tasks', 'task_status', 'task_cancel', 'send_message'];
+}
+
+export const LOAD_ORCHESTRATOR_TOOLS_DEF: McpToolDefinition = {
+  name: 'load_orchestrator_tools',
+  description:
+    'Lazy-load auxiliary orchestrator MCP tools on demand ("sessions" for side-session/peer lookup, "diagnostics" for capabilities/task list, or "all") and return their schemas.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      group: {
+        type: 'string',
+        enum: ['sessions', 'diagnostics', 'all'],
+        description: 'Tool group to load (default "all").',
+      },
+      tools: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional explicit tool names to load.',
+      },
+    },
+    additionalProperties: false,
+  },
+};
+
 export const ORCHESTRATOR_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'orchestrator_capabilities',
@@ -251,6 +301,7 @@ export interface IssueScopeInput {
   readonly maxDepth?: number;
   readonly parentTaskId?: string | null;
   readonly allowedTools?: readonly string[];
+  readonly visibleTools?: readonly string[];
 }
 
 export interface McpToolExecutionResult {
@@ -413,10 +464,80 @@ export class OrchestratorMcpServer {
       maxDepth: Math.max(1, Math.min(4, Math.floor(input.maxDepth ?? 3))),
       parentTaskId: input.parentTaskId ?? null,
       allowedTools: Object.freeze([...(input.allowedTools ?? ['*'])]),
+      ...(input.visibleTools ? { visibleTools: Object.freeze([...input.visibleTools]) } : {}),
       createdAtMs: this.now(),
     });
     this.scopesByToken.set(token, scope);
     return scope;
+  }
+
+  /**
+   * Updates orchestration mode/boost metadata on an active scope in place without rotating
+   * the Bearer token, keeping MCP config hashes and prompt cache prefixes intact.
+   */
+  updateScope(
+    token: string,
+    patch: { orchestrationMode?: OrchestrationMode; moonshotBoost?: boolean }
+  ): McpCallerScope | null {
+    const existing = this.scopesByToken.get(token);
+    if (!existing) return null;
+    const next: McpCallerScope = Object.freeze({
+      ...existing,
+      ...(patch.orchestrationMode !== undefined ? { orchestrationMode: patch.orchestrationMode } : {}),
+      ...(typeof patch.moonshotBoost === 'boolean' ? { moonshotBoost: patch.moonshotBoost } : {}),
+    });
+    this.scopesByToken.set(token, next);
+    return next;
+  }
+
+  /** Reveals lazy-loaded auxiliary tools on an active scope and returns their definitions. */
+  revealTools(
+    token: string,
+    opts: { group?: 'sessions' | 'diagnostics' | 'all'; tools?: readonly string[] }
+  ): readonly McpToolDefinition[] {
+    const existing = this.scopesByToken.get(token);
+    if (!existing) return [];
+    const requested = new Set<string>();
+    if (Array.isArray(opts.tools) && opts.tools.length > 0) {
+      for (const name of opts.tools) {
+        if (typeof name === 'string' && name.trim()) requested.add(name.trim());
+      }
+    } else {
+      const group = opts.group ?? 'all';
+      if (group === 'sessions' || group === 'all') {
+        for (const t of ORCHESTRATOR_LAZY_TOOL_GROUPS.sessions) requested.add(t);
+      }
+      if (group === 'diagnostics' || group === 'all') {
+        for (const t of ORCHESTRATOR_LAZY_TOOL_GROUPS.diagnostics) requested.add(t);
+      }
+    }
+    const allowAll = existing.allowedTools.includes('*');
+    const matched = ORCHESTRATOR_MCP_TOOLS.filter(
+      (tool) => requested.has(tool.name) && (allowAll || existing.allowedTools.includes(tool.name))
+    );
+    if (existing.visibleTools) {
+      const merged = new Set(existing.visibleTools);
+      for (const tool of matched) merged.add(tool.name);
+      this.scopesByToken.set(
+        token,
+        Object.freeze({ ...existing, visibleTools: Object.freeze([...merged]) })
+      );
+    }
+    return matched;
+  }
+
+  listToolsForScope(scope: McpCallerScope): readonly McpToolDefinition[] {
+    const allowAll = scope.allowedTools.includes('*');
+    const permitted = ORCHESTRATOR_MCP_TOOLS.filter(
+      (tool) => allowAll || scope.allowedTools.includes(tool.name)
+    );
+    if (!scope.visibleTools) return permitted;
+    const visible = new Set(scope.visibleTools);
+    const out: McpToolDefinition[] = permitted.filter((tool) => visible.has(tool.name));
+    if (visible.has('load_orchestrator_tools') && out.length < permitted.length) {
+      out.push(LOAD_ORCHESTRATOR_TOOLS_DEF);
+    }
+    return out;
   }
 
   authenticateToken(candidate: string | null | undefined): McpCallerScope | null {
@@ -581,7 +702,7 @@ export class OrchestratorMcpServer {
       writeJson(res, 200, {
         jsonrpc: '2.0',
         id,
-        result: { tools: ORCHESTRATOR_MCP_TOOLS },
+        result: { tools: this.listToolsForScope(scope) },
       });
       return;
     }

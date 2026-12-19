@@ -9,8 +9,8 @@ export function resolveAgyIdleSettings(config: Partial<AgyPluginConfig>) {
   const min = Number(config.idleCompactionMinTokens);
   const minutes = Number(config.idleCompactionMinutes);
   return {
-    minTokens: Number.isFinite(min) ? Math.max(100_000, min) : 200_000,
-    delayMs: (Number.isFinite(minutes) && minutes > 0 ? Math.min(minutes, 60) : 54) * 60_000,
+    minTokens: Number.isFinite(min) ? Math.max(100_000, min) : 160_000,
+    delayMs: (Number.isFinite(minutes) && minutes > 0 ? Math.min(minutes, 60) : 8) * 60_000,
   };
 }
 
