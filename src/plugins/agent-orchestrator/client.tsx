@@ -5,7 +5,6 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Check,
-  Lock,
   Network,
   RefreshCw,
   RotateCcw,
@@ -133,12 +132,6 @@ function formatProfileShortLabel(profileId?: string): string {
 function formatProfileNoticeLabel(profileId?: string): string {
   const id = (profileId || '').trim();
   return !id || id === 'default' ? '기본' : id;
-}
-
-function formatProfileSubtitle(profile: AgyAgentProfile): string {
-  if (profile.id === 'default') return '순정 AGY · 전체 툴';
-  if (profile.isCoordinator) return '읽기·위임 전용 · 명령 OFF (오케 자동 연결)';
-  return profile.description;
 }
 
 const FOCUS_RING_CLS = 'outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]';
@@ -374,15 +367,11 @@ const OrchestratorPopoverPanel: React.FC<{
   session?: {
     mode: OrchestrationMode;
     moonshot: boolean;
-    adapterId?: string;
-    agentProfile: string;
     select: (mode: OrchestrationMode) => void;
     toggle: () => void;
-    selectAgentProfile: (profileId: string) => { autoSwitchedToEfficiency: boolean };
   };
 }> = ({ open, anchorRef, placement, onClose, ctx, actions, session }) => {
   const snapshot = useOrchestratorUiStore((s) => s.snapshot);
-  const agyProfiles = useOrchestratorUiStore((s) => s.agyProfiles);
   const routingPreviews = useOrchestratorUiStore((s) => s.routingPreviews);
   const loading = useOrchestratorUiStore((s) => s.loading);
   const loadingRouting = useOrchestratorUiStore((s) => s.loadingRouting);
@@ -395,24 +384,16 @@ const OrchestratorPopoverPanel: React.FC<{
   const groups = useLayoutStore((s) => s.groups);
   const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
   const cfg = ctx.config.useConfig();
-  const agyDefaultProfile = usePluginConfigStore(
-    (s) => s.configsByPlugin['agent-agy']?.defaultAgentProfile
-  );
   const focusedOrch = resolveFocusedChatOrchestration(groups, focusedGroupId, cfg);
 
   const [tab, setTab] = useState<'config' | 'tasks' | 'health' | 'routing'>('config');
-  const [autoSwitchNote, setAutoSwitchNote] = useState<string | null>(null);
   const [coords, setCoords] = useState<{ top: number; left: number; maxHeight: number } | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open) {
-      setAutoSwitchNote(null);
-      return;
-    }
+    if (!open) return;
     setTab('config');
     void actions.refreshStatus();
-    void actions.refreshAgyProfiles();
   }, [open, actions]);
 
   useEffect(() => {
@@ -420,7 +401,7 @@ const OrchestratorPopoverPanel: React.FC<{
     void actions.refreshRoutingPreviews(focusedOrch.mode);
   }, [open, tab, focusedOrch.mode, actions]);
 
-  const panelTargetWidth = tab === 'config' ? 304 : 380;
+  const panelTargetWidth = tab === 'config' ? 288 : 380;
 
   useLayoutEffect(() => {
     if (!open) {
@@ -461,7 +442,7 @@ const OrchestratorPopoverPanel: React.FC<{
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', updatePosition);
     };
-  }, [open, anchorRef, placement, tab, panelTargetWidth, agyProfiles.length, autoSwitchNote, snapshot?.tasks.length, snapshot?.cooldowns.length]);
+  }, [open, anchorRef, placement, tab, panelTargetWidth, snapshot?.tasks.length, snapshot?.cooldowns.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -507,19 +488,6 @@ const OrchestratorPopoverPanel: React.FC<{
     quotaStates.some((q) => q.state === 'danger' || q.state === 'depleted');
 
   const activeMode = session?.mode ?? focusedOrch.mode;
-  const activeAdapterId = session?.adapterId ?? (focusedOrch.focusedTab?.state?.adapterId as string | undefined);
-  const focusedTabState = (focusedOrch.focusedTab?.state || {}) as { agentProfile?: string };
-  const activeProfileId =
-    session?.agentProfile ??
-    (typeof focusedTabState.agentProfile === 'string' && focusedTabState.agentProfile
-      ? focusedTabState.agentProfile
-      : typeof agyDefaultProfile === 'string' && agyDefaultProfile
-        ? agyDefaultProfile
-        : 'default');
-  const activeProfileObj = agyProfiles.find((p) => p.id === activeProfileId);
-  const showAgyProfiles =
-    agyProfiles.length > 0 &&
-    (activeAdapterId === 'agent-agy' || (!session && !focusedOrch.focusedChatState));
 
   const roleConfigAdapter = (role: OrchestratorRole): string => {
     if (role === 'planner') return String(cfg.plannerAdapter || 'agent-agy');
@@ -555,7 +523,7 @@ const OrchestratorPopoverPanel: React.FC<{
         <div className="flex items-center gap-2 min-w-0">
           <Network size={13} style={{ color: 'var(--fg-soft)' }} className="shrink-0" />
           <span className="font-semibold text-[12.5px] truncate">
-            {session || focusedOrch.focusedChatState ? '협업 · 에이전트' : '멀티모델 협업'}
+            멀티모델 협업
           </span>
           <span
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-mono shrink-0"
@@ -741,7 +709,6 @@ const OrchestratorPopoverPanel: React.FC<{
                         data-orchestrator-mode={opt.id}
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => {
-                          setAutoSwitchNote(null);
                           (session?.select ?? actions.selectModeForFocusedOrGlobal)(opt.id);
                         }}
                         className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
@@ -799,107 +766,6 @@ const OrchestratorPopoverPanel: React.FC<{
                       {session.moonshot ? '켬' : '끔'}
                     </span>
                   </button>
-                )}
-              </div>
-            )}
-
-            {/* AGY 에이전트 프로필 */}
-            {showAgyProfiles && (
-              <div className="px-2 pt-2 pb-1.5">
-                <div
-                  className="px-2 pb-1.5 flex items-center justify-between gap-2 text-[10.5px] font-medium"
-                  style={{ color: 'var(--muted)' }}
-                >
-                  <span>AGY 에이전트 프로필</span>
-                  <span className="text-[10px]">--agent</span>
-                </div>
-                <div className="space-y-0.5" role="group" aria-label="AGY 에이전트 프로필 선택">
-                  {agyProfiles.map((profile) => {
-                    const selected = activeProfileId === profile.id;
-                    const displayLabel = profile.id === 'default' ? '기본' : profile.name;
-                    return (
-                      <button
-                        key={profile.id}
-                        type="button"
-                        aria-pressed={selected}
-                        data-orchestrator-agent-option={profile.id}
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => {
-                          if (session) {
-                            const res = session.selectAgentProfile(profile.id);
-                            setAutoSwitchNote(
-                              res.autoSwitchedToEfficiency
-                                ? '단독 → 효율 자동 전환됨 (오케 MCP 연결)'
-                                : null
-                            );
-                          } else if (focusedOrch.focusedTab && focusedOrch.focusedChatState) {
-                            const res = actions.selectAgentProfileForTab(
-                              focusedOrch.focusedGroupId,
-                              focusedOrch.focusedTab,
-                              profile.id
-                            );
-                            setAutoSwitchNote(
-                              res.autoSwitchedToEfficiency
-                                ? '단독 → 효율 자동 전환됨 (오케 MCP 연결)'
-                                : null
-                            );
-                          } else {
-                            setAutoSwitchNote(null);
-                            void actions.setDefaultAgentProfile(profile.id);
-                          }
-                        }}
-                        className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
-                        style={{
-                          background: selected ? 'var(--surface)' : 'transparent',
-                        }}
-                        title={profile.sourcePath || profile.description}
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className="text-[12.5px] leading-tight truncate"
-                              style={{ color: 'var(--fg)', fontWeight: selected ? 600 : 500 }}
-                            >
-                              {displayLabel}
-                            </span>
-                            {profile.isCoordinator && (
-                              <Lock size={11} style={{ color: 'var(--muted)' }} className="shrink-0" />
-                            )}
-                            {profile.tools && profile.tools.length > 0 && (
-                              <span
-                                className="text-[9.5px] px-1 py-[1px] rounded font-mono shrink-0"
-                                style={{ background: 'var(--bg)', color: 'var(--muted)' }}
-                              >
-                                {profile.tools.length}툴
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] leading-snug mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
-                            {formatProfileSubtitle(profile)}
-                          </div>
-                        </div>
-                        <span className="w-4 flex items-center justify-center shrink-0">
-                          {selected && <Check size={14} strokeWidth={2.2} style={{ color: 'var(--fg)' }} />}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {(activeProfileObj?.isCoordinator || autoSwitchNote) && (
-                  <div
-                    className="mx-1 mt-1.5 px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 text-[10.5px]"
-                    style={{
-                      background: 'var(--surface)',
-                      borderColor: 'var(--border)',
-                      color: 'var(--fg-soft)',
-                    }}
-                  >
-                    <Lock size={11} style={{ color: 'var(--accent)' }} className="shrink-0" />
-                    <span className="truncate">
-                      {autoSwitchNote || '읽기·위임 전용 · 오케 MCP 연결'}
-                    </span>
-                  </div>
                 )}
               </div>
             )}
@@ -2162,39 +2028,20 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       tab,
     }) => {
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
-      const agyProfiles = useOrchestratorUiStore((s) => s.agyProfiles);
       const cfg = ctx.config.useConfig();
-      const agyDefaultProfile = usePluginConfigStore(
-        (s) => s.configsByPlugin['agent-agy']?.defaultAgentProfile
-      );
       const [open, setOpen] = useState(false);
       const btnRef = useRef<HTMLButtonElement | null>(null);
 
       if (cfg.enabled === false || tab.state?.adapterId === 'agent-pi') return null;
 
       const tabState = (tab.state || {}) as {
-        adapterId?: string;
         sessionId?: string;
         externalSessionId?: string | null;
         agyConversationId?: string | null;
         orchestrationMode?: OrchestrationMode;
         moonshotBoost?: boolean;
-        agentProfile?: string;
       };
       const tabSessionId = typeof tabState.sessionId === 'string' ? tabState.sessionId : '';
-      const adapterId = tabState.adapterId;
-      const effectiveProfile =
-        adapterId === 'agent-agy'
-          ? tabState.agentProfile ||
-            (typeof agyDefaultProfile === 'string' && agyDefaultProfile
-              ? agyDefaultProfile
-              : 'default')
-          : 'default';
-      const activeProfileObj = agyProfiles.find((p) => p.id === effectiveProfile);
-      const isCoordinator = Boolean(
-        activeProfileObj?.isCoordinator || effectiveProfile.toLowerCase() === 'coordinator'
-      );
-      const profileShort = adapterId === 'agent-agy' ? formatProfileShortLabel(effectiveProfile) : '';
 
       const globalMode: OrchestrationMode =
         cfg.orchestrationMode === 'solo' ||
@@ -2225,9 +2072,6 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const cooldownCount = mode !== 'solo' ? (snapshot?.cooldowns.length ?? 0) : 0;
       const brakeOpen = mode !== 'solo' && snapshot != null && snapshot.brakeState !== 'closed';
       const busy = active > 0 || queued > 0;
-      const triggerLabel = profileShort
-        ? `${ORCHESTRATION_MODE_META[mode].label} · ${profileShort}`
-        : ORCHESTRATION_MODE_META[mode].label;
 
       const handleSelectMode = (nextMode: OrchestrationMode) => {
         useLayoutStore.getState().updateTabState(groupId, tab.id, {
@@ -2284,15 +2128,11 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
         }
       };
 
-      const handleSelectProfile = (profileId: string) =>
-        selectAgentProfileForTab(groupId, tab, profileId);
-
       return (
         <div
           data-orchestrator-composer="true"
           data-orchestrator-session-id={tabSessionId || undefined}
           data-orchestrator-active-mode={mode}
-          data-orchestrator-agent-profile={effectiveProfile}
           className="inline-flex items-center gap-1 shrink-0"
           onClick={(e) => e.stopPropagation()}
         >
@@ -2300,13 +2140,9 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
             ref={btnRef}
             type="button"
             data-orchestrator-popover-trigger="true"
-            aria-label={`협업 모드 · ${triggerLabel}`}
+            aria-label={`협업 모드 · ${ORCHESTRATION_MODE_META[mode].label}`}
             aria-expanded={open}
-            title={
-              isCoordinator
-                ? `${triggerLabel} · 읽기·위임 전용 (오케 MCP 연결)`
-                : ORCHESTRATION_MODE_META[mode].tooltip
-            }
+            title={ORCHESTRATION_MODE_META[mode].tooltip}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => setOpen((v) => !v)}
             className={`inline-flex items-center gap-1.5 text-xs rounded-lg px-2 py-1.5 cursor-pointer hover:bg-[var(--surface)] transition-colors ${FOCUS_RING_CLS}`}
@@ -2316,13 +2152,13 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
                 ? 'var(--danger)'
                 : cooldownCount
                   ? 'var(--warn)'
-                  : busy || mode !== 'solo' || isCoordinator
+                  : busy || mode !== 'solo'
                     ? 'var(--accent)'
                     : 'var(--muted)',
             }}
           >
-            {isCoordinator ? <Lock size={11} className="shrink-0" /> : <Network size={13} className="shrink-0" />}
-            <span className="hidden @[470px]:inline whitespace-nowrap">{triggerLabel}</span>
+            <Network size={13} className="shrink-0" />
+            <span className="hidden @[470px]:inline whitespace-nowrap">{ORCHESTRATION_MODE_META[mode].label}</span>
             {moonshotBoost && <Sparkles size={11} className="shrink-0" />}
             {busy && <span className="num">{active + queued}</span>}
           </button>
@@ -2330,11 +2166,8 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
             session={{
               mode,
               moonshot: moonshotBoost,
-              adapterId,
-              agentProfile: effectiveProfile,
               select: handleSelectMode,
               toggle: handleToggleMoonshot,
-              selectAgentProfile: handleSelectProfile,
             }}
             open={open}
             anchorRef={btnRef}
@@ -2419,6 +2252,9 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const groups = useLayoutStore((s) => s.groups);
       const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+      const agyDefaultProfile = usePluginConfigStore(
+        (s) => s.configsByPlugin['agent-agy']?.defaultAgentProfile
+      );
       const cfg = ctx.config.useConfig();
 
       const { focusedTab, mode, moonshotBoost: rawMoonshotBoost } = resolveFocusedChatOrchestration(
@@ -2428,6 +2264,20 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       );
       const isFocused = focusedTab?.paneType === 'orchestrator';
       const isEnabled = cfg.enabled !== false && (snapshot ? snapshot.enabled : true);
+      const focusedState = (focusedTab?.state || {}) as { adapterId?: string; agentProfile?: string };
+      const activeProfileId =
+        focusedTab?.paneType === 'chat' && focusedState.adapterId === 'agent-agy'
+          ? focusedState.agentProfile ||
+            (typeof agyDefaultProfile === 'string' && agyDefaultProfile ? agyDefaultProfile : 'default')
+          : typeof agyDefaultProfile === 'string' && agyDefaultProfile
+            ? agyDefaultProfile
+            : 'default';
+      const profileShort = formatProfileShortLabel(activeProfileId);
+      const sidebarModeText = !isEnabled
+        ? '꺼짐'
+        : profileShort
+          ? `${ORCHESTRATION_MODE_META[mode].label} · ${profileShort}`
+          : ORCHESTRATION_MODE_META[mode].label;
       const moonshotBoost = rawMoonshotBoost && isEnabled;
       const active = snapshot?.activeTaskCount ?? 0;
       const queued = snapshot?.queuedTaskCount ?? 0;
@@ -2494,8 +2344,8 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
                     opacity: isEnabled ? 0.9 : 0.45,
                   }}
                 />
-                <span className="text-[10.5px] font-medium" style={{ color: 'var(--muted)' }}>
-                  {isEnabled ? ORCHESTRATION_MODE_META[mode].label : '꺼짐'}
+                <span className="text-[10.5px] font-medium whitespace-nowrap" style={{ color: 'var(--muted)' }}>
+                  {sidebarModeText}
                 </span>
                 {moonshotBoost && <Sparkles size={10} style={{ color: 'var(--sig-amber)' }} className="shrink-0" />}
               </>

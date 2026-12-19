@@ -1,12 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import {
-  BookOpen, Boxes, ChevronRight, Copy, Maximize2, FileText, FolderTree, GitBranch, Network,
+  BookOpen, Boxes, Check, ChevronDown, ChevronRight, Copy, Cpu, Maximize2, FileText, FolderTree, GitBranch, Lock, Network,
   PanelRight, RefreshCw, Sparkles, Terminal, Wrench, X, type LucideIcon,
 } from 'lucide-react';
-import type { RuntimeAssetsProjection, RuntimeContextAsset } from '../../kernel/client';
+import {
+  useLayoutStore,
+  usePluginConfigStore,
+  type RuntimeAssetsProjection,
+  type RuntimeContextAsset,
+} from '../../kernel/client';
 import { agentRpc } from '../../shared/agentProtocol';
-import type { ChatMessage } from '../../shared/types';
-import { AGY_RPC, type AgyGenerationPrompt } from '../agent-agy/types';
+import { saveSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
+import type { ChatMessage, OrchestrationMode } from '../../shared/types';
+import { AGY_RPC, type AgyAgentProfile, type AgyGenerationPrompt } from '../agent-agy/types';
+import { ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
 import { Dependencies, Directory } from '../pane-launcher/ProjectOverview';
 import { PROJECT_CONTEXT, PROJECT_REFERENCE, type ProjectContext, type ProjectReference } from '../pane-launcher/types';
 import { inspectorTarget } from '../runtime-context-inspector/target';
@@ -32,6 +39,341 @@ const MODE_LABELS: Record<string, string> = {
   plan: '계획',
   strict: '엄격',
 };
+
+const DELEGATION_OPTIONS: readonly {
+  readonly id: OrchestrationMode;
+  readonly label: string;
+  readonly desc: string;
+}[] = [
+  { id: 'solo', label: '단독', desc: '위임 없음 · 직접 처리' },
+  { id: 'efficiency', label: '효율', desc: '독립 범위 분담 · 쿼타 절약' },
+  { id: 'performance', label: '성능', desc: '최대 병렬 위임 · 고성능 집중' },
+];
+
+const DELEGATION_LABEL: Record<OrchestrationMode, string> = {
+  solo: '단독',
+  efficiency: '효율',
+  performance: '성능',
+};
+
+function normalizeOrchMode(raw: unknown, fallback: OrchestrationMode = 'efficiency'): OrchestrationMode {
+  return raw === 'solo' || raw === 'efficiency' || raw === 'performance' ? raw : fallback;
+}
+
+function formatProfileLabel(id?: string): string {
+  const v = (id || '').trim();
+  return !v || v === 'default' ? '기본' : v;
+}
+
+function formatProfileDesc(profile: AgyAgentProfile): string {
+  if (profile.id === 'default') return '순정 AGY · 전체 툴';
+  if (profile.isCoordinator) return '읽기·위임 전용 · 명령 OFF';
+  return profile.description;
+}
+
+function findChatTabBySessionId(sessionId: string) {
+  const groups = useLayoutStore.getState().groups;
+  for (const [groupId, group] of Object.entries(groups)) {
+    const tab = group.tabs.find(t => t.paneType === 'chat' && t.state?.sessionId === sessionId);
+    if (tab) return { groupId, tab };
+  }
+  return null;
+}
+
+const ROW_FOCUS = 'outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]/40';
+
+function SessionOrchestrationControls({ ctx, state }: { ctx: Props['ctx']; state: ChatTabState }) {
+  const orchCfg = usePluginConfigStore(s => s.configsByPlugin['agent-orchestrator']);
+  const agyDefaultProfile = usePluginConfigStore(s => s.configsByPlugin['agent-agy']?.defaultAgentProfile);
+  const tabRecord = useLayoutStore(s => {
+    for (const group of Object.values(s.groups)) {
+      const found = group.tabs.find(t => t.paneType === 'chat' && t.state?.sessionId === state.sessionId);
+      if (found) return found;
+    }
+    return null;
+  });
+  const [agyProfiles, setAgyProfiles] = useState<AgyAgentProfile[]>([]);
+  const [openMenu, setOpenMenu] = useState<'mode' | 'profile' | null>(null);
+  const [autoSwitchNote, setAutoSwitchNote] = useState<string | null>(null);
+
+  const isAgy = state.adapterId === 'agent-agy';
+  const isPi = state.adapterId === 'agent-pi';
+  const orchEnabled = orchCfg?.enabled !== false;
+
+  useEffect(() => {
+    if (!isAgy) {
+      setAgyProfiles([]);
+      return;
+    }
+    let live = true;
+    void ctx.rpc.invoke<AgyAgentProfile[]>(AGY_RPC.AGENTS_LIST)
+      .then(list => { if (live && Array.isArray(list)) setAgyProfiles(list); })
+      .catch(() => { if (live) setAgyProfiles([]); });
+    return () => { live = false; };
+  }, [ctx.rpc, isAgy, state.sessionId]);
+
+  useEffect(() => {
+    setOpenMenu(null);
+    setAutoSwitchNote(null);
+  }, [state.sessionId]);
+
+  if (isPi || (!orchEnabled && (!isAgy || agyProfiles.length === 0))) return null;
+
+  const liveState = (tabRecord?.state || state) as ChatTabState & {
+    orchestrationMode?: OrchestrationMode;
+    moonshotBoost?: boolean;
+  };
+  const globalMode = normalizeOrchMode(orchCfg?.orchestrationMode, 'efficiency');
+  const activeMode = normalizeOrchMode(liveState.orchestrationMode, globalMode);
+  const rawMoonshot = typeof liveState.moonshotBoost === 'boolean'
+    ? liveState.moonshotBoost
+    : Boolean(orchCfg?.moonshotBoost);
+  const moonshotOn = rawMoonshot && activeMode !== 'solo';
+
+  const activeProfileId = isAgy
+    ? (liveState.agentProfile || (typeof agyDefaultProfile === 'string' && agyDefaultProfile ? agyDefaultProfile : 'default'))
+    : 'default';
+  const activeProfileObj = agyProfiles.find(p => p.id === activeProfileId);
+  const isCoordinator = Boolean(activeProfileObj?.isCoordinator || activeProfileId.toLowerCase() === 'coordinator');
+  const showProfileRow = isAgy && agyProfiles.length > 0;
+
+  const selectMode = (nextMode: OrchestrationMode) => {
+    setAutoSwitchNote(null);
+    const target = findChatTabBySessionId(state.sessionId);
+    if (!target) return;
+    useLayoutStore.getState().updateTabState(target.groupId, target.tab.id, {
+      orchestrationMode: nextMode,
+      orchestrationModePinned: true,
+    });
+    void ctx.rpc.invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+      tabSessionId: state.sessionId,
+      orchestrationMode: nextMode,
+      moonshotBoost: rawMoonshot,
+    }).catch(() => {});
+    const convId = liveState.externalSessionId || liveState.agyConversationId;
+    if (convId) {
+      saveSessionOrchestrationPref(convId, {
+        orchestrationMode: nextMode,
+        moonshotBoost: rawMoonshot,
+      });
+    }
+    if (activeMode !== nextMode) {
+      useChatSessionStore.getState().appendLocalNotice(
+        state.sessionId,
+        `위임 방식 변경  ${DELEGATION_LABEL[activeMode]} → ${DELEGATION_LABEL[nextMode]}`
+      );
+    }
+    setOpenMenu(null);
+  };
+
+  const toggleMoonshot = () => {
+    const target = findChatTabBySessionId(state.sessionId);
+    if (!target) return;
+    const nextMoonshot = !rawMoonshot;
+    useLayoutStore.getState().updateTabState(target.groupId, target.tab.id, {
+      moonshotBoost: nextMoonshot,
+      moonshotBoostPinned: true,
+    });
+    void ctx.rpc.invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+      tabSessionId: state.sessionId,
+      orchestrationMode: activeMode,
+      moonshotBoost: nextMoonshot,
+    }).catch(() => {});
+    const convId = liveState.externalSessionId || liveState.agyConversationId;
+    if (convId) {
+      saveSessionOrchestrationPref(convId, {
+        orchestrationMode: activeMode,
+        moonshotBoost: nextMoonshot,
+      });
+    }
+  };
+
+  const selectProfile = (profileId: string) => {
+    const target = findChatTabBySessionId(state.sessionId);
+    if (!target) return;
+    const nextProfile = !profileId || profileId === 'default' ? 'default' : profileId;
+    const profileObj = agyProfiles.find(p => p.id === nextProfile);
+    const autoSwitch = Boolean(profileObj?.isCoordinator && activeMode === 'solo' && orchEnabled);
+    const nextMode: OrchestrationMode = autoSwitch ? 'efficiency' : activeMode;
+
+    useLayoutStore.getState().updateTabState(target.groupId, target.tab.id, {
+      agentProfile: nextProfile === 'default' ? undefined : nextProfile,
+      ...(autoSwitch ? { orchestrationMode: 'efficiency', orchestrationModePinned: true } : {}),
+    });
+    if (autoSwitch) {
+      void ctx.rpc.invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+        tabSessionId: state.sessionId,
+        orchestrationMode: 'efficiency',
+        moonshotBoost: rawMoonshot,
+      }).catch(() => {});
+      const convId = liveState.externalSessionId || liveState.agyConversationId;
+      if (convId) {
+        saveSessionOrchestrationPref(convId, {
+          orchestrationMode: 'efficiency',
+          moonshotBoost: rawMoonshot,
+        });
+      }
+      setAutoSwitchNote('단독 → 효율 자동 전환됨 (오케 MCP 연결)');
+    } else {
+      setAutoSwitchNote(null);
+    }
+
+    if (activeProfileId !== nextProfile) {
+      useChatSessionStore.getState().appendLocalNotice(
+        state.sessionId,
+        `에이전트 전환  ${formatProfileLabel(activeProfileId)} → ${formatProfileLabel(nextProfile)}`
+      );
+    }
+    if (autoSwitch && activeMode !== nextMode) {
+      useChatSessionStore.getState().appendLocalNotice(
+        state.sessionId,
+        `위임 방식 변경  ${DELEGATION_LABEL[activeMode]} → ${DELEGATION_LABEL[nextMode]} (오케 자동 연결)`
+      );
+    }
+    setOpenMenu(null);
+  };
+
+  return <section className="space-y-1.5" data-session-orch-controls="true">
+    <div className="flex items-center justify-between px-1">
+      <h4 className="text-[11px] font-semibold tracking-[-0.01em] text-[var(--fg-soft)]">실행 · 협업</h4>
+      <span className="text-[10.5px] font-medium text-[var(--muted)]">이 대화</span>
+    </div>
+    <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] divide-y divide-[var(--border)] overflow-hidden" style={{ boxShadow: 'var(--shadow-sm)' }}>
+      {orchEnabled && <div>
+        <button
+          type="button"
+          data-session-mode-trigger="true"
+          aria-expanded={openMenu === 'mode'}
+          onMouseDown={e => e.preventDefault()}
+          onClick={() => setOpenMenu(v => v === 'mode' ? null : 'mode')}
+          className={`flex items-center w-full min-h-[38px] gap-2 px-3 py-2 text-left cursor-pointer transition-colors hover:bg-[color-mix(in_srgb,var(--fg)_3.5%,transparent)] ${ROW_FOCUS}`}
+        >
+          <Network size={14} className={`shrink-0 ${activeMode !== 'solo' ? 'text-[var(--accent)]' : 'text-[var(--fg-soft)]'}`} />
+          <span className="text-[12.5px] font-medium text-[var(--fg)]">위임 방식</span>
+          <span className="ml-auto inline-flex items-center gap-1 text-[12px] font-medium shrink-0"
+            style={{ color: activeMode !== 'solo' ? 'var(--accent)' : 'var(--fg-soft)' }}>
+            <span>{DELEGATION_LABEL[activeMode]}</span>
+            {moonshotOn && <Sparkles size={10.5} />}
+            <ChevronDown size={13} className={`text-[var(--muted)] transition-transform duration-150 ${openMenu === 'mode' ? 'rotate-180' : ''}`} />
+          </span>
+        </button>
+        {openMenu === 'mode' && (
+          <div className="border-t border-[var(--border)] bg-[var(--bg)] p-1.5 space-y-0.5" role="group" aria-label="위임 방식 선택">
+            {DELEGATION_OPTIONS.map(opt => {
+              const selected = activeMode === opt.id;
+              return <button
+                key={opt.id}
+                type="button"
+                aria-pressed={selected}
+                data-session-mode-option={opt.id}
+                onMouseDown={e => e.preventDefault()}
+                onClick={() => selectMode(opt.id)}
+                className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${ROW_FOCUS}`}
+                style={{ background: selected ? 'var(--surface)' : 'transparent' }}
+              >
+                <div className="min-w-0">
+                  <div className="text-[12px] leading-tight text-[var(--fg)]" style={{ fontWeight: selected ? 600 : 500 }}>{opt.label}</div>
+                  <div className="text-[10.5px] leading-snug mt-0.5 text-[var(--muted)] truncate">{opt.desc}</div>
+                </div>
+                <span className="w-4 flex items-center justify-center shrink-0">
+                  {selected && <Check size={13.5} strokeWidth={2.2} className="text-[var(--fg)]" />}
+                </span>
+              </button>;
+            })}
+            {activeMode !== 'solo' && (
+              <button
+                type="button"
+                aria-pressed={moonshotOn}
+                data-session-moonshot-toggle="true"
+                onMouseDown={e => e.preventDefault()}
+                onClick={toggleMoonshot}
+                className={`mt-1 w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${ROW_FOCUS}`}
+              >
+                <span className="inline-flex items-center gap-1.5 text-[11.5px]" style={{ color: moonshotOn ? 'var(--accent)' : 'var(--fg-soft)' }}>
+                  <Sparkles size={11.5} />
+                  <span>문샷 부스트</span>
+                </span>
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                  style={{
+                    background: moonshotOn ? 'color-mix(in srgb, var(--accent) 14%, var(--surface))' : 'var(--surface)',
+                    color: moonshotOn ? 'var(--accent)' : 'var(--muted)',
+                  }}>
+                  {moonshotOn ? '켬' : '끔'}
+                </span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>}
+
+      {showProfileRow && <div>
+        <button
+          type="button"
+          data-session-agent-trigger="true"
+          aria-expanded={openMenu === 'profile'}
+          onMouseDown={e => e.preventDefault()}
+          onClick={() => setOpenMenu(v => v === 'profile' ? null : 'profile')}
+          className={`flex items-center w-full min-h-[38px] gap-2 px-3 py-2 text-left cursor-pointer transition-colors hover:bg-[color-mix(in_srgb,var(--fg)_3.5%,transparent)] ${ROW_FOCUS}`}
+        >
+          {isCoordinator
+            ? <Lock size={13.5} className="shrink-0 text-[var(--accent)]" />
+            : <Cpu size={14} className={`shrink-0 ${activeProfileId !== 'default' ? 'text-[var(--accent)]' : 'text-[var(--fg-soft)]'}`} />}
+          <span className="text-[12.5px] font-medium text-[var(--fg)]">AGY 에이전트</span>
+          <span className="ml-auto inline-flex items-center gap-1 text-[12px] font-medium shrink-0"
+            style={{ color: activeProfileId !== 'default' ? 'var(--accent)' : 'var(--fg-soft)' }}>
+            <span>{formatProfileLabel(activeProfileId)}</span>
+            <ChevronDown size={13} className={`text-[var(--muted)] transition-transform duration-150 ${openMenu === 'profile' ? 'rotate-180' : ''}`} />
+          </span>
+        </button>
+        {openMenu === 'profile' && (
+          <div className="border-t border-[var(--border)] bg-[var(--bg)] p-1.5 space-y-0.5" role="group" aria-label="AGY 에이전트 프로필 선택">
+            {agyProfiles.map(profile => {
+              const selected = activeProfileId === profile.id;
+              return <button
+                key={profile.id}
+                type="button"
+                aria-pressed={selected}
+                data-session-agent-option={profile.id}
+                onMouseDown={e => e.preventDefault()}
+                onClick={() => selectProfile(profile.id)}
+                className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${ROW_FOCUS}`}
+                style={{ background: selected ? 'var(--surface)' : 'transparent' }}
+                title={profile.sourcePath || profile.description}
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[12px] leading-tight text-[var(--fg)] truncate" style={{ fontWeight: selected ? 600 : 500 }}>
+                      {profile.id === 'default' ? '기본' : profile.name}
+                    </span>
+                    {profile.isCoordinator && <Lock size={10.5} className="shrink-0 text-[var(--muted)]" />}
+                    {profile.tools && profile.tools.length > 0 && (
+                      <span className="text-[9.5px] px-1 py-px rounded font-mono bg-[var(--card)] text-[var(--muted)] shrink-0">
+                        {profile.tools.length}툴
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10.5px] leading-snug mt-0.5 text-[var(--muted)] truncate">
+                    {formatProfileDesc(profile)}
+                  </div>
+                </div>
+                <span className="w-4 flex items-center justify-center shrink-0">
+                  {selected && <Check size={13.5} strokeWidth={2.2} className="text-[var(--fg)]" />}
+                </span>
+              </button>;
+            })}
+          </div>
+        )}
+      </div>}
+
+      {(isCoordinator || autoSwitchNote) && (
+        <div className="px-3 py-2 flex items-center gap-1.5 text-[10.5px] text-[var(--fg-soft)] bg-[var(--surface)]" data-session-coordinator-note="true">
+          <Lock size={11} className="shrink-0 text-[var(--accent)]" />
+          <span className="truncate">{autoSwitchNote || '읽기·위임 전용 · 오케 MCP 자동 연결'}</span>
+        </div>
+      )}
+    </div>
+  </section>;
+}
 
 function Branch({ icon: Icon, title, count, expanded, children }: {
   icon: LucideIcon; title: string; count?: number; expanded?: boolean; children: React.ReactNode;
@@ -180,10 +522,6 @@ function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
     : pi && state.mode === 'strict' ? '읽기 전용'
     : MODE_LABELS[state.mode] || state.mode;
   const modelLabel = state.model && state.model !== 'default' ? state.model : '기본 모델';
-  const agyProfile =
-    adapterId === 'agent-agy' && state.agentProfile && state.agentProfile !== 'default'
-      ? state.agentProfile
-      : null;
 
   return <div className="overflow-y-auto scroll-thin flex-1 min-h-0 p-3 space-y-4">
     {/* 세션 요약 카드 */}
@@ -199,23 +537,11 @@ function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
         <span className="truncate font-medium">{modelLabel}</span>
         <span className="text-[var(--muted)]">·</span>
         <span className="shrink-0 text-[var(--muted)]">{modeLabel}</span>
-        {agyProfile && (
-          <>
-            <span className="text-[var(--muted)]">·</span>
-            <span
-              className="shrink-0 rounded px-1.5 py-px text-[10.5px] font-medium"
-              style={{
-                background: 'color-mix(in srgb, var(--accent) 10%, var(--surface))',
-                color: 'var(--accent)',
-              }}
-              title={agyProfile === 'coordinator' ? '읽기·위임 전용 AGY 프로필 (오케스트레이터 MCP 연결)' : `AGY 프로필: ${agyProfile}`}
-            >
-              {agyProfile === 'coordinator' ? 'coordinator · 위임 전용' : agyProfile}
-            </span>
-          </>
-        )}
       </div>
     </div>
+
+    {/* 실행 · 협업 컨트롤 (Mixdog 우측 정보 패널 패턴) */}
+    <SessionOrchestrationControls ctx={ctx} state={state} />
 
     {/* 요청 구성 섹션 */}
     <section className="space-y-1.5">
