@@ -1,0 +1,97 @@
+.desk-search {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 34px;
+  padding-inline: 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--fg) 3.5%, transparent);
+}
+.desk-search:focus-within {
+  background: var(--card);
+  border-color: var(--focus);
+  box-shadow: 0 0 0 2px var(--tint);
+}
+
+.session-filter {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding-inline: 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.session-filter:hover { background: var(--surface-active); color: var(--fg); }
+.session-filter[data-filtered="true"] { background: var(--tint); color: var(--accent); }
+
+.session-row {
+  position: relative;
+  margin-bottom: 2px;
+  border-radius: 9px;
+  color: var(--fg);
+}
+.session-row:hover { background: var(--surface-active); }
+.session-row[data-selected="true"] {
+  background: var(--sidebar-row-active);
+  box-shadow: var(--sidebar-row-active-shadow);
+}
+.session-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  text-align: left;
+  cursor: pointer;
+  border-radius: inherit;
+}
+.session-main > svg { margin-top: 3px; }
+.session-open { width: 5px; height: 5px; border-radius: 50%; background: var(--muted); opacity: 0.6; }
+.session-row[data-selected="false"]:not(:hover) .session-main > svg { opacity: 0.75; }
+.session-lines { flex: 1; min-width: 0; }
+.session-title, .session-meta, .session-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.session-title {
+  font-size: 13.5px;
+  font-weight: 480;
+  line-height: 20px;
+}
+.session-row[data-selected="true"] .session-title { font-weight: 560; }
+.session-meta {
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 1px;
+  line-height: 17px;
+}
+.session-account { max-width: 40%; }
+.session-account::before { content: '·'; margin-right: 6px; }
+.session-status {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+  gap: 4px;
+}
+.session-row[data-compact="true"] .session-main {
+  align-items: center;
+  padding: 6px 8px;
+  gap: 7px;
+}
+.session-row[data-compact="true"] .session-title { font-size: 13px; font-weight: 450; }
+.session-row[data-compact="true"] .session-main > svg { margin: 0; }
+.session-split {
+  position: absolute;
+  bottom: 3px;
+  right: 5px;
+  visibility: hidden;
+}
+.session-row[data-compact="false"] .session-split { width: 24px; height: 24px; }
+.session-row[data-compact="true"] .session-split { bottom: 2px; }
+.session-row:is(:hover, :focus-within) .session-split { visibility: visible; }
+.session-row:has(.session-split):is(:hover, :focus-within) .session-status { visibility: hidden; }

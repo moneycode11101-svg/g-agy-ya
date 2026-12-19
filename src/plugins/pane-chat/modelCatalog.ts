@@ -1,3 +1,4 @@
+import { shortModelLabel } from '../../utils/formatKo';
 import type { AgentModelOption } from '../../shared/agentProtocol';
 
 export interface ModelVariant {
@@ -569,6 +570,12 @@ export function formatModelDisplayLabel(
   const found =
     concreteModels.find((m) => m.value === effectiveValue) ||
     concreteModels.find((m) => m.resolvedModel === effectiveValue);
+  // Restored sessions can predate the live catalog. Preserve unknown provider IDs verbatim.
+  if (!found && /^gemini-\d+(?:\.\d+)?-/.test(effectiveValue)) {
+    const base = effectiveValue.replace(/-(low|medium|high|xhigh|max)$/i, '');
+    const tier = TIER_KO[effectiveValue.slice(base.length + 1).toLowerCase()];
+    return [shortModelLabel(base), tier].filter(Boolean).join(' ');
+  }
   if (!found) return effectiveValue;
   const p = parseModelOption(found);
   if (!p.tierLabel || p.familyName.includes(`(${p.tierLabel})`)) return p.familyName;

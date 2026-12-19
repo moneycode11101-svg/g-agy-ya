@@ -28,10 +28,10 @@ export function ChatIdentity({ adapters, adapterId, profileId, accounts, folder,
   const label = accounts.current?.label || (legacy ? '기본 계정' : profileId ? '계정 확인' : '계정 선택');
   const chooseEngine = !locked && adapters.length > 1;
   const hint = accounts.current?.homePath;
-  return <>
-    <div className="chat-identity">
+  return (
+    <div className="chat-identity" data-locked={locked}>
       <div className="identity-group">
-        <span className="identity-picker" title={name}>
+        <span className="identity-picker identity-engine" title={name}>
           <ProviderIcon adapterId={adapterId} size={14} tone="brand" />
           <span>{name}</span>
           {chooseEngine && <>
@@ -44,7 +44,7 @@ export function ChatIdentity({ adapters, adapterId, profileId, accounts, folder,
         {profiled && <>
           <span className="identity-divider" />
           {locked ? (
-            <button type="button" className="identity-picker" onClick={manage}
+            <button type="button" className="identity-picker" aria-label={label + " 계정 관리"} onClick={manage}
               title={`${hint || label} · 이 탭의 계정은 고정되어 있습니다. 계정 관리 열기`}>
               <LockKeyhole size={11} /><span>{label}</span>
             </button>
@@ -67,11 +67,8 @@ export function ChatIdentity({ adapters, adapterId, profileId, accounts, folder,
       </div>
       <button type="button" className="identity-picker identity-folder" onClick={pickFolder}
         aria-label="작업 폴더 변경" title={path}>
-        <FolderOpen size={13} /><span>{folder}</span>
+        <FolderOpen size={15} /><span>{folder}</span>
       </button>
     </div>
-    {profiled && accounts.error && <div className="px-2 text-xs text-[var(--warn)]" role="alert">
-      {accounts.error} <button type="button" className="underline cursor-pointer" onClick={manage}>계정 관리</button>
-    </div>}
-  </>;
+  );
 }

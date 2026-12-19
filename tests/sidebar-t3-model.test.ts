@@ -5,6 +5,7 @@ import test from 'node:test';
 import { createElement } from 'react';
 import {
   computeWorkspacePathHints, groupSidebarSessions, partitionFlatSessions, resolveSessionFeedStatus, type FlatSessionLike,
+  sessionHeading, sidebarSessions,
 } from '../src/plugins/sidebar-workspace/sidebarModel';
 import type { HierarchyNode } from '../src/plugins/sidebar-workspace/orchestrationHierarchy';
 import {
@@ -67,6 +68,46 @@ test('live chat and delegated tasks resolve attention before running, failure an
 const options = { filterMode: 'all', nowMs: 1000, recentWindowMs: 100, minRecentCount: 3, query: '' } as const;
 const entry = (status: FlatSessionLike['status'], updatedAt: number) => ({
   title: status, workspaceLabel: 'desk', status, updatedAt,
+});
+
+test('profile labels become metadata only for account-backed history and preserve bracketed titles', () => {
+  const saved = { adapterId: 'agent-codex', conversationId: 'cx1:home:item', title: '[기본] [검토] 파일 열기' };
+  assert.deepEqual(sessionHeading(saved), { account: '기본', title: '[검토] 파일 열기' });
+  assert.deepEqual(sessionHeading({ ...saved, conversationId: 'unscoped' }), { account: '', title: saved.title });
+  assert.deepEqual(sessionHeading({ ...saved, adapterId: 'agent-agy' }), { account: '', title: saved.title });
+  assert.deepEqual(sessionHeading({ ...saved, adapterId: 'agent-pi', conversationId: 'pi1:team:item' }, '[편집] 메모'),
+    { account: '기본', title: '[편집] 메모' });
+});
+
+test('an open chat retains its account and custom title without duplicating its history row', () => {
+  const saved = {
+    adapterId: 'agent-pi', conversationId: 'pi1:studio:item', title: '[studio] 요약',
+    source: 'app' as const, projectId: 'docs', projectLabel: 'docs', model: 'test', currentContext: 15, updatedAt: 1,
+  };
+  const tab = {
+    groupId: 'a', tabId: 'b', title: '새 제목',
+    state: { sessionId: 'session', adapterId: saved.adapterId, externalSessionId: saved.conversationId,
+      agyConversationId: null, cwd: '/docs', model: 'test', effort: '', mode: 'auto' as const },
+  };
+  const { rows, open, headings } = sidebarSessions([saved], [tab, { ...tab, tabId: 'copy' }]);
+  assert.equal(rows.length, 1);
+  assert.equal(open.get(rows[0]), tab);
+  assert.deepEqual(headings.get(rows[0]), { account: 'studio', title: '새 제목' });
+  assert.equal(saved.title, '[studio] 요약');
+});
+
+test('old open chats remain visible while running items and filter matches keep their priority', () => {
+  const open = { ...entry('idle', 0), isOpen: true, title: '열어 둔 대화' };
+  const current = entry('done', 998);
+  const running = entry('running', 10);
+  const entries = [entry('idle', 13), current, running, open];
+  const cfg = { ...options, minRecentCount: 0 };
+  const { working, recent, settled } = partitionFlatSessions(entries, cfg);
+  assert.deepEqual(working, [running]);
+  assert.deepEqual(recent, [open, current]);
+  assert.deepEqual(settled, [entries[0]]);
+  assert.deepEqual(partitionFlatSessions(entries, { ...cfg, query: 'done' }).recent, [current]);
+  assert.deepEqual(partitionFlatSessions(entries, { ...cfg, filterMode: 'active' }).recent, []);
 });
 
 test('working priority, recent floor, time window and active/done filters', () => {

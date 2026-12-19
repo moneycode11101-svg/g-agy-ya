@@ -22,7 +22,7 @@ import {
   type PaneComponentProps,
 } from '../../kernel/client';
 import { InlineImageLightbox } from '../pane-chat/AssistantTurnView';
-import { isRenderableLocalImagePath, renderSanitizedMarkdown } from '../pane-chat/sanitizeMarkdown';
+import { copyMarkdownCode, isRenderableLocalImagePath, renderSanitizedMarkdown } from '../pane-chat/sanitizeMarkdown';
 import { InlineHtmlEmbed, InteractiveHtmlFrame } from './InteractiveHtmlFrame';
 import { isHtmlArtifactPath, parseAgentEmbedSegments } from './interactiveHtml';
 import { paneArtifactManifest } from './manifest';
@@ -182,6 +182,10 @@ function createArtifactComponent(ctx: DeskClientContext): React.FC<PaneComponent
     const handleProseClick = (e: React.MouseEvent<HTMLDivElement>) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
+      if (copyMarkdownCode(target)) {
+        e.stopPropagation();
+        return;
+      }
 
       const img = target.closest('img.md-chat-img') as HTMLImageElement | null;
       if (img) {

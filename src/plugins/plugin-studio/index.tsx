@@ -38,17 +38,13 @@ const SidebarStudioEntryButton: React.FC = () => {
     <button
       type="button"
       onClick={() => toggleStudio()}
-      className="desk-nav-row"
-      style={{
-        background: isStudioFocused ? 'var(--surface-active)' : undefined,
-        color: 'var(--fg)',
-      }}
+      className="desk-icon-button relative"
+      data-active={isStudioFocused}
       title={`라이브 플러그인 스튜디오 열기 (⌘⇧P) · 로컬 ${localCount}개 · 오류 ${errorCount}개`}
-      aria-label="플러그인 스튜디오"
+      aria-label={errorCount ? '플러그인 스튜디오 · 오류 ' + errorCount : '플러그인 스튜디오'}
     >
-      <Blocks size={15} />플러그인
-      {errorCount > 0 && <span className="text-[11px] text-[var(--sig-red)]">오류 {errorCount}</span>}
-      <kbd>⌘⇧P</kbd>
+      <Blocks size={16} />
+      {errorCount > 0 && <span className="desk-status-dot bg-[var(--sig-red)]" />}
     </button>
   );
 };
@@ -233,7 +229,7 @@ const pluginStudioClient: ClientPluginModule = {
     // 2. Register Sidebar navigation entry button ("플러그인 스튜디오")
     ctx.slots.register('sidebar.section', {
       id: 'plugin-studio-nav',
-      zone: 'top',
+      zone: 'footer',
       order: 10,
       Component: SidebarStudioEntryButton,
     });

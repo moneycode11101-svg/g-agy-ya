@@ -713,6 +713,8 @@ export type ContextMenuItemDescriptor =
 
 export interface PaneComponentProps<TState extends Record<string, unknown> = Record<string, unknown>> {
   readonly groupId: string;
+  /** Optional portal host for the active pane's controls beside its tabs. */
+  readonly headerActions?: HTMLElement | null;
   readonly tab: PaneTabRecord<TState>;
   readonly active: boolean;
   readonly updateState: (patch: Partial<TState>) => void;
@@ -766,7 +768,7 @@ export interface TitlebarActionContribution extends SlotContributionBase {
 }
 
 export interface SidebarSectionContribution extends SlotContributionBase {
-  readonly zone: 'top' | 'body' | 'footer';
+  readonly zone: 'toolbar' | 'top' | 'body' | 'footer';
   readonly title?: string;
   readonly Component: React.ComponentType;
 }
