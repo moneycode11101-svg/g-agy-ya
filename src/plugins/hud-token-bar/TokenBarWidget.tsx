@@ -83,35 +83,36 @@ function TokenBand({ data, label, accent }: {
   });
   const speed = metrics?.tokPerSec ?? (elapsed > 0 && metrics?.lastTurnOutput
     ? metrics.lastTurnOutput * 1000 / elapsed : null);
-  const cell = 'flex flex-col gap-0.5 min-w-0 bg-[var(--card)] px-3 py-2.5';
-  const value = 'text-[20px] font-bold leading-tight text-[var(--fg)]';
+  const cell = 'flex flex-col gap-px min-w-0 px-2 @[340px]:px-3 even:border-l @[580px]:[&:nth-child(3)]:border-l border-[var(--border)]';
+  const value = 'text-[17px] font-semibold leading-[21px] text-[var(--fg)]';
   return (
-    <span className="grid grid-cols-2 @[580px]:grid-cols-[1.12fr_1.08fr_1fr_1.25fr] gap-px rounded-[13px] border border-[var(--border)] bg-[var(--border)] overflow-hidden shadow-sm">
+    <span className="grid grid-cols-2 @[580px]:grid-cols-[1.18fr_1.08fr_1fr_1.19fr] gap-y-2 py-2 leading-[14px]">
       <span className={cell}>
         <span className="flex justify-between flex-wrap">지금 보내면 <span>/ {metrics?.contextWindow ? '' : '약 '}{fmtKo(win)}</span></span>
-        <span className="flex items-baseline justify-between">
+        <span className="flex items-center gap-2">
           <strong className={value}>{metrics?.contextEstimated && '약 '}{fmtKo(ctxTokens)}</strong>
+          <span className="track flex-1">
+            <span className="track-fill block" style={{ width: Math.max(0, Math.min(100, usedPct)) + '%', background: accent }} />
+            <CompactionTick hud={hud} />
+          </span>
           <span style={{ color: accent }}>{label}</span>
-        </span>
-        <span className="track block my-1">
-          <span className="track-fill block" style={{ width: Math.max(0, Math.min(100, usedPct)) + '%', background: accent }} />
-          <CompactionTick hud={hud} />
         </span>
         <span>{metrics?.invocations ? `캐시 ${metrics.lastCacheHitPct}% 적중` : '새 대화 대기 중'}</span>
       </span>
       <span className={cell}>
-        <span className="flex justify-between flex-wrap">직전 메시지
+        <span>직전 메시지</span>
+        <span className="flex items-baseline gap-x-2 flex-wrap">
+          <strong className={value}>{fmtKo(metrics?.lastTurnTokens)}</strong>
           <span className="font-medium text-[var(--fg-soft)]" title={metrics?.tokPerSec == null && speed != null ? '도구 대기 시간을 포함한 평균 출력 속도' : undefined}>
             {speed == null ? '—' : (metrics?.tokPerSec == null ? '≈' : '') + Math.round(speed)} tok/s
           </span>
         </span>
-        <strong className={value}>{fmtKo(metrics?.lastTurnTokens)}</strong>
         <span className="mt-auto">요청 {metrics?.lastTurnCalls ?? 0}회 · 출력 {fmtKo(metrics?.lastTurnOutput)}</span>
       </span>
       <span className={cell}>
         <span>이 채팅 누적</span>
         <strong className={value}>{fmtKo(metrics?.sessionCumulative)}</strong>
-        <span className="mt-auto">누적 캐시 적중 {metrics?.invocations ? metrics.overallCacheHitPct + '%' : '—'}</span>
+        <span className="mt-auto">캐시 적중률 {metrics?.invocations ? metrics.overallCacheHitPct + '%' : '—'}</span>
       </span>
       <span className={cell + " justify-between"}>
         {rows.length ? <>
@@ -133,7 +134,7 @@ function TokenBand({ data, label, accent }: {
         </> : total != null || !metrics?.invocations ? <>
           <span>총 토큰</span>
           <strong className={value}>{fmtKo(total)}</strong>
-          <span className="mt-auto">캐시 읽기 {fmtKo(pi?.cacheRead)} 포함</span>
+          <span className="mt-auto">캐시 읽기 {fmtKo(pi?.cacheRead)}</span>
         </> : <>
           <span>총 요청</span>
           <strong className={value}>{metrics.invocations}회</strong>
@@ -179,7 +180,7 @@ export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
         el.style.maxHeight = Math.max(120, Math.max(top, innerHeight - bottom) - 20) + 'px';
       }}
       className={compact ? "flex items-center w-full min-w-0 gap-2 px-2 py-1.5 rounded-lg text-[11.5px] text-[var(--muted)] cursor-pointer hover:bg-[var(--surface)] num"
-        : "@container block w-full rounded-[18px] p-1.5 bg-[var(--surface)] hover:bg-[var(--surface-active)] text-left text-[11px] text-[var(--muted)] cursor-pointer num"}>
+        : "@container block w-full rounded-xl mb-1.5 bg-[var(--surface)] transition-colors hover:bg-[var(--surface-active)] text-left text-[11px] text-[var(--muted)] cursor-pointer num"}>
       {compact ? <>
         <span className="shrink-0 font-medium text-[var(--fg-soft)]">토큰</span>
         <span className="relative flex-1 h-1.5 rounded-full bg-[var(--surface-active)] overflow-hidden" aria-hidden>
