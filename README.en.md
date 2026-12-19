@@ -48,6 +48,8 @@ Open Account Management at startup or from the bottom of the sidebar. Choose an 
 
 Click the usage indicator for the context size and auto-compaction threshold. `/compact` requests a summary and may consume subscription usage. The post-compaction size is an estimate until the next reply. Pi supports direct chats. Shell commands require approval each time and run with your OS user permissions.
 
+Pi starts with file reading, directory listing, file lookup and either shell access or text search, depending on the current mode. It loads editing, skills and media tools on demand. Reopening a conversation restores only tools allowed by the current model and permissions. One-time approvals expire after each action.
+
 For optional media tools, install the local `mm-pi-media` extension with `pi install /path/to/mm/pi-media` and install FFmpeg and ffprobe. Check the setup in Account Management. Attach a clip inside your working directory and ask GPT-6.3 Astra to compare lip sync over a short interval. `video_read` samples frames and `audio_read` sends source audio. Specify a time range for long clips.
 
 ## Features

@@ -37,6 +37,7 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
     import { createFauxCore, fauxAssistantMessage as msg, fauxToolCall as call } from ${JSON.stringify(aiUrl)};
     import { convertResponsesMessages, prepareResponsesPrompt } from ${JSON.stringify(new URL('api/openai-responses-shared.js', aiUrl).href)};
     import { appendFileSync } from 'node:fs';
+    import { createHash } from 'node:crypto';
     import { getCurrentTools, getCurrentSystemPrompt } from ${JSON.stringify(new URL('utils/transcript.js', aiUrl).href)};
     export class ModelRuntime {
       static async create(options) {
@@ -57,7 +58,7 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
         const responses = [
           load(),
           msg([call('write', { path: 'refused.txt', content: 'blocked' })], { stopReason: 'toolUse' }),
-          msg('declined'), load(),
+          msg('declined'),
           msg([call('write', { path: 'approved.txt', content: 'approved' })], { stopReason: 'toolUse' }),
           context => msg(context.messages.some(m => m.content?.[0]?.text === 'declined') ? 'resumed' : 'missing'),
           ...(${!!media} ? [
@@ -82,12 +83,15 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
           inspect,
           msg([call('delegate_review', { question: 'test' })], { stopReason: 'toolUse' }), inspect,
           inspect,
+          msg('planned'), msg('returned'), msg('independent'),
         ];
         model.setResponses(responses);
         runtime.streamSimple = (selected, context, opts) => {
           const { requestTools, input } = prepareResponsesPrompt(selected, context, new Set(['openai-codex']), selected.compat);
           appendFileSync(${JSON.stringify(trace)}, JSON.stringify({
             prompt: getCurrentSystemPrompt(context.messages), tools: getCurrentTools(context.messages).map(t => t.name),
+            tail: input.slice(-2).map(x => x.type || x.role),
+            prefix: input.map(x => createHash('sha256').update(JSON.stringify(x)).digest('hex')),
             wire: [...requestTools, ...input.filter(x => x.type === 'additional_tools').flatMap(x => x.tools)].map(t => t.name),
           }) + '\\n');
           return model.streamSimple(selected, context, opts);
@@ -153,14 +157,14 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.equal(history.length, 1);
   const loaded = await loadPiSession(accounts, request.agyConversationId!);
   assert.deepEqual(loaded.messages.map(m => m.text), ['A', 'declined', 'B', 'resumed']);
-  assert.equal(loaded.metrics?.invocations, 6);
-  assert.equal(loaded.metrics?.lastTurnCalls, 3);
-  assert.equal(loaded.metrics?.piStats?.toolCalls, 4);
+  assert.equal(loaded.metrics?.invocations, 5);
+  assert.equal(loaded.metrics?.lastTurnCalls, 2);
+  assert.equal(loaded.metrics?.piStats?.toolCalls, 3);
   assert.equal(loaded.metrics?.piStats?.toolErrors, 1);
-  assert.deepEqual(loaded.metrics?.piStats?.tools.map(tool => [tool.name, tool.count]), [['load_tools', 2], ['write', 2]]);
+  assert.deepEqual(loaded.metrics?.piStats?.tools.map(tool => [tool.name, tool.count]), [['write', 2], ['load_tools', 1]]);
   const readTrace = () => fs.readFileSync(trace, 'utf8').trim().split('\n').map(s => JSON.parse(s));
   const requests = readTrace();
-  assert.equal(requests.length, 6);
+  assert.equal(requests.length, 5);
   const live = events.filter(e => e.type === 'turn_context' && e.context.systemPrompt);
   const last = live.at(-1);
   assert.ok(last?.type === 'turn_context');
@@ -168,25 +172,30 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.equal(loaded.messages.at(-1)?.turnContext?.systemPrompt, requests.at(-1).prompt);
   const preview = await previewPiPrompt(request, path.resolve('electron/plugins/agent-pi/worker.mjs'));
   assert.match(preview, /running inside pi/);
+  assert.equal(preview, requests[0].prompt);
   assert.ok(preview.includes(root) && preview.includes('load_tools'));
+  const core = ['bash', 'find', 'load_tools', 'ls', 'read'];
+  const editing = [...core, 'edit', 'write'].sort();
+  assert.deepEqual(requests[1].tail, ['function_call', 'function_call_output']);
   for (const [i, row] of requests.entries()) {
     assert.match(row.prompt, /running inside pi/);
     assert.ok(row.prompt.includes(root));
     assert.ok(!row.prompt.includes('unexpected-project-prompt'));
-    assert.deepEqual(row.tools.sort(), i % 3 === 0 ? ['load_tools'] : ['edit', 'load_tools', 'write']);
-    // Pi's incremental tool declarations retain older names on the wire.
-    assert.ok(row.tools.every((name: string) => row.wire.includes(name)));
-    assert.ok(row.wire.every((name: string) => ['load_tools', 'edit', 'write'].includes(name)));
+    assert.deepEqual(row.tools.sort(), i === 0 ? core : editing);
+    // A second user turn must not append the same tool declarations again.
+    assert.deepEqual(row.wire.sort(), row.tools);
+    if (i) assert.deepEqual(row.prefix.slice(0, requests[i - 1].prefix.length), requests[i - 1].prefix);
   }
   assert.equal(loaded.metrics?.autoCompactThreshold, loaded.metrics!.contextWindow - 16384);
   assert.equal(loaded.metrics?.isAutoCompactEnabled, true);
   assert.deepEqual(loaded.metrics, events.filter(e => e.type === 'metrics').at(-1)?.metrics);
-  assert.equal(loaded.metrics?.recentTurns[0].invocation, 6);
+  assert.equal(loaded.metrics?.recentTurns[0].invocation, 5);
   events.length = 0;
   assert.ok((await bridge.send({ ...request, prompt: '/compact' })).ok);
   assert.equal((await waitFor('done')).exitCode, 1);
   assert.ok(!events.some(e => e.type === 'turn_state' && e.phase === 'compacted'));
   assert.deepEqual((await loadPiSession(accounts, request.agyConversationId!)).metrics, loaded.metrics);
+  const resumed = [...editing, ...(media ? ['audio_read', 'video_read'] : [])].sort();
   if (media) {
     const made = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=128x96:d=1',
       '-f', 'lavfi', '-i', 'sine=frequency=400:duration=1', '-c:v', 'mpeg4', '-c:a', 'aac', 'clip.mp4'], {
@@ -199,8 +208,8 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
     assert.equal(done.exitCode, 0, done.error);
     const tools = events.filter(event => event.type === 'tool_result');
     assert.equal(tools.length, 4);
-    assert.match(readTrace()[6].prompt, /running inside pi/);
-    assert.deepEqual(readTrace()[6].tools.sort(), ['audio_read', 'load_tools', 'video_read']);
+    assert.match(readTrace()[5].prompt, /running inside pi/);
+    assert.deepEqual(readTrace()[5].tools.sort(), resumed);
     assert.deepEqual(tools.filter(tool => tool.isError).map(tool => tool.output), []);
     const text = events.filter(e => e.type === 'text_delta').map(e => e.delta).join('');
     assert.deepEqual(JSON.parse(text), ['omitted', 'omitted', ['input_text', 'input_image', 'input_image'], ['input_text', 'input_audio']]);
@@ -217,6 +226,9 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
     return metrics;
   };
   const before = await send('x'.repeat(82000));
+  assert.deepEqual(readTrace()[5].prefix.slice(0, requests[4].prefix.length), requests[4].prefix);
+  assert.deepEqual(readTrace()[5].tools.sort(), resumed);
+  assert.deepEqual(readTrace()[5].wire.sort(), resumed);
   const compact = await send('/compact');
   assert.deepEqual(events.filter(e => e.type === 'turn_state').map(e => e.phase), ['compacting', 'compacted']);
   assert.equal(compact.contextEstimated, true);
@@ -244,5 +256,19 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
       if (tool === 'delegate_review') assert.equal(outputs[0].output, 'independent');
     }
   }
+  request.mode = 'plan';
+  await send('plan without edits');
+  const planning = readTrace().at(-1).tools;
+  assert.ok(planning.includes('grep'));
+  for (const name of ['bash', 'edit', 'write', 'clock_now', 'delegate_review']) assert.ok(!planning.includes(name));
+  request.mode = 'auto';
+  await send('return to auto');
+  const reopened = readTrace().at(-1).tools;
+  assert.ok(reopened.includes('bash') && !reopened.includes('write') && !reopened.includes('edit'));
+  events.length = 0;
+  assert.ok((await bridge.send({ ...request, tabSessionId: 'new-tab', agyConversationId: null, prompt: 'unrelated' })).ok);
+  assert.equal((await waitFor('done')).exitCode, 0);
+  assert.deepEqual(readTrace().at(-1).tools.sort(), core);
+  assert.notEqual((await waitFor('session_init')).agyConversationId, request.agyConversationId);
   assert.equal(fs.existsSync(path.join(accounts.profile(profileId).homePath, 'auth.json')), false);
 });

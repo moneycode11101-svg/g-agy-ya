@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { PiUsage } from '../electron/plugins/agent-pi/usage';
-import { toolGroups, routerDefinition } from '../electron/plugins/agent-pi/router.mjs';
+import { initialTools, projectToolLoads, routerDefinition, sessionTools, toolGroups } from '../electron/plugins/agent-pi/router.mjs';
 import { contextTool, resourceTools } from '../electron/plugins/agent-pi/runtimeTools.mjs';
 import { toolPolicy } from '../electron/plugins/agent-pi/worker.mjs';
 
@@ -16,6 +16,54 @@ function workspace(t: TestContext) {
   fs.mkdirSync(cwd);
   return { root, cwd };
 }
+
+test('Pi rebuilds a branch loadout from its deltas within the current mode and model', () => {
+  const tools = (...names: string[]) => names.map(name => ({ name }));
+  const auto = toolGroups('auto', true, true, [], true);
+  const fresh = ['load_tools', 'read', 'ls', 'find', 'bash'];
+  const readOnly = ['load_tools', 'read', 'ls', 'find', 'grep'];
+  const branch = [
+    { role: 'system', toolsAdded: tools('video_view', 'clock_now', 'grep', 'edit', 'write', 'unknown') },
+    { role: 'user', toolsAdded: tools('manage_context') },
+    { role: 'system', toolsRemoved: tools('edit', 'write'), toolsAdded: tools('edit', 'audio_read') },
+  ];
+  assert.deepEqual(initialTools(auto), fresh);
+  assert.deepEqual([...sessionTools(auto, branch)], [...fresh, 'video_view', 'grep', 'edit', 'audio_read']);
+  assert.deepEqual([...sessionTools(auto, [])], fresh);
+  assert.deepEqual([...sessionTools(toolGroups('plan', false, false), branch)], readOnly);
+  assert.deepEqual([...sessionTools(toolGroups('strict', true, false), branch)], readOnly);
+  assert.deepEqual([...sessionTools(toolGroups('auto', false, false, tools('clock_now', 'clock_sleep')), [])],
+    [...fresh, 'clock_now', 'clock_sleep']);
+  assert.deepEqual([...sessionTools(toolGroups('auto', false, false, tools('delegate_review')), branch)],
+    [...fresh, 'delegate_review', 'grep', 'edit']);
+});
+
+test('Pi anchors only confirmed tool additions and preserves the saved transcript and prior request prefix', () => {
+  const user = { role: 'user', content: 'use files' };
+  const action = { type: 'toolCall', id: 'call', name: 'load_tools' };
+  const call = { role: 'assistant', content: [action] };
+  const result = { role: 'toolResult', toolName: action.name, toolCallId: action.id,
+    details: { enabledTools: ['read', 'grep'] } };
+  const change = { role: 'system', content: [], sections: { tools: 'grep' }, toolsAdded: [{ name: 'grep' }] };
+  const messages = [user, call, result, change];
+  const saved = structuredClone(messages);
+  const projected = projectToolLoads(messages);
+  assert.deepEqual(projected, [user, change, call, result]);
+  assert.equal(projectToolLoads(projected), projected);
+  assert.deepEqual(projectToolLoads([...messages, user]).slice(0, messages.length), projected);
+  assert.deepEqual(messages, saved);
+  for (const batch of [
+    [user, call, result, user, change],
+    [user, call, { ...result, isError: true }, change],
+    [user, call, { ...result, details: {} }, change],
+    [user, call, { ...result, toolCallId: 'different' }, change],
+    [user, { ...call, content: [action, { ...action, id: 'parallel' }] }, result, change],
+    [user, call, result, { ...change, content: [{ type: 'text', text: 'instruction' }] }],
+    [user, call, result, { ...change, sections: { cwd: 'another workspace' } }],
+    [user, call, result, { ...change, toolsRemoved: [{ name: 'bash' }] }],
+    [user, call, result, { ...change, toolsAdded: [{ name: 'write' }] }],
+  ]) assert.equal(projectToolLoads(batch), batch);
+});
 
 test('Pi only offers available groups and cannot place files from a second root in official video tools', t => {
   const { root, cwd } = workspace(t);

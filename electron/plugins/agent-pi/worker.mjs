@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { contextTool, mediaTools, officialEntry, resourceTools } from './runtimeTools.mjs';
-import { routerDefinition, toolGroups } from './router.mjs';
+import { initialTools, projectToolLoads, routerDefinition, sessionTools, toolGroups } from './router.mjs';
 import { PiUsage } from './usage.ts';
 import { isSubscriptionModel, loadSubscriptionModels, provider } from './catalog.mjs';
 import { createClock, createReview, modeInstructions, reasoningPayload, reasoningPlan } from './reasoning.mjs';
@@ -202,13 +202,14 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
     cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true,
     noThemes: true, noPromptTemplates: true, appendSystemPrompt: [], systemPrompt: '',
     extensionFactories: [pi => {
-      enable = names => {
+      enable = (names, notify = true) => {
+        if (!names.length) return;
         const next = new Set([...active, ...names]);
         if ([...next].some(name => !tools.includes(name))) throw Error('Tool unavailable');
         if (next.size === active.size) return;
         pi.setActiveTools([...next]);
         active = next;
-        reportContext();
+        if (notify) reportContext();
       };
       pi.registerTool({ ...router, async execute(_id, input) {
         if (!Array.isArray(input.groups) || !input.groups.length || input.groups.some(key => !Object.hasOwn(groups, key))) {
@@ -216,7 +217,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         }
         const names = [...new Set(input.groups.flatMap(key => groups[key]))];
         enable(names);
-        return { content: [{ type: 'text', text: 'Available: ' + names.join(', ') }], details: {} };
+        return { content: [{ type: 'text', text: 'Available: ' + names.join(', ') }], details: { enabledTools: names } };
       } });
       for (const tool of [...modeTools, ...resources, memory.tool, ...(mediaRuntime?.tools ?? [])]) pi.registerTool(tool);
       pi.on('session_shutdown', () => mediaRuntime?.clear());
@@ -229,13 +230,14 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
           systemPrompt = text;
           reportContext();
         }
+        return { messages: projectToolLoads(event.messages) };
       });
       pi.on('before_agent_start', event => {
         clock?.begin();
         review?.begin();
-        active = new Set([router.name, ...modeTools.map(tool => tool.name), ...required]);
+        // Keep the tab's loadout across turns. Attachments may add tools.
+        enable(required, false);
         event.systemPromptOptions.selectedTools = [...active];
-        pi.setActiveTools([...active]);
         // Keep Pi's own prompt and workspace. Extra policy text is conditional on the selected mode.
         event.systemPromptOptions.appendSystemPrompt = [
           mode === 'plan' ? 'Read and plan only. Do not make changes.' : '',
@@ -270,8 +272,13 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   });
   try {
     await session.bindExtensions({});
-    session.setActiveToolsByName([router.name]);
-    if (session.getActiveToolNames().join() !== router.name ||
+    active = sessionTools(groups, session.messages);
+    // Pi keeps the order of already active names. Start from an empty set so
+    // reopening a worker uses the same order as the original conversation.
+    session.setActiveToolsByName([]);
+    session.setActiveToolsByName([...active]);
+    const selected = session.getActiveToolNames();
+    if (!isDeepStrictEqual(selected, [...active]) ||
       tools.some(name => !session.getToolDefinition(name))) throw Error('extensions');
     if (session.thinkingLevel !== plan.thinkingLevel) throw Error('effort');
     for (const row of history) usage.record(row);
@@ -510,12 +517,18 @@ if (process.send && path.resolve(process.argv[1]) === import.meta.filename) star
 if (!process.send && process.argv[2] === '--preview-prompt' && path.resolve(process.argv[1]) === import.meta.filename) {
   const { buildSystemPrompt } = await import(pathToFileURL(path.join(path.dirname(process.argv[3]), 'core/system-prompt.js')).href);
   const { cwd, addDirs, model, effort, mode } = JSON.parse(process.argv[4]);
-  const router = routerDefinition({});
   const plan = { budget: effort === 'persistent' && model.persistentBudget, reviewers: effort === 'ultra' };
+  const groups = toolGroups(mode, false, false);
+  const router = routerDefinition(groups);
+  const builtins = await import(pathToFileURL(path.join(path.dirname(process.argv[3]), 'core/tools/index.js')).href);
+  const selected = initialTools(groups);
+  const definitions = [router, ...selected.filter(name => builtins.allToolNames.has(name))
+    .map(name => builtins.createToolDefinition(name, cwd))];
   process.stdout.write(buildSystemPrompt({
     cwd, model: { id: model.value, name: model.label, provider },
-    selectedTools: [router.name, ...(plan.budget ? ['clock_now', 'clock_sleep'] : plan.reviewers ? ['delegate_review'] : [])],
-    toolSnippets: { [router.name]: router.promptSnippet },
+    selectedTools: [...selected, ...(plan.budget ? ['clock_now', 'clock_sleep'] : plan.reviewers ? ['delegate_review'] : [])],
+    toolSnippets: Object.fromEntries(definitions.map(t => [t.name, t.promptSnippet])),
+    toolGuidelines: Object.fromEntries(definitions.map(t => [t.name, t.promptGuidelines ?? []])),
     sections: addDirs?.length ? { additional_workspaces: JSON.stringify(addDirs) } : {},
     appendSystemPrompt: [mode === 'plan' ? 'Read and plan only. Do not make changes.' : '', modeInstructions(plan)].filter(Boolean).join('\n'),
   }));

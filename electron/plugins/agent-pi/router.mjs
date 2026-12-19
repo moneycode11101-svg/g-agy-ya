@@ -16,9 +16,58 @@ export function toolGroups(mode, media, audio, modeTools = [], official = false)
 export function routerDefinition(groups) {
   return {
     name: 'load_tools', label: '도구 열기',
-    promptSnippet: 'Enable the tool groups needed for this turn.',
-    description: 'Enable groups for this turn, including later steps. files reads and searches, skills includes instructions, context folds or restores tool results. Load only what is needed.',
+    promptSnippet: 'Add missing tools to this conversation.',
+    description: 'Enable missing tool groups once. Use active tools directly. files adds text search, skills includes instructions, context folds or restores tool results. Each action still follows workspace permissions.',
     parameters: { type: 'object', properties: { groups: { type: 'array', minItems: 1, maxItems: Object.keys(groups).length,
       items: { type: 'string', enum: Object.keys(groups) } } }, required: ['groups'], additionalProperties: false },
   };
+}
+
+// Keep common declarations in the stable prefix. The SDK appends a prompt change
+// and a tool declaration each time a previously removed tool is enabled again.
+export function initialTools(groups) {
+  return ['load_tools', 'read', 'ls', 'find', ...(groups.shell ?? ['grep']),
+    ...(groups.clock ?? []), ...(groups.review ?? [])];
+}
+
+// Replay only names from this branch. Always use the current registry and
+// permission policy, never persisted definitions or a previous tool approval.
+export function sessionTools(groups, messages) {
+  const allowed = new Set(Object.values(groups).flat());
+  const restored = new Set();
+  for (const message of messages) {
+    if (message.role !== 'system') continue;
+    for (const tool of message.toolsRemoved ?? []) restored.delete(tool.name);
+    for (const tool of message.toolsAdded ?? []) {
+      if (allowed.has(tool.name)) restored.add(tool.name);
+    }
+  }
+  return new Set([...initialTools(groups), ...restored]);
+}
+
+// On replay, keep a successful, standalone load and its result adjacent and
+// end the batch at the tool result (an implicit cache boundary). Otherwise Pi
+// sends the new declarations AFTER the result and pays for them again on the
+// next request. Only move the matching declaration, never a permission change,
+// user message, parallel action, or tool result in the saved transcript.
+export function projectToolLoads(messages) {
+  let projected;
+  for (let i = 2; i < messages.length; i++) {
+    const update = messages[i];
+    if (update.role !== 'system' || !update.toolsAdded?.length || update.toolsRemoved?.length ||
+        update.content?.length || Object.keys(update.sections ?? {}).some(key => key !== 'tools' && key !== 'rules')) continue;
+    const result = messages[i - 1];
+    const names = result.details?.enabledTools;
+    if (result.role !== 'toolResult' || result.toolName !== 'load_tools' || result.isError ||
+        !Array.isArray(names) || !update.toolsAdded.every(tool => names.includes(tool.name))) continue;
+    const call = messages[i - 2];
+    if (call.role !== 'assistant' || !Array.isArray(call.content)) continue;
+    const actions = call.content.filter(block => block.type === 'toolCall');
+    if (actions.length !== 1 || actions[0].name !== result.toolName || actions[0].id !== result.toolCallId) continue;
+    projected ??= messages.slice();
+    projected[i - 2] = update;
+    projected[i - 1] = call;
+    projected[i] = result;
+  }
+  return projected ?? messages;
 }
