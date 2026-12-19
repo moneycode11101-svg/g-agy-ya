@@ -174,17 +174,23 @@ const TitlebarUpdateControl: React.FC = () => {
     <>
       <div ref={anchorWrapRef} className="inline-flex items-center app-no-drag shrink-0">
         {isReadyToRestart ? (
-          <div className="inline-flex items-center rounded-lg bg-[var(--surface)] text-[var(--accent)]">
+          <div
+            className="inline-flex items-center rounded-lg border text-[var(--accent)] overflow-hidden"
+            style={{
+              background: 'color-mix(in srgb, var(--accent) 9%, var(--card))',
+              borderColor: 'color-mix(in srgb, var(--accent) 24%, var(--border))',
+            }}
+          >
             <button type="button" onClick={() => void invokeRelaunch()} title="다시 시작해서 업데이트 적용"
-              className="flex h-7 items-center gap-1.5 rounded-l-lg px-2 text-[11.5px] font-medium cursor-pointer hover:bg-[var(--surface-active)]">
-              <RotateCw size={13} />
+              className="flex h-[26px] items-center gap-1.5 px-2 text-[11.5px] font-semibold cursor-pointer transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_14%,transparent)]">
+              <RotateCw size={12.5} />
               다시 시작
             </button>
-            <span className="h-3.5 w-px bg-[var(--border-strong)]" />
+            <span className="h-3.5 w-px" style={{ background: 'color-mix(in srgb, var(--accent) 24%, var(--border))' }} />
             <button type="button" onClick={handleTogglePopover} aria-expanded={open} aria-haspopup="dialog"
               aria-label="업데이트 옵션" title="변경 내역 및 업데이트 옵션"
-              className="grid size-7 place-items-center rounded-r-lg cursor-pointer hover:bg-[var(--surface-active)] aria-expanded:bg-[var(--surface-active)]">
-              <ChevronDown size={14} className={open ? 'rotate-180' : undefined} />
+              className="grid size-[26px] place-items-center cursor-pointer transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] aria-expanded:bg-[color-mix(in_srgb,var(--accent)_14%,transparent)]">
+              <ChevronDown size={13} className={open ? 'rotate-180 transition-transform' : 'transition-transform'} />
             </button>
           </div>
         ) : (
@@ -333,7 +339,7 @@ const TitlebarUpdateControl: React.FC = () => {
                         변경된 패치
                       </div>
                       <div
-                        className="max-h-[168px] overflow-y-auto scroll-thin rounded-xl border divide-y"
+                        className="max-h-[168px] overflow-y-auto scroll-thin rounded-xl border divide-y divide-[var(--border)]"
                         style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
                       >
                         {snap.commits.map((c) => (

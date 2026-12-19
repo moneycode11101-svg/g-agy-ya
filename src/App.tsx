@@ -157,12 +157,21 @@ export const App: React.FC = () => {
   const splitCount = Object.keys(groups).length;
   const hasSidebarSections = (sidebarEntries?.length || 0) > 0;
   const showSidebar = sidebarOpen && hasSidebarSections;
+  const sidebarToggleBtn = hasSidebarSections && (
+    <button
+      type="button"
+      onClick={toggleSidebar}
+      className="grid size-7 place-items-center rounded-lg text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+      aria-label="사이드바 토글"
+      title="사이드바 토글 (⌘B)"
+    >
+      <PanelLeft size={15} />
+    </button>
+  );
   const windowButtons = (
     <div className="flex items-center h-full shrink-0" style={{ paddingLeft: isMac ? 78 : 6 }}>
-      <div className="flex items-center app-no-drag">
-        {hasSidebarSections && <button type="button" onClick={toggleSidebar}
-          className="grid size-7 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-active)] cursor-pointer"
-          aria-label="사이드바 토글" title="사이드바 토글 (⌘B)"><PanelLeft size={15} /></button>}
+      <div className="flex items-center gap-0.5 app-no-drag">
+        {sidebarToggleBtn}
         <SlotOutlet slotId="titlebar.actions" zone="left" compactError />
       </div>
     </div>
@@ -259,17 +268,23 @@ export const App: React.FC = () => {
             style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}
             data-desk-slot="sidebar.section"
           >
-            <header className="h-11 app-drag shrink-0 flex items-center pr-4 justify-between">
-              {windowButtons}
-              <span className="text-[13px] font-semibold tracking-tight">제제이야</span>
+            <header
+              className="h-11 app-drag shrink-0 flex items-center justify-between pr-2.5 border-b"
+              style={{ paddingLeft: isMac ? 78 : 14, borderColor: 'var(--border)' }}
+            >
+              <span className="text-[13px] font-semibold tracking-[-0.015em] text-[var(--fg)]">제제이야</span>
+              <div className="flex items-center gap-0.5 app-no-drag">
+                <SlotOutlet slotId="titlebar.actions" zone="left" compactError />
+                {sidebarToggleBtn}
+              </div>
             </header>
-            <div className="empty:hidden px-3 pt-2 pb-1 shrink-0 flex flex-col gap-0.5">
+            <div className="empty:hidden px-2.5 pt-2 pb-1 shrink-0 flex flex-col gap-0.5">
               <SlotOutlet slotId="sidebar.section" zone="top" />
             </div>
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
               <SlotOutlet slotId="sidebar.section" zone="body" />
             </div>
-            <div className="h-12 px-3 border-t shrink-0 flex items-center justify-between" style={{ borderColor: 'var(--border)' }}>
+            <div className="h-11 px-2.5 border-t shrink-0 flex items-center justify-between" style={{ borderColor: 'var(--border)' }}>
               <SlotOutlet slotId="sidebar.section" zone="footer" />
             </div>
           </aside>

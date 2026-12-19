@@ -41,10 +41,11 @@
   --warn: #b45309;
   --danger: #b91c1c;
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-composer: 0 2px 12px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-popover: 0 8px 28px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 4px 14px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-composer: 0 4px 20px -2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-popover: 0 10px 30px rgba(15, 23, 42, 0.11), 0 2px 6px rgba(15, 23, 42, 0.06);
   --sidebar-row-active: #ffffff;
-  --sidebar-row-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05);
+  --sidebar-row-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.06);
 }
 
 :root[data-theme="dark"] {
@@ -93,10 +94,11 @@
     --warn: #f59e0b;
     --danger: #f87171;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
-    --shadow-composer: 0 4px 18px rgba(0, 0, 0, 0.32);
-    --shadow-popover: 0 10px 30px rgba(0, 0, 0, 0.45);
+    --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.36);
+    --shadow-composer: 0 6px 24px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.24);
+    --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.48);
     --sidebar-row-active: rgba(255, 255, 255, 0.10);
-    --sidebar-row-active-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+    --sidebar-row-active-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   }
 }
 
@@ -112,16 +114,36 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
-.desk-nav-row {
-  @apply flex items-center w-full h-8 gap-2.5 px-2.5 rounded-lg text-[13px] font-medium cursor-pointer;
+button:focus:not(:focus-visible),
+[role="button"]:focus:not(:focus-visible),
+[role="tab"]:focus:not(:focus-visible),
+summary:focus:not(:focus-visible) {
+  outline: none;
 }
-.desk-nav-row:hover, .desk-nav-row:focus-visible { background: var(--surface-active); }
+
+.desk-nav-row {
+  @apply flex items-center w-full h-[30px] gap-2.5 px-2.5 rounded-lg text-[12.5px] font-medium cursor-pointer transition-colors;
+  color: var(--fg-soft);
+}
+.desk-nav-row svg {
+  color: var(--muted);
+  transition: color 120ms ease;
+}
+.desk-nav-row:hover, .desk-nav-row:focus-visible {
+  background: var(--surface-active);
+  color: var(--fg);
+}
+.desk-nav-row:hover svg, .desk-nav-row:focus-visible svg {
+  color: var(--fg);
+}
 .desk-nav-row kbd {
   margin-left: auto;
   color: var(--muted);
+  opacity: 0.72;
   font-family: inherit;
-  font-size: 11px;
-  font-weight: 400;
+  font-size: 10.5px;
+  font-weight: 450;
+  letter-spacing: 0.01em;
 }
 
 .app-drag {
@@ -179,6 +201,7 @@ body,
 
 .desk-tabs {
   container: pane-tabs / inline-size;
+  font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Inter", sans-serif;
 }
 
 /* Leave the space after the controls available to move the window. */
@@ -195,6 +218,8 @@ body,
 
 .desk-tab-strip .astryx-tab-strip {
   padding-block: 0;
+  gap: 3px;
+  align-items: center;
 }
 
 /* Wheel and trackpad scrolling share the existing searchable overflow menu. */
@@ -204,27 +229,47 @@ body,
 
 .desk-tab {
   position: relative;
-  height: 100%;
-  max-width: min(18rem, 100%);
+  height: 30px;
+  align-self: center;
+  max-width: min(17rem, 100%);
   flex: none;
+  border-radius: 8px;
 }
 
 .desk-tab .astryx-tab {
   justify-content: flex-start;
-  height: 100%;
+  height: 30px;
   min-width: 0;
   max-width: 100%;
-  padding-inline: var(--spacing-3) var(--spacing-2);
-  gap: var(--spacing-1-5);
+  border-radius: 8px;
+  padding-inline: 10px 26px;
+  gap: 6px;
   font-family: inherit;
-  font-size: 0.8125rem;
-  color: var(--fg-soft);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  transition: background 120ms ease, color 120ms ease;
 }
 
-.desk-tab .astryx-tab[data-selected] { color: var(--fg); }
-.desk-tab .astryx-tab-indicator { inset-block-end: 0; background: var(--accent); }
+.desk-tab[data-pinned="true"] .astryx-tab {
+  padding-inline-end: 10px;
+}
+
+.desk-tab .astryx-tab:hover {
+  background: var(--surface-active);
+  color: var(--fg);
+}
+
+.desk-tab .astryx-tab[data-selected] {
+  background: var(--surface);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.desk-tab .astryx-tab-indicator { display: none; }
 .desk-tab[data-dormant="true"] { opacity: .65; }
-.desk-tab[data-drop="true"] { box-shadow: inset var(--spacing-0-5) 0 var(--accent); }
+.desk-tab[data-drop="true"] { box-shadow: inset 2px 0 0 var(--accent); }
 
 /* Allow both weights of the Astryx label to truncate at the same width. */
 .desk-tab .astryx-tab > span { min-width: 0; }
@@ -249,8 +294,8 @@ body,
 .desk-account {
   max-width: 5em;
   font-size: 0.6875rem;
-  font-weight: 400;
-  color: color-mix(in srgb, var(--muted) 80%, var(--fg));
+  font-weight: 450;
+  color: var(--muted);
 }
 
 .desk-account + * { margin-inline-start: var(--spacing-1); }
@@ -258,29 +303,29 @@ body,
 .desk-tab:only-child {
   flex-shrink: 1;
   min-width: 0;
-  max-width: min(28rem, 100%);
+  max-width: min(26rem, 100%);
 }
 
 .desk-tab:only-child .astryx-tab {
   font-weight: 600;
 }
 
-.desk-tab:only-child .astryx-tab-indicator {
-  display: none;
-}
-
-/* Swap the leading icon for close without moving the label or the add button. */
+/* Keep the provider icon visible on the left; show close cleanly on the right. */
 .desk-tab .desk-tab-close {
   position: absolute;
-  inset-inline-start: var(--spacing-1-5);
-  width: var(--spacing-6);
-  height: var(--spacing-6);
+  inset-inline-end: 4px;
+  inset-inline-start: auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
   opacity: 0;
   pointer-events: none;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
 }
 
-.desk-tab[data-pinned="false"]:is(:hover, :has(:focus-visible)) .desk-tab-leading {
-  visibility: hidden;
+.desk-tab:has(.astryx-tab[data-selected]) .desk-tab-close {
+  opacity: 0.45;
+  pointer-events: auto;
 }
 
 .desk-tab:is(:hover, :has(:focus-visible)) .desk-tab-close {
@@ -289,13 +334,13 @@ body,
 }
 
 @media (hover: none) {
-  .desk-tab[data-pinned="false"] .desk-tab-leading { visibility: hidden; }
   .desk-tab .desk-tab-close { opacity: 1; pointer-events: auto; }
 }
 
 .desk-tabs :is(.desk-tab-close, .desk-tab-add, .desk-tab-more) {
   color: var(--muted);
   flex: none;
+  border-radius: 7px;
 }
 
 .desk-tabs :is(.desk-tab-close, .desk-tab-add, .desk-tab-more):is(:hover, :focus-visible, [aria-expanded="true"]) {
@@ -320,11 +365,9 @@ body,
 }
 
 @container pane-tabs (width < 20rem) {
-  .desk-tab .desk-tab-close { inset-inline-start: var(--spacing-0-5); }
-
   .desk-tab .astryx-tab {
-    padding-inline: var(--spacing-2);
-    gap: var(--spacing-1);
+    padding-inline: 8px 24px;
+    gap: 4px;
   }
 }
 
@@ -475,7 +518,7 @@ body,
 /* Whisper-clean track bar matching reference HUD */
 .track {
   position: relative;
-  height: 5px;
+  height: 4px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--fg) 10%, transparent);
 }
@@ -491,7 +534,7 @@ body,
   position: absolute;
   top: -3px;
   width: 1.5px;
-  height: 11px;
+  height: 10px;
   background: color-mix(in srgb, var(--fg) 35%, transparent);
   border-radius: 1px;
 }
@@ -603,6 +646,12 @@ body,
 }
 .md-prose a:hover {
   text-decoration: underline;
+}
+.md-prose blockquote {
+  margin: 0.65em 0;
+  padding: 0.15em 0 0.15em 0.9em;
+  border-left: 2.5px solid var(--border-strong);
+  color: var(--fg-soft);
 }
 .md-prose table {
   width: 100%;

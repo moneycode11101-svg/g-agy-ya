@@ -353,7 +353,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         if (activeTab.state?.contextOpen) return null;
         const label = '세션 맥락 열기';
         return <button type="button" aria-expanded={false} title={label} aria-label={label}
-          className="inline-flex items-center justify-center h-7 w-7 rounded-md cursor-pointer text-[var(--muted)] hover:bg-[var(--surface-active)] aria-expanded:text-[var(--accent)] aria-expanded:bg-[var(--surface-active)]"
+          className="inline-flex items-center justify-center size-7 rounded-lg cursor-pointer transition-colors text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] aria-expanded:text-[var(--accent)] aria-expanded:bg-[var(--surface-active)]"
           onClick={() => useLayoutStore.getState().updateTabState(groupId, activeTab.id, { contextOpen: true })}>
           <PanelRight size={15} />
         </button>;

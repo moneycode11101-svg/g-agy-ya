@@ -680,7 +680,7 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
       {/* 4. 완료된 응답 하단 액션 바 (복사 · 타임스탬프 · 소요 시간) */}
       {!message.streaming && (finalTextBlock || message.text) && (
         <div
-          className="pt-0.5 flex items-center gap-2.5 text-[11px] select-none"
+          className="pt-0.5 flex items-center gap-2 text-[11px] select-none opacity-65 group-hover/assistant-turn:opacity-100 transition-opacity"
           style={{ color: 'var(--muted)' }}
         >
           <button
@@ -768,13 +768,11 @@ export const UserMessageBubble: React.FC<{ message: ChatMessage }> = ({ message 
         {copied ? <Check size={12} style={{ color: '#22c55e' }} /> : <Copy size={12} />}
       </button>
       <div
-        className="max-w-[80%] rounded-[18px] border px-4 py-2.5 leading-relaxed whitespace-pre-wrap break-words"
+        className="max-w-[80%] rounded-[18px] rounded-br-[6px] px-4 py-2.5 leading-relaxed whitespace-pre-wrap break-words"
         style={{
           fontSize: 'var(--chat-font-size, 14px)',
           background: 'var(--surface)',
-          borderColor: 'var(--border)',
           color: 'var(--fg)',
-          boxShadow: 'var(--shadow-sm)',
         }}
       >
         {message.images && message.images.length > 0 && (

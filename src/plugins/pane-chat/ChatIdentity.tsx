@@ -42,9 +42,9 @@ export function ChatIdentity({ adapters, adapterId, profileId, accounts, folder,
       </span>
       {profiled && <>
         {locked ? (
-          <button type="button" className="identity-picker" onClick={manage}
+          <button type="button" className="identity-picker identity-locked" onClick={manage}
             title={`${hint || label} · 이 탭의 계정은 고정되어 있습니다. 계정 관리 열기`}>
-            <LockKeyhole size={11} /><span>{label}</span>
+            <LockKeyhole size={10.5} className="opacity-65" /><span>{label}</span>
           </button>
         ) : choices.length ? (
           <span className="identity-picker" title={hint || '이 탭에서 쓸 계정을 선택하세요'} data-pick={!accounts.current}>

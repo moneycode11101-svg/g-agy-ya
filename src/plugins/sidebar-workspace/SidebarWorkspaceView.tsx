@@ -62,7 +62,7 @@ import {
   type SessionFilterMode,
 } from './sidebarModel';
 
-const iconButton = 'grid place-items-center size-[22px] shrink-0 rounded cursor-pointer hover:bg-[var(--surface-active)] hover:text-[var(--fg)] aria-expanded:bg-[var(--surface-active)]';
+const iconButton = 'grid place-items-center size-7 shrink-0 rounded-lg cursor-pointer transition-colors text-[var(--muted)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)] aria-expanded:bg-[var(--surface-active)] aria-expanded:text-[var(--fg)]';
 const filterLabels = { all: '전체', active: '활성', done: '완료' };
 const filterCycle = { all: 'active', active: 'done', done: 'all' } as const;
 
@@ -486,7 +486,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             },
           ]);
         }}
-        className={`group relative flex items-center gap-1 rounded-md px-2 cursor-pointer text-[var(--fg-soft)] hover:bg-[var(--surface-active)] ${nested ? compact ? 'h-7' : 'h-[31px]' : compact ? 'py-2' : 'py-2.5'}`}
+        className={`group relative flex items-center gap-1 rounded-lg px-2 cursor-pointer transition-colors text-[var(--fg-soft)] hover:bg-[var(--surface-active)] ${nested ? compact ? 'h-7' : 'h-[30px]' : compact ? 'py-1.5' : 'py-[7px]'}`}
         style={isSelected ? {
           background: 'var(--sidebar-row-active, var(--surface-active))',
           boxShadow: 'var(--sidebar-row-active-shadow, none)',
@@ -507,16 +507,16 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             </span>
           ) : (
             <>
-              <span className="flex items-center gap-2 text-[12.5px]">
+              <span className="flex items-center gap-2 text-[12.5px] leading-[17px]">
                 {provider}
-                <span className="min-w-0 truncate flex-1 text-[var(--fg)]">{sess.title}</span>
+                <span className={`min-w-0 truncate flex-1 ${isSelected ? 'text-[var(--fg)] font-medium' : 'text-[var(--fg)]'}`}>{sess.title}</span>
                 <span className="ml-auto flex items-center gap-1 shrink-0 tabular-nums group-hover:invisible group-focus-within:invisible text-[10.5px]"
                   style={{ color: statusColors[status] }}>
                   <StatusIcon status={status} />
                   {status === 'idle' ? time : status === 'attention' ? '승인' : statusLabels[status]}
                 </span>
               </span>
-              {!compact && <span className="mt-1 ml-[22px] flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
+              {!compact && <span className="mt-0.5 ml-[21.5px] flex items-center gap-1.5 text-[11px] leading-[15px] text-[var(--muted)]">
                 <span className="truncate">{workspaceLabel}</span>
                 {hint && <span className="truncate opacity-80">· {hint}</span>}
               </span>}
@@ -524,7 +524,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
           )}
         </button>
         {!transient && <button type="button" title="옆 창으로 분할 열기"
-          className={`${iconButton} absolute right-1 top-1.5 invisible group-hover:visible group-focus-within:visible`}
+          className={`${iconButton} absolute right-1 top-1/2 -translate-y-1/2 invisible group-hover:visible group-focus-within:visible`}
           onClick={event => {
             event.stopPropagation();
             openSession(sess, 'h');
@@ -537,12 +537,12 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-      <div className="shrink-0 px-3 pt-2 pb-1 relative z-10">
+      <div className="shrink-0 px-2.5 pt-2 pb-1 relative z-10">
         <div className="flex items-center gap-1 text-[var(--fg-soft)]">
-          <div className="flex flex-1 min-w-0 h-7 items-center gap-1.5 px-2 rounded-md border border-[var(--border)] focus-within:border-[var(--border-strong)] text-[var(--muted)]">
+          <div className="flex flex-1 min-w-0 h-[30px] items-center gap-1.5 px-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)] focus-within:border-[var(--border-strong)] transition-colors text-[var(--muted)]" style={{ boxShadow: 'var(--shadow-sm)' }}>
             <Search size={12.5} className="shrink-0" />
             <input ref={filterInputRef} value={filterQuery} placeholder="대화 검색" aria-label="프로젝트·대화 검색"
-              className="min-w-0 flex-1 bg-transparent outline-none text-[12px] text-[var(--fg)]"
+              className="min-w-0 flex-1 bg-transparent outline-none text-[12px] text-[var(--fg)] placeholder:text-[var(--placeholder)]"
               onChange={event => setFilterQuery(event.target.value)}
               onKeyDown={event => {
                 if (event.key === 'Escape') {
@@ -617,8 +617,8 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             )}
           </div>
         </div>
-        <div className="mt-3 flex h-7 items-center text-[12px] text-[var(--muted)]">
-          <button type="button" title="목록 보기 변경" aria-label="목록 보기 변경" className="flex items-center gap-1 rounded-md px-1.5 h-6 font-medium hover:bg-[var(--surface-active)] cursor-pointer"
+        <div className="mt-2.5 flex h-6 items-center text-[11.5px] text-[var(--muted)]">
+          <button type="button" title="목록 보기 변경" aria-label="목록 보기 변경" className="flex items-center gap-1 rounded-md px-1.5 h-6 font-semibold hover:bg-[var(--surface-active)] hover:text-[var(--fg)] transition-colors cursor-pointer"
             onClick={e => {
               const rect = e.currentTarget.getBoundingClientRect();
               ctx.ui.showContextMenu(rect.left, rect.bottom, [
