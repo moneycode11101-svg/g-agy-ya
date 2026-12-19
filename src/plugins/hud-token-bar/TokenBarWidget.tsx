@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { ArrowUpRight, X, RefreshCw } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, ChevronUp, X, RefreshCw } from 'lucide-react';
 import {
   BUILTIN_PLUGIN_IDS,
   usePluginConfigStore,
@@ -83,12 +83,19 @@ function TokenBand({ data, label, accent }: {
   });
   const speed = metrics?.tokPerSec ?? (elapsed > 0 && metrics?.lastTurnOutput
     ? metrics.lastTurnOutput * 1000 / elapsed : null);
-  const cell = 'flex flex-col gap-px min-w-0 px-3 @[440px]:px-4 even:border-l @[580px]:[&:nth-child(3)]:border-l border-[var(--border)] [&>:first-child]:font-medium [&>:first-child]:text-[var(--fg-soft)]';
+  const cell = 'flex flex-col gap-px min-w-0 px-2 first:pl-3 @[440px]:first:pl-4 @[440px]:px-4 even:border-l @[580px]:[&:nth-child(3)]:border-l border-[var(--border)] [&>:first-child]:font-medium [&>:first-child]:text-[var(--fg-soft)]';
   const value = 'text-[16px] font-semibold leading-[21px] text-[var(--fg)]';
   return (
     <span className="grid grid-cols-2 @[580px]:grid-cols-[1.18fr_1.08fr_1fr_1.19fr] gap-y-2 py-2 leading-[14px]">
       <span className={cell}>
-        <span className="flex justify-between flex-wrap">지금 보내면 <span>/ {metrics?.contextWindow ? '' : '약 '}{fmtKo(win)}</span></span>
+        <span className="flex justify-between flex-wrap">
+          <span className="inline-flex items-center gap-1">
+            <span className="@[300px]:hidden">현재</span>
+            <span className="hidden @[300px]:inline">지금 보내면</span>
+            {!hud.imminent && <ChevronUp size={12} />}
+          </span>
+          <span>/ {metrics?.contextWindow ? '' : '약 '}{fmtKo(win)}</span>
+        </span>
         <span className="flex items-center gap-2">
           <strong className={value}>{metrics?.contextEstimated && '약 '}{fmtKo(ctxTokens)}</strong>
           <span className="track flex-1">
@@ -167,32 +174,43 @@ export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
   const used = Math.max(0, Math.min(100, usedPct));
   const title = `컨텍스트 ${metrics?.contextEstimated ? '약 ' : ''}${label} · ${fmtKo(ctxTokens)} / ${fmtKo(win)} 토큰`;
   const accent = hud.imminent || pct >= 90 ? 'var(--warn)' : pct >= (cfg.newRoomWarnPct ?? 35) ? 'var(--accent)' : 'var(--fg-soft)';
+  const action = hud.imminent ? '압축 임박으로 펼쳐짐' : compact ? '토큰 밴드 펼치기' : '토큰 밴드 한 줄로 접기';
   return <>
-    <button type="button" aria-label={compact ? title : undefined} title={title} popoverTarget={id} aria-expanded={open}
-      onClick={event => {
-        const el = panel.current;
-        if (!el || open) return;
-        const { right, top, bottom } = event.currentTarget.getBoundingClientRect();
-        el.style.right = Math.max(12, Math.min(innerWidth - right, innerWidth - 504)) + 'px';
-        const below = innerHeight - bottom > top;
-        el.style.top = below ? bottom + 8 + 'px' : 'auto';
-        el.style.bottom = below ? 'auto' : innerHeight - top + 8 + 'px';
-        el.style.maxHeight = Math.max(120, Math.max(top, innerHeight - bottom) - 20) + 'px';
-      }}
-      className={compact ? "flex items-center w-full min-w-0 gap-2 px-3 @[440px]:px-4 py-2 rounded-t-[17px] border-b border-[var(--border)] text-[11.5px] text-[var(--muted)] cursor-pointer hover:bg-[var(--surface)] num"
-        : "@container block w-full rounded-t-[17px] border-b border-[var(--border)] transition-colors hover:bg-[var(--surface)] text-left text-[11px] text-[var(--muted)] cursor-pointer num"}>
-      {compact ? <>
-        <span className="shrink-0 font-medium text-[var(--fg-soft)]">토큰</span>
-        <span className="relative flex-1 h-1.5 rounded-full bg-[var(--surface-active)] overflow-hidden" aria-hidden>
-          <span className="absolute inset-y-0 left-0 rounded-full" style={{
-            width: used + '%', minWidth: used > 0 ? 2 : 0, background: pct >= 90 || hud.imminent ? accent : 'var(--accent)',
-          }} />
-          {hud.thresholdPct != null && <span className="absolute inset-y-0 w-px bg-[var(--muted)]" style={{ left: hud.thresholdPct + '%' }} />}
-        </span>
-        <span className="shrink-0 font-medium" style={{ color: accent }}>{label}</span>
-        <ArrowUpRight size={13} className="shrink-0" />
-      </> : <TokenBand data={data} label={label} accent={accent} />}
-    </button>
+    <div className="flex items-stretch rounded-t-[17px] border-b border-[var(--border)] text-[var(--muted)]">
+      <button type="button" title={action + ' · ' + title} aria-label={action} aria-expanded={!compact}
+        disabled={hud.imminent}
+        onClick={() => void ctx.config.set({ forceCompact: !compact })}
+        className="@container flex-1 min-w-0 text-left text-[11px] num rounded-tl-[17px] transition-colors enabled:cursor-pointer enabled:hover:bg-[var(--surface)]">
+        {compact ? (
+          <span className="flex items-center gap-2 pl-3 @[440px]:pl-4 py-2 text-[11.5px] whitespace-nowrap">
+            <span className="flex items-center gap-1 font-medium text-[var(--fg-soft)]">토큰 <ChevronDown size={12} /></span>
+            <span>{metrics?.contextEstimated && '약 '}{fmtKo(ctxTokens)}<span className="hidden @[320px]:inline"> / {fmtKo(win)}</span></span>
+            <span className="track flex-1" aria-hidden>
+              <span className="track-fill block" style={{ width: used + '%', background: accent }} />
+              <CompactionTick hud={hud} />
+            </span>
+            <span className="font-medium" style={{ color: accent }}>{label}</span>
+            <span className="hidden @[420px]:inline border-l border-[var(--border)] pl-2">누적 {fmtKo(metrics?.sessionCumulative)}</span>
+            <span className="hidden @[520px]:inline">캐시 {metrics?.invocations ? metrics.overallCacheHitPct + '%' : '—'}</span>
+          </span>
+        ) : <TokenBand data={data} label={label} accent={accent} />}
+      </button>
+      <button type="button" aria-label="토큰 상세 보기" title="토큰 상세 보기" popoverTarget={id} aria-expanded={open}
+        className="grid w-8 shrink-0 self-stretch place-items-center rounded-tr-[17px] cursor-pointer hover:text-[var(--fg)] hover:bg-[var(--surface)]"
+        onClick={event => {
+          const el = panel.current;
+          if (!el || open) return;
+          const { right, top, bottom } = event.currentTarget.getBoundingClientRect();
+          el.style.right = Math.max(12, Math.min(innerWidth - right, innerWidth - 504)) + 'px';
+          const below = innerHeight - bottom > top;
+          el.style.top = below ? bottom + 8 + 'px' : 'auto';
+          el.style.bottom = below ? 'auto' : innerHeight - top + 8 + 'px';
+          el.style.maxHeight = Math.max(120, Math.max(top, innerHeight - bottom) - 20) + 'px';
+        }}
+      >
+        <ArrowUpRight size={14} />
+      </button>
+    </div>
     <div popover="auto" id={id} ref={panel} role="dialog" aria-label="컨텍스트와 사용량"
       onToggle={e => setOpen(e.currentTarget.matches(':popover-open'))}
       className="fixed inset-auto m-0 w-[492px] max-w-[calc(100vw-24px)] overflow-y-auto scroll-thin rounded-2xl border"
