@@ -23,7 +23,7 @@ import {
   type ClientAgentAdapterDescriptor,
 } from '../../shared/agentProtocol';
 import type { AgentEvent, ChatMode, OrchestrationMode, SessionSummary } from '../../shared/types';
-import { loadSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
+import { loadSessionOrchestrationPref, restoredPiHarness } from '../../shared/sessionOrchPrefs';
 import { ORCHESTRATOR_PLUGIN_ID, ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
 import { ChatPaneView, chatDrafts } from './ChatPaneView';
 import { bindSessionTabs } from './SessionTabs';
@@ -214,6 +214,10 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
     model,
     effort,
     mode,
+    ...(adapterId === 'agent-pi' && {
+      piHarness: restoredPiHarness(externalSessionId,
+        raw.profileId && raw.profileId !== profileId ? undefined : raw.piHarness, savedOrchPref, raw.sessionId),
+    }),
     orchestrationMode: adapterId === 'agent-pi' ? 'solo' : orchestrationMode,
     ...(orchestrationModePinned ? { orchestrationModePinned: true } : {}),
     moonshotBoost,

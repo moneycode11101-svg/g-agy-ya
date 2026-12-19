@@ -375,17 +375,17 @@ function PromptText({ title, text }: { title: string; text: string }) {
 }
 
 function LocalPrompt({ ctx, state, snapshot }: Pick<Props, 'ctx' | 'state'> & { snapshot?: ChatMessage['turnContext'] }) {
-  const { adapterId, cwd, model, effort, mode, addDirs } = state;
+  const { adapterId, cwd, model, effort, mode, addDirs, piHarness } = state;
   const [preview, setPreview] = useState<string | null>();
   const needsPreview = adapterId === 'agent-pi' && !snapshot?.systemPrompt;
   useEffect(() => {
     if (!needsPreview) return;
     let live = true;
     setPreview(undefined);
-    void ctx.rpc.invoke<string>('agent-pi:prompt.preview', { cwd, model, effort, mode, addDirs })
+    void ctx.rpc.invoke<string>('agent-pi:prompt.preview', { cwd, model, effort, mode, addDirs, piHarness })
       .then(text => { if (live) setPreview(text); }, () => { if (live) setPreview(null); });
     return () => { live = false; };
-  }, [ctx, needsPreview, cwd, model, effort, mode, addDirs]);
+  }, [ctx, needsPreview, cwd, model, effort, mode, addDirs, piHarness]);
   return <>
     {snapshot?.systemPrompt ? <PromptText title={adapterId === 'agent-codex' ? 'Codex 세션 기본 지침' :
       adapterId === 'agent-claude' ? 'Claude 요청 원문' : 'Pi 요청 원문'} text={snapshot.systemPrompt} />

@@ -6,6 +6,7 @@ import type { AgentSendPromptRequest, AgentSendPromptResult } from '../../../src
 import type { ChatProfile } from '../../../src/shared/chatProfiles';
 import type { AgentEvent, PermissionPrompt } from '../../../src/shared/types';
 import { PI_MODELS, piSelection, type PiModel } from '../../../src/plugins/agent-pi/models';
+import { piHarnessMode } from '../../../src/shared/piHarness';
 import { PiAccounts } from './accounts';
 import { conversationFile, parsePiSession, sessionsDir } from './history';
 import { launchPi, PiLogin, type Launch, type Output } from './process';
@@ -278,6 +279,7 @@ export class PiBridge {
         runner.child.send({
           type: 'run', turn, tab: sid, cwd, addDirs, prompt: req.prompt, images: req.images,
           id, conversationId, dir, file, modelId: model, mode: req.mode, effort,
+          piHarness: piHarnessMode(req.piHarness),
           multiAgentEffort: selected.multiAgentEffort, persistentBudget: selected.persistentBudget,
         });
       };

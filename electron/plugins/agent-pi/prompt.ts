@@ -8,6 +8,18 @@ export const deskPreamble = [
   'Check results against the request, including units, edge cases and constraints. After changes, run a focused check. State material uncertainties and what remains unverified.',
 ].join(' ');
 
+// The task procedure supplies its own verification steps. Keep the equivalent
+// shared guidance short and leave the default prefix and SDK transcript intact.
+export const specialistPreamble = [
+  'Follow the requested outcome, constraints and format. Answer directly when ready. Reuse confirmed facts while current. Verify missing or changing details at source.',
+  'Use read and grep. Use active tools directly. Batch missing groups via load_tools. Narrow by path and line. Retrieve missing evidence before concluding.',
+  'Test changes. Cite precise sources when needed. Flag uncertainty and unverified work.',
+].join(' ');
+
+export function displayPreamble(value: string, specialized: boolean) {
+  return specialized && value === deskPreamble ? specialistPreamble : value;
+}
+
 // The existing prompt is the version marker. Never copy arbitrary persisted
 // text into an instruction or rewrite a conversation created with stock Pi.
 type PromptSnapshot = { role?: string; sections?: Record<string, unknown> };
@@ -36,13 +48,22 @@ export class PiPrompt {
     const text = typeof message.content === 'string' ? message.content : Array.isArray(message.content)
       ? message.content.filter(block => block?.type === 'text').map(block => block.text).join('\n') : '';
     if (text) this.content.push(text);
-    for (const [name, value] of Object.entries(message.sections ?? {})) {
+    // projectSpecialist places the active procedure at the end of the first
+    // system message. Reserve that position even if selected several turns later.
+    const { pi_task, ...rest } = message.sections ?? {};
+    for (const [name, value] of Object.entries(rest)) {
       if (value === null) this.sections.delete(name);
       else if (typeof value === 'string') this.sections.set(name, value);
+    }
+    if (typeof pi_task === 'string' || pi_task === null || !this.sections.has('pi_task')) {
+      this.sections.set('pi_task', typeof pi_task === 'string' ? pi_task : '');
     }
   }
 
   render() {
-    return [...this.content, ...this.sections.values()].filter(Boolean).join('\n\n');
+    const specialized = !!this.sections.get('pi_task');
+    const parts = Array.from(this.sections, ([name, value]) =>
+      name === 'preamble' ? displayPreamble(value, specialized) : value);
+    return [...this.content, ...parts].filter(Boolean).join('\n\n');
   }
 }

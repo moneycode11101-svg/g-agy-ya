@@ -8,6 +8,7 @@ import type {
   SessionSummary,
 } from './types';
 import type { RuntimeAssetsProjection } from '../kernel/shared/types';
+import type { PiHarnessMode } from './piHarness';
 
 /**
  * Clean, zero-telemetry multi-agent L2 harness contract shared by:
@@ -105,6 +106,8 @@ export interface AgentSendPromptRequest {
   model: string;
   effort: string;
   mode: ChatMode;
+  /** Pi task instructions for a new turn. Steering keeps the current turn's instructions. */
+  piHarness?: PiHarnessMode;
   /** Per-session multi-model orchestration mode override (`solo` | `efficiency` | `performance`). */
   orchestrationMode?: OrchestrationMode;
   /** Per-session Moonshot boost override. */

@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { PiPrompt, deskPreamble, hasDeskPreamble } from './prompt.ts';
+import { PiPrompt, deskPreamble, displayPreamble, hasDeskPreamble } from './prompt.ts';
 import path from 'node:path';
 import os from 'node:os';
 import { createServer } from 'node:net';
@@ -12,6 +12,9 @@ import { deferredPrompt, initialTools, projectToolLoads, routerDefinition, sessi
 import { PiUsage } from './usage.ts';
 import { isSubscriptionModel, loadSubscriptionModels, provider } from './catalog.mjs';
 import { createClock, createReview, modeInstructions, reasoningPayload, reasoningPlan } from './reasoning.mjs';
+import { piHarnessMode } from '../../../src/shared/piHarness.ts';
+import { specialistInstructions, specialistCheck } from './specialists.mjs';
+import { projectSpecialist } from './specialistContext.mjs';
 
 const readonly = ['read', 'ls', 'grep', 'find'];
 const editing = ['edit', 'write'];
@@ -165,6 +168,10 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   const model = modelRuntime.getModel(provider, modelId);
   if (!isSubscriptionModel(model) || model.id !== modelId) throw Error('model');
   const plan = reasoningPlan(model, options);
+  const harness = piHarnessMode(options.piHarness);
+  const procedure = specialistInstructions(harness);
+  const check = specialistCheck(harness);
+  let checkRecorded = false;
   const clock = plan.budget && createClock(plan.budget);
   const usage = new PiUsage(options.conversationId);
   const sessionManager = file ? sdk.SessionManager.open(file, dir) : sdk.SessionManager.create(cwd, dir, { id });
@@ -194,9 +201,10 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   }) : undefined;
   const groups = toolGroups(mode, !!mediaEntry, audio, modeTools, mediaRuntime?.official);
   const history = file ? sessionManager.getBranch() : [];
-  // Read-only sessions have a smaller starting tool set. Keep their stock
-  // prefix, and keep the starting choice when a tab later changes mode.
-  const legacy = file ? !hasDeskPreamble(history) : !groups.shell;
+  let priorCheck = history.findLast(row => row.type === 'custom' && row.customType === 'desk.pi.check')?.data?.text ?? '';
+  // Keep existing sessions on their original prompt family. A new specialist
+  // tab uses the general-purpose preamble even when starting read-only.
+  const legacy = file ? !hasDeskPreamble(history) : !groups.shell && !procedure;
   const router = routerDefinition(groups, legacy);
   const deferred = deferredPrompt(groups, legacy);
   const tools = [router.name, ...Object.values(groups).flat()];
@@ -239,8 +247,20 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
       for (const tool of [...modeTools, ...resources, memory.tool, ...(mediaRuntime?.tools ?? [])]) pi.registerTool(tool);
       pi.on('session_shutdown', () => mediaRuntime?.clear());
       pi.on('context_with_system', (event, ctx) => {
+        const visible = memory.project(event.messages);
+        const projected = projectSpecialist(projectToolLoads(projectRepeatedResults(visible)), harness, !!groups.edit);
         const prompt = new PiPrompt();
-        for (const message of event.messages) prompt.apply(message);
+        let checkText = '';
+        for (const message of projected) {
+          prompt.apply(message);
+          if (message.role === 'system' && message.sections?.pi_check) checkText = message.sections.pi_check;
+        }
+        // The check only exists in the provider view. Preserve the displayed
+        // text for the history inspector; never replay this metadata as input.
+        if (checkText !== priorCheck) {
+          log('check', { text: checkText });
+          priorCheck = checkText;
+        }
         const text = prompt.render() || ctx.getSystemPrompt();
         if (text !== systemPrompt) {
           systemPrompt = text;
@@ -248,12 +268,12 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         }
         // A changed 'context' array collapses Pi's historic system updates into
         // the first message. Keep them in place when folding a later result.
-        const visible = memory.project(event.messages);
-        return { messages: projectToolLoads(projectRepeatedResults(visible)) };
+        return { messages: projected };
       });
       pi.on('before_agent_start', event => {
         clock?.begin();
         review?.begin();
+        checkRecorded = false;
         // Keep the tab's loadout across turns. Attachments may add tools.
         enable(required, false);
         event.systemPromptOptions.selectedTools = [...active];
@@ -268,6 +288,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         append = event.systemPromptOptions.appendSystemPrompt;
         reportContext();
         if (addDirs.length) event.systemPromptOptions.sections.additional_workspaces = JSON.stringify(addDirs);
+        if (procedure) event.systemPromptOptions.sections.pi_task = procedure;
       });
       pi.on('before_provider_request', event => {
         const payload = mediaRuntime ? trimDuplicateMedia(mediaRuntime.attach(event.payload)) : event.payload;
@@ -275,6 +296,11 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         return reasoningPayload(payload, plan, clock);
       });
       pi.on('tool_result', event => {
+        if (check && !checkRecorded && !event.isError && !event.parentToolCallId &&
+            groups.edit && editing.includes(event.toolName)) {
+          checkRecorded = true;
+          return { details: { ...event.details, deskCheck: harness } };
+        }
         const policy = resultPolicy(event);
         if (!policy) return;
         // Make retrieval available in the very next request. No tool call,
@@ -456,7 +482,7 @@ function startWorker() {
       if (/^\/compact(?:\s|$)/.test(prompt) && images?.length) throw Error('compact');
       current.prepare = value => prepareInput(value, options, mediaEntry);
       const input = current.prepare(message);
-      const key = JSON.stringify([options.id, options.cwd, options.addDirs, options.mode, options.modelId,
+      const key = JSON.stringify([options.id, options.cwd, options.addDirs, options.mode, options.modelId, piHarnessMode(options.piHarness),
         options.effort, options.multiAgentEffort, options.persistentBudget]);
       const cached = sessions.get(tab);
       if (cached && cached.key !== key) release(tab);
@@ -549,22 +575,26 @@ if (process.send && path.resolve(process.argv[1]) === import.meta.filename) star
 // Preview a fresh turn with the installed SDK, without opening a profile or sending a message.
 if (!process.send && process.argv[2] === '--preview-prompt' && path.resolve(process.argv[1]) === import.meta.filename) {
   const { buildSystemPrompt } = await import(pathToFileURL(path.join(path.dirname(process.argv[3]), 'core/system-prompt.js')).href);
-  const { cwd, addDirs, model, effort, mode } = JSON.parse(process.argv[4]);
+  const { cwd, addDirs, model, effort, mode, piHarness } = JSON.parse(process.argv[4]);
+  const procedure = specialistInstructions(piHarnessMode(piHarness));
   const plan = { budget: effort === 'persistent' && model.persistentBudget, reviewers: effort === 'ultra' };
   const groups = toolGroups(mode, false, false);
-  const legacy = !groups.shell;
+  const legacy = !groups.shell && !procedure;
   const router = routerDefinition(groups, legacy);
   const builtins = await import(pathToFileURL(path.join(path.dirname(process.argv[3]), 'core/tools/index.js')).href);
   const selected = initialTools(groups, legacy);
   const definitions = [router, ...selected.filter(name => builtins.allToolNames.has(name))
     .map(name => builtins.createToolDefinition(name, cwd))];
   process.stdout.write(buildSystemPrompt({
-    customPrompt: legacy ? undefined : deskPreamble,
+    customPrompt: legacy ? undefined : displayPreamble(deskPreamble, !!procedure),
     cwd, model: { id: model.value, name: model.label, provider },
     selectedTools: [...selected, ...(plan.budget ? ['clock_now', 'clock_sleep'] : plan.reviewers ? ['delegate_review'] : [])],
     toolSnippets: Object.fromEntries(definitions.map(t => [t.name, t.promptSnippet])),
     toolGuidelines: Object.fromEntries(definitions.map(t => [t.name, t.promptGuidelines ?? []])),
-    sections: addDirs?.length ? { additional_workspaces: JSON.stringify(addDirs) } : {},
+    sections: {
+      ...(addDirs?.length && { additional_workspaces: JSON.stringify(addDirs) }),
+      ...(procedure && { pi_task: procedure }),
+    },
     appendSystemPrompt: [mode === 'plan' ? 'Read and plan only. Do not make changes.' : '', modeInstructions(plan)].filter(Boolean).join('\n'),
   }));
 }

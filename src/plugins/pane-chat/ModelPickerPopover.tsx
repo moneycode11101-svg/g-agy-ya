@@ -13,6 +13,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import type { QuotaBucket } from '../../shared/types';
+import { PI_HARNESS_MODES, piHarnessMode, type PiHarnessMode } from '../../shared/piHarness';
 import { fmtAgo, fmtReset, quotaBucketTitle } from '../../utils/formatKo';
 import {
   TIER_KO,
@@ -31,6 +32,9 @@ export interface ModelPickerPopoverProps {
   modelFamilies: ModelFamilyGroup[];
   currentModel: string;
   currentEffort?: string;
+  piHarness?: PiHarnessMode;
+  onSelectPiHarness?: (mode: PiHarnessMode) => void;
+  running?: boolean;
   refreshingModels: boolean;
   modelNotice?: string;
   onRefreshModels: () => void;
@@ -44,6 +48,41 @@ export interface ModelPickerPopoverProps {
   onUpgradePlan?: (url: string) => void;
 }
 
+export function PiHarnessPicker({
+  adapterId, piHarness, onSelectPiHarness, running, onInteract,
+}: Pick<ModelPickerPopoverProps, 'adapterId' | 'piHarness' | 'onSelectPiHarness' | 'running'> & { onInteract?: () => void }) {
+  const harnessHintId = React.useId();
+  if (adapterId !== 'agent-pi' || !onSelectPiHarness) return null;
+  const harness = PI_HARNESS_MODES.find(option => option.id === piHarness) ?? PI_HARNESS_MODES[0];
+  return (
+    <div
+      className="mx-1 px-1.5 pt-0.5 pb-2 mb-1.5 border-b border-[var(--border)]"
+      onMouseEnter={onInteract}
+      onFocus={onInteract}
+    >
+      <label className="flex items-center justify-between gap-2 text-[12.5px] font-medium text-[var(--fg)]">
+        Pi 작업 모드
+        <select
+          className="min-w-0 rounded-lg px-2 py-1 text-[12px] bg-[var(--surface)] cursor-pointer"
+          aria-describedby={harnessHintId}
+          value={harness.id}
+          onChange={event => onSelectPiHarness(piHarnessMode(event.currentTarget.value))}
+        >
+          {PI_HARNESS_MODES.map(option => (
+            <option key={option.id} value={option.id}>
+              {option.label}{option.id === 'efficiency' ? ' (기본)' : ''}
+            </option>
+          ))}
+        </select>
+      </label>
+      <p id={harnessHintId} className="mt-1 text-[11.5px] leading-snug text-[var(--muted)] break-keep">
+        {harness.description}
+        {running && ' 진행 중인 답변과 조정에는 기존 모드가 유지됩니다.'}
+      </p>
+    </div>
+  );
+}
+
 const MAIN_WIDTH = 300;
 const SUB_WIDTH = 184;
 const SUB_GAP = 6;
@@ -51,8 +90,25 @@ const VIEWPORT_PAD = 10;
 
 interface MainPos {
   left: number;
-  bottom: number;
+  top?: number;
+  bottom?: number;
+  maxHeight: number;
   maxListHeight: number;
+}
+
+export function modelMenuPosition(r: Pick<DOMRect, 'left' | 'top' | 'bottom'>, vw: number, vh: number,
+  chromeHeight: number): MainPos {
+  const width = Math.min(MAIN_WIDTH, vw - VIEWPORT_PAD * 2);
+  const left = Math.max(VIEWPORT_PAD, Math.min(r.left, vw - width - VIEWPORT_PAD));
+  const above = r.top - 8 - VIEWPORT_PAD;
+  const below = vh - r.bottom - 8 - VIEWPORT_PAD;
+  const openBelow = above < chromeHeight + 150 && below > above;
+  const maxHeight = Math.max(0, openBelow ? below : above);
+  const maxListHeight = Math.min(440, Math.max(80, maxHeight - chromeHeight));
+  return {
+    left, maxHeight, maxListHeight,
+    ...(openBelow ? { top: r.bottom + 8 } : { bottom: vh - r.top + 8 }),
+  };
 }
 
 interface SubPos {
@@ -72,6 +128,9 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   modelFamilies,
   currentModel,
   currentEffort,
+  piHarness,
+  onSelectPiHarness,
+  running,
   refreshingModels,
   modelNotice,
   onRefreshModels,
@@ -230,16 +289,11 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
     const r = anchor.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const width = Math.min(MAIN_WIDTH, vw - VIEWPORT_PAD * 2);
-    const left = Math.max(VIEWPORT_PAD, Math.min(r.left, vw - width - VIEWPORT_PAD));
-    const bottom = Math.max(VIEWPORT_PAD, vh - r.top + 8);
     // Reserve space for header, optional '이전 모델' row, plan footer & borders inside the popover
     const chromeHeight =
       (hasLegacySection && !isLegacyView && !isUsageView ? 148 : 104) +
       (planInfo.hasUpgrade && !isLegacyView && !isUsageView ? 42 : 0);
-    const availableAbove = Math.max(180, r.top - 8 - VIEWPORT_PAD);
-    const maxListHeight = Math.min(440, Math.max(150, availableAbove - chromeHeight));
-    setMainPos({ left, bottom, maxListHeight });
+    setMainPos(modelMenuPosition(r, vw, vh, chromeHeight));
   }, [anchorRef, hasLegacySection, isLegacyView, isUsageView, planInfo.hasUpgrade]);
 
   const computeSubPosition = useCallback(() => {
@@ -306,7 +360,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   useLayoutEffect(() => {
     if (!open || !mainPos) return;
     computeSubPosition();
-  }, [open, mainPos, expandedFamily, isLegacyView, computeSubPosition, modelNotice]);
+  }, [open, mainPos, expandedFamily, isLegacyView, computeSubPosition, modelNotice, piHarness, running]);
 
   // Clamp submenu top against its actual rendered height on initial mount
   useLayoutEffect(() => {
@@ -379,7 +433,10 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         className="fixed z-[120] rounded-2xl border p-1.5 select-none overflow-hidden"
         style={{
           left: mainPos.left,
+          top: mainPos.top,
           bottom: mainPos.bottom,
+          maxHeight: mainPos.maxHeight,
+          overflowY: 'auto',
           width: Math.min(MAIN_WIDTH, window.innerWidth - VIEWPORT_PAD * 2),
           background: 'var(--card)',
           borderColor: 'var(--border)',
@@ -598,6 +655,10 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
               className="space-y-0.5 overflow-y-auto scroll-thin"
               style={{ maxHeight: mainPos.maxListHeight }}
             >
+              {!isLegacyView && (
+                <PiHarnessPicker adapterId={adapterId} piHarness={piHarness} running={running}
+                  onSelectPiHarness={onSelectPiHarness} onInteract={isInlineMode ? undefined : () => setActiveFamilyId(null)} />
+              )}
               {pi && !visibleFamilies.length && <p className="px-2.5 py-2 text-xs text-[var(--muted)]">
                 이 계정에서 사용할 수 있는 Pi 모델이 없습니다.
               </p>}

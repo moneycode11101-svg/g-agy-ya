@@ -116,6 +116,10 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
           },
           context => msg(context.messages.at(-1).content[0].text.includes('other=93') ? 'found both' : 'missing'),
           msg('read only'), msg('continued'),
+          load(),
+          use('write', { path: 'model-a.txt', content: 'a' }),
+          use('write', { path: 'model-b.txt', content: 'b' }),
+          msg('saved both'), msg('resumed'), msg('new field'), msg('back to default'),
         ];
         model.setResponses(responses);
         runtime.streamSimple = (selected, context, opts) => {
@@ -123,6 +127,7 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
           const wire = [...requestTools, ...input.filter(x => x.type === 'additional_tools').flatMap(x => x.tools)];
           appendFileSync(${JSON.stringify(trace)}, JSON.stringify({
             prompt: getCurrentSystemPrompt(context.messages), tools: getCurrentTools(context.messages).map(t => t.name),
+            instructions: input.filter(x => x.role === 'developer').map(x => x.content).join(' '),
             tail: input.slice(-2).map(x => x.type || x.role),
             prefix: input.map(x => createHash('sha256').update(JSON.stringify(x)).digest('hex')),
             wire: wire.map(t => t.name),
@@ -397,5 +402,50 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.ok(continued.tools.includes('bash'));
   assert.doesNotMatch(continued.prompt, /Read and plan only|Reuse confirmed facts/);
   assert.deepEqual(continued.prefix.slice(0, firstPlan.prefix.length), firstPlan.prefix);
+  // Verify the provider projection, not just the UI selection or prompt builder.
+  const specialized: AgentSendPromptRequest = {
+    ...request, tabSessionId: 'specialist', agyConversationId: null, prompt: 'fit',
+    mode: 'accept-edits', piHarness: 'neural', effort: 'low',
+  };
+  const specialistPreview = await previewPiPrompt(specialized, path.resolve('electron/plugins/agent-pi/worker.mjs'));
+  const designPreview = await previewPiPrompt({ ...specialized, mode: 'plan', piHarness: 'design' },
+    path.resolve('electron/plugins/agent-pi/worker.mjs'));
+  assert.doesNotMatch(designPreview, /You are a coding assistant|<docs>/);
+  assert.match(designPreview, /Read and plan only/);
+  assert.match(designPreview, /<pi_task>.*criteria/s);
+  const run = async (next: Partial<AgentSendPromptRequest>) => {
+    events.length = 0;
+    const count = readTrace().length;
+    const result = await bridge.send({ ...specialized, ...next });
+    assert.ok(result.ok, result.error);
+    const done = await waitFor('done');
+    assert.equal(done.exitCode, 0, done.error);
+    specialized.agyConversationId = (await waitFor('session_init')).agyConversationId;
+    const rows = readTrace().slice(count);
+    const session = await loadPiSession(accounts, specialized.agyConversationId!);
+    assert.equal(session.messages.at(-1)?.turnContext?.systemPrompt, rows.at(-1).prompt);
+    assert.ok(session.messages.every(m => !m.text.includes('<pi_')));
+    return rows;
+  };
+  const edits = await run({});
+  assert.equal(edits.length, 4);
+  assert.equal(edits[0].prompt, specialistPreview);
+  assert.match(specialistPreview, /<pi_task>.*training data/s);
+  assert.doesNotMatch(specialistPreview, /You are a coding assistant|Check results against the request/);
+  assert.deepEqual(edits.map(row => (row.instructions.match(/<pi_check>/g) ?? []).length), [0, 0, 1, 1]);
+  assert.ok(edits.every(row => (row.instructions.match(/<pi_task>/g) ?? []).length === 1));
+  assert.equal(fs.readFileSync(path.join(root, 'model-b.txt'), 'utf8'), 'b');
+  const later = await run({ effort: 'persistent', prompt: 'inspect the change' });
+  assert.equal(later.length, 1);
+  assert.match(later[0].prompt, /<pi_check>.*<persistent_mode>/s);
+  const switched = await run({ piHarness: 'twin', mode: 'plan', prompt: 'check the measurements' });
+  assert.equal(switched.length, 1);
+  assert.match(switched[0].instructions, /<pi_task>.*measured signals/s);
+  assert.match(switched[0].prompt, /Read and plan only/);
+  assert.doesNotMatch(switched[0].instructions, /training data|<pi_check>/);
+  const plain = await run({ piHarness: 'efficiency', prompt: 'done' });
+  assert.equal(plain.length, 1);
+  assert.match(plain[0].prompt, /Check results against the request/);
+  assert.doesNotMatch(plain[0].instructions, /<pi_task>|<pi_check>|training data|measured signals/);
   assert.equal(fs.existsSync(path.join(accounts.profile(profileId).homePath, 'auth.json')), false);
 });

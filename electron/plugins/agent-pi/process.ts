@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { AgentEvent } from '../../../src/shared/types';
 import type { ChatProfile } from '../../../src/shared/chatProfiles';
 import type { PiModel } from '../../../src/plugins/agent-pi/models';
+import { piHarnessMode, type PiHarnessMode } from '../../../src/shared/piHarness';
 import { type PiAccounts, type Subscription, privateDirectory } from './accounts';
 import { discoverPi, workerEnv } from './runtime';
 
@@ -34,7 +35,7 @@ export const launchPi: Launch = (directory, login, credential) => {
   return child;
 };
 
-export async function previewPiPrompt(input: { cwd: string; model: string; addDirs?: string[]; mode: string; effort: string },
+export async function previewPiPrompt(input: { cwd: string; model: string; addDirs?: string[]; mode: string; effort: string; piHarness?: PiHarnessMode },
   worker = path.join(__dirname, 'pi-worker.mjs')) {
   const runtime = discoverPi();
   if (!runtime.node || !runtime.sdk) throw Error('Pi SDK 미설치');
@@ -42,7 +43,7 @@ export async function previewPiPrompt(input: { cwd: string; model: string; addDi
     (!input.model || input.model === 'default' ? PI_MODELS[0] : { value: input.model, label: input.model });
   const { cwd, addDirs, mode, effort } = input;
   const { stdout } = await promisify(execFile)(runtime.node,
-    [worker, '--preview-prompt', runtime.sdk, JSON.stringify({ cwd, addDirs, mode, effort, model })],
+    [worker, '--preview-prompt', runtime.sdk, JSON.stringify({ cwd, addDirs, mode, effort, model, piHarness: piHarnessMode(input.piHarness) })],
     { env: workerEnv(runtime.searchPath, path.dirname(worker)), timeout: 8000 });
   return stdout;
 }

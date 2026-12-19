@@ -52,6 +52,8 @@ import {
 import type { AdminPolicySnapshot } from '../../shared/adminPolicy';
 import type { ChatMessage, ChatMode, SessionMetrics } from '../../shared/types';
 import { agentRpc, preservePromptText } from '../../shared/agentProtocol';
+import { PI_HARNESS_MODES } from '../../shared/piHarness';
+import { saveSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
 import { fmtKo } from '../../utils/formatKo';
 import { AssistantTurnView, UserMessageBubble } from './AssistantTurnView';
 import { ComposerAttachmentStrip } from './AttachmentThumbnail';
@@ -725,6 +727,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     updateState({
       adapterId: nextAdapterId,
       profileId: cfg.defaultProfiles?.[nextAdapterId],
+      piHarness: nextAdapterId === 'agent-pi' ? 'efficiency' : undefined,
       ...(nextAdapterId === 'agent-pi' && { orchestrationMode: 'solo' as const, mode: 'auto' as const }),
       model: resolved.model,
       effort: resolved.effort,
@@ -1219,6 +1222,10 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const currentEffortSuffix = !piSelectionMissing && displayedEffort
     ? ` · ${EFFORT_LABELS[displayedEffort] || displayedEffort}`
     : '';
+  const specialized = pi && state.piHarness !== 'efficiency'
+    ? PI_HARNESS_MODES.find(option => option.id === state.piHarness)
+    : undefined;
+  const harnessSuffix = specialized ? ` · ${specialized.label}` : '';
   const modes = pi ? PI_MODES : MODE_OPTIONS;
   const mode = pi && state.mode === 'turbo' ? 'accept-edits' : state.mode;
   const currentModeLabel = modes.find(m => m.value === mode)?.label || '실행 모드';
@@ -2408,7 +2415,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                 <div className="relative min-w-0">
                   <button
                     ref={modelBtnRef}
-                    aria-label={`모델 선택 · ${currentModelLabel}${currentEffortSuffix}`}
+                    aria-label={`모델 선택 · ${currentModelLabel}${currentEffortSuffix}${harnessSuffix}`}
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -2431,6 +2438,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     <span className="truncate min-w-0">
                       {currentModelLabel}
                       {currentEffortSuffix}
+                      {harnessSuffix}
                     </span>
                     <ChevronDown size={12.5} className="shrink-0" style={{ color: 'var(--muted)' }} />
                   </button>
@@ -2445,6 +2453,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     modelFamilies={modelFamilies}
                     currentModel={state.model}
                     currentEffort={state.effort}
+                    piHarness={state.piHarness}
+                    running={isRunning}
+                    onSelectPiHarness={pi ? piHarness => {
+                      updateState({ piHarness });
+                      saveSessionOrchestrationPref(externalSessionId, { piHarness });
+                    } : undefined}
                     refreshingModels={refreshingModels || accounts.loadingModels}
                     modelNotice={pi ? !profileId ? '계정 선택 전 · 기본 목록' : accounts.modelNotice : undefined}
                     onRefreshModels={() => void handleRefreshModels()}
@@ -2610,7 +2624,11 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
           {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
             accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
             path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
-            switchAdapter={handleSwitchAdapter} selectProfile={id => { if (!locked && id !== profileId) updateState({ profileId: id, model: 'default', effort: 'default' }); }}
+            switchAdapter={handleSwitchAdapter} selectProfile={id => {
+              if (!locked && id !== profileId) updateState({
+                profileId: id, model: 'default', effort: 'default', ...(pi && { piHarness: 'efficiency' as const }),
+              });
+            }}
             manage={manageProfiles} pickFolder={() => void handlePickCwd()} />}
 
           {/* 동적 플러그인 슬롯: chat:footer */}

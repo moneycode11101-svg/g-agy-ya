@@ -76,6 +76,11 @@ test('Pi rebuilds a branch loadout from its deltas within the current mode and m
   assert.deepEqual(initialTools(toolGroups('plan', false, false), true), readOnly);
   assert.equal(routerDefinition(auto).description.includes('files adds text search'), false);
   assert.equal(routerDefinition(auto, true).description.includes('files adds text search'), true);
+  for (const names of [['clock_now', 'clock_sleep'], ['delegate_review']]) {
+    const current = toolGroups('auto', true, true, names.map(name => ({ name })), true);
+    assert.deepEqual(routerDefinition(current), routerDefinition(auto));
+    assert.deepEqual(initialTools(current), [...fresh, ...names]);
+  }
   assert.deepEqual([...sessionTools(auto, branch)], [...fresh, 'video_view', 'edit', 'audio_read']);
   assert.deepEqual([...sessionTools(auto, branch, true)],
     ['load_tools', 'read', 'ls', 'find', 'bash', 'video_view', 'grep', 'edit', 'audio_read']);

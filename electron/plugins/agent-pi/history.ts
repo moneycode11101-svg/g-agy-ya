@@ -47,6 +47,7 @@ async function transcript(entry: Entry, preview: boolean) {
   const messages: ChatMessage[] = [];
   let prompt = new PiPrompt();
   let lastPrompt = '';
+  let checkText: string | null = null;
   const summary: SessionSummary = {
     adapterId: 'agent-pi', conversationId: 'pi1:' + profile.id + ':' + id,
     source: 'app', title: '[' + profile.label + '] ', projectId: '', projectLabel: '',
@@ -67,10 +68,15 @@ async function transcript(entry: Entry, preview: boolean) {
         summary.projectLabel = path.basename(row.cwd);
       }
       if (!preview) usage.record(row);
+      if (!preview && row.type === 'custom' && row.customType === 'desk.pi.check') {
+        checkText = typeof row.data?.text === 'string' && row.data.text ? row.data.text : null;
+        prompt.apply({ role: 'system', sections: { pi_check: checkText } });
+      }
       if (row.type === 'model_change') summary.model = row.modelId;
       if (!preview && row.type === 'compaction' && row.systemMessage) {
         prompt = new PiPrompt();
         prompt.apply(row.systemMessage);
+        if (checkText) prompt.apply({ role: 'system', sections: { pi_check: checkText } });
       }
       if (row.type !== 'message') continue;
       if (!preview && row.message.role === 'system') prompt.apply(row.message);

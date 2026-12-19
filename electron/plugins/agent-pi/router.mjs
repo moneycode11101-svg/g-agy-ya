@@ -14,14 +14,17 @@ export function toolGroups(mode, media, audio, modeTools = [], official = false)
 }
 
 export function routerDefinition(groups, legacy = false) {
+  // Clock and review tools are already active when supported. Advertising
+  // them again as deferred groups rewrites load_tools on every effort change.
+  const keys = Object.keys(groups).filter(key => key !== 'clock' && key !== 'review');
   return {
     name: 'load_tools', label: '도구 열기',
     promptSnippet: 'Add missing tools to this conversation.',
     description: legacy
       ? 'Enable missing tool groups once. Use active tools directly. files adds text search, skills includes instructions, context folds or restores tool results. Each action still follows workspace permissions.'
       : 'Enable missing groups once. Use active tools directly. skills includes instructions, context folds or restores tool results. Workspace permissions still apply.',
-    parameters: { type: 'object', properties: { groups: { type: 'array', minItems: 1, maxItems: Object.keys(groups).length,
-      items: { type: 'string', enum: Object.keys(groups) } } }, required: ['groups'], additionalProperties: false },
+    parameters: { type: 'object', properties: { groups: { type: 'array', minItems: 1, maxItems: keys.length,
+      items: { type: 'string', enum: keys } } }, required: ['groups'], additionalProperties: false },
   };
 }
 
@@ -73,6 +76,36 @@ export function sessionTools(groups, messages, legacy = false) {
     }
   }
   return new Set([...initialTools(groups, legacy), ...restored]);
+}
+
+// A specialty switch already changes the first system message. At that
+// boundary only, drop superseded declarations that no historical call used.
+// Never move a tool earlier, edit the SDK transcript, or rebuild on an
+// ordinary follow-up. Keep declarations and removal notices for used tools.
+export function projectTaskTools(messages, boundary) {
+  if (boundary <= 0) return messages;
+  const called = new Set();
+  for (let i = 0; i <= boundary; i++) {
+    const m = messages[i];
+    if (m.role === 'toolResult') called.add(m.toolName);
+    if (m.role !== 'assistant' || !Array.isArray(m.content)) continue;
+    for (const part of m.content) if (part.type === 'toolCall') called.add(part.name);
+  }
+  const seen = new Set();
+  let output;
+  for (let i = boundary; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== 'system') continue;
+    // Pi represents a changed definition as a remove and add in the same row.
+    const added = m.toolsAdded?.filter(t => called.has(t.name) || !seen.has(t.name));
+    const removed = m.toolsRemoved?.filter(t => called.has(t.name));
+    for (const t of m.toolsAdded ?? []) seen.add(t.name);
+    for (const t of m.toolsRemoved ?? []) seen.add(t.name);
+    if (added?.length === m.toolsAdded?.length && removed?.length === m.toolsRemoved?.length) continue;
+    output ??= messages.slice();
+    output[i] = { ...m, toolsAdded: added, toolsRemoved: removed };
+  }
+  return output ?? messages;
 }
 
 // On replay, keep a successful standalone call and its result adjacent and

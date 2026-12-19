@@ -164,7 +164,10 @@ function AccountSetup({ ctx, request, close }: { ctx: Context; request: Request;
         if (sid && target && target.state.adapterId === engine && !target.state.externalSessionId &&
             !target.state.agyConversationId && !runningSessions[sid] && !queuedPromptsBySession[sid]?.length) {
           if (selected && target.state.profileId !== selected.id) {
-            callbacks?.updateTabStateBySession(sid, { profileId: selected.id, model: 'default', effort: 'default' });
+            callbacks?.updateTabStateBySession(sid, {
+              profileId: selected.id, model: 'default', effort: 'default',
+              ...(engine === 'agent-pi' && { piHarness: 'efficiency' as const }),
+            });
           }
         }
         ctx.ui.toast('새 채팅의 기본 설정을 저장했습니다.', 'info');

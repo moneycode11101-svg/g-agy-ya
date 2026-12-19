@@ -22,6 +22,7 @@ import type {
   SessionMetrics,
 } from '../../shared/types';
 import { saveSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
+import { piHarnessMode, type PiHarnessMode } from '../../shared/piHarness';
 import { FALLBACK_AGY_MODELS } from '../agent-agy/types';
 import { FALLBACK_CLAUDE_MODELS } from '../agent-claude/types';
 import { sessionProfile, supportsProfiles } from '../../shared/chatProfiles';
@@ -92,6 +93,7 @@ export interface QueuedPromptItem {
   id: string;
   prompt: string;
   images?: string[];
+  piHarness?: PiHarnessMode;
 }
 
 export interface ChatTabState extends Record<string, unknown> {
@@ -107,6 +109,7 @@ export interface ChatTabState extends Record<string, unknown> {
   model: string;
   effort: string;
   mode: ChatMode;
+  piHarness?: PiHarnessMode;
   orchestrationMode?: OrchestrationMode;
   orchestrationModePinned?: boolean;
   moonshotBoost?: boolean;
@@ -114,6 +117,11 @@ export interface ChatTabState extends Record<string, unknown> {
   agentProfile?: string;
   source?: 'cli' | 'app' | 'new';
   initialPrompt?: string;
+}
+
+// A queued follow-up keeps the mode the author saw at submission, even after a picker change.
+function queuedState(state: ChatTabState, item: QueuedPromptItem): ChatTabState {
+  return item.piHarness && state.adapterId === 'agent-pi' ? { ...state, piHarness: item.piHarness } : state;
 }
 
 export interface ChatRuntimeBridgeCallbacks {
@@ -580,18 +588,19 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
 
     const sid = state.sessionId;
     const latestState = cbs.findTabBySessionId(sid)?.state;
-    const effectiveOrchestrationMode = latestState?.orchestrationMode ?? state.orchestrationMode;
+    const adapterId = state.adapterId || 'agent-agy';
+    const pi = adapterId === 'agent-pi';
+    const harness = pi ? { piHarness: piHarnessMode(state.piHarness ?? latestState?.piHarness) } : {};
+    const effectiveOrchestrationMode = pi ? 'solo' : latestState?.orchestrationMode ?? state.orchestrationMode;
     const effectiveMoonshotBoost =
       typeof latestState?.moonshotBoost === 'boolean'
         ? latestState.moonshotBoost
         : state.moonshotBoost;
-    const adapterId = state.adapterId || 'agent-agy';
-
     const enqueue = () => {
       set((prev) => ({
         queuedPromptsBySession: {
           ...prev.queuedPromptsBySession,
-          [sid]: [...(prev.queuedPromptsBySession[sid] || []), { id: uid('q'), prompt: trimmed, images }],
+          [sid]: [...(prev.queuedPromptsBySession[sid] || []), { id: uid('q'), prompt: trimmed, images, ...harness }],
         },
       }));
     };
@@ -686,6 +695,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             model: state.model,
             effort: state.effort,
             mode: state.mode,
+            ...harness,
             ...(effectiveOrchestrationMode ? { orchestrationMode: effectiveOrchestrationMode } : {}),
             ...(typeof effectiveMoonshotBoost === 'boolean' ? { moonshotBoost: effectiveMoonshotBoost } : {}),
             ...(adapterId === 'agent-agy' && state.agentProfile && state.agentProfile !== 'default'
@@ -727,7 +737,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
                       void get().sendPrompt(
                         fresh.groupId,
                         fresh.tabId,
-                        fresh.state,
+                        queuedState(fresh.state, head),
                         head.prompt,
                         head.images,
                         'follow_up'
@@ -834,6 +844,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           model: state.model,
           effort: state.effort,
           mode: state.mode,
+          ...harness,
           ...(effectiveOrchestrationMode ? { orchestrationMode: effectiveOrchestrationMode } : {}),
           ...(typeof effectiveMoonshotBoost === 'boolean' ? { moonshotBoost: effectiveMoonshotBoost } : {}),
           ...(adapterId === 'agent-agy' && state.agentProfile && state.agentProfile !== 'default'
@@ -866,7 +877,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           },
           queuedPromptsBySession: {
             ...prev.queuedPromptsBySession,
-            [sid]: [...(prev.queuedPromptsBySession[sid] || []), { id: uid('q'), prompt: trimmed, images }],
+            [sid]: [...(prev.queuedPromptsBySession[sid] || []), { id: uid('q'), prompt: trimmed, images, ...harness }],
           },
         }));
         return;
@@ -967,7 +978,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     const item = (get().queuedPromptsBySession[sid] || []).find((q) => q.id === queueId);
     if (!item) return;
     get().removeQueuedPrompt(sid, queueId);
-    await get().sendPrompt(groupId, tabId, state, item.prompt, item.images, 'immediate');
+    await get().sendPrompt(groupId, tabId, queuedState(state, item), item.prompt, item.images, 'immediate');
   },
 
   clearQueuedPrompts: (tabSessionId) => {
@@ -1322,7 +1333,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         ...(ev.model ? { model: ev.model } : {}),
         source: 'cli',
       });
-      if (
+      if (currentTab?.state.adapterId === 'agent-pi') {
+        saveSessionOrchestrationPref(ev.agyConversationId, { piHarness: piHarnessMode(currentTab.state.piHarness) });
+      } else if (
         ev.agyConversationId &&
         currentTab?.state &&
         (currentTab.state.orchestrationModePinned || currentTab.state.moonshotBoostPinned)
@@ -1811,7 +1824,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       if (shouldDequeue && nextQueuedItem && cbs) {
         const target = cbs.findTabBySessionId(sid);
         if (target) {
-          void get().sendPrompt(target.groupId, target.tabId, target.state, nextQueuedItem.prompt, nextQueuedItem.images, 'follow_up');
+          void get().sendPrompt(target.groupId, target.tabId, queuedState(target.state, nextQueuedItem),
+            nextQueuedItem.prompt, nextQueuedItem.images, 'follow_up');
         }
       } else {
         drainPendingSync(sid);
