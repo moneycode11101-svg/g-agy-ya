@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fixedEfforts } from './catalog.mjs';
 
@@ -26,20 +27,87 @@ export function createClock(budget, now = Date.now) {
   let wake = new AbortController();
   const interval = budget.refreshSeconds * 1000;
   const maxWait = Math.min(43200, budget.refreshSeconds || budget.seconds) * 1000;
+  const cadence = 180_000;
+  // Only retain positions and our own UTC readings for the live conversation.
+  // A profile switch, a new worker or a changed prefix cannot inherit them.
+  const anchors = [];
+  let trailing = false;
+  let force = true;
+  let lastSample = start;
+  const renew = current => {
+    if (!interval || current - start < interval) return;
+    start = current;
+    force = true;
+  };
+  const reading = current => 'UTC ' + stamp(current) + ' deadline ' + stamp(start + budget.seconds * 1000);
+  function project(input) {
+    const current = now();
+    renew(current);
+    const deadline = start + budget.seconds * 1000;
+    const period = deadline - current <= cadence ? 15_000 : cadence;
+    const due = force || current < lastSample || current - lastSample >= period ||
+      (lastSample < deadline && current >= deadline) || !anchors.length;
+    const out = [];
+    let index = 0;
+    const hash = createHash('sha256');
+    function advance(end) {
+      while (index < end) {
+        const item = input[index++];
+        hash.update(JSON.stringify(item)).update('\n');
+        out.push(item);
+      }
+    }
+    // Compare the provider's actual input including tools. Inserting a reading
+    // at the wrong position after compaction or folding would change history.
+    for (let i = 0; i < anchors.length; i++) {
+      const a = anchors[i];
+      if (a.at < input.length) {
+        advance(a.at);
+        if (a.prefix === hash.copy().digest('hex')) {
+          out.push({ role: 'developer', content: a.text });
+          continue;
+        }
+      }
+      anchors.length = i;
+      force = true;
+      break;
+    }
+    trailing = due || force;
+    if (trailing) {
+      advance(input.length);
+      const text = reading(current);
+      anchors.push({ at: input.length, prefix: hash.digest('hex'), text });
+      out.push({ role: 'developer', content: text });
+      lastSample = current;
+      force = false;
+    } else {
+      while (index < input.length) out.push(input[index++]);
+    }
+    return out;
+  }
   return {
-    begin() { start = now(); },
+    begin() {
+      // One-shot questions should not accumulate a time stamp on every turn.
+      // Keep readings already followed by another inference in this job.
+      if (!interval) anchors.length = 0;
+      else if (trailing) anchors.pop();
+      trailing = false;
+      start = now();
+      force = true;
+    },
+    project,
     reminder() {
       const current = now();
-      // Like Codex, renew once at the observed wake time after a long pause.
-      if (interval && current - start >= interval) start = current;
-      return 'UTC ' + stamp(current) + ' deadline ' + stamp(start + budget.seconds * 1000);
+      renew(current);
+      return reading(current);
     },
     wake() {
+      force = true;
       wake.abort();
       wake = new AbortController();
     },
     tools: [{
-      name: 'clock_now', label: '현재 시각', description: 'Read the current UTC time.',
+      name: 'clock_now', label: '현재 시각', description: 'Read exact UTC. Time hints may be 3 minutes old.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       async execute() { return text(utc(now())); },
     }, {
@@ -55,7 +123,9 @@ export function createClock(budget, now = Date.now) {
         } catch (error) {
           if (signal?.aborted || !interrupted.aborted) throw error;
         }
-        return text(JSON.stringify({ elapsed_ms: now() - before, interrupted: interrupted.aborted, utc: utc(now()) }));
+        force = true;
+        const after = now();
+        return text(JSON.stringify({ elapsed_ms: Math.max(0, after - before), interrupted: interrupted.aborted, utc: utc(after) }));
       },
     }],
   };
@@ -106,6 +176,5 @@ export function modeInstructions(plan) {
 // overrides from earlier turns while retaining messages and tool calls.
 export function reasoningPayload(payload, plan, clock) {
   const input = payload.input.filter(item => item.type !== 'configuration_update' || !item.reasoning?.effort);
-  if (clock) input.push({ role: 'developer', content: clock.reminder() });
-  return { ...payload, input, reasoning: { ...payload.reasoning, effort: plan.wire } };
+  return { ...payload, input: clock ? clock.project(input) : input, reasoning: { ...payload.reasoning, effort: plan.wire } };
 }

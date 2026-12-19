@@ -88,7 +88,7 @@ test('persistent requests use a rolling clock, keep history and retire older eff
   assert.throws(() => reasoningPlan(astra, { effort: 'unknown' }), /effort/);
 });
 
-test('persistent clock keeps one volatile tail, stable history, and separate deadlines across tabs', () => {
+test('persistent clock replaces an unsent tail and keeps separate deadlines across tabs', () => {
   let ms = Date.UTC(2028, 1, 28, 23, 59, 59, 500);
   const budget = { seconds: 86400, refreshSeconds: 43200 };
   const a = createClock(budget, () => ms);
@@ -115,6 +115,88 @@ test('persistent clock keeps one volatile tail, stable history, and separate dea
   assert.match(a.reminder(), /deadline 20280302T120119$/);
   ms++;
   assert.equal(a.reminder(), 'UTC 20280302T000119 deadline 20280303T000119');
+});
+
+test('persistent clock keeps a fixed prefix across tool calls and refreshes at the interval', () => {
+  let ms = Date.UTC(2027, 1, 1);
+  const clock = createClock({ seconds: 86400, refreshSeconds: 43200 }, () => ms);
+  const user = { role: 'user', content: 'walk the tree' };
+  const tool = (n: number) => ({ type: 'function_call_output', call_id: 'c' + n, output: String(n) });
+  const first = clock.project([user]);
+  ms += 179999;
+  const second = clock.project([user, tool(1)]);
+  assert.deepEqual(second, [...first, tool(1)]);
+  ms++;
+  const third = clock.project([user, tool(1), tool(2)]);
+  assert.deepEqual(third.slice(0, -1), [...second, tool(2)]);
+  assert.match(third.at(-1).content, /T000300 deadline 20270202T000000/);
+  // Changing something before the last reading must drop that reading, but
+  // previously committed clocks in a common prefix may remain.
+  ms += 1000;
+  const changed = clock.project([user, tool(1), tool(4), tool(5)]);
+  assert.deepEqual(changed.slice(0, -1), [...first, tool(1), tool(4), tool(5)]);
+  assert.match(changed.at(-1).content, /T000301 deadline/);
+  ms++;
+  const folded = clock.project([{ role: 'user', content: 'summary' }, tool(6)]);
+  assert.equal(folded.length, 3);
+  assert.equal(folded.filter((x: any) => x.role === 'developer').length, 1);
+  ms -= 2000;
+  const backward = clock.project([{ role: 'user', content: 'summary' }, tool(6), tool(7)]);
+  assert.match(backward.at(-1).content, /T000259 deadline/);
+});
+
+test('persistent clock stays fresh on wake and does not accumulate one-off questions', async () => {
+  let ms = Date.UTC(2027, 1, 1);
+  const clock = createClock({ seconds: 86400, refreshSeconds: 43200 }, () => ms);
+  const input = [];
+  for (let i = 0; i < 30; i++) {
+    ms += 1000;
+    clock.begin();
+    input.push({ role: 'user', content: String(i) });
+    const body = clock.project(input);
+    assert.equal(body.length, input.length + 1);
+    input.push({ role: 'assistant', content: 'ok' });
+  }
+  await clock.tools[1].execute('delay', { duration_ms: 1 });
+  ms += 5000;
+  assert.match(clock.project(input).at(-1).content, /T000035 deadline 20270202T000030/);
+  clock.wake();
+  ms += 5000;
+  input.push({ role: 'user', content: 'steer' });
+  assert.match(clock.project(input).at(-1).content, /T000040 deadline 20270202T000030/);
+  ms += 13 * 3600000;
+  input.push({ role: 'assistant', content: 'stop' });
+  assert.match(clock.project(input).at(-1).content, /T130040 deadline 20270202T130040/);
+});
+
+test('fixed deadlines shorter than the reminder interval stay visible', () => {
+  let now = Date.UTC(2027, 1, 1);
+  const clock = createClock({ seconds: 30, refreshSeconds: 0 }, () => now);
+  const item = { role: 'user', content: 'wait' };
+  clock.project([item]);
+  now += 29000;
+  assert.match(clock.project([item, item]).at(-1).content, /T000029 deadline 20270201T000030/);
+});
+
+test('fixed clocks bound deadline reminders, refresh at expiry and forget the previous deadline on restart', () => {
+  const start = Date.UTC(2027, 1, 1);
+  let now = start;
+  const clock = createClock({ seconds: 179, refreshSeconds: 0 }, () => now);
+  const input = [{ role: 'user', content: 'wait' }];
+  for (let i = 0; i < 179; ++i) {
+    now = start + i * 1000;
+    input.push({ role: 'assistant', content: String(i) });
+    const body = clock.project(input);
+    assert.equal(body.length - input.length, 1 + Math.floor(i / 15));
+  }
+  now += 1000;
+  input.push({ role: 'assistant', content: 'expired' });
+  assert.match(clock.project(input).at(-1).content, /T000259 deadline 20270201T000259/);
+  clock.begin();
+  input.push({ role: 'user', content: 'fresh' });
+  const clean = clock.project(input);
+  assert.equal(clean.length, input.length + 1);
+  assert.match(clean.at(-1).content, /deadline 20270201T000558/);
 });
 
 test('a fixed persistent deadline does not slide when reminders are requested or a year changes', () => {
