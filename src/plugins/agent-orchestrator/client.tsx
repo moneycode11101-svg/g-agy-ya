@@ -3,7 +3,9 @@ import { createPortal } from 'react-dom';
 import {
   Activity,
   AlertTriangle,
-  Maximize2,
+  ArrowUpRight,
+  Check,
+  Lock,
   Network,
   RefreshCw,
   RotateCcw,
@@ -18,6 +20,7 @@ import { create } from 'zustand';
 import {
   PANE_WIDGET_ANCHORS,
   useLayoutStore,
+  usePluginConfigStore,
   type ClientPluginModule,
   type DeskClientContext,
   type PaneComponentProps,
@@ -25,6 +28,8 @@ import {
 } from '../../kernel/client';
 import { fmtAgo, shortModelLabel } from '../../utils/formatKo';
 import { saveSessionOrchestrationPref } from '../../shared/sessionOrchPrefs';
+import { AGY_RPC, type AgyAgentProfile } from '../agent-agy/types';
+import { useChatSessionStore } from '../pane-chat/chatStore';
 import { ORCHESTRATION_MODE_META } from './benchmarks';
 import { AGENT_ORCHESTRATOR_MANIFEST } from './manifest';
 import {
@@ -108,6 +113,36 @@ const PROVENANCE_LABELS: Partial<Record<RouteProvenance, string>> = {
   system_default: '시스템 기본',
 };
 
+const MODE_POPOVER_OPTIONS: readonly {
+  readonly id: OrchestrationMode;
+  readonly label: string;
+  readonly desc: string;
+}[] = [
+  { id: 'solo', label: '단독', desc: '위임 없음 · 직접 처리' },
+  { id: 'efficiency', label: '효율', desc: '독립 범위 분담 · 쿼타 절약' },
+  { id: 'performance', label: '성능', desc: '최대 병렬 위임 · 고성능 집중' },
+];
+
+function formatProfileShortLabel(profileId?: string): string {
+  const id = (profileId || '').trim();
+  if (!id || id === 'default') return '';
+  if (id.toLowerCase() === 'coordinator') return '코디';
+  return id;
+}
+
+function formatProfileNoticeLabel(profileId?: string): string {
+  const id = (profileId || '').trim();
+  return !id || id === 'default' ? '기본' : id;
+}
+
+function formatProfileSubtitle(profile: AgyAgentProfile): string {
+  if (profile.id === 'default') return '순정 AGY · 전체 툴';
+  if (profile.isCoordinator) return '읽기·위임 전용 · 명령 OFF (오케 자동 연결)';
+  return profile.description;
+}
+
+const FOCUS_RING_CLS = 'outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]';
+
 const QUOTA_HEALTH_META: Record<QuotaHealthState, { label: string; color: string }> = {
   healthy: { label: '정상', color: 'var(--ok)' },
   warning: { label: '주의', color: 'var(--warn)' },
@@ -180,6 +215,8 @@ interface OrchestratorUiStoreState {
   clearingCooldownKey: string | null;
   resettingBrake: boolean;
   lastError: string | null;
+  agyProfiles: AgyAgentProfile[];
+  pendingFocusPrompts: boolean;
 
   setSnapshot: (snap: OrchestratorStatusSnapshot) => void;
   setCliCheck: (res: OrchestratorCliCheckResult | null) => void;
@@ -194,6 +231,8 @@ interface OrchestratorUiStoreState {
   setClearingCooldownKey: (key: string | null) => void;
   setResettingBrake: (v: boolean) => void;
   setLastError: (err: string | null) => void;
+  setAgyProfiles: (profiles: AgyAgentProfile[]) => void;
+  setPendingFocusPrompts: (v: boolean) => void;
   reset: () => void;
 }
 
@@ -210,6 +249,8 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
   clearingCooldownKey: null,
   resettingBrake: false,
   lastError: null,
+  agyProfiles: [],
+  pendingFocusPrompts: false,
 
   setSnapshot: (snapshot) => set({ snapshot, lastError: null, connectionState: 'connected' }),
   setCliCheck: (cliCheck) => set({ cliCheck }),
@@ -265,6 +306,8 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
   setClearingCooldownKey: (clearingCooldownKey) => set({ clearingCooldownKey }),
   setResettingBrake: (resettingBrake) => set({ resettingBrake }),
   setLastError: (lastError) => set({ lastError }),
+  setAgyProfiles: (agyProfiles) => set({ agyProfiles }),
+  setPendingFocusPrompts: (pendingFocusPrompts) => set({ pendingFocusPrompts }),
   reset: () =>
     set({
       snapshot: null,
@@ -279,6 +322,8 @@ const useOrchestratorUiStore = create<OrchestratorUiStoreState>((set) => ({
       clearingCooldownKey: null,
       resettingBrake: false,
       lastError: null,
+      agyProfiles: [],
+      pendingFocusPrompts: false,
     }),
 }));
 
@@ -301,14 +346,22 @@ export function openOrchestratorPane(opts?: { splitIfMissing?: boolean }): void 
 
 interface OrchestratorActions {
   refreshStatus: () => Promise<void>;
+  refreshAgyProfiles: () => Promise<void>;
   refreshRoutingPreviews: (overrideMode?: OrchestrationMode) => Promise<void>;
   runQuotaHeartbeat: (force?: boolean) => Promise<void>;
   cancelTask: (taskId: string) => Promise<void>;
   clearCooldown: (adapterId?: string, quotaScope?: QuotaScopeKey) => Promise<void>;
   resetBrake: () => Promise<void>;
   selectModeForFocusedOrGlobal: (nextMode: OrchestrationMode) => void;
+  selectAgentProfileForTab: (
+    groupId: string,
+    tab: PaneTabRecord,
+    profileId: string
+  ) => { autoSwitchedToEfficiency: boolean };
+  setDefaultAgentProfile: (profileId: string) => Promise<void>;
   openSettings: () => void;
   openStandalonePage: (opts?: { splitIfMissing?: boolean }) => void;
+  openPromptsEditor: () => void;
 }
 
 const OrchestratorPopoverPanel: React.FC<{
@@ -318,9 +371,18 @@ const OrchestratorPopoverPanel: React.FC<{
   onClose: () => void;
   ctx: DeskClientContext<OrchestratorPluginConfig>;
   actions: OrchestratorActions;
-  session?: { mode: OrchestrationMode; moonshot: boolean; select: (mode: OrchestrationMode) => void; toggle: () => void };
+  session?: {
+    mode: OrchestrationMode;
+    moonshot: boolean;
+    adapterId?: string;
+    agentProfile: string;
+    select: (mode: OrchestrationMode) => void;
+    toggle: () => void;
+    selectAgentProfile: (profileId: string) => { autoSwitchedToEfficiency: boolean };
+  };
 }> = ({ open, anchorRef, placement, onClose, ctx, actions, session }) => {
   const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+  const agyProfiles = useOrchestratorUiStore((s) => s.agyProfiles);
   const routingPreviews = useOrchestratorUiStore((s) => s.routingPreviews);
   const loading = useOrchestratorUiStore((s) => s.loading);
   const loadingRouting = useOrchestratorUiStore((s) => s.loadingRouting);
@@ -333,21 +395,32 @@ const OrchestratorPopoverPanel: React.FC<{
   const groups = useLayoutStore((s) => s.groups);
   const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
   const cfg = ctx.config.useConfig();
+  const agyDefaultProfile = usePluginConfigStore(
+    (s) => s.configsByPlugin['agent-agy']?.defaultAgentProfile
+  );
   const focusedOrch = resolveFocusedChatOrchestration(groups, focusedGroupId, cfg);
 
-  const [tab, setTab] = useState<'tasks' | 'health' | 'routing'>('tasks');
+  const [tab, setTab] = useState<'config' | 'tasks' | 'health' | 'routing'>('config');
+  const [autoSwitchNote, setAutoSwitchNote] = useState<string | null>(null);
   const [coords, setCoords] = useState<{ top: number; left: number; maxHeight: number } | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setAutoSwitchNote(null);
+      return;
+    }
+    setTab('config');
     void actions.refreshStatus();
+    void actions.refreshAgyProfiles();
   }, [open, actions]);
 
   useEffect(() => {
     if (!open || tab !== 'routing') return;
     void actions.refreshRoutingPreviews(focusedOrch.mode);
   }, [open, tab, focusedOrch.mode, actions]);
+
+  const panelTargetWidth = tab === 'config' ? 304 : 380;
 
   useLayoutEffect(() => {
     if (!open) {
@@ -358,8 +431,8 @@ const OrchestratorPopoverPanel: React.FC<{
       const btn = anchorRef.current;
       if (!btn) return;
       const rect = btn.getBoundingClientRect();
-      const panelWidth = Math.min(392, window.innerWidth - 24);
-      const estimatedMaxHeight = Math.min(480, window.innerHeight - 36);
+      const panelWidth = Math.min(panelTargetWidth, window.innerWidth - 24);
+      const estimatedMaxHeight = Math.min(520, window.innerHeight - 36);
       const margin = 12;
 
       let left = placement === 'down' ? rect.right - panelWidth : rect.left;
@@ -388,7 +461,7 @@ const OrchestratorPopoverPanel: React.FC<{
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', updatePosition);
     };
-  }, [open, anchorRef, placement, tab, snapshot?.tasks.length, snapshot?.cooldowns.length]);
+  }, [open, anchorRef, placement, tab, panelTargetWidth, agyProfiles.length, autoSwitchNote, snapshot?.tasks.length, snapshot?.cooldowns.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -433,6 +506,21 @@ const OrchestratorPopoverPanel: React.FC<{
     cooldowns.length > 0 ||
     quotaStates.some((q) => q.state === 'danger' || q.state === 'depleted');
 
+  const activeMode = session?.mode ?? focusedOrch.mode;
+  const activeAdapterId = session?.adapterId ?? (focusedOrch.focusedTab?.state?.adapterId as string | undefined);
+  const focusedTabState = (focusedOrch.focusedTab?.state || {}) as { agentProfile?: string };
+  const activeProfileId =
+    session?.agentProfile ??
+    (typeof focusedTabState.agentProfile === 'string' && focusedTabState.agentProfile
+      ? focusedTabState.agentProfile
+      : typeof agyDefaultProfile === 'string' && agyDefaultProfile
+        ? agyDefaultProfile
+        : 'default');
+  const activeProfileObj = agyProfiles.find((p) => p.id === activeProfileId);
+  const showAgyProfiles =
+    agyProfiles.length > 0 &&
+    (activeAdapterId === 'agent-agy' || (!session && !focusedOrch.focusedChatState));
+
   const roleConfigAdapter = (role: OrchestratorRole): string => {
     if (role === 'planner') return String(cfg.plannerAdapter || 'agent-agy');
     if (role === 'coder') return String(cfg.coderAdapter || 'agent-codex');
@@ -447,11 +535,12 @@ const OrchestratorPopoverPanel: React.FC<{
       ref={panelRef}
       data-orchestrator-drawer="true"
       onClick={(e) => e.stopPropagation()}
-      className="fixed z-[160] w-[392px] max-w-[calc(100vw-24px)] rounded-2xl border flex flex-col overflow-hidden text-xs"
+      className="fixed z-[160] max-w-[calc(100vw-24px)] rounded-2xl border flex flex-col overflow-hidden text-xs"
       style={{
+        width: `${panelTargetWidth}px`,
         top: coords ? `${coords.top}px` : '-9999px',
         left: coords ? `${coords.left}px` : '-9999px',
-        maxHeight: coords ? `${coords.maxHeight}px` : '480px',
+        maxHeight: coords ? `${coords.maxHeight}px` : '520px',
         background: 'var(--card)',
         borderColor: 'var(--border-strong)',
         color: 'var(--fg)',
@@ -464,8 +553,10 @@ const OrchestratorPopoverPanel: React.FC<{
         style={{ borderColor: 'var(--border)' }}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <Network size={14} style={{ color: 'var(--accent)' }} className="shrink-0" />
-          <span className="font-semibold text-[12.5px] truncate">멀티모델 협업</span>
+          <Network size={13} style={{ color: 'var(--fg-soft)' }} className="shrink-0" />
+          <span className="font-semibold text-[12.5px] truncate">
+            {session || focusedOrch.focusedChatState ? '협업 · 에이전트' : '멀티모델 협업'}
+          </span>
           <span
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-mono shrink-0"
             style={{
@@ -489,8 +580,12 @@ const OrchestratorPopoverPanel: React.FC<{
         <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
-            onClick={() => void actions.refreshStatus()}
-            className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              void actions.refreshStatus();
+              void actions.refreshAgyProfiles();
+            }}
+            className={`p-1 rounded-md hover:bg-[var(--surface)] cursor-pointer transition-colors ${FOCUS_RING_CLS}`}
             style={{ color: 'var(--muted)' }}
             title="상태 새로고침"
           >
@@ -498,23 +593,12 @@ const OrchestratorPopoverPanel: React.FC<{
           </button>
           <button
             type="button"
-            onClick={() => {
-              onClose();
-              actions.openStandalonePage({ splitIfMissing: false });
-            }}
-            className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
-            style={{ color: 'var(--muted)' }}
-            title="단독 페이지로 열기 (⌘⇧O)"
-          >
-            <Maximize2 size={12} />
-          </button>
-          <button
-            type="button"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
               onClose();
               actions.openSettings();
             }}
-            className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
+            className={`p-1 rounded-md hover:bg-[var(--surface)] cursor-pointer transition-colors ${FOCUS_RING_CLS}`}
             style={{ color: 'var(--muted)' }}
             title="오케스트레이터 설정 열기"
           >
@@ -522,8 +606,9 @@ const OrchestratorPopoverPanel: React.FC<{
           </button>
           <button
             type="button"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors"
+            className={`p-1 rounded-md hover:bg-[var(--surface)] cursor-pointer transition-colors ${FOCUS_RING_CLS}`}
             style={{ color: 'var(--muted)' }}
             title="닫기 (Esc)"
           >
@@ -531,53 +616,6 @@ const OrchestratorPopoverPanel: React.FC<{
           </button>
         </div>
       </div>
-
-      {(session || focusedOrch.focusedTab?.state?.adapterId !== 'agent-pi') && <div
-        className="px-3.5 py-2 border-b flex items-center justify-between gap-2 shrink-0"
-        style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
-      >
-        <span className="text-[11px] font-medium truncate" style={{ color: 'var(--muted)' }}>
-          {session || focusedOrch.focusedChatState ? '이 대화' : '새 채팅 기본값'}
-        </span>
-        {session && session.mode !== 'solo' && (
-          <button type="button" data-orchestrator-moonshot="true" aria-pressed={session.moonshot}
-            onClick={session.toggle} className="inline-flex items-center gap-1 p-1 rounded-md hover:bg-[var(--card)] cursor-pointer"
-            style={{ color: session.moonshot ? 'var(--accent)' : 'var(--muted)' }}
-            title="문샷 워커를 추가로 투입합니다">
-            <Sparkles size={12} />문샷 {session.moonshot ? '켬' : '끔'}
-          </button>
-        )}
-        <div
-          className="inline-flex items-center rounded-lg p-[2px] border text-[11px] shrink-0"
-          style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
-          role="group"
-          aria-label="협업 모드 빠른 전환"
-        >
-          {(['solo', 'efficiency', 'performance'] as const).map((m) => {
-            const selected = (session?.mode ?? focusedOrch.mode) === m;
-            const plan = m !== 'solo' ? snapshot?.optimalPlansByMode?.[m] : undefined;
-            return (
-              <button
-                key={m}
-                type="button"
-                aria-pressed={selected}
-                data-orchestrator-mode={m}
-                onClick={() => (session?.select ?? actions.selectModeForFocusedOrGlobal)(m)}
-                className="px-2 py-[2px] rounded-md cursor-pointer transition-all leading-tight"
-                style={{
-                  background: selected ? 'var(--card)' : 'transparent',
-                  color: selected ? (m === 'performance' ? 'var(--accent)' : 'var(--fg)') : 'var(--muted)',
-                  fontWeight: selected ? 600 : 400,
-                  boxShadow: selected ? 'var(--shadow-sm)' : undefined,
-                }}
-                title={plan?.dynamicApplied ? plan.recipeTitle + ' · ' + plan.reason : ORCHESTRATION_MODE_META[m].tooltip}
-              >
-                {ORCHESTRATION_MODE_META[m].label}
-              </button>
-            );
-          })}
-        </div>
-      </div>}
 
       {/* 서킷 브레이크 경고 배너 */}
       {brakeState !== 'closed' && (
@@ -592,7 +630,7 @@ const OrchestratorPopoverPanel: React.FC<{
             <ShieldAlert size={14} style={{ color: 'var(--danger)' }} className="shrink-0 mt-0.5" />
             <div className="min-w-0">
               <div className="font-semibold text-[11.5px]" style={{ color: 'var(--danger)' }}>
-                {brakeState === 'open' ? '서킷 브레이크 열림 (비대면 위임 일시 차단)' : '서킷 브레이크 복구 프로브 중'}
+                {brakeState === 'open' ? '서킷 브레이크 열림' : '서킷 브레이크 복구 프로브 중'}
               </div>
               {snapshot?.brakeReason && (
                 <div className="text-[11px] truncate" style={{ color: 'var(--fg-soft)' }}>
@@ -604,8 +642,9 @@ const OrchestratorPopoverPanel: React.FC<{
           <button
             type="button"
             disabled={resettingBrake}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => void actions.resetBrake()}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium cursor-pointer shrink-0 disabled:opacity-50"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium cursor-pointer shrink-0 disabled:opacity-50 ${FOCUS_RING_CLS}`}
             style={{ background: 'var(--danger)', color: '#fff' }}
           >
             <RotateCcw size={10} className={resettingBrake ? 'animate-spin' : ''} />
@@ -614,23 +653,25 @@ const OrchestratorPopoverPanel: React.FC<{
         </div>
       )}
 
-      {/* 탭 바 */}
+      {/* 컴팩트 탭 바 */}
       <div
-        className="px-3.5 pt-2 flex items-center gap-4 border-b shrink-0"
+        className="px-3 pt-1.5 flex items-center gap-3.5 border-b shrink-0"
         style={{ borderColor: 'var(--border)' }}
       >
         {(
           [
-            ['tasks', `위임 태스크${activeCount + queuedCount > 0 ? ` (${activeCount + queuedCount})` : ''}`],
-            ['health', `슬롯 · 쿨다운${cooldowns.length > 0 ? ` (${cooldowns.length})` : ''}`],
-            ['routing', '역할 라우팅'],
+            ['config', '구성'],
+            ['tasks', `태스크${activeCount + queuedCount > 0 ? ` ${activeCount + queuedCount}` : ''}`],
+            ['health', `슬롯${cooldowns.length > 0 ? ` ${cooldowns.length}` : ''}`],
+            ['routing', '라우팅'],
           ] as const
         ).map(([key, label]) => (
           <button
             key={key}
             type="button"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setTab(key)}
-            className="pb-2 text-[11.5px] font-medium cursor-pointer transition-colors relative flex items-center gap-1"
+            className={`pb-1.5 text-[11px] font-medium cursor-pointer transition-colors relative flex items-center gap-1 whitespace-nowrap ${FOCUS_RING_CLS}`}
             style={{
               color: tab === key ? 'var(--fg)' : 'var(--muted)',
               borderBottom: tab === key ? '1.5px solid var(--fg)' : '1.5px solid transparent',
@@ -645,34 +686,228 @@ const OrchestratorPopoverPanel: React.FC<{
       </div>
 
       {/* 본문 스크롤 */}
-      <div className="flex-1 min-h-0 overflow-y-auto scroll-thin p-3 space-y-2.5">
+      <div className="flex-1 min-h-0 overflow-y-auto scroll-thin">
         {(lastError || connectionState === 'reconnecting') && (
-          <div
-            className="rounded-xl border px-3 py-2 text-[11.5px] flex items-center justify-between gap-2"
-            style={{
-              background: 'color-mix(in srgb, var(--warn) 8%, var(--surface))',
-              borderColor: 'color-mix(in srgb, var(--warn) 35%, var(--border))',
-              color: 'var(--fg-soft)',
-            }}
-          >
-            <span className="truncate">
-              {lastError
-                ? `호스트 오케스트레이터 재연결 중 (${lastError})`
-                : '호스트 오케스트레이터에 다시 연결하는 중…'}
-            </span>
-            <button
-              type="button"
-              onClick={() => void actions.refreshStatus()}
-              className="px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--card)] shrink-0"
-              style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--fg)' }}
+          <div className="p-2.5 pb-0">
+            <div
+              className="rounded-xl border px-3 py-2 text-[11.5px] flex items-center justify-between gap-2"
+              style={{
+                background: 'color-mix(in srgb, var(--warn) 8%, var(--surface))',
+                borderColor: 'color-mix(in srgb, var(--warn) 35%, var(--border))',
+                color: 'var(--fg-soft)',
+              }}
             >
-              다시 연결
-            </button>
+              <span className="truncate">
+                {lastError
+                  ? `호스트 재연결 중 (${lastError})`
+                  : '호스트 오케스트레이터에 다시 연결하는 중…'}
+              </span>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void actions.refreshStatus()}
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--card)] shrink-0 ${FOCUS_RING_CLS}`}
+                style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--fg)' }}
+              >
+                다시 연결
+              </button>
+            </div>
+          </div>
+        )}
+
+        {tab === 'config' && (
+          <div className="py-1.5 divide-y divide-[var(--border)]">
+            {/* 위임 방식 (Mixdog 2-line rows) */}
+            {(session || focusedOrch.focusedTab?.state?.adapterId !== 'agent-pi') && (
+              <div className="px-2 pb-1.5">
+                <div
+                  className="px-2 pt-1 pb-1.5 flex items-center justify-between gap-2 text-[10.5px] font-medium"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  <span>위임 방식</span>
+                  <span className="text-[10px]">
+                    {session || focusedOrch.focusedChatState ? '이 대화' : '새 채팅 기본'}
+                  </span>
+                </div>
+                <div className="space-y-0.5" role="group" aria-label="위임 방식 선택">
+                  {MODE_POPOVER_OPTIONS.map((opt) => {
+                    const selected = activeMode === opt.id;
+                    const plan = opt.id !== 'solo' ? snapshot?.optimalPlansByMode?.[opt.id] : undefined;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={selected}
+                        data-orchestrator-mode={opt.id}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setAutoSwitchNote(null);
+                          (session?.select ?? actions.selectModeForFocusedOrGlobal)(opt.id);
+                        }}
+                        className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
+                        style={{
+                          background: selected ? 'var(--surface)' : 'transparent',
+                        }}
+                        title={
+                          plan?.dynamicApplied
+                            ? `${plan.recipeTitle} · ${plan.reason}`
+                            : ORCHESTRATION_MODE_META[opt.id].tooltip
+                        }
+                      >
+                        <div className="min-w-0">
+                          <div
+                            className="text-[12.5px] leading-tight"
+                            style={{ color: 'var(--fg)', fontWeight: selected ? 600 : 500 }}
+                          >
+                            {opt.label}
+                          </div>
+                          <div className="text-[11px] leading-snug mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
+                            {opt.desc}
+                          </div>
+                        </div>
+                        <span className="w-4 flex items-center justify-center shrink-0">
+                          {selected && <Check size={14} strokeWidth={2.2} style={{ color: 'var(--fg)' }} />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {session && activeMode !== 'solo' && (
+                  <button
+                    type="button"
+                    data-orchestrator-moonshot="true"
+                    aria-pressed={session.moonshot}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={session.toggle}
+                    className={`mt-1 w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
+                    title="정석 워커 외 파격 가설 워커를 병렬 투입합니다"
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-[11.5px]" style={{ color: session.moonshot ? 'var(--accent)' : 'var(--fg-soft)' }}>
+                      <Sparkles size={12} />
+                      <span>문샷 부스트</span>
+                    </span>
+                    <span
+                      className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium"
+                      style={{
+                        background: session.moonshot
+                          ? 'color-mix(in srgb, var(--accent) 14%, var(--surface))'
+                          : 'var(--surface)',
+                        color: session.moonshot ? 'var(--accent)' : 'var(--muted)',
+                      }}
+                    >
+                      {session.moonshot ? '켬' : '끔'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* AGY 에이전트 프로필 */}
+            {showAgyProfiles && (
+              <div className="px-2 pt-2 pb-1.5">
+                <div
+                  className="px-2 pb-1.5 flex items-center justify-between gap-2 text-[10.5px] font-medium"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  <span>AGY 에이전트 프로필</span>
+                  <span className="text-[10px]">--agent</span>
+                </div>
+                <div className="space-y-0.5" role="group" aria-label="AGY 에이전트 프로필 선택">
+                  {agyProfiles.map((profile) => {
+                    const selected = activeProfileId === profile.id;
+                    const displayLabel = profile.id === 'default' ? '기본' : profile.name;
+                    return (
+                      <button
+                        key={profile.id}
+                        type="button"
+                        aria-pressed={selected}
+                        data-orchestrator-agent-option={profile.id}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          if (session) {
+                            const res = session.selectAgentProfile(profile.id);
+                            setAutoSwitchNote(
+                              res.autoSwitchedToEfficiency
+                                ? '단독 → 효율 자동 전환됨 (오케 MCP 연결)'
+                                : null
+                            );
+                          } else if (focusedOrch.focusedTab && focusedOrch.focusedChatState) {
+                            const res = actions.selectAgentProfileForTab(
+                              focusedOrch.focusedGroupId,
+                              focusedOrch.focusedTab,
+                              profile.id
+                            );
+                            setAutoSwitchNote(
+                              res.autoSwitchedToEfficiency
+                                ? '단독 → 효율 자동 전환됨 (오케 MCP 연결)'
+                                : null
+                            );
+                          } else {
+                            setAutoSwitchNote(null);
+                            void actions.setDefaultAgentProfile(profile.id);
+                          }
+                        }}
+                        className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
+                        style={{
+                          background: selected ? 'var(--surface)' : 'transparent',
+                        }}
+                        title={profile.sourcePath || profile.description}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className="text-[12.5px] leading-tight truncate"
+                              style={{ color: 'var(--fg)', fontWeight: selected ? 600 : 500 }}
+                            >
+                              {displayLabel}
+                            </span>
+                            {profile.isCoordinator && (
+                              <Lock size={11} style={{ color: 'var(--muted)' }} className="shrink-0" />
+                            )}
+                            {profile.tools && profile.tools.length > 0 && (
+                              <span
+                                className="text-[9.5px] px-1 py-[1px] rounded font-mono shrink-0"
+                                style={{ background: 'var(--bg)', color: 'var(--muted)' }}
+                              >
+                                {profile.tools.length}툴
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] leading-snug mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
+                            {formatProfileSubtitle(profile)}
+                          </div>
+                        </div>
+                        <span className="w-4 flex items-center justify-center shrink-0">
+                          {selected && <Check size={14} strokeWidth={2.2} style={{ color: 'var(--fg)' }} />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {(activeProfileObj?.isCoordinator || autoSwitchNote) && (
+                  <div
+                    className="mx-1 mt-1.5 px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 text-[10.5px]"
+                    style={{
+                      background: 'var(--surface)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--fg-soft)',
+                    }}
+                  >
+                    <Lock size={11} style={{ color: 'var(--accent)' }} className="shrink-0" />
+                    <span className="truncate">
+                      {autoSwitchNote || '읽기·위임 전용 · 오케 MCP 연결'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
         {tab === 'tasks' && (
-          <>
+          <div className="p-3 space-y-2.5">
             {sortedTasks.length === 0 ? (
               <div className="py-6 px-3 text-center space-y-1.5">
                 <div className="text-[12.5px] font-medium" style={{ color: 'var(--fg-soft)' }}>
@@ -808,18 +1043,18 @@ const OrchestratorPopoverPanel: React.FC<{
                 })}
               </div>
             )}
-          </>
+          </div>
         )}
 
         {tab === 'health' && (
-          <div className="space-y-3">
+          <div className="p-3 space-y-3">
             {/* 프로바이더 슬롯 */}
             <div className="space-y-1.5">
               <div className="text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
                 프로바이더 동시성 슬롯 (턴 단위 세마포어)
               </div>
               <div
-                className="rounded-xl border divide-y overflow-hidden"
+                className="rounded-xl border divide-y divide-[var(--border)] overflow-hidden"
                 style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
               >
                 {slots.length > 0 ? (
@@ -941,7 +1176,7 @@ const OrchestratorPopoverPanel: React.FC<{
                   쿼타 풀 상태 (70% 주의 · 85% 위험)
                 </div>
                 <div
-                  className="rounded-xl border divide-y overflow-hidden"
+                  className="rounded-xl border divide-y divide-[var(--border)] overflow-hidden"
                   style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
                 >
                   {quotaStates.map((q) => {
@@ -1068,7 +1303,7 @@ const OrchestratorPopoverPanel: React.FC<{
         )}
 
         {tab === 'routing' && (
-          <div className="space-y-2">
+          <div className="p-3 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
                 역할별 실시간 라우팅 프리뷰 ({ORCHESTRATION_MODE_META[focusedOrch.mode].label})
@@ -1084,7 +1319,7 @@ const OrchestratorPopoverPanel: React.FC<{
               </button>
             </div>
             <div
-              className="rounded-xl border divide-y overflow-hidden"
+              className="rounded-xl border divide-y divide-[var(--border)] overflow-hidden"
               style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
             >
               {PREVIEW_ROLES.map((role) => {
@@ -1160,6 +1395,39 @@ const OrchestratorPopoverPanel: React.FC<{
             </div>
           </div>
         )}
+      </div>
+
+      {/* 푸터 */}
+      <div
+        className="px-3 py-2 border-t flex items-center justify-between gap-2 shrink-0"
+        style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+      >
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            onClose();
+            actions.openStandalonePage({ splitIfMissing: false });
+          }}
+          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] font-medium hover:bg-[var(--card)] cursor-pointer whitespace-nowrap shrink-0 ${FOCUS_RING_CLS}`}
+          style={{ color: 'var(--fg-soft)' }}
+        >
+          <span>전체 협업 보드</span>
+          <ArrowUpRight size={11} />
+        </button>
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            onClose();
+            actions.openPromptsEditor();
+          }}
+          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] font-medium hover:bg-[var(--card)] cursor-pointer whitespace-nowrap shrink-0 ${FOCUS_RING_CLS}`}
+          style={{ color: 'var(--accent)' }}
+        >
+          <span>지침 편집</span>
+          <ArrowUpRight size={11} />
+        </button>
       </div>
     </div>,
     document.body
@@ -1473,6 +1741,119 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       }
     };
 
+    const refreshAgyProfiles = async () => {
+      try {
+        const profiles = await ctx.rpc.invoke<AgyAgentProfile[]>(AGY_RPC.AGENTS_LIST);
+        if (!disposed && Array.isArray(profiles)) {
+          store.getState().setAgyProfiles(profiles);
+        }
+      } catch {
+        // agent-agy disabled or unavailable
+      }
+    };
+
+    const setDefaultAgentProfile = async (profileId: string) => {
+      try {
+        const res = await ctx.rpc.invoke<{ ok: boolean; defaultAgentProfile: string }>(
+          AGY_RPC.AGENTS_SET_DEFAULT,
+          { agentProfile: profileId }
+        );
+        const nextId = res?.defaultAgentProfile || 'default';
+        const prevAgyCfg = usePluginConfigStore.getState().configsByPlugin['agent-agy'] || {};
+        usePluginConfigStore.getState().setPluginConfig('agent-agy', {
+          ...prevAgyCfg,
+          defaultAgentProfile: nextId,
+        });
+        ctx.ui.toast(
+          `새 AGY 채팅 기본 프로필: ${formatProfileNoticeLabel(nextId)}`,
+          'info'
+        );
+      } catch (err) {
+        ctx.ui.toast(
+          `기본 프로필 변경 실패: ${err instanceof Error ? err.message : String(err)}`,
+          'warn'
+        );
+      }
+    };
+
+    const selectAgentProfileForTab = (
+      groupId: string,
+      tab: PaneTabRecord,
+      profileId: string
+    ): { autoSwitchedToEfficiency: boolean } => {
+      const layout = useLayoutStore.getState();
+      const tabState = (tab.state || {}) as {
+        sessionId?: string;
+        externalSessionId?: string | null;
+        agyConversationId?: string | null;
+        orchestrationMode?: OrchestrationMode;
+        moonshotBoost?: boolean;
+        agentProfile?: string;
+      };
+      const curCfg = ctx.config.get();
+      const globalMode = normalizeOrchMode(curCfg.orchestrationMode, 'efficiency');
+      const prevMode = normalizeOrchMode(tabState.orchestrationMode, globalMode);
+      const rawMoonshot =
+        typeof tabState.moonshotBoost === 'boolean'
+          ? tabState.moonshotBoost
+          : Boolean(curCfg.moonshotBoost);
+      const agyDefault =
+        typeof usePluginConfigStore.getState().configsByPlugin['agent-agy']?.defaultAgentProfile ===
+        'string'
+          ? (usePluginConfigStore.getState().configsByPlugin['agent-agy']!.defaultAgentProfile as string)
+          : 'default';
+      const prevProfile = tabState.agentProfile || agyDefault || 'default';
+      const nextProfile = !profileId || profileId === 'default' ? 'default' : profileId;
+      const profileObj = store.getState().agyProfiles.find((p) => p.id === nextProfile);
+      const autoSwitchedToEfficiency = Boolean(profileObj?.isCoordinator && prevMode === 'solo');
+      const nextMode: OrchestrationMode = autoSwitchedToEfficiency ? 'efficiency' : prevMode;
+
+      layout.updateTabState(groupId, tab.id, {
+        agentProfile: nextProfile === 'default' ? undefined : nextProfile,
+        ...(autoSwitchedToEfficiency
+          ? { orchestrationMode: 'efficiency', orchestrationModePinned: true }
+          : {}),
+      });
+
+      const sid = typeof tabState.sessionId === 'string' ? tabState.sessionId : '';
+      if (autoSwitchedToEfficiency) {
+        if (sid) {
+          void ctx.rpc
+            .invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+              tabSessionId: sid,
+              orchestrationMode: 'efficiency',
+              moonshotBoost: rawMoonshot,
+            })
+            .catch(() => {});
+        }
+        const convId = tabState.externalSessionId || tabState.agyConversationId;
+        if (convId) {
+          saveSessionOrchestrationPref(convId, {
+            orchestrationMode: 'efficiency',
+            moonshotBoost: rawMoonshot,
+          });
+        }
+      }
+
+      if (sid && prevProfile !== nextProfile) {
+        useChatSessionStore
+          .getState()
+          .appendLocalNotice(
+            sid,
+            `에이전트 전환  ${formatProfileNoticeLabel(prevProfile)} → ${formatProfileNoticeLabel(nextProfile)}`
+          );
+      }
+      if (sid && autoSwitchedToEfficiency && prevMode !== nextMode) {
+        useChatSessionStore
+          .getState()
+          .appendLocalNotice(
+            sid,
+            `위임 방식 변경  ${ORCHESTRATION_MODE_META[prevMode].label} → ${ORCHESTRATION_MODE_META[nextMode].label} (오케 자동 연결)`
+          );
+      }
+      return { autoSwitchedToEfficiency };
+    };
+
     const selectModeForFocusedOrGlobal = (nextMode: OrchestrationMode) => {
       const layout = useLayoutStore.getState();
       const resolved = resolveFocusedChatOrchestration(
@@ -1481,6 +1862,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
         ctx.config.get()
       );
       if (resolved.focusedTab && resolved.focusedChatState) {
+        const prevMode = resolved.mode;
         layout.updateTabState(resolved.focusedGroupId, resolved.focusedTab.id, {
           orchestrationMode: nextMode,
           orchestrationModePinned: true,
@@ -1497,6 +1879,14 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
               moonshotBoost: resolved.rawMoonshot,
             })
             .catch(() => {});
+          if (prevMode !== nextMode) {
+            useChatSessionStore
+              .getState()
+              .appendLocalNotice(
+                sid,
+                `위임 방식 변경  ${ORCHESTRATION_MODE_META[prevMode].label} → ${ORCHESTRATION_MODE_META[nextMode].label}`
+              );
+          }
         }
         const convId =
           resolved.focusedChatState.externalSessionId ||
@@ -1514,17 +1904,24 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
     const actions: OrchestratorActions = {
       refreshStatus,
+      refreshAgyProfiles,
       refreshRoutingPreviews,
       runQuotaHeartbeat,
       cancelTask,
       clearCooldown,
       resetBrake,
       selectModeForFocusedOrGlobal,
+      selectAgentProfileForTab,
+      setDefaultAgentProfile,
       openSettings: () => {
         void ctx.commands.execute('settings:open', 'agent-orchestrator-settings');
       },
       openStandalonePage: (opts) => {
         openOrchestratorPane(opts);
+      },
+      openPromptsEditor: () => {
+        store.getState().setPendingFocusPrompts(true);
+        openOrchestratorPane({ splitIfMissing: false });
       },
     };
     const handleCheckCli = () => {
@@ -1581,6 +1978,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
     // Initial snapshot load & real-time bus subscriptions (cleaned up automatically via ctx.scope)
     void refreshStatus();
+    void refreshAgyProfiles();
 
     let didSyncHydratedWorkspace = false;
     if (useLayoutStore.getState().bootPhase === 'hydrated') {
@@ -1764,20 +2162,39 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       tab,
     }) => {
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+      const agyProfiles = useOrchestratorUiStore((s) => s.agyProfiles);
       const cfg = ctx.config.useConfig();
+      const agyDefaultProfile = usePluginConfigStore(
+        (s) => s.configsByPlugin['agent-agy']?.defaultAgentProfile
+      );
       const [open, setOpen] = useState(false);
       const btnRef = useRef<HTMLButtonElement | null>(null);
 
       if (cfg.enabled === false || tab.state?.adapterId === 'agent-pi') return null;
 
       const tabState = (tab.state || {}) as {
+        adapterId?: string;
         sessionId?: string;
         externalSessionId?: string | null;
         agyConversationId?: string | null;
         orchestrationMode?: OrchestrationMode;
         moonshotBoost?: boolean;
+        agentProfile?: string;
       };
       const tabSessionId = typeof tabState.sessionId === 'string' ? tabState.sessionId : '';
+      const adapterId = tabState.adapterId;
+      const effectiveProfile =
+        adapterId === 'agent-agy'
+          ? tabState.agentProfile ||
+            (typeof agyDefaultProfile === 'string' && agyDefaultProfile
+              ? agyDefaultProfile
+              : 'default')
+          : 'default';
+      const activeProfileObj = agyProfiles.find((p) => p.id === effectiveProfile);
+      const isCoordinator = Boolean(
+        activeProfileObj?.isCoordinator || effectiveProfile.toLowerCase() === 'coordinator'
+      );
+      const profileShort = adapterId === 'agent-agy' ? formatProfileShortLabel(effectiveProfile) : '';
 
       const globalMode: OrchestrationMode =
         cfg.orchestrationMode === 'solo' ||
@@ -1808,6 +2225,9 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const cooldownCount = mode !== 'solo' ? (snapshot?.cooldowns.length ?? 0) : 0;
       const brakeOpen = mode !== 'solo' && snapshot != null && snapshot.brakeState !== 'closed';
       const busy = active > 0 || queued > 0;
+      const triggerLabel = profileShort
+        ? `${ORCHESTRATION_MODE_META[mode].label} · ${profileShort}`
+        : ORCHESTRATION_MODE_META[mode].label;
 
       const handleSelectMode = (nextMode: OrchestrationMode) => {
         useLayoutStore.getState().updateTabState(groupId, tab.id, {
@@ -1822,6 +2242,14 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
               moonshotBoost: rawMoonshot,
             })
             .catch(() => {});
+          if (mode !== nextMode) {
+            useChatSessionStore
+              .getState()
+              .appendLocalNotice(
+                tabSessionId,
+                `위임 방식 변경  ${ORCHESTRATION_MODE_META[mode].label} → ${ORCHESTRATION_MODE_META[nextMode].label}`
+              );
+          }
         }
         const convId = tabState.externalSessionId || tabState.agyConversationId;
         if (convId) {
@@ -1856,26 +2284,58 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
         }
       };
 
+      const handleSelectProfile = (profileId: string) =>
+        selectAgentProfileForTab(groupId, tab, profileId);
+
       return (
         <div
           data-orchestrator-composer="true"
           data-orchestrator-session-id={tabSessionId || undefined}
           data-orchestrator-active-mode={mode}
+          data-orchestrator-agent-profile={effectiveProfile}
           className="inline-flex items-center gap-1 shrink-0"
           onClick={(e) => e.stopPropagation()}
         >
-          <button ref={btnRef} type="button" data-orchestrator-popover-trigger="true"
-            aria-label={`협업 모드 · ${ORCHESTRATION_MODE_META[mode].label}`} aria-expanded={open}
-            title={ORCHESTRATION_MODE_META[mode].tooltip} onClick={() => setOpen(v => !v)}
-            className="inline-flex items-center gap-1.5 text-xs rounded-lg px-2 py-1.5 cursor-pointer hover:bg-[var(--surface)]"
-            style={{ color: brakeOpen ? 'var(--danger)' : cooldownCount ? 'var(--warn)' : (busy || mode !== 'solo') ? 'var(--accent)' : 'var(--muted)' }}>
-            <Network size={13} />
-            <span className="hidden @[470px]:inline">{ORCHESTRATION_MODE_META[mode].label}</span>
-            {moonshotBoost && <Sparkles size={11} />}
-            {busy && <span>{active + queued}</span>}
+          <button
+            ref={btnRef}
+            type="button"
+            data-orchestrator-popover-trigger="true"
+            aria-label={`협업 모드 · ${triggerLabel}`}
+            aria-expanded={open}
+            title={
+              isCoordinator
+                ? `${triggerLabel} · 읽기·위임 전용 (오케 MCP 연결)`
+                : ORCHESTRATION_MODE_META[mode].tooltip
+            }
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setOpen((v) => !v)}
+            className={`inline-flex items-center gap-1.5 text-xs rounded-lg px-2 py-1.5 cursor-pointer hover:bg-[var(--surface)] transition-colors ${FOCUS_RING_CLS}`}
+            style={{
+              background: open ? 'var(--surface)' : undefined,
+              color: brakeOpen
+                ? 'var(--danger)'
+                : cooldownCount
+                  ? 'var(--warn)'
+                  : busy || mode !== 'solo' || isCoordinator
+                    ? 'var(--accent)'
+                    : 'var(--muted)',
+            }}
+          >
+            {isCoordinator ? <Lock size={11} className="shrink-0" /> : <Network size={13} className="shrink-0" />}
+            <span className="hidden @[470px]:inline whitespace-nowrap">{triggerLabel}</span>
+            {moonshotBoost && <Sparkles size={11} className="shrink-0" />}
+            {busy && <span className="num">{active + queued}</span>}
           </button>
           <OrchestratorPopoverPanel
-            session={{ mode, moonshot: moonshotBoost, select: handleSelectMode, toggle: handleToggleMoonshot }}
+            session={{
+              mode,
+              moonshot: moonshotBoost,
+              adapterId,
+              agentProfile: effectiveProfile,
+              select: handleSelectMode,
+              toggle: handleToggleMoonshot,
+              selectAgentProfile: handleSelectProfile,
+            }}
             open={open}
             anchorRef={btnRef}
             placement="up"
@@ -1892,6 +2352,11 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const cfg = ctx.config.useConfig();
       const groups = useLayoutStore((s) => s.groups);
       const snapshot = useOrchestratorUiStore((s) => s.snapshot);
+      const agyProfiles = useOrchestratorUiStore((s) => s.agyProfiles);
+      const pendingFocusPrompts = useOrchestratorUiStore((s) => s.pendingFocusPrompts);
+      const agyDefaultProfile = usePluginConfigStore(
+        (s) => s.configsByPlugin['agent-agy']?.defaultAgentProfile
+      );
       const cliCheck = useOrchestratorUiStore((s) => s.cliCheck);
       const checkingCli = useOrchestratorUiStore((s) => s.checkingCli);
       const runningHeartbeat = useOrchestratorUiStore((s) => s.runningHeartbeat);
@@ -1906,11 +2371,24 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const globalMode = normalizeOrchMode(cfg.orchestrationMode, 'efficiency');
       const divergentChatCount = countDivergentChatTabs(groups, globalMode, Boolean(cfg.moonshotBoost));
 
+      useEffect(() => {
+        void refreshAgyProfiles();
+      }, []);
+
       return (
         <OrchestratorPane
           ctx={ctx}
           cfg={cfg}
           snapshot={snapshot}
+          agyProfiles={agyProfiles}
+          defaultAgentProfile={
+            typeof agyDefaultProfile === 'string' && agyDefaultProfile
+              ? agyDefaultProfile
+              : 'default'
+          }
+          onSetDefaultAgentProfile={(id) => void setDefaultAgentProfile(id)}
+          focusPromptsSection={pendingFocusPrompts}
+          onFocusedPromptsSection={() => store.getState().setPendingFocusPrompts(false)}
           cliCheck={cliCheck}
           checkingCli={checkingCli}
           runningHeartbeat={runningHeartbeat}

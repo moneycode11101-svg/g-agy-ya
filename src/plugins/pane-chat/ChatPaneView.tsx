@@ -1441,7 +1441,15 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
             <h1 className="text-center text-[24px] @[460px]:text-[28px] font-semibold tracking-[-0.03em] text-[var(--fg)]">무엇을 작업할까요?</h1>
           ) : (
             messages.map((m) =>
-              m.role === 'user' ? (
+              m.role === 'system' ? (
+                <div key={m.id} className="flex items-center gap-3 py-1 select-none" role="status">
+                  <span className="flex-1 h-px bg-[var(--border)]" />
+                  <span className="text-[11px] font-medium text-[var(--muted)] whitespace-nowrap">
+                    {m.text}
+                  </span>
+                  <span className="flex-1 h-px bg-[var(--border)]" />
+                </div>
+              ) : m.role === 'user' ? (
                 <div key={m.id} className="space-y-1">
                   {m.steered && (
                     <div className="flex justify-end pr-1">

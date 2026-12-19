@@ -423,6 +423,7 @@ export interface OrchestratorHostService {
     mode: ChatMode;
     orchestrationMode?: OrchestrationMode;
     moonshotBoost?: boolean;
+    agentProfile?: string;
     delegatedFrom?: AgentDelegationMetadata;
     skipTurnDirective?: boolean;
   }): SessionInjectionResult | null;
@@ -472,4 +473,5 @@ export interface OrchestratorPluginConfig extends Record<string, unknown> {
   enablePlanOnlyContinuation: boolean;
   newTaskPromptMode?: 'ask' | 'here' | 'new_session';
   peerMessagePolicy?: 'hold' | 'auto';
+  delegationPrompts?: Partial<Record<OrchestrationMode, string>>;
 }

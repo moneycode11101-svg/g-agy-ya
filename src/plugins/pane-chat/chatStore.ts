@@ -111,6 +111,7 @@ export interface ChatTabState extends Record<string, unknown> {
   orchestrationModePinned?: boolean;
   moonshotBoost?: boolean;
   moonshotBoostPinned?: boolean;
+  agentProfile?: string;
   source?: 'cli' | 'app' | 'new';
   initialPrompt?: string;
 }
@@ -208,6 +209,7 @@ export interface ChatSessionStoreState {
     answers: Record<string, string | string[]> | null
   ) => Promise<void>;
   dismissNotice: (tabSessionId: string, noticeId: string) => void;
+  appendLocalNotice: (tabSessionId: string, text: string) => void;
   attachStartedSession: (tabSessionId: string) => void;
   handleAgyEvent: (ev: AgentEvent) => void;
   handleAgentEvent: (ev: AgentEvent) => void;
@@ -686,6 +688,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             mode: state.mode,
             ...(effectiveOrchestrationMode ? { orchestrationMode: effectiveOrchestrationMode } : {}),
             ...(typeof effectiveMoonshotBoost === 'boolean' ? { moonshotBoost: effectiveMoonshotBoost } : {}),
+            ...(adapterId === 'agent-agy' && state.agentProfile && state.agentProfile !== 'default'
+              ? { agentProfile: state.agentProfile }
+              : {}),
             images,
             deliveryMode: 'steer' as AgentDeliveryMode,
             expectedTurnId: decision.expectedTurnId ?? activeTurnId,
@@ -831,6 +836,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           mode: state.mode,
           ...(effectiveOrchestrationMode ? { orchestrationMode: effectiveOrchestrationMode } : {}),
           ...(typeof effectiveMoonshotBoost === 'boolean' ? { moonshotBoost: effectiveMoonshotBoost } : {}),
+          ...(adapterId === 'agent-agy' && state.agentProfile && state.agentProfile !== 'default'
+            ? { agentProfile: state.agentProfile }
+            : {}),
           images,
           deliveryMode: 'follow_up' as AgentDeliveryMode,
         }
@@ -1209,6 +1217,27 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         [tabSessionId]: (prev.noticesBySession[tabSessionId] || []).filter((n) => n.id !== noticeId),
       },
     }));
+  },
+
+  appendLocalNotice: (tabSessionId, text) => {
+    const clean = text.trim();
+    if (!tabSessionId || !clean) return;
+    set((prev) => {
+      const existing = prev.messagesBySession[tabSessionId] || [];
+      if (existing.length === 0) return prev;
+      const msg: ChatMessage = {
+        id: `sys-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        role: 'system',
+        text: clean,
+        createdAt: Date.now(),
+      };
+      return {
+        messagesBySession: {
+          ...prev.messagesBySession,
+          [tabSessionId]: [...existing, msg],
+        },
+      };
+    });
   },
 
   attachStartedSession: (sid) => {

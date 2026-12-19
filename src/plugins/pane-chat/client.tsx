@@ -197,6 +197,11 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
       ? raw.moonshotBoostPinned
       : typeof savedOrchPref?.moonshotBoost === 'boolean';
 
+  const rawAgentProfile =
+    typeof raw.agentProfile === 'string' && raw.agentProfile.trim() && raw.agentProfile.trim() !== 'default'
+      ? raw.agentProfile.trim()
+      : undefined;
+
   return {
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : uid('sess'),
     adapterId,
@@ -213,6 +218,7 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
     ...(orchestrationModePinned ? { orchestrationModePinned: true } : {}),
     moonshotBoost,
     ...(moonshotBoostPinned ? { moonshotBoostPinned: true } : {}),
+    ...(adapterId === 'agent-agy' && rawAgentProfile ? { agentProfile: rawAgentProfile } : {}),
     source: raw.source === 'cli' || raw.source === 'app' || raw.source === 'new' ? raw.source : 'new',
     initialPrompt,
     ...(!restoring && !config.setupComplete && !config.setupDismissed && !Object.keys(raw).length && { welcome: true }),
@@ -415,6 +421,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
             orchestrationModePinned: s.orchestrationModePinned,
             moonshotBoost: s.moonshotBoost,
             moonshotBoostPinned: s.moonshotBoostPinned,
+            agentProfile: s.agentProfile,
             adapterId: s.adapterId,
             profileId: s.profileId,
           },

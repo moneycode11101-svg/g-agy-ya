@@ -18,6 +18,7 @@ import {
   type OrchestratorHostService,
 } from '../../../src/plugins/agent-orchestrator/types';
 import { readGenerationPrompt } from './generationPrompt';
+import { listAgyAgentProfiles, normalizeAgentProfileId } from './agentProfiles';
 import { AgyPluginBridge } from './bridge';
 import { ensureBundledAgyPluginsInstalled } from './bundledPlugins';
 import { AgyQuotaService } from './quota';
@@ -149,6 +150,7 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
               mode: effectiveMode,
               orchestrationMode: req.orchestrationMode,
               moonshotBoost: req.moonshotBoost,
+              agentProfile: req.agentProfile ?? ctx.config.get().defaultAgentProfile,
               delegatedFrom: req.delegatedFrom,
               skipTurnDirective: isSlashOrSteer,
             });
@@ -292,6 +294,19 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
           ctx.bus.publish(AGENT_BUS.ASSETS_UPDATED, { adapterId: 'agent-agy', projection: proj });
         }
         return res;
+      }
+    );
+    ctx.rpc.handle<void, ReturnType<typeof listAgyAgentProfiles>>(AGY_RPC.AGENTS_LIST, () =>
+      listAgyAgentProfiles()
+    );
+    ctx.rpc.handle<{ agentProfile?: string }, { ok: boolean; defaultAgentProfile: string }>(
+      AGY_RPC.AGENTS_SET_DEFAULT,
+      async (payload) => {
+        const normalized = normalizeAgentProfileId(payload?.agentProfile);
+        const valid = listAgyAgentProfiles().some((p) => p.id === normalized);
+        const next = valid ? normalized : 'default';
+        await ctx.config.set({ defaultAgentProfile: next });
+        return { ok: valid, defaultAgentProfile: next };
       }
     );
 

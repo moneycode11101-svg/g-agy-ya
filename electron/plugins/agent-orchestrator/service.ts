@@ -38,6 +38,7 @@ import {
   type WatchdogStage,
 } from '../../../src/plugins/agent-orchestrator/types';
 import { resolveEffectiveRecipe } from '../../../src/plugins/agent-orchestrator/benchmarks';
+import { DEFAULT_DELEGATION_PROMPTS } from '../../../src/plugins/agent-orchestrator/defaults';
 import { QuotaCooldownStore } from './cooldownStore';
 import {
   AgentAwaits,
@@ -427,11 +428,15 @@ export function buildOrchestratorSystemPromptAppend(params: {
   ].join('\n');
 }
 
+export { DEFAULT_DELEGATION_PROMPTS };
+
 export function buildOrchestratorTurnDirective(params: {
   orchestrationMode: OrchestrationMode;
   moonshotBoost?: boolean;
   recipePreset?: OrchestrationRecipeId;
   callerAdapterId?: AgentAdapterId;
+  agentProfile?: string;
+  delegationPrompts?: Partial<Record<OrchestrationMode, string>>;
 }): string {
   const mode = params.orchestrationMode;
   const tParallel = formatOrchestratorToolName('delegate_parallel', params.callerAdapterId);
@@ -441,33 +446,33 @@ export function buildOrchestratorTurnDirective(params: {
       ? `match the exact tool names declared in your tool schema (e.g. ${tParallel} or mcp_${ORCHESTRATOR_MCP_SERVER_NAME}_<hash>_delegate_parallel)`
       : `use ${tParallel} / ${tDelegate}`;
 
+  const customOverride = params.delegationPrompts?.[mode]?.trim();
+  const baseBody = customOverride || DEFAULT_DELEGATION_PROMPTS[mode];
+  const isCoordinator = params.agentProfile?.toLowerCase() === 'coordinator';
+
   if (mode === 'solo') {
     return [
       `[agy-desk Multi-Model Orchestrator — Active Mode: SOLO]`,
-      `The user switched this chat to SOLO (단독) mode. Multi-model orchestration is now OFF and the "${ORCHESTRATOR_MCP_SERVER_NAME}" MCP server is detached.`,
-      `Handle this request directly yourself without calling orchestrator delegation tools, and do not mention this mode switch unless asked.`,
+      baseBody,
     ].join('\n');
   }
 
-  const lines: string[] = [];
-  if (mode === 'performance') {
-    const label = params.recipePreset === 'performance_opus' ? 'PERFORMANCE (Opus x2)' : 'PERFORMANCE (성능)';
-    lines.push(`[agy-desk Multi-Model Orchestrator — Active Mode: ${label}]`);
+  const label =
+    mode === 'performance'
+      ? params.recipePreset === 'performance_opus'
+        ? 'PERFORMANCE (Opus x2)'
+        : 'PERFORMANCE (성능)'
+      : 'EFFICIENCY (효율)';
+  const lines: string[] = [
+    `[agy-desk Multi-Model Orchestrator — Active Mode: ${label}]`,
+    `Orchestrator MCP tools are attached (${toolMatchHint}).`,
+  ];
+  if (isCoordinator) {
     lines.push(
-      `The user activated ${label} multi-model orchestration for this chat. "${ORCHESTRATOR_MCP_SERVER_NAME}" MCP tools are attached (${toolMatchHint}).`
-    );
-    lines.push(
-      `Pareto rule: If this request is a simple question, quick lookup, status check, or tiny 1-file edit, answer directly right now with brief proportional reasoning and NO delegation. For genuinely complex/multi-file/review work, fan out via ONE delegate_parallel(tasks=[{role:"coder",...}, {role:"reviewer",...}]) (or delegate_task) without hardcoded targetAdapter/targetModel instead of native single-provider subagents.`
-    );
-  } else {
-    lines.push(`[agy-desk Multi-Model Orchestrator — Active Mode: EFFICIENCY (효율)]`);
-    lines.push(
-      `The user activated EFFICIENCY (효율) multi-model orchestration for this chat. "${ORCHESTRATOR_MCP_SERVER_NAME}" MCP tools are attached (${toolMatchHint}).`
-    );
-    lines.push(
-      `Pareto rule: If this request is a simple question, quick lookup, casual chat, or small 1-file tweak, answer directly right now with brief proportional reasoning and NO delegation. Only delegate (ONE delegate_task with effort="low"|"medium" for focused medium work, or ONE delegate_parallel(tasks=[{role:"coder",...}, {role:"coder",...}]) for 2+ independent complex subtasks) without hardcoded targetAdapter/targetModel so the live 3-provider quota optimizer automatically picks the best cost-efficiency mix.`
+      `Coordinator profile is active (read-only / commandExecutionPolicy=off): delegate all code edits and shell verification via orchestrator MCP tools rather than attempting local edits directly.`
     );
   }
+  lines.push(baseBody);
   if (params.moonshotBoost) {
     lines.push(
       `Moonshot Boost is ON: for optimization or breakthrough problems, establish a numeric benchmark first, then fan out 3 orthodox workers + 1 bold unorthodox Moonshot worker in ONE delegate_parallel call plus 1 final reviewer bug-audit.`
@@ -774,6 +779,20 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       ...raw,
       newTaskPromptMode: raw.newTaskPromptMode === 'here' || raw.newTaskPromptMode === 'new_session' ? raw.newTaskPromptMode : 'ask',
       peerMessagePolicy: raw.peerMessagePolicy === 'auto' ? 'auto' : 'hold',
+      delegationPrompts:
+        raw.delegationPrompts && typeof raw.delegationPrompts === 'object'
+          ? {
+              ...(typeof raw.delegationPrompts.solo === 'string'
+                ? { solo: raw.delegationPrompts.solo }
+                : {}),
+              ...(typeof raw.delegationPrompts.efficiency === 'string'
+                ? { efficiency: raw.delegationPrompts.efficiency }
+                : {}),
+              ...(typeof raw.delegationPrompts.performance === 'string'
+                ? { performance: raw.delegationPrompts.performance }
+                : {}),
+            }
+          : undefined,
       orchestrationMode: normalizeOrchestrationMode(raw.orchestrationMode),
       moonshotBoost: Boolean(raw.moonshotBoost ?? DEFAULT_ORCHESTRATOR_CONFIG.moonshotBoost),
       recipePreset: normalizeRecipePreset(raw.recipePreset),
@@ -1141,6 +1160,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     mode: ChatMode;
     orchestrationMode?: OrchestrationMode;
     moonshotBoost?: boolean;
+    agentProfile?: string;
     delegatedFrom?: AgentDelegationMetadata;
     skipTurnDirective?: boolean;
   }): SessionInjectionResult | null {
@@ -1210,6 +1230,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
               buildOrchestratorTurnDirective({
                 orchestrationMode: 'solo',
                 callerAdapterId: params.adapterId,
+                agentProfile: params.agentProfile,
+                delegationPrompts: cfg.delegationPrompts,
               })
             );
           } else if (!prevKey) {
@@ -1265,13 +1287,17 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     let turnDirective: string | undefined;
     if (depth === 0) {
       this.pendingSoloDirectives.delete(params.tabSessionId);
-      const modeKey = `${mode}|${moonshotBoost ? 1 : 0}|${effectiveRecipePreset}`;
+      const profileTag = params.agentProfile?.toLowerCase() === 'coordinator' ? 'coordinator' : 'std';
+      const promptHash = hashDelegationPrompt(cfg.delegationPrompts?.[mode] ?? '');
+      const modeKey = `${mode}|${moonshotBoost ? 1 : 0}|${effectiveRecipePreset}|${profileTag}|${promptHash.slice(0, 8)}`;
       if (!params.skipTurnDirective && this.lastDeliveredOrchMode.get(params.tabSessionId) !== modeKey) {
         turnDirective = buildOrchestratorTurnDirective({
           orchestrationMode: mode,
           moonshotBoost,
           recipePreset: effectiveRecipePreset,
           callerAdapterId: params.adapterId,
+          agentProfile: params.agentProfile,
+          delegationPrompts: cfg.delegationPrompts,
         });
         this.lastDeliveredOrchMode.set(params.tabSessionId, modeKey);
       }

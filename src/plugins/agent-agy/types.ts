@@ -15,6 +15,8 @@ export interface AgyPluginConfig extends Record<string, unknown> {
   allowedCommands: string[];
   /** Enable automatic `/compact` when Gemini 1M context reaches `autoCompactThresholdK` (default true). */
   autoCompactEnabled?: boolean;
+  /** Default AGY agent profile (`'default'` or discovered `~/.gemini/config/agents/*.md` id). */
+  defaultAgentProfile?: string;
   /** Auto-compact threshold in thousands of tokens (K) for Gemini 1M sessions (default 400 = 400K). */
   autoCompactThresholdK?: number;
   nonBlockingPostTurnCompact?: boolean;
@@ -61,6 +63,19 @@ export const FALLBACK_AGY_MODELS: AgyModelOption[] = [
   { value: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Medium)' },
 ];
 
+export interface AgyAgentProfile {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly isBuiltin?: boolean;
+  readonly isCoordinator: boolean;
+  readonly commandExecutionPolicy?: string;
+  readonly excludeDefaultComponents?: boolean;
+  readonly tools?: readonly string[];
+  readonly sourcePath?: string;
+  readonly bodyPreview?: string;
+}
+
 export interface AgyGenerationPrompt {
   generation: number;
   step?: number;
@@ -88,6 +103,8 @@ export const AGY_RPC = {
   RUNTIME_INFO: 'agent-agy:runtime.info',
   ASSETS_SCAN: 'agent-agy:assets.scan',
   ASSETS_TOGGLE: 'agent-agy:assets.toggle',
+  AGENTS_LIST: 'agent-agy:agents.list',
+  AGENTS_SET_DEFAULT: 'agent-agy:agents.setDefault',
 } as const;
 
 export const AGY_BUS = {

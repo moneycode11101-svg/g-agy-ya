@@ -180,6 +180,10 @@ function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
     : pi && state.mode === 'strict' ? '읽기 전용'
     : MODE_LABELS[state.mode] || state.mode;
   const modelLabel = state.model && state.model !== 'default' ? state.model : '기본 모델';
+  const agyProfile =
+    adapterId === 'agent-agy' && state.agentProfile && state.agentProfile !== 'default'
+      ? state.agentProfile
+      : null;
 
   return <div className="overflow-y-auto scroll-thin flex-1 min-h-0 p-3 space-y-4">
     {/* 세션 요약 카드 */}
@@ -191,10 +195,25 @@ function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
           {adapterLabel}
         </span>
       </div>
-      <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--fg-soft)] min-w-0">
+      <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--fg-soft)] min-w-0 flex-wrap">
         <span className="truncate font-medium">{modelLabel}</span>
         <span className="text-[var(--muted)]">·</span>
         <span className="shrink-0 text-[var(--muted)]">{modeLabel}</span>
+        {agyProfile && (
+          <>
+            <span className="text-[var(--muted)]">·</span>
+            <span
+              className="shrink-0 rounded px-1.5 py-px text-[10.5px] font-medium"
+              style={{
+                background: 'color-mix(in srgb, var(--accent) 10%, var(--surface))',
+                color: 'var(--accent)',
+              }}
+              title={agyProfile === 'coordinator' ? '읽기·위임 전용 AGY 프로필 (오케스트레이터 MCP 연결)' : `AGY 프로필: ${agyProfile}`}
+            >
+              {agyProfile === 'coordinator' ? 'coordinator · 위임 전용' : agyProfile}
+            </span>
+          </>
+        )}
       </div>
     </div>
 

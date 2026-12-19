@@ -33,6 +33,12 @@ import {
   type AgyPluginConfig,
 } from '../../../src/plugins/agent-agy/types';
 import { ORCHESTRATOR_MCP_SERVER_NAME } from '../../../src/plugins/agent-orchestrator/types';
+import {
+  buildAgyAcpArgs,
+  buildAgyDaemonKey,
+  listAgyAgentProfiles,
+  normalizeAgentProfileId,
+} from './agentProfiles';
 import { TextDeltaCoalescer } from '../agent-core/textDeltaCoalescer';
 import { ContextRecovery, isContextOverflow, isEffectiveCompaction } from '../agent-core/contextRecovery';
 import { IdleCompactionScheduler } from '../agent-core/idleCompaction';
@@ -743,7 +749,7 @@ function mapChatModeToAcpMode(mode: ChatMode): string {
   }
 }
 
-type DaemonKey = 'default' | 'sandbox';
+type DaemonKey = string;
 
 interface PendingRpc {
   resolve: (res: unknown) => void;
@@ -999,14 +1005,17 @@ export class AgyPluginBridge {
   /** Pre-warm the default ACP daemon silently so the first prompt has near-zero startup lag */
   warmup(): void {
     if (this.disposed) return;
-    void this.ensureDaemon('default').catch(() => {
+    void this.ensureDaemon(buildAgyDaemonKey(false)).catch(() => {
       // ignore if agy CLI is unavailable or not yet authenticated
     });
   }
 
   /** Returns whether the active daemon (or detected CLI version) supports `agy >= 1.5.4` steering. */
   supportsSteering(): boolean {
-    const activeDaemon = this.daemons.get('default') ?? this.daemons.get('sandbox');
+    const activeDaemon =
+      this.daemons.get(buildAgyDaemonKey(false)) ??
+      this.daemons.get(buildAgyDaemonKey(true)) ??
+      Array.from(this.daemons.values()).find((d) => !d.closed && d.agentVersion !== null);
     if (activeDaemon && !activeDaemon.closed && activeDaemon.agentVersion !== null) {
       return activeDaemon.supportsPromptSteering;
     }
@@ -1411,12 +1420,12 @@ export class AgyPluginBridge {
         clearTimeout(timeoutHandle);
         timeoutHandle = null;
       }
-      this.shutdownDaemon('default');
+      this.shutdownDaemon(buildAgyDaemonKey(false));
     };
 
     const promise = (async (): Promise<{ ok: boolean; error?: string }> => {
       try {
-        const daemon = await this.ensureDaemon('default');
+        const daemon = await this.ensureDaemon(buildAgyDaemonKey(false));
         if (cancelled) return { ok: false, error: '로그인이 취소되었습니다.' };
 
         await new Promise<void>((resolve, reject) => {
@@ -1573,7 +1582,29 @@ export class AgyPluginBridge {
 
     const cfg = this.getConfig();
     const effectiveMode: ChatMode = req.mode || cfg.localPermission || 'auto';
-    const daemonKey: DaemonKey = effectiveMode === 'strict' ? 'sandbox' : 'default';
+    const availableProfiles = listAgyAgentProfiles();
+    const allowedProfileIds = new Set(availableProfiles.map((p) => p.id));
+    const explicitProfile =
+      typeof req.agentProfile === 'string' && req.agentProfile.trim().length > 0
+        ? req.agentProfile.trim()
+        : undefined;
+    let effectiveAgentProfile = 'default';
+    if (explicitProfile && explicitProfile.toLowerCase() !== 'default') {
+      const normalized = normalizeAgentProfileId(explicitProfile);
+      if (normalized === 'default' || !allowedProfileIds.has(normalized)) {
+        return this.refusePrompt(
+          req.tabSessionId,
+          `선택한 AGY 에이전트 프로필(${explicitProfile})을 찾을 수 없습니다.`
+        );
+      }
+      effectiveAgentProfile = normalized;
+    } else if (!explicitProfile && cfg.defaultAgentProfile) {
+      const normalizedDefault = normalizeAgentProfileId(cfg.defaultAgentProfile);
+      if (allowedProfileIds.has(normalizedDefault)) {
+        effectiveAgentProfile = normalizedDefault;
+      }
+    }
+    const daemonKey: DaemonKey = buildAgyDaemonKey(effectiveMode === 'strict', effectiveAgentProfile);
     const known = this.evictedBindings.get(req.tabSessionId) ?? prior;
     const cwdExists = Boolean(req.cwd && fs.existsSync(req.cwd));
     const cwd = cwdExists || resumeConvId ? (req.cwd || known?.cwd || os.homedir()) : os.homedir();
@@ -3137,10 +3168,8 @@ export class AgyPluginBridge {
     }
 
     const agyBin = this.resolveBinary();
-    const args = ['acp', '--stdio'];
-    if (key === 'sandbox') {
-      args.push('--sandbox');
-    }
+    const allowedProfileIds = new Set(listAgyAgentProfiles().map((p) => p.id));
+    const args = buildAgyAcpArgs(key, allowedProfileIds);
 
     const proc = spawn(agyBin, args, {
       cwd: os.homedir(),

@@ -1,14 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   Award,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
+  FileText,
   FlaskConical,
   Gauge,
+  Lock,
   MessageSquarePlus,
   Network,
   RefreshCw,
@@ -26,6 +29,7 @@ import {
   type DeskClientContext,
 } from '../../kernel/client';
 import type { AgentAdapterId } from '../../shared/agentProtocol';
+import type { AgyAgentProfile } from '../agent-agy/types';
 import { fmtAgo, shortModelLabel } from '../../utils/formatKo';
 import {
   MOONSHOT_MVP_SUMMARY,
@@ -41,6 +45,7 @@ import {
   type BenchSortKey,
   type OfficialBenchRow,
 } from './benchmarks';
+import { DEFAULT_DELEGATION_PROMPTS } from './defaults';
 import { ADVANCED_ORCHESTRATOR_SCHEMA } from './manifest';
 import type {
   CooldownRecord,
@@ -63,6 +68,11 @@ export interface OrchestratorPaneProps {
   readonly ctx: DeskClientContext<OrchestratorPluginConfig>;
   readonly cfg: OrchestratorPluginConfig;
   readonly snapshot: OrchestratorStatusSnapshot | null;
+  readonly agyProfiles?: readonly AgyAgentProfile[];
+  readonly defaultAgentProfile?: string;
+  readonly onSetDefaultAgentProfile?: (profileId: string) => void;
+  readonly focusPromptsSection?: boolean;
+  readonly onFocusedPromptsSection?: () => void;
   readonly cliCheck: OrchestratorCliCheckResult | null;
   readonly checkingCli: boolean;
   readonly runningHeartbeat?: boolean;
@@ -540,6 +550,11 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
   ctx,
   cfg,
   snapshot,
+  agyProfiles = [],
+  defaultAgentProfile = 'default',
+  onSetDefaultAgentProfile,
+  focusPromptsSection = false,
+  onFocusedPromptsSection,
   cliCheck,
   checkingCli,
   runningHeartbeat = false,
@@ -567,7 +582,39 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
   const [benchFilter, setBenchFilter] = useState<BenchFilterKey>('all');
   const [taskFilter, setTaskFilter] = useState<'all' | 'active'>('all');
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [expandedProfileId, setExpandedProfileId] = useState<string | null>(null);
+  const [editingPromptMode, setEditingPromptMode] = useState<OrchestrationMode | null>(null);
+  const [promptDraft, setPromptDraft] = useState('');
+  const promptsSectionRef = useRef<HTMLElement | null>(null);
   const [, setNowTick] = useState(0);
+
+  useEffect(() => {
+    if (!focusPromptsSection) return;
+    promptsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    onFocusedPromptsSection?.();
+  }, [focusPromptsSection, onFocusedPromptsSection]);
+
+  const startEditingPrompt = (m: OrchestrationMode) => {
+    const existing = cfg.delegationPrompts?.[m];
+    setPromptDraft(
+      typeof existing === 'string' && existing.trim() ? existing : DEFAULT_DELEGATION_PROMPTS[m]
+    );
+    setEditingPromptMode(m);
+  };
+
+  const savePromptDraft = () => {
+    if (!editingPromptMode) return;
+    const trimmed = promptDraft.trim();
+    const defaultText = DEFAULT_DELEGATION_PROMPTS[editingPromptMode].trim();
+    const prev = { ...(cfg.delegationPrompts || {}) };
+    if (!trimmed || trimmed === defaultText) {
+      delete prev[editingPromptMode];
+    } else {
+      prev[editingPromptMode] = promptDraft;
+    }
+    onPatchConfig({ delegationPrompts: prev });
+    setEditingPromptMode(null);
+  };
 
   useEffect(() => {
     onRefreshStatus();
@@ -1085,6 +1132,410 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
                 />
               </button>
             </div>
+          </div>
+        </section>
+
+        {/* Section 1B: 리드 에이전트 & AGY 프로필 + 역할 워커 로스터 */}
+        <section className="grid grid-cols-1 @[820px]:grid-cols-2 gap-4" data-orchestrator-roster-section="true">
+          {/* 리드 에이전트 & AGY 프로필 */}
+          <div className="space-y-2 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[12px] font-semibold tracking-wide uppercase" style={{ color: 'var(--muted)' }}>
+                리드 에이전트 & AGY 프로필
+              </h2>
+              <span className="text-[10.5px] font-mono truncate" style={{ color: 'var(--muted)' }}>
+                ~/.gemini/config/agents/*.md
+              </span>
+            </div>
+            <div
+              className="rounded-xl border divide-y divide-[var(--border)] overflow-hidden"
+              style={{ background: 'var(--card)', borderColor: 'var(--border)', boxShadow: 'var(--shadow-sm)' }}
+            >
+              {agyProfiles.length === 0 ? (
+                <div className="px-4 py-3 text-[12px]" style={{ color: 'var(--muted)' }}>
+                  AGY 프로필 목록을 불러오는 중이거나 기본 프로필만 사용 가능합니다.
+                </div>
+              ) : (
+                agyProfiles.map((profile) => {
+                  const isDefault = defaultAgentProfile === profile.id;
+                  const isExpanded = expandedProfileId === profile.id;
+                  const policy = profile.commandExecutionPolicy;
+                  const displayName = profile.id === 'default' ? '기본' : profile.name;
+                  return (
+                    <div key={profile.id} className="px-4 py-3 space-y-2">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[13px] font-semibold" style={{ color: 'var(--fg)' }}>
+                              {displayName}
+                            </span>
+                            {profile.isCoordinator && (
+                              <span
+                                className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md font-medium"
+                                style={{
+                                  background: 'color-mix(in srgb, var(--accent) 12%, var(--surface))',
+                                  color: 'var(--accent)',
+                                }}
+                              >
+                                <Lock size={9} />
+                                <span>위임 전용</span>
+                              </span>
+                            )}
+                            {isDefault && (
+                              <span
+                                className="text-[10px] px-1.5 py-0.5 rounded-md font-medium"
+                                style={{ background: 'var(--surface)', color: 'var(--fg-soft)' }}
+                              >
+                                • 기본값
+                              </span>
+                            )}
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded-md font-mono"
+                              style={{ background: 'var(--bg)', color: 'var(--muted)' }}
+                            >
+                              {profile.tools && profile.tools.length > 0
+                                ? `${profile.tools.length}툴`
+                                : '전체 툴'}
+                            </span>
+                            {policy && (
+                              <span
+                                className="text-[10px] px-1.5 py-0.5 rounded-md font-mono"
+                                style={{
+                                  background:
+                                    policy.toLowerCase() === 'off'
+                                      ? 'color-mix(in srgb, var(--warn) 12%, var(--surface))'
+                                      : 'var(--bg)',
+                                  color:
+                                    policy.toLowerCase() === 'off' ? 'var(--warn)' : 'var(--muted)',
+                                }}
+                              >
+                                cmd:{policy}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11.5px] leading-snug" style={{ color: 'var(--muted)' }}>
+                            {profile.description}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {profile.bodyPreview && (
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() =>
+                                setExpandedProfileId(isExpanded ? null : profile.id)
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                              style={{
+                                background: isExpanded ? 'var(--surface)' : 'var(--bg)',
+                                borderColor: 'var(--border)',
+                                color: 'var(--fg-soft)',
+                              }}
+                            >
+                              <FileText size={10} />
+                              <span>{isExpanded ? '닫기' : '규칙'}</span>
+                            </button>
+                          )}
+                          {!isDefault && onSetDefaultAgentProfile && (
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => onSetDefaultAgentProfile(profile.id)}
+                              className="px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] whitespace-nowrap"
+                              style={{
+                                background: 'var(--card)',
+                                borderColor: 'var(--border)',
+                                color: 'var(--fg)',
+                              }}
+                            >
+                              기본으로 설정
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isExpanded && profile.bodyPreview && (
+                        <div
+                          className="rounded-lg border p-2.5 space-y-1.5"
+                          style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                        >
+                          {profile.sourcePath && (
+                            <div className="text-[10px] font-mono truncate" style={{ color: 'var(--muted)' }}>
+                              {profile.sourcePath}
+                            </div>
+                          )}
+                          <pre
+                            className="text-[11px] font-mono leading-relaxed whitespace-pre-wrap break-words max-h-56 overflow-y-auto scroll-thin m-0"
+                            style={{ color: 'var(--fg-soft)' }}
+                          >
+                            {profile.bodyPreview}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* 역할 워커 로스터 */}
+          <div className="space-y-2 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[12px] font-semibold tracking-wide uppercase" style={{ color: 'var(--muted)' }}>
+                역할 워커 로스터
+              </h2>
+              <span className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                {ORCHESTRATION_MODE_META[mode].label} 모드 기준 · 자동 폴백
+              </span>
+            </div>
+            <div
+              className="rounded-xl border divide-y divide-[var(--border)] overflow-hidden"
+              style={{ background: 'var(--card)', borderColor: 'var(--border)', boxShadow: 'var(--shadow-sm)' }}
+            >
+              {PREVIEW_ROLES.map((role) => {
+                const dec = routingPreviews[role];
+                const selectedAdapter = dec?.selected?.adapterId || roleConfigAdapter(role);
+                const ad = adapterDisplay(selectedAdapter);
+                const effort = dec?.selected?.effort;
+                const prov = dec?.provenance ? PROVENANCE_LABELS[dec.provenance] : undefined;
+                const fallbackText =
+                  dec && dec.skippedReasons.length > 0
+                    ? `우회: ${dec.skippedReasons.map((s) => s.candidate).join(', ')}`
+                    : dec?.attempted && dec.attempted.length > 1
+                      ? `체인: ${dec.attempted.join(' → ')}`
+                      : null;
+                return (
+                  <div key={role} className="px-4 py-2.5 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className="px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold w-11 text-center shrink-0"
+                        style={{ background: 'var(--surface)', color: 'var(--fg-soft)' }}
+                      >
+                        {ROLE_LABELS[role]}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <ProviderIcon adapterId={selectedAdapter} size={12} tone="brand" className="shrink-0" />
+                          <span className="text-[12.5px] font-medium" style={{ color: 'var(--fg)' }}>
+                            {ad.label}
+                          </span>
+                          {dec?.selected?.model && (
+                            <span className="text-[11px] font-mono truncate" style={{ color: 'var(--muted)' }}>
+                              {shortModelLabel(dec.selected.model)}
+                            </span>
+                          )}
+                          {effort && (
+                            <span
+                              className="text-[10px] font-mono px-1 py-[1px] rounded"
+                              style={{ background: 'var(--bg)', color: 'var(--muted)' }}
+                            >
+                              {effort}
+                            </span>
+                          )}
+                        </div>
+                        {fallbackText && (
+                          <div className="text-[10.5px] truncate mt-0.5" style={{ color: 'var(--muted)' }}>
+                            {fallbackText}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    {prov && (
+                      <span
+                        className="text-[10px] px-1.5 py-0.5 rounded-md shrink-0 whitespace-nowrap"
+                        style={{
+                          background: 'var(--surface)',
+                          color:
+                            dec?.provenance === 'quota_fallback' || dec?.provenance === 'cooldown_fallback'
+                              ? 'var(--warn)'
+                              : 'var(--muted)',
+                        }}
+                      >
+                        {prov}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* Section 1C: 위임 방식 지침 (Mixdog hairline-grouped card + inline drill-in editor) */}
+        <section ref={promptsSectionRef} className="space-y-2" data-orchestrator-prompts-section="true">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h2 className="text-[12px] font-semibold tracking-wide uppercase" style={{ color: 'var(--muted)' }}>
+              위임 방식 지침
+            </h2>
+            <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+              각 모드 전환 시 리드 에이전트에 전달되는 핵심 위임 규칙
+            </span>
+          </div>
+
+          <div
+            className="rounded-xl border overflow-hidden"
+            style={{ background: 'var(--card)', borderColor: 'var(--border)', boxShadow: 'var(--shadow-sm)' }}
+          >
+            {editingPromptMode === null ? (
+              <div className="divide-y divide-[var(--border)]">
+                {(['solo', 'efficiency', 'performance'] as const).map((rowMode) => {
+                  const customText = cfg.delegationPrompts?.[rowMode]?.trim();
+                  const isModified = Boolean(
+                    customText && customText !== DEFAULT_DELEGATION_PROMPTS[rowMode].trim()
+                  );
+                  const isActiveDefault = mode === rowMode;
+                  const summaryLine = (customText || DEFAULT_DELEGATION_PROMPTS[rowMode])
+                    .split('\n')[0]
+                    .trim();
+                  return (
+                    <div
+                      key={rowMode}
+                      className="px-4 py-3 flex items-center justify-between gap-4"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[13px] font-semibold" style={{ color: 'var(--fg)' }}>
+                            {ORCHESTRATION_MODE_META[rowMode].label}
+                          </span>
+                          {isActiveDefault && (
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded-md font-medium"
+                              style={{ background: 'var(--surface)', color: 'var(--fg-soft)' }}
+                            >
+                              • 기본
+                            </span>
+                          )}
+                          {isModified && (
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded-md font-medium"
+                              style={{
+                                background: 'color-mix(in srgb, var(--accent) 12%, var(--surface))',
+                                color: 'var(--accent)',
+                              }}
+                            >
+                              수정됨
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11.5px] truncate" style={{ color: 'var(--muted)' }}>
+                          {summaryLine}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        data-orchestrator-prompt-edit={rowMode}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => startEditingPrompt(rowMode)}
+                        className="px-2.5 py-1 rounded-md border text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] whitespace-nowrap shrink-0"
+                        style={{
+                          background: 'var(--bg)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--fg)',
+                        }}
+                      >
+                        편집
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-4 space-y-3" data-orchestrator-prompt-editor={editingPromptMode}>
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setEditingPromptMode(null)}
+                    className="inline-flex items-center gap-1.5 text-[13px] font-semibold cursor-pointer hover:opacity-80 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded-md px-1 -ml-1"
+                    style={{ color: 'var(--fg)' }}
+                  >
+                    <ArrowLeft size={14} />
+                    <span>{ORCHESTRATION_MODE_META[editingPromptMode].label} · 위임 지침</span>
+                  </button>
+                  <span
+                    className="text-[10.5px] px-2 py-0.5 rounded-md font-medium"
+                    style={{
+                      background:
+                        promptDraft.trim() !== DEFAULT_DELEGATION_PROMPTS[editingPromptMode].trim()
+                          ? 'color-mix(in srgb, var(--accent) 12%, var(--surface))'
+                          : 'var(--surface)',
+                      color:
+                        promptDraft.trim() !== DEFAULT_DELEGATION_PROMPTS[editingPromptMode].trim()
+                          ? 'var(--accent)'
+                          : 'var(--muted)',
+                    }}
+                  >
+                    {promptDraft.trim() !== DEFAULT_DELEGATION_PROMPTS[editingPromptMode].trim()
+                      ? '수정됨'
+                      : '기본 지침'}
+                  </span>
+                </div>
+
+                <textarea
+                  value={promptDraft}
+                  onChange={(e) => setPromptDraft(e.target.value)}
+                  spellCheck={false}
+                  aria-label={`${ORCHESTRATION_MODE_META[editingPromptMode].label} 위임 방식 지침 편집`}
+                  className="w-full h-[260px] rounded-lg border p-3 font-mono text-[12px] leading-relaxed resize-y outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  style={{
+                    background: 'var(--bg)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--fg)',
+                  }}
+                />
+
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <button
+                    type="button"
+                    data-orchestrator-prompt-reset="true"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setPromptDraft(DEFAULT_DELEGATION_PROMPTS[editingPromptMode])}
+                    className="px-2.5 py-1.5 rounded-md border text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] whitespace-nowrap"
+                    style={{
+                      background: 'var(--card)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--fg-soft)',
+                    }}
+                  >
+                    기본값으로 되돌리기
+                  </button>
+
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                      저장하면 다음 턴부터 바뀐 지침만 반영됩니다.
+                    </span>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setEditingPromptMode(null)}
+                      className="px-2.5 py-1.5 rounded-md border text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--surface)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] whitespace-nowrap"
+                      style={{
+                        background: 'var(--card)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--fg-soft)',
+                      }}
+                    >
+                      취소
+                    </button>
+                    <button
+                      type="button"
+                      data-orchestrator-prompt-save="true"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={savePromptDraft}
+                      className="px-3 py-1.5 rounded-md text-[11.5px] font-semibold cursor-pointer transition-opacity hover:opacity-90 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] whitespace-nowrap"
+                      style={{
+                        background: 'var(--accent)',
+                        color: '#fff',
+                      }}
+                    >
+                      저장
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </section>
 

@@ -109,6 +109,8 @@ export interface AgentSendPromptRequest {
   orchestrationMode?: OrchestrationMode;
   /** Per-session Moonshot boost override. */
   moonshotBoost?: boolean;
+  /** Optional AGY agent profile (`'default'` | `'lean'` | `'coordinator'` | ...). */
+  agentProfile?: string;
   images?: string[];
   /** 15-cell delivery matrix mode (`auto` | `steer` | `follow_up`). */
   deliveryMode?: AgentDeliveryMode;
