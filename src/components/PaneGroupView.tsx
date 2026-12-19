@@ -80,7 +80,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const showMenu = useContextMenuStore((s) => s.showMenu);
 
   const [picker, setPicker] = useState<'new' | 'tabs' | null>(null);
-  const [headerActions, setHeaderActions] = useState<HTMLDivElement | null>(null);
   const newTabOpen = picker === 'new';
   const [fadeStart, setFadeStart] = useState(false);
   const [fadeEnd, setFadeEnd] = useState(false);
@@ -99,7 +98,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
   const activeTab = group.tabs.find((t) => t.id === group.activeTabId) || group.tabs[0];
-  const singleChat = group.tabs.length === 1 && activeTab?.paneType === 'chat';
   const SidePanel = activeTab && paneTypesMap[activeTab.paneType]?.SidePanel;
   const activeTabIndex = group.tabs.findIndex((t) => t.id === activeTab?.id);
   const unpinnedCount = group.tabs.filter((tab) => !tab.pinned).length;
@@ -511,7 +509,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
             : undefined,
       }}
     >
-      <div data-pane-main className="flex flex-col flex-1 min-w-0 min-h-0 relative overflow-hidden @container/pane">
+      <div className="flex flex-col flex-1 min-w-0 min-h-0 relative overflow-hidden">
       {/* 통합 패인 탭 바 */}
       <div
         onContextMenu={(e) => {
@@ -531,8 +529,8 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
           setDraggedTab(null);
           setTabDropTargetId(null);
         }}
-        className={`desk-pane-header ${top ? 'h-[52px] app-drag' : 'h-10'} shrink-0 flex items-center justify-between gap-1 select-none`}
-        data-single-chat={singleChat}
+        className={`${top ? 'h-11 app-drag' : 'h-9'} shrink-0 px-1.5 border-b flex items-center justify-between gap-1 select-none`}
+        style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}
         data-desk-slot="pane.header.action"
       >
         {start}
@@ -563,7 +561,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
                   }}
                   tabIndex={isActive ? 0 : -1}
                   className={`h-[18px] w-[18px] inline-flex items-center justify-center rounded hover:bg-[var(--surface-active)] shrink-0 cursor-pointer ${
-                    isActive ? 'ml-auto opacity-0 group-hover:opacity-70 group-focus-within:opacity-100 hover:opacity-100 transition-opacity' : ''
+                    isActive ? 'ml-auto opacity-55 hover:opacity-100 transition-opacity' : ''
                   }`}
                   title="탭 닫기 (⌘W)"
                 >
@@ -629,7 +627,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
                     setEditingTitle(tab.title);
                   }}
                   onContextMenu={(e) => openTabContextMenu(e, tab)}
-                  className="desk-tab group flex items-center gap-2 rounded-lg cursor-pointer transition-colors"
+                  className="desk-tab group flex items-center gap-1.5 px-2 rounded-md text-[12px] cursor-pointer transition-colors"
                   style={{
                     borderLeft: isDropTarget ? '2px solid var(--accent)' : undefined,
                     opacity: !paneDef && tab.paneType !== CORE_EMPTY_PANE_TYPE ? 0.65 : 1,
@@ -640,15 +638,15 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
                     <span className="w-2 h-2 rounded-full shrink-0" style={{ background: tab.color }} />
                   )}
                   {tab.pinned && <Pin size={10} className="shrink-0 opacity-70" />}
-                  {!singleChat && <span className="shrink-0">
+                  <span className="shrink-0">
                     {TabIcon ? (
                       <PluginErrorBoundary pluginId={tab.ownerPluginId} slotId="pane.type" compact>
-                        <TabIcon tab={tab} active={isActive} size={14} />
+                        <TabIcon tab={tab} active={isActive} size={12} />
                       </PluginErrorBoundary>
                     ) : (
-                      <Icon size={14} />
+                      <Icon size={12} />
                     )}
-                  </span>}
+                  </span>
 
                   {isEditing ? (
                     <input
@@ -695,7 +693,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
           </div>
 
           {/* '+' 동적 새 탭 옴니박스 피커 */}
-          <div className="relative shrink-0 ml-auto app-no-drag">
+          <div className="relative shrink-0 ml-0.5 app-no-drag">
             <button
               ref={plusBtnRef}
               type="button"
@@ -712,7 +710,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
               title="새 탭 추가"
               aria-label="새 탭"
             >
-              <Plus size={16} />
+              <Plus size={14} />
             </button>
           </div>
           {showAllTabs && (
@@ -899,7 +897,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
         </div>
 
         <div className="flex items-center app-no-drag gap-0.5 shrink-0 pl-1">
-          <div ref={setHeaderActions} className="contents" />
           {end}
           <SlotOutlet slotId="pane.header.action" groupId={group.id} tab={activeTab} compactError />
         </div>
@@ -959,7 +956,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
             >
               <PaneComp
                 groupId={group.id}
-                headerActions={isActive ? headerActions : null}
                 tab={tab}
                 active={isActive}
                 updateState={(patch) => updateTabState(group.id, tab.id, patch)}

@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import './sidebar.css';
 import { getProviderBrandMeta, ProviderIcon } from '../../components/ProviderIcon';
 import {
   AtSign,
@@ -63,7 +62,7 @@ import {
   type SessionFilterMode,
 } from './sidebarModel';
 
-const iconButton = 'desk-icon-button aria-expanded:bg-[var(--surface-active)]';
+const iconButton = 'grid place-items-center size-[22px] shrink-0 rounded cursor-pointer hover:bg-[var(--surface-active)] hover:text-[var(--fg)] aria-expanded:bg-[var(--surface-active)]';
 const filterLabels = { all: '전체', active: '활성', done: '완료' };
 const filterCycle = { all: 'active', active: 'done', done: 'all' } as const;
 
@@ -282,7 +281,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     const hierarchyNode = hierarchy.byConversation.get(key);
     const tab = sessions.open.get(sess);
     return {
-      ...sess, sess, tab, isOpen: !!tab,
+      ...sess, sess, tab,
       workspaceLabel: group?.label || (sess.cwd ? folderBasename(sess.cwd) : '독립 세션'),
       workspacePath: group?.resolvedCwd || sess.cwd,
       pathHint: group && pathHints[group.key],
@@ -405,17 +404,10 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
     const isSelected = (!!entry.tab && activeTab?.id === entry.tab.tabId) ||
       (activeConvId === sess.conversationId && activeAdapter === sessAdapter);
     const transient = entry.tab && !entry.tab.state.externalSessionId && !entry.tab.state.agyConversationId;
-    const time = transient || !sess.updatedAt ? '' : fmtAgo(sess.updatedAt);
+    const time = entry.tab ? '열림' : fmtAgo(sess.updatedAt);
     const badge = getProviderBrandMeta(sessAdapter);
-    const heading = sessions.headings.get(sess);
-    const provider = <ProviderIcon adapterId={sessAdapter} size={14} tone="brand" title={badge.label} />;
+    const provider = <ProviderIcon adapterId={sessAdapter} size={nested ? 13 : 13.5} tone="brand" title={badge.label} />;
     const hint = workers ? '워커 ' + workers : pathHint;
-    const singleLine = compact || nested;
-    const statusText = <span className="session-status" style={{ color: statusColors[status] }}>
-      <StatusIcon status={status} />
-      {status === 'idle' ? entry.tab && !isSelected ? <span className="session-open" title="열린 탭" aria-label="열린 탭" /> : time
-        : status === 'attention' ? '승인' : statusLabels[status]}
-    </span>;
     const mentionPayload: MentionedConversation = {
       conversationId: sess.conversationId,
       title: sess.title,
@@ -494,32 +486,50 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             },
           ]);
         }}
-        className="session-row"
-        data-selected={isSelected}
-        data-compact={singleLine}
+        className={`group relative flex items-center gap-1 rounded-md px-2 cursor-pointer text-[var(--fg-soft)] hover:bg-[var(--surface-active)] ${nested ? compact ? 'h-7' : 'h-[31px]' : compact ? 'py-2' : 'py-2.5'}`}
+        style={isSelected ? {
+          background: 'var(--sidebar-row-active, var(--surface-active))',
+          boxShadow: 'var(--sidebar-row-active-shadow, none)',
+          color: 'var(--fg)',
+          fontWeight: 500,
+        } : undefined}
         title={[badge.label, sess.title, sess.model, workspacePath].filter(Boolean).join(' · ')}
       >
-        <button type="button" aria-current={isSelected || undefined} className="session-main">
-          {provider}
-          <span className="session-lines">
-            <span className="session-title">
-              <span className="truncate">{singleLine && heading?.account && heading.account !== '기본' ? sess.title : heading?.title ?? sess.title}</span>
-              {singleLine && statusText}
+        <button type="button" aria-current={isSelected || undefined}
+          className="min-w-0 flex-1 text-left cursor-pointer">
+          {nested ? (
+            <span className="flex items-center gap-2 text-[12.5px]">
+              <span className="min-w-0 truncate">{sess.title}</span>
+              <span className={'ml-auto text-[10.5px] tabular-nums shrink-0 ' + (transient ? '' : 'group-hover:invisible group-focus-within:invisible')}
+                style={{ color: statusColors[status] }}>
+                {status === 'idle' ? time : <StatusIcon status={status} />}
+              </span>
             </span>
-            {!singleLine && <span className="session-meta">
-              <span className="truncate">{[workspaceLabel, hint].filter(Boolean).join(' · ')}</span>
-              {heading?.account && heading.account !== '기본' && <span className="session-account truncate">{heading.account}</span>}
-              {statusText}
-            </span>}
-          </span>
+          ) : (
+            <>
+              <span className="flex items-center gap-2 text-[12.5px]">
+                {provider}
+                <span className="min-w-0 truncate flex-1 text-[var(--fg)]">{sess.title}</span>
+                <span className="ml-auto flex items-center gap-1 shrink-0 tabular-nums group-hover:invisible group-focus-within:invisible text-[10.5px]"
+                  style={{ color: statusColors[status] }}>
+                  <StatusIcon status={status} />
+                  {status === 'idle' ? time : status === 'attention' ? '승인' : statusLabels[status]}
+                </span>
+              </span>
+              {!compact && <span className="mt-1 ml-[22px] flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
+                <span className="truncate">{workspaceLabel}</span>
+                {hint && <span className="truncate opacity-80">· {hint}</span>}
+              </span>}
+            </>
+          )}
         </button>
-        {!transient && <button type="button" title="옆 창으로 분할 열기" aria-label={sess.title + ' 분할 열기'}
-          className="desk-icon-button session-split"
+        {!transient && <button type="button" title="옆 창으로 분할 열기"
+          className={`${iconButton} absolute right-1 top-1.5 invisible group-hover:visible group-focus-within:visible`}
           onClick={event => {
             event.stopPropagation();
             openSession(sess, 'h');
           }}>
-          <Columns2 size={14} />
+          <Columns2 size={12.5} />
         </button>}
       </div>
     );
@@ -527,54 +537,33 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-      <div className="shrink-0 px-3 pb-1 relative z-10">
-        <div className="desk-search">
-          <Search size={15} className="shrink-0" />
-          <input ref={filterInputRef} value={filterQuery} placeholder="대화 검색" aria-label="프로젝트·대화 검색"
-            className="min-w-0 flex-1 bg-transparent outline-none text-[13px] text-[var(--fg)]"
-            onChange={event => setFilterQuery(event.target.value)}
-            onKeyDown={event => {
-              if (event.key === 'Escape') {
-                event.stopPropagation();
-                setFilterQuery('');
-              }
-            }} />
-          {filterQuery && (
-            <button type="button" aria-label="검색어 지우기" className="cursor-pointer hover:text-[var(--fg)]"
-              onClick={() => {
-                setFilterQuery('');
-                filterInputRef.current?.focus();
-              }}><X size={11} /></button>
-          )}
-        </div>
-        <div className="flex mt-2 items-center gap-0.5 text-[12px] text-[var(--muted)]">
-          <button type="button" title="목록 보기 변경" aria-label="목록 보기 변경" className="flex items-center gap-1 rounded-md px-1.5 h-7 font-semibold hover:bg-[var(--surface-active)] cursor-pointer"
-            onClick={e => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              ctx.ui.showContextMenu(rect.left, rect.bottom, [
-                ...(['folders', 'recent', 'orchestration'] as const)
-                  .filter(v => v !== 'folders' || cfg.showWorkspaceDock !== false)
-                  .map(viewMode => ({
-                    type: 'item' as const, label: (viewMode === 'folders' ? '프로젝트' : viewMode === 'recent' ? '최근 대화' : '협업') + (viewMode === view ? '  ✓' : ''),
-                    onSelect: () => void ctx.config.set({ viewMode }),
-                  })),
-              ]);
-            }}>
-            {view === 'folders' ? '프로젝트' : view === 'recent' ? '최근 대화' : '협업'}
-            <ChevronDown size={12} />
-          </button>
-          {(counts.runningCount + counts.attentionCount > 0) && <button type="button" onClick={openBoard}
-            className="flex items-center gap-1.5 cursor-pointer text-[11px]">
-            {counts.attentionCount > 0 && <span className="text-[var(--sig-amber)]">승인 {counts.attentionCount}</span>}
-            {counts.runningCount > 0 && <span>진행 {counts.runningCount}</span>}
-          </button>}
-          <div className="flex-1" />
+      <div className="shrink-0 px-3 pt-2 pb-1 relative z-10">
+        <div className="flex items-center gap-1 text-[var(--fg-soft)]">
+          <div className="flex flex-1 min-w-0 h-7 items-center gap-1.5 px-2 rounded-md border border-[var(--border)] focus-within:border-[var(--border-strong)] text-[var(--muted)]">
+            <Search size={12.5} className="shrink-0" />
+            <input ref={filterInputRef} value={filterQuery} placeholder="대화 검색" aria-label="프로젝트·대화 검색"
+              className="min-w-0 flex-1 bg-transparent outline-none text-[12px] text-[var(--fg)]"
+              onChange={event => setFilterQuery(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === 'Escape') {
+                  event.stopPropagation();
+                  setFilterQuery('');
+                }
+              }} />
+            {filterQuery && (
+              <button type="button" aria-label="검색어 지우기" className="cursor-pointer hover:text-[var(--fg)]"
+                onClick={() => {
+                  setFilterQuery('');
+                  filterInputRef.current?.focus();
+                }}><X size={11} /></button>
+            )}
+          </div>
           {view === 'recent' && (
-            <button type="button" className="session-filter" data-filtered={filterMode !== 'all'} aria-label={`대화 필터 · ${filterLabels[filterMode]}`}
+            <button type="button" className={`${iconButton} relative`} aria-label={`대화 필터 · ${filterLabels[filterMode]}`}
               title={`세션 필터: ${filterLabels[filterMode]} → ${filterLabels[filterCycle[filterMode]]}`}
               onClick={() => setFilterMode(filterCycle[filterMode])}>
               <FilterLinesIcon size={15} />
-              {filterMode !== 'all' && <span className="text-[11px]">{filterLabels[filterMode]}</span>}
+              {filterMode !== 'all' && <span className="absolute -bottom-1 text-[8px] leading-none">{filterLabels[filterMode]}</span>}
             </button>
           )}
           <div ref={projectMenuWrapRef} className="relative">
@@ -628,6 +617,28 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             )}
           </div>
         </div>
+        <div className="mt-3 flex h-7 items-center text-[12px] text-[var(--muted)]">
+          <button type="button" title="목록 보기 변경" aria-label="목록 보기 변경" className="flex items-center gap-1 rounded-md px-1.5 h-6 font-medium hover:bg-[var(--surface-active)] cursor-pointer"
+            onClick={e => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              ctx.ui.showContextMenu(rect.left, rect.bottom, [
+                ...(['folders', 'recent', 'orchestration'] as const)
+                  .filter(v => v !== 'folders' || cfg.showWorkspaceDock !== false)
+                  .map(viewMode => ({
+                    type: 'item' as const, label: (viewMode === 'folders' ? '프로젝트' : viewMode === 'recent' ? '최근 대화' : '협업') + (viewMode === view ? '  ✓' : ''),
+                    onSelect: () => void ctx.config.set({ viewMode }),
+                  })),
+              ]);
+            }}>
+            {view === 'folders' ? '프로젝트' : view === 'recent' ? '최근 대화' : '협업'}
+            <ChevronDown size={12} />
+          </button>
+          {(counts.runningCount + counts.attentionCount > 0) && <button type="button" onClick={openBoard}
+            className="ml-auto flex items-center gap-1.5 cursor-pointer text-[11px]">
+            {counts.attentionCount > 0 && <span className="text-[var(--sig-amber)]">승인 {counts.attentionCount}</span>}
+            {counts.runningCount > 0 && <span>진행 {counts.runningCount}</span>}
+          </button>}
+        </div>
         {orchestration && (
           <div className="mt-1.5 flex items-center gap-1 text-[11px] text-[var(--muted)]">
             <button type="button" aria-pressed={leadOnly} className="rounded px-1.5 py-1 cursor-pointer hover:bg-[var(--surface-active)] aria-pressed:bg-[var(--surface-active)] aria-pressed:text-[var(--fg)]"
@@ -643,7 +654,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
       </div>
 
       {orchestration ? (
-        <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2.5 pb-2">
+        <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 py-1.5">
           <HierarchyTree
             hierarchy={hierarchy}
             leadOnly={leadOnly}
@@ -665,7 +676,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
           />
         </div>
       ) : view === 'recent' ? (
-          <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2.5 pb-2">
+          <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 py-1.5">
             {working.length > 0 && (
               <FeedSection label="진행 중" count={working.length} collapsed={workingCollapsed}
                 onToggle={() => setWorkingCollapsed(value => !value)}>
@@ -823,7 +834,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                                   : []),
                             ]);
                           }}
-                          className="group flex h-8 items-center gap-1.5 px-2 text-[13px] font-semibold rounded-lg cursor-pointer transition-colors text-[var(--fg-soft)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)]"
+                          className="group flex h-7 items-center gap-1.5 px-2 text-[12px] font-medium rounded-lg cursor-pointer transition-colors text-[var(--fg-soft)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)]"
                         >
                           <button
                             type="button"
@@ -902,7 +913,7 @@ function FeedSection({ label, count, collapsed, onToggle, children }: React.Prop
   return (
     <section>
       <button type="button" aria-expanded={!collapsed} onClick={onToggle}
-        className="flex w-full h-8 items-center gap-1 px-1.5 cursor-pointer text-[12px] text-[var(--muted)] hover:text-[var(--fg)]">
+        className="flex w-full h-7 items-center gap-1 px-1.5 cursor-pointer text-[11px] text-[var(--muted)] hover:text-[var(--fg)]">
         {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
         {label} <span className="tabular-nums">{count}</span>
       </button>

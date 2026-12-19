@@ -1,14 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
-  BookOpen, Boxes, Check, ChevronRight, Copy, Maximize2, FileText, Folder, FolderTree, Network,
+  BookOpen, Boxes, ChevronRight, Copy, Maximize2, FileText, FolderTree, GitBranch, Network,
   PanelRight, RefreshCw, Sparkles, Terminal, Wrench, X, type LucideIcon,
 } from 'lucide-react';
-import { ProviderIcon } from '../../components/ProviderIcon';
-import { PI_MODELS } from '../agent-pi/models';
-import { FALLBACK_CODEX_MODELS } from '../agent-codex/types';
-import { chatModeOptions } from './chatModes';
-import { formatModelDisplayLabel } from './modelCatalog';
-import './sessionContext.css';
 import type { RuntimeAssetsProjection, RuntimeContextAsset } from '../../kernel/client';
 import { agentRpc } from '../../shared/agentProtocol';
 import type { ChatMessage } from '../../shared/types';
@@ -19,23 +13,22 @@ import { inspectorTarget } from '../runtime-context-inspector/target';
 import type { ChatPaneViewProps } from './ChatPaneView';
 import { useChatSessionStore, type ChatTabState } from './chatStore';
 
-const subtle = 'text-[12px] leading-5 text-[var(--muted)]';
-const action = 'app-no-drag desk-icon-button';
+const subtle = 'text-[11px] leading-5 text-[var(--muted)]';
+const action = 'app-no-drag p-1.5 rounded-md cursor-pointer hover:bg-[var(--surface-active)] text-[var(--muted)] hover:text-[var(--fg)]';
 const row = 'flex w-full items-center gap-2 py-1 text-left min-w-0';
 
 function Branch({ icon: Icon, title, count, expanded, children }: {
-  icon: LucideIcon; title: string; count?: number | string; expanded?: boolean; children: React.ReactNode;
+  icon: LucideIcon; title: string; count?: number; expanded?: boolean; children: React.ReactNode;
 }) {
-  const [override, setOpen] = useState<boolean>();
-  const open = override ?? !!expanded;
-  return <div className="context-section">
-    <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="context-disclosure">
-      <Icon size={15} />
-      <span className="truncate mr-auto">{title}</span>
-      {count != null && count !== 0 && <span className="context-count">{count}</span>}
-      <ChevronRight size={13} className={open ? 'rotate-90' : ''} />
+  const [open, setOpen] = useState(!!expanded);
+  return <div className="relative pl-4 before:absolute before:w-4 before:top-4 before:h-px before:left-0 before:bg-[var(--border)]">
+    <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
+      className="flex items-center w-full h-8 gap-2 px-1.5 rounded-md cursor-pointer hover:bg-[var(--surface-active)] font-medium">
+      <ChevronRight size={12} className={open ? 'rotate-90' : ''} />
+      <Icon size={14} className="text-[var(--muted)]" />{title}
+      {count != null && <span className={subtle + ' tabular-nums ml-auto'}>{count}</span>}
     </button>
-    {open && <div className="context-content">{children}</div>}
+    {open && <div className="ml-3 pl-3 pr-1 py-1 mb-1 border-l border-[var(--border)] text-[12px] [overflow-wrap:anywhere]">{children}</div>}
   </div>;
 }
 
@@ -49,84 +42,22 @@ function Assets({ items }: { items: RuntimeContextAsset[] }) {
 
 type Props = { ctx: ChatPaneViewProps['ctx']; state: ChatTabState; messages: ChatMessage[]; close: () => void };
 
-export default function SessionContext({ close, top, setWidth, ...props }: Props & {
-  top?: boolean;
-  setWidth: (width?: number) => void;
-}) {
+export default function SessionContext({ close, top, ...props }: Props & { top?: boolean }) {
   const [revision, refresh] = useState(0);
-  const panel = React.useRef<HTMLElement>(null);
-  const [width, resize] = useState(props.state.contextWidth);
-  const [bounds, setBounds] = useState({ current: 320, max: 480 });
-  React.useLayoutEffect(() => {
-    const node = panel.current;
-    const parent = node?.parentElement;
-    if (!node || !parent) return;
-    const main = parent.querySelector<HTMLElement>(':scope > [data-pane-main]');
-    const observer = new ResizeObserver(() => {
-      // An overlaid inspector must not leave editable fields behind it in the tab order.
-      const overlay = getComputedStyle(node).position === 'absolute';
-      if (main && main.inert !== overlay) {
-        if (overlay && main.contains(document.activeElement)) node.focus({ preventScroll: true });
-        main.inert = overlay;
-      }
-      const max = Math.max(264, Math.min(480, parent.clientWidth - 400));
-      setBounds({ current: Math.min(max, node.offsetWidth), max });
-    });
-    observer.observe(node);
-    observer.observe(parent);
-    if (document.activeElement === document.body) node.focus({ preventScroll: true });
-    return () => {
-      observer.disconnect();
-      if (main) main.inert = false;
-    };
-  }, []);
-  const start = React.useRef<{ x: number; width: number } | null>(null);
-  const constrain = (next: number) => Math.round(Math.max(264, Math.min(bounds.max, next)));
-  return <>
-    <button type="button" tabIndex={-1} aria-label="대화로 돌아가기" className="context-backdrop" onClick={close} />
-    <aside aria-label="세션 맥락" ref={panel} tabIndex={-1} className="context-panel"
-      style={{ '--context-width': width == null ? undefined : width + 'px' } as React.CSSProperties}
-      onKeyDown={e => {
-        if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.target instanceof HTMLElement && e.target.tagName !== 'SELECT') {
-          e.stopPropagation();
-          close();
-        }
-      }}>
-      <div className="context-resize app-no-drag" role="separator" tabIndex={0}
-        aria-label="세션 맥락 너비" aria-orientation="vertical" aria-valuemin={264} aria-valuemax={bounds.max}
-        aria-valuenow={bounds.current} title="드래그로 너비 조절 · 두 번 클릭해 기본 너비 복원"
-        onPointerDown={e => {
-          if (e.button !== 0 || !panel.current) return;
-          e.currentTarget.setPointerCapture(e.pointerId);
-          start.current = { x: e.clientX, width: panel.current.offsetWidth };
-        }}
-        onPointerMove={e => {
-          if (start.current) resize(constrain(start.current.width + start.current.x - e.clientX));
-        }}
-        onLostPointerCapture={() => {
-          if (start.current && width !== props.state.contextWidth) setWidth(width);
-          start.current = null;
-        }}
-        onDoubleClick={() => { resize(undefined); setWidth(); }}
-        onKeyDown={e => {
-          if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || !panel.current) return;
-          e.preventDefault();
-          const value = constrain(panel.current.offsetWidth + (e.key === 'ArrowLeft' ? 16 : -16));
-          resize(value);
-          setWidth(value);
-        }} />
-      <header className={`flex items-center gap-1 pl-5 pr-3 shrink-0 ${top ? 'h-[52px] app-drag' : 'h-10'}`}>
-        <h3 className="text-[14px] font-medium mr-auto">세션 맥락</h3>
-        <button type="button" className={action} title="세션 맥락 새로고침" aria-label="세션 맥락 새로고침"
-          onClick={() => refresh(v => v + 1)}><RefreshCw size={14} /></button>
-        <button type="button" className={action} title="세션 맥락 닫기" aria-label="세션 맥락 닫기" onClick={close}><PanelRight size={16} /></button>
-      </header>
-      <ContextTree revision={revision} {...props} />
-    </aside>
-  </>;
+  return <aside aria-label="세션 맥락" className="absolute right-0 inset-y-0 z-30 w-[min(100%,332px)] @[560px]/session:relative @[560px]/session:z-auto @[560px]/session:w-[30%] @[560px]/session:min-w-[260px] @[900px]/session:min-w-[292px] max-w-[360px] shrink-0 flex flex-col border-l border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] text-[13px]"
+    onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
+    <header className={`flex items-center gap-1 pl-4 pr-2 shrink-0 ${top ? 'h-11 app-drag' : 'h-9'}`}>
+      <GitBranch size={15} className="text-[var(--accent)]" />
+      <h3 className="font-semibold ml-1 mr-auto">세션 맥락</h3>
+      <button type="button" className={action} title="세션 맥락 새로고침" aria-label="세션 맥락 새로고침"
+        onClick={() => refresh(v => v + 1)}><RefreshCw size={14} /></button>
+      <button type="button" className={action} title="세션 맥락 닫기" aria-label="세션 맥락 닫기" onClick={close}><PanelRight size={15} /></button>
+    </header>
+    <ContextTree key={revision} {...props} />
+  </aside>;
 }
 
-function useGenerationPrompt(ctx: Props['ctx'], id: string | null, running: boolean, revision: number, messageId?: string, calls?: number) {
+function useGenerationPrompt(ctx: Props['ctx'], id: string | null, running: boolean, messageId?: string, calls?: number) {
   const [result, setResult] = useState<{ id: string; record: AgyGenerationPrompt | null | 'error' }>();
   useEffect(() => {
     if (!id) return;
@@ -137,7 +68,7 @@ function useGenerationPrompt(ctx: Props['ctx'], id: string | null, running: bool
     // A tool round can commit another generation within the same assistant message.
     const timer = setTimeout(read, running ? 400 : 0);
     return () => { live = false; clearTimeout(timer); };
-  }, [ctx, id, running, revision, messageId, calls]);
+  }, [ctx, id, running, messageId, calls]);
   return result?.id === id ? result.record : undefined;
 }
 
@@ -147,7 +78,7 @@ function GenerationPrompt({ record }: { record: AgyGenerationPrompt }) {
   return <>
     <p className={subtle}>{record.model} · 최근 저장 요청 #{record.generation}{record.step != null && ' · 단계 ' + record.step}</p>
     {!!record.sections.length && <select aria-label="시스템 프롬프트 섹션" value={part?.name ?? ''}
-      className="my-2 px-2 py-1.5 w-full rounded-md bg-[var(--card)] border border-[var(--border-strong)] cursor-pointer"
+      className="my-1 px-2 py-1.5 w-full rounded-md bg-[var(--sidebar)] cursor-pointer"
       onChange={e => select(e.target.value)}>
       <option value="">전체 원문 · {record.sections.length}개 섹션</option>
       {record.sections.map(s => <option key={s.name} value={s.name}>{s.name}</option>)}
@@ -156,7 +87,7 @@ function GenerationPrompt({ record }: { record: AgyGenerationPrompt }) {
   </>;
 }
 
-function ContextTree({ ctx, state, messages, revision }: Omit<Props, 'close'> & { revision: number }) {
+function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
   const { cwd, adapterId } = state;
   const pi = adapterId === 'agent-pi';
   const target = inspectorTarget(state);
@@ -170,7 +101,7 @@ function ContextTree({ ctx, state, messages, revision }: Omit<Props, 'close'> & 
       { cwd, profileId: target.profileId }).then(
       data => { if (live) setRuntime(data ?? null); }, () => { if (live) setRuntime(null); });
     return () => { live = false; };
-  }, [ctx, cwd, adapterId, target?.profileId, !!target, revision]);
+  }, [ctx, cwd, adapterId, target?.profileId, !!target]);
 
   let index = messages.length - 1;
   while (index >= 0 && (messages[index].role === 'system' || messages[index].steered)) index--;
@@ -180,11 +111,11 @@ function ContextTree({ ctx, state, messages, revision }: Omit<Props, 'close'> & 
   useEffect(() => {
     if (!externalId || running || pi) return;
     void useChatSessionStore.getState().syncSessionFromDisk(state.sessionId, adapterId, externalId);
-  }, [state.sessionId, adapterId, externalId, running, pi, revision]);
+  }, [state.sessionId, adapterId, externalId, running, pi]);
   const snapshot = latest?.turnContext;
   const calls = latest?.tools ?? [];
   const agy = adapterId === 'agent-agy';
-  const result = useGenerationPrompt(ctx, agy ? externalId : null, running, revision, latest?.id, calls.length);
+  const result = useGenerationPrompt(ctx, agy ? externalId : null, running, latest?.id, calls.length);
   const generation = result && result !== 'error' ? result : null;
   const active = generation?.tools ?? snapshot?.activeTools ?? [];
   const inactive = snapshot?.availableTools?.filter(t => !active.includes(t)) ?? [];
@@ -192,7 +123,7 @@ function ContextTree({ ctx, state, messages, revision }: Omit<Props, 'close'> & 
   const mcp = assets.filter(a => a.kind === 'mcp');
   const rules = assets.filter(a => a.kind === 'rule' && a.enabled && (a.scope === 'global' || a.scope === 'workspace'));
   const renderAsset = (asset: RuntimeContextAsset, expanded = false) => <Reference
-    key={revision + asset.sourcePath} ctx={ctx} cwd={cwd} adapterId={adapterId} profileId={target?.profileId}
+    key={asset.sourcePath} ctx={ctx} cwd={cwd} adapterId={adapterId} profileId={target?.profileId}
     asset={asset} expanded={expanded} file={{ path: asset.sourcePath, label: asset.name,
       scope: asset.scope === 'workspace' ? 'project' : 'global' }} />;
   const reveal = (targetPath: string) => void ctx.rpc.invoke('kernel:shell:show-in-finder', { targetPath });
@@ -207,37 +138,27 @@ function ContextTree({ ctx, state, messages, revision }: Omit<Props, 'close'> & 
       && !files.some(f => f.path === a.sourcePath));
     const count = files.length + extras.length;
     return <Branch title={title} icon={kind === 'rule' ? BookOpen : Sparkles} count={project || count ? count : undefined}>
-      {files.map(file => <Reference key={revision + file.path} ctx={ctx} cwd={cwd} file={file} />)}
+      {files.map(file => <Reference key={file.path} ctx={ctx} cwd={cwd} file={file} />)}
       {extras.map(asset => renderAsset(asset))}
       {!count && <p className={subtle}>{project ? '발견된 파일 없음' : project === null ? '폴더 확인 실패' : '확인 중…'}</p>}
     </Branch>;
   }
-  const projectName = (state.projectLabel || cwd.split('/').filter(Boolean).at(-1) || cwd).normalize('NFC');
-  const catalog = useChatSessionStore(s => s.availableModelsByAdapter[adapterId]);
-  const fallback = pi ? PI_MODELS : adapterId === 'agent-codex' ? FALLBACK_CODEX_MODELS : [];
-  const model = formatModelDisplayLabel(state.model, catalog?.length ? catalog : fallback, '기본 모델');
-  return <div className="context-scroll overflow-y-auto scroll-thin flex-1 min-h-0">
-    <div className="context-overview">
-      <button type="button" className="context-folder" title={cwd + ' · Finder에서 보기'} onClick={() => reveal(cwd)}>
-        <Folder size={16} className="shrink-0" />
-        <span className="truncate">{projectName}</span>
-      </button>
-      <div className="context-model" title={adapterId.replace('agent-', '') + ' · ' + state.model}>
-        <ProviderIcon adapterId={adapterId} size={14} tone="brand" />
-        <span className="truncate">{model}</span>
-        <span className="context-mode">{chatModeOptions(adapterId, state.mode).label}</span>
-      </div>
+  return <div className="overflow-y-auto scroll-thin flex-1 min-h-0 px-3 py-4">
+    <div className="flex gap-2 items-center pl-1">
+      <span className="w-2 h-2 shrink-0 rounded-full bg-[var(--accent)]" />
+      <span className="font-semibold truncate" title={cwd}>{(state.projectLabel || cwd.split('/').filter(Boolean).at(-1) || cwd).normalize('NFC')}</span>
     </div>
-    <section className="context-group">
-      <h4>{latest ? '최근 응답' : '현재 세션'}</h4>
-      <Branch title="시스템 프롬프트" icon={Terminal} count={generation?.sections.length ? generation.sections.length + "개 섹션" : undefined}>
+    <div className="border-l border-[var(--border)] ml-2 pb-2">
+      <p className={subtle + ' pl-4 truncate'}>{adapterId.replace('agent-', '')} · {state.model || '기본 모델'} · {state.mode}</p>
+      <h4 className={subtle + ' pl-4 pt-4 pb-1 font-medium'}>{latest ? '최근 응답 · 요청 구성' : '현재 세션 · 요청 구성'}</h4>
+      <Branch title="시스템 프롬프트" icon={Terminal} expanded>
         {generation ? <GenerationPrompt key={externalId} record={generation} /> : agy && <p className={subtle}>
           {!externalId ? '첫 요청을 저장하면 원문이 표시됩니다.' :
             result === undefined ? '반중력 요청 원문 읽는 중…' :
             result === 'error' ? '요청 DB를 읽지 못했습니다. 새로고침해 주세요.' :
             '이 세션의 최근 요청에 저장된 원문이 없습니다.'}
         </p>}
-        <LocalPrompt key={revision} ctx={ctx} state={state} snapshot={snapshot} />
+        <LocalPrompt ctx={ctx} state={state} snapshot={snapshot} />
         {!pi && !generation && (!agy || result !== undefined) && !snapshot?.systemPrompt && <>
           {!agy && latest && <p className={subtle}>기록에 기본 프롬프트 전문은 없습니다.</p>}
           {!agy && !latest && !rules.length && <p className={subtle}>첫 요청 후 기록된 지시문이 표시됩니다.</p>}
@@ -254,20 +175,14 @@ function ContextTree({ ctx, state, messages, revision }: Omit<Props, 'close'> & 
           {resource.label}
         </div>)}
       </Branch>}
-      <Branch title="도구 호출" icon={Wrench} count={calls.length} expanded={calls.length > 0}>
+      <Branch title="도구 호출" icon={Wrench} count={calls.length} expanded>
         {!calls.length && <p className={subtle}>기록된 호출 없음</p>}
-        <ol className="context-tools scroll-thin">
-          {calls.map((tool, i) => <li key={tool.id + i} className={row} data-status={tool.status}>
-            <span className="text-[var(--muted)] tabular-nums">{i + 1}</span>
-            <span className="font-mono truncate" title={tool.name}>{tool.name}</span>
-            <span className="context-result">
-              {tool.status === 'done' && <Check size={12} />}
-              {{ running: '실행 중', done: '완료', error: '오류' }[tool.status]}
-            </span>
-          </li>)}
-        </ol>
+        {calls.map((tool, i) => <div key={tool.id + i} className={row}>
+          <span className={subtle}>{i + 1}</span><span>{tool.name}</span>
+          <span className={subtle + ' shrink-0 ml-auto'}>{{ running: '실행 중', done: '완료', error: '오류' }[tool.status]}</span>
+        </div>)}
       </Branch>
-      {(generation || snapshot?.activeTools) && <Branch title={generation ? '요청에 포함된 도구' : '활성 도구'} icon={Wrench} count={active.length}>
+      {(generation || snapshot?.activeTools) && <Branch title={generation ? '최근 요청에 포함된 도구' : '활성 도구'} icon={Wrench} count={active.length}>
         {active.join(' · ')}
         {!!inactive.length && <><p className={subtle + ' mt-2'}>필요할 때 로드</p>{inactive.join(' · ')}</>}
       </Branch>}
@@ -280,16 +195,15 @@ function ContextTree({ ctx, state, messages, revision }: Omit<Props, 'close'> & 
         </>}
         {!pi && <><p className={subtle + ' mt-2'}>현재 설정 · {runtime ? mcp.length + '개' : '미확인'}</p><Assets items={mcp} /></>}
       </Branch>
-    </section>
-    <section className="context-group">
-      <h4>프로젝트 환경</h4>
+      <h4 className={subtle + ' pl-4 pt-5 pb-1 font-medium'}>현재 폴더와 설정</h4>
+      <p className={subtle + ' pl-4 mb-2'}>{pi ? 'Pi는 지침 파일과 스킬을 자동으로 읽지 않습니다.' : '발견된 파일과 설정입니다. 응답에 사용됐는지는 확인할 수 없습니다.'}</p>
       {!pi && !runtime && <p className={subtle + ' pl-4'}>{!target || runtime === null ? '계정 설정 조회 불가' : '설정 확인 중…'}</p>}
       <Branch title="프로젝트 디렉토리" icon={FolderTree}>
         {[cwd, ...state.addDirs ?? []].map((dir, i) => <div key={dir}>
           <button type="button" className="text-left text-[var(--accent)] cursor-pointer py-1" title="Finder에서 보기" onClick={() => reveal(dir)}>
             {i ? '추가 · ' : ''}{dir.normalize('NFC')}
           </button>
-          <Directory key={revision} ctx={ctx} cwd={dir} parts={[]} />
+          <Directory ctx={ctx} cwd={dir} parts={[]} />
         </div>)}
       </Branch>
       {references('전역 지침', 'rule', 'global')}
@@ -299,9 +213,8 @@ function ContextTree({ ctx, state, messages, revision }: Omit<Props, 'close'> & 
       <Branch title="의존성" icon={Boxes} count={project?.dependencies.length}>
         {project ? <Dependencies ctx={ctx} cwd={cwd} data={project} /> : project === null ? '조회 실패' : '확인 중…'}
       </Branch>
-      <p className="context-note">{pi ? 'Pi는 지침과 스킬을 자동으로 읽지 않습니다.' : '현재 설정에서 찾은 항목입니다. 응답에 사용됐는지는 확인할 수 없습니다.'}</p>
-      {project?.notes.map(note => <p key={note} className="context-note">{note}</p>)}
-    </section>
+      {project?.notes.map(note => <p key={note} className={subtle + ' pl-4'}>{note}</p>)}
+    </div>
   </div>;
 }
 
@@ -325,14 +238,14 @@ function PromptText({ title, text }: { title: string; text: string }) {
       <button type="button" className={action} title="크게 보기" aria-label="크게 보기"
         onClick={() => dialog.current?.showModal()}><Maximize2 size={13} /></button>
     </div>
-    <pre className={style + ' context-source'}>{text}</pre>
+    <pre className={style + ' text-[11.5px] leading-5 max-h-72 p-2.5 rounded-md bg-[var(--sidebar)]'}>{text}</pre>
     <dialog ref={dialog} aria-label={title} onKeyDown={e => e.stopPropagation()}
       className="m-auto w-[min(850px,90vw)] rounded-xl bg-[var(--bg)] text-[var(--fg)] shadow-xl backdrop:bg-black/30">
       <div className="flex items-center px-4 py-2 border-b border-[var(--border)]">
         <div className="flex-1">{heading}</div>
         <button type="button" className={action} aria-label="닫기" onClick={() => dialog.current?.close()}><X size={15} /></button>
       </div>
-      <pre className={style + ' text-[13px] leading-6 p-6 max-h-[75vh]'}>{text}</pre>
+      <pre className={style + ' text-[13px] leading-6 p-5 max-h-[75vh]'}>{text}</pre>
     </dialog>
   </>;
 }

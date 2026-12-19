@@ -54,7 +54,7 @@ export const themeAppearanceConfigSchema: readonly ConfigFieldSchema[] = [
     group: '타이포그래피',
     type: 'number',
     widget: 'slider',
-    defaultValue: 15,
+    defaultValue: 14,
     min: 11,
     max: 18,
     step: 1,

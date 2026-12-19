@@ -40,11 +40,12 @@ const TokenBandButton: React.FC<{ alertOnly?: boolean }> = ({ alertOnly }) => {
     <button
       type="button"
       onClick={() => openGlobalTokenBandPane({ splitIfMissing: Boolean(alertOnly) })}
-      className="desk-icon-button relative app-no-drag"
-      style={{ color: anyExhausted ? 'var(--danger)' : undefined }}
+      className={alertOnly ? 'relative h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer app-no-drag' : 'desk-nav-row'}
+      style={{ color: anyExhausted ? 'var(--danger)' : alertOnly ? 'var(--muted)' : 'var(--fg)' }}
       title="토큰 사용량과 구독 한도 (⌘⇧U)" aria-label="토큰 사용량과 구독 한도"
     >
-      <Gauge size={16} />
+      <Gauge size={15} />
+      {!alertOnly && <>사용량<kbd>⌘⇧U</kbd></>}
       {alertOnly && anyExhausted && (
         <span
           className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"
@@ -120,7 +121,7 @@ export const hudTokenBarClientPlugin: ClientPluginModule<HudTokenBarConfig> = {
     // 3. Sidebar navigation
     ctx.slots.register('sidebar.section', {
       id: 'token-band-nav',
-      zone: 'footer',
+      zone: 'top',
       order: 24,
       Component: TokenBandButton,
     });

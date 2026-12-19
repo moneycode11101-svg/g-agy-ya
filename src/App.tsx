@@ -158,19 +158,13 @@ export const App: React.FC = () => {
   const hasSidebarSections = (sidebarEntries?.length || 0) > 0;
   const showSidebar = sidebarOpen && hasSidebarSections;
   const windowButtons = (
-    <div className="flex items-center h-full shrink-0 gap-2" style={{ paddingLeft: isMac ? 80 : 6 }}>
+    <div className="flex items-center h-full shrink-0" style={{ paddingLeft: isMac ? 78 : 6 }}>
       <div className="flex items-center app-no-drag">
         {hasSidebarSections && <button type="button" onClick={toggleSidebar}
-          className="desk-icon-button" aria-expanded={showSidebar}
-          aria-label="사이드바 토글" title="사이드바 토글 (⌘B)"><PanelLeft size={16} /></button>}
+          className="grid size-7 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-active)] cursor-pointer"
+          aria-label="사이드바 토글" title="사이드바 토글 (⌘B)"><PanelLeft size={15} /></button>}
         <SlotOutlet slotId="titlebar.actions" zone="left" compactError />
       </div>
-      {showSidebar && <>
-        <span className="text-[14px] font-semibold tracking-tight mr-auto">제제이야</span>
-        <div className="flex items-center app-no-drag">
-          <SlotOutlet slotId="sidebar.section" zone="toolbar" />
-        </div>
-      </>}
     </div>
   );
   const windowActions = (
@@ -261,22 +255,23 @@ export const App: React.FC = () => {
       <div className="flex-1 min-h-0 flex">
         {showSidebar && (
           <aside
-            className="desk-sidebar shrink-0 border-r flex flex-col select-none min-h-0"
+            className="w-[260px] shrink-0 border-r flex flex-col select-none min-h-0"
             style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}
             data-desk-slot="sidebar.section"
           >
-            <header className="h-[52px] app-drag shrink-0 pr-3">
+            <header className="h-11 app-drag shrink-0 flex items-center pr-4 justify-between">
               {windowButtons}
+              <span className="text-[13px] font-semibold tracking-tight">제제이야</span>
             </header>
-            <div className="empty:hidden px-3 pt-2 shrink-0 flex flex-col gap-0.5">
+            <div className="empty:hidden px-3 pt-2 pb-1 shrink-0 flex flex-col gap-0.5">
               <SlotOutlet slotId="sidebar.section" zone="top" />
             </div>
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
               <SlotOutlet slotId="sidebar.section" zone="body" />
             </div>
-            <nav aria-label="프로필 및 도구" className="desk-sidebar-footer">
+            <div className="h-12 px-3 border-t shrink-0 flex items-center justify-between" style={{ borderColor: 'var(--border)' }}>
               <SlotOutlet slotId="sidebar.section" zone="footer" />
-            </nav>
+            </div>
           </aside>
         )}
 

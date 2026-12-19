@@ -199,7 +199,6 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
 
   return {
     ...(raw.contextOpen === true && { contextOpen: true }),
-    ...(typeof raw.contextWidth === 'number' && Number.isFinite(raw.contextWidth) && { contextWidth: raw.contextWidth }),
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : uid('sess'),
     adapterId,
     ...(supportsProfiles(adapterId) && { profileId }),
@@ -493,7 +492,6 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         return <React.Suspense fallback={null}>
           <SessionContext key={JSON.stringify([state.sessionId, state.adapterId, state.externalSessionId, state.profileId, state.cwd])}
             top={top} ctx={ctx} state={state} messages={messages ?? []}
-            setWidth={contextWidth => useLayoutStore.getState().updateTabState(groupId, tab.id, { contextWidth })}
             close={() => useLayoutStore.getState().updateTabState(groupId, tab.id, { contextOpen: false })} />
         </React.Suspense>;
       },

@@ -11,24 +11,10 @@ interface OpenChat {
   state: ChatTabState;
 }
 
-// History providers prefix titles with the account label. Keep it searchable,
-// but display it as metadata and leave user-renamed tab titles intact.
-export function sessionHeading(item: Pick<SessionSummary, 'adapterId' | 'conversationId' | 'title'>, tabTitle?: string) {
-  const profiled = (item.adapterId === 'agent-codex' && item.conversationId.startsWith('cx1:')) ||
-    (item.adapterId === 'agent-pi' && item.conversationId.startsWith('pi1:'));
-  const prefix = profiled && item.title.match(/^\[([^\]]+)\] (?=\S)/);
-  if (!prefix) return { title: tabTitle || item.title, account: '' };
-  return {
-    title: tabTitle && tabTitle !== item.title ? tabTitle : item.title.slice(prefix[0].length),
-    account: prefix[1],
-  };
-}
-
 export function sidebarSessions(history: readonly SessionSummary[], tabs: readonly OpenChat[]) {
   const key = (adapter: string | undefined, id: string) => JSON.stringify([adapter || 'agent-agy', id]);
   const stored = new Map(history.map(item => [key(item.adapterId, item.conversationId), item]));
   const open = new Map<SessionSummary, OpenChat>();
-  const headings = new Map<SessionSummary, ReturnType<typeof sessionHeading>>();
   const rows: SessionSummary[] = [];
   const seen = new Set<string>();
   for (const tab of tabs) {
@@ -47,14 +33,10 @@ export function sidebarSessions(history: readonly SessionSummary[], tabs: readon
       updatedAt: saved?.updatedAt ?? 0, currentContext: saved?.currentContext ?? 0,
     };
     open.set(item, tab);
-    if (saved) headings.set(item, sessionHeading(saved, tab.title));
     rows.push(item);
   }
-  for (const [id, saved] of stored) if (!seen.has(id)) {
-    rows.push(saved);
-    headings.set(saved, sessionHeading(saved));
-  }
-  return { rows, open, headings };
+  for (const [id, saved] of stored) if (!seen.has(id)) rows.push(saved);
+  return { rows, open };
 }
 
 export type SessionFeedStatus = 'attention' | 'running' | 'failed' | 'done' | 'idle';
@@ -180,7 +162,6 @@ export function resolveSessionFeedStatus({ activity, hierarchyNode: node }: {
 
 export interface FlatSessionLike {
   title: string;
-  isOpen?: boolean;
   workspaceLabel: string;
   pathHint?: string;
   cwd?: string;
@@ -209,11 +190,10 @@ export function partitionFlatSessions<T extends FlatSessionLike>(entries: readon
     return !query || [entry.title, entry.workspaceLabel, entry.pathHint, entry.cwd, entry.model]
       .some(value => value && normalize(value).includes(query));
   });
-  matches.sort((a, b) => priority[a.status] - priority[b.status] ||
-    Number(!!b.isOpen) - Number(!!a.isOpen) || b.updatedAt - a.updatedAt);
+  matches.sort((a, b) => priority[a.status] - priority[b.status] || b.updatedAt - a.updatedAt);
   for (const entry of matches) {
     if (priority[entry.status] < priority.done) working.push(entry);
-    else if (entry.isOpen || query || filterMode !== 'all' || recent.length < minRecentCount ||
+    else if (query || filterMode !== 'all' || recent.length < minRecentCount ||
              nowMs - entry.updatedAt <= recentWindowMs) recent.push(entry);
     else settled.push(entry);
   }

@@ -79,9 +79,8 @@ export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
   const pct = Math.min(100, Math.max(0, Math.round(usedPct)));
   const label = isCompacting ? '압축 중' : ctxTokens && !pct ? '<1%' : pct + '%';
   const compact = cfg.forceCompact && !hud.imminent;
-  const fresh = !compact && !metrics && !isCompacting && !data.state.externalSessionId && !data.state.agyConversationId;
   const used = Math.max(0, Math.min(100, usedPct));
-  const title = fresh ? `컨텍스트 약 ${fmtKo(win)} 토큰` : `컨텍스트 ${metrics?.contextEstimated ? '약 ' : ''}${label} · ${fmtKo(ctxTokens)} / ${fmtKo(win)} 토큰`;
+  const title = `컨텍스트 ${metrics?.contextEstimated ? '약 ' : ''}${label} · ${fmtKo(ctxTokens)} / ${fmtKo(win)} 토큰`;
   const accent = hud.imminent || pct >= 90 ? 'var(--warn)' : pct >= (cfg.newRoomWarnPct ?? 35) ? 'var(--accent)' : 'var(--fg-soft)';
   return <>
     <button type="button" aria-label={title} title={title} popoverTarget={id} aria-expanded={open}
@@ -93,20 +92,19 @@ export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
         el.style.bottom = Math.max(12, innerHeight - top + 8) + 'px';
         el.style.maxHeight = Math.max(120, top - 20) + 'px';
       }}
-      className="context-usage num" data-empty={fresh} data-compact={compact}>
-      {fresh ? <span>{title}</span> : <>
-        <span className="context-track" aria-hidden>
-          <span className="absolute inset-y-0 left-0 rounded-full" style={{
-            width: used + '%', minWidth: used > 0 ? 2 : 0, background: pct >= 90 || hud.imminent ? accent : 'var(--accent)',
-          }} />
-          {hud.thresholdPct != null && <span className="absolute inset-y-0 w-px bg-[var(--muted)]" style={{ left: hud.thresholdPct + '%' }} />}
-        </span>
-        <span className="shrink-0 font-medium" style={{ color: accent }}>{label}</span>
-        {!compact && <span className="truncate">{metrics?.contextEstimated && '약 '}{fmtKo(ctxTokens)} / {!metrics?.contextWindow && '약 '}{fmtKo(win)} 토큰</span>}
-        {!compact && metrics && <>
-          <span className="hidden @[490px]:inline ml-auto">최근 {fmtKo(metrics.lastTurnTokens)}</span>
-          <span className="hidden @[590px]:inline border-l border-[var(--border-strong)] pl-2">캐시 {metrics.overallCacheHitPct}%</span>
-        </>}
+      className="flex items-center w-full min-w-0 gap-2 px-2 py-1.5 rounded-lg text-[11.5px] text-[var(--muted)] cursor-pointer hover:bg-[var(--surface)] num">
+      <span className="shrink-0 font-medium text-[var(--fg-soft)]">토큰</span>
+      {!compact && <span className="shrink-0">{metrics?.contextEstimated && '약 '}{fmtKo(ctxTokens)} / {!metrics?.contextWindow && '약 '}{fmtKo(win)}</span>}
+      <span className="relative flex-1 h-1.5 rounded-full bg-[var(--surface-active)] overflow-hidden" aria-hidden>
+        <span className="absolute inset-y-0 left-0 rounded-full" style={{
+          width: used + '%', minWidth: used > 0 ? 2 : 0, background: pct >= 90 || hud.imminent ? accent : 'var(--accent)',
+        }} />
+        {hud.thresholdPct != null && <span className="absolute inset-y-0 w-px bg-[var(--muted)]" style={{ left: hud.thresholdPct + '%' }} />}
+      </span>
+      <span className="shrink-0 font-medium" style={{ color: accent }}>{label}</span>
+      {!compact && metrics && <>
+        <span className="hidden @[490px]:inline border-l border-[var(--border)] pl-2">최근 {fmtKo(metrics.lastTurnTokens)}</span>
+        <span className="hidden @[590px]:inline">캐시 {metrics.overallCacheHitPct}%</span>
       </>}
       <ArrowUpRight size={13} className="shrink-0" />
     </button>

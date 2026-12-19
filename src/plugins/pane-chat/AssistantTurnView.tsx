@@ -24,7 +24,7 @@ import { getDeskKernelBridge } from '../../kernel/client';
 import type { AdminPolicySnapshot } from '../../shared/adminPolicy';
 import type { ChatBlock, ChatMessage, ChatStepItem, ToolCallItem } from '../../shared/types';
 import { fmtAgo } from '../../utils/formatKo';
-import { copyMarkdownCode, isRenderableLocalImagePath, renderSanitizedMarkdown } from './sanitizeMarkdown';
+import { isRenderableLocalImagePath, renderSanitizedMarkdown } from './sanitizeMarkdown';
 import { MessageAttachmentGrid } from './AttachmentThumbnail';
 import { partitionAssistantTurnBlocks } from './turnPartition';
 import { InlineHtmlEmbed } from '../pane-artifact/InteractiveHtmlFrame';
@@ -428,11 +428,6 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
     const target = e.target as HTMLElement | null;
     if (!target) return;
 
-    if (copyMarkdownCode(target)) {
-      e.stopPropagation();
-      return;
-    }
-
     const pluginAction = target.closest('[data-plugin-card-action]') as HTMLElement | null;
     if (pluginAction) {
       e.preventDefault();
@@ -617,7 +612,6 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
           <div>
             <button
               type="button"
-              aria-expanded={workExpanded}
               onClick={() => setWorkExpanded((v) => !v)}
               className="inline-flex items-center gap-1.5 py-1 px-2 -ml-2 rounded-lg text-[12.5px] cursor-pointer transition-colors hover:bg-[var(--surface)] select-none"
               style={{ color: 'var(--muted)' }}
@@ -686,21 +680,21 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
       {/* 4. 완료된 응답 하단 액션 바 (복사 · 타임스탬프 · 소요 시간) */}
       {!message.streaming && (finalTextBlock || message.text) && (
         <div
-          className="pt-1 flex items-center gap-2.5 text-[12px] select-none"
+          className="pt-0.5 flex items-center gap-2.5 text-[11px] select-none"
           style={{ color: 'var(--muted)' }}
         >
           <button
             type="button"
             onClick={handleCopy}
-            className="inline-flex items-center gap-1.5 px-1.5 py-1 -ml-1.5 rounded-md hover:bg-[var(--surface)] cursor-pointer"
-            aria-label={copied ? '복사됨' : '응답 복사'}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 -ml-1.5 rounded-md hover:bg-[var(--surface)] cursor-pointer transition-opacity opacity-70 hover:opacity-100"
+            title="응답 복사"
           >
-            {copied ? <Check size={13} style={{ color: 'var(--sig-green)' }} /> : <Copy size={13} />}
+            {copied ? <Check size={11} style={{ color: '#22c55e' }} /> : <Copy size={11} />}
             <span>{copied ? '복사됨' : '복사'}</span>
           </button>
           {message.createdAt > 0 && <span>{fmtAgo(message.createdAt)}</span>}
           {elapsedMs >= 1000 && (
-            <span className="tabular-nums">· {formatElapsedKo(elapsedMs)}</span>
+            <span className="tabular-nums opacity-75">· {formatElapsedKo(elapsedMs)}</span>
           )}
         </div>
       )}
@@ -767,18 +761,20 @@ export const UserMessageBubble: React.FC<{ message: ChatMessage }> = ({ message 
       <button
         type="button"
         onClick={handleCopy}
-        className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer opacity-0 group-hover/user-msg:opacity-80 focus-visible:opacity-100 hover:!opacity-100 transition-opacity shrink-0"
+        className="p-1.5 rounded-lg hover:bg-[var(--surface)] cursor-pointer opacity-0 group-hover/user-msg:opacity-80 hover:!opacity-100 transition-opacity shrink-0"
         style={{ color: 'var(--muted)' }}
         title="메시지 복사"
       >
         {copied ? <Check size={12} style={{ color: '#22c55e' }} /> : <Copy size={12} />}
       </button>
       <div
-        className="min-w-0 max-w-[83%] rounded-2xl px-4 py-2.5 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+        className="max-w-[80%] rounded-[18px] border px-4 py-2.5 leading-relaxed whitespace-pre-wrap break-words"
         style={{
           fontSize: 'var(--chat-font-size, 14px)',
           background: 'var(--surface)',
+          borderColor: 'var(--border)',
           color: 'var(--fg)',
+          boxShadow: 'var(--shadow-sm)',
         }}
       >
         {message.images && message.images.length > 0 && (

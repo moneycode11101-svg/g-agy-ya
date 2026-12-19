@@ -58,26 +58,26 @@ export function buildThemeTokens(cfg: Record<string, unknown>): {
   const bg = String(isDark ? cfg.darkBg ?? '#0f1013' : cfg.lightBg ?? '#ffffff');
   const fg = String(isDark ? cfg.darkFg ?? '#f1f3f7' : cfg.lightFg ?? '#141518');
   const accent = String(isDark ? cfg.darkAccent || '#4C8DFF' : cfg.lightAccent || '#2F75C3');
-  const fontSizePx = typeof cfg.fontSizePx === 'number' ? cfg.fontSizePx : 15;
+  const fontSizePx = typeof cfg.fontSizePx === 'number' ? cfg.fontSizePx : 14;
   const fontFamily = typeof cfg.fontFamily === 'string' ? cfg.fontFamily : 'System UI';
   const fontStack = FONT_STACKS[fontFamily] || FONT_STACKS['System UI'];
 
   const palette: Record<string, string> = isDark
     ? {
-        '--sidebar': '#17181c',
-        '--surface': '#212329',
+        '--sidebar': '#15161a',
+        '--surface': '#1c1e24',
         '--surface-active': 'rgba(255, 255, 255, 0.07)',
-        '--card': '#1b1d22',
+        '--card': '#1a1c22',
         '--border': contrast === 'high' ? '#3b4252' : 'rgba(255, 255, 255, 0.08)',
         '--border-strong': contrast === 'high' ? '#4c566a' : 'rgba(255, 255, 255, 0.14)',
         '--fg-soft': '#c8ced9',
-        '--muted': contrast === 'high' ? '#a7b0c0' : '#a0a6b2',
-        '--placeholder': '#898f9c',
+        '--muted': contrast === 'high' ? '#a7b0c0' : '#8b92a1',
+        '--placeholder': '#5f6878',
         '--ok': '#22c55e',
         '--warn': '#f59e0b',
         '--danger': '#f87171',
         '--shadow-sm': '0 1px 2px rgba(0, 0, 0, 0.25)',
-        '--shadow-composer': '0 3px 12px rgb(0 0 0 / 20%)',
+        '--shadow-composer': '0 4px 18px rgba(0, 0, 0, 0.32)',
         '--shadow-popover': '0 10px 30px rgba(0, 0, 0, 0.45)',
         '--tab-divider': 'rgba(255, 255, 255, 0.09)',
         '--sidebar-row-active': 'rgba(255, 255, 255, 0.10)',
@@ -85,25 +85,25 @@ export function buildThemeTokens(cfg: Record<string, unknown>): {
         '--shadow-tab': '0 1px 2px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.07)',
       }
     : {
-        '--sidebar': bg.toLowerCase() === '#ffffff' ? '#f5f6f8' : `color-mix(in srgb, ${bg} 96%, #0f172a 4%)`,
+        '--sidebar': bg.toLowerCase() === '#ffffff' ? '#f7f7f9' : `color-mix(in srgb, ${bg} 96.5%, #0f172a 3.5%)`,
         '--surface': '#f1f2f5',
         '--surface-active': 'rgba(15, 23, 42, 0.06)',
         '--card': bg,
         '--border': contrast === 'high' ? '#cbd2dc' : 'rgba(15, 23, 42, 0.08)',
         '--border-strong': contrast === 'high' ? '#9aa5b4' : 'rgba(15, 23, 42, 0.14)',
         '--fg-soft': '#3f4450',
-        '--muted': contrast === 'high' ? '#4b5563' : '#646b78',
-        '--placeholder': '#747b87',
+        '--muted': contrast === 'high' ? '#4b5563' : '#717886',
+        '--placeholder': '#9ca3af',
         '--ok': '#16a34a',
         '--warn': '#b45309',
         '--danger': '#b91c1c',
         '--shadow-sm': '0 1px 2px rgba(15, 23, 42, 0.04)',
-        '--shadow-composer': '0 3px 12px rgb(20 30 52 / 5%), 0 1px 3px rgb(20 30 52 / 5%)',
+        '--shadow-composer': '0 2px 12px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04)',
         '--shadow-popover': '0 8px 28px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.06)',
         '--tab-divider': 'rgba(15, 23, 42, 0.10)',
         '--sidebar-row-active': '#ffffff',
-        '--sidebar-row-active-shadow': '0 1px 2px rgb(15 23 42 / 5%), 0 0 0 1px rgb(15 23 42 / 6%)',
-        '--shadow-tab': '0 1px 2px rgb(15 23 42 / 5%), 0 0 0 1px rgb(15 23 42 / 6%)',
+        '--sidebar-row-active-shadow': '0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05)',
+        '--shadow-tab': '0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05)',
       };
 
   return {
@@ -437,15 +437,15 @@ export const themeAppearanceClient: ClientPluginModule = {
       const { cssVars, datasets, fontStack } = buildThemeTokens(cfg);
       const dVars = ctx.ui.setCssVars(cssVars);
       const dData = ctx.ui.setRootDatasets(datasets);
-      const previousFont = typeof document !== 'undefined' ? document.documentElement.style.fontFamily : '';
+      const prevBodyFont = typeof document !== 'undefined' ? document.body.style.fontFamily : '';
       if (typeof document !== 'undefined') {
-        document.documentElement.style.fontFamily = fontStack;
+        document.body.style.fontFamily = fontStack;
       }
       const dFont = ctx.scope.onDispose(() => {
         if (typeof document !== 'undefined') {
-          document.documentElement.style.fontFamily = previousFont;
+          document.body.style.fontFamily = prevBodyFont;
         }
-      }, 'theme-font');
+      }, 'theme-body-font');
       activeThemeDisposers = [dVars, dData, dFont];
     };
 

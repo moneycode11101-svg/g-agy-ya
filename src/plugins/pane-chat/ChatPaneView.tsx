@@ -3,18 +3,11 @@ import { useChatProfiles } from './useChatProfiles';
 import { sessionProfile, supportsProfiles } from '../../shared/chatProfiles';
 import { PI_MODELS } from '../agent-pi/manifest';
 import { FALLBACK_CODEX_MODELS } from '../agent-codex/types';
-import { createPortal } from 'react-dom';
-import { ProviderIcon } from '../../components/ProviderIcon';
-import { chatModeOptions } from './chatModes';
-import { movePopupFocus, useComposerPopup } from './composerPopup';
 import { ChatIdentity } from './ChatIdentity';
-import './chat.css';
 import { PiUsageDialog } from './PiUsageDialog';
 import {
   AlertTriangle,
-  ArrowDown,
   ArrowRight,
-  ArrowUp,
   AtSign,
   Check,
   ChevronDown,
@@ -56,7 +49,7 @@ import {
   type PaneComponentProps,
 } from '../../kernel/client';
 import type { AdminPolicySnapshot } from '../../shared/adminPolicy';
-import type { ChatMessage, SessionMetrics } from '../../shared/types';
+import type { ChatMessage, ChatMode, SessionMetrics } from '../../shared/types';
 import { agentRpc, preservePromptText } from '../../shared/agentProtocol';
 import { fmtKo } from '../../utils/formatKo';
 import { AssistantTurnView, UserMessageBubble } from './AssistantTurnView';
@@ -114,6 +107,21 @@ export const chatDrafts = new Map<string, {
   links: AttachedWebLink[];
   mentions: MentionedConversation[];
 }>();
+
+const MODE_OPTIONS: Array<{ value: ChatMode; label: string; desc: string }> = [
+  { value: 'turbo', label: '터보', desc: '모든 도구 자동 실행' },
+  { value: 'auto', label: '자동', desc: '안전 기준 자동 승인' },
+  { value: 'accept-edits', label: '편집 허용', desc: '파일 편집 자동 허용' },
+  { value: 'plan', label: '계획', desc: '읽기·계획 전용' },
+  { value: 'strict', label: '엄격', desc: '샌드박스 제한 실행' },
+];
+
+const PI_MODES: typeof MODE_OPTIONS = [
+  { value: 'auto', label: '승인 요청', desc: '파일 편집과 셸 실행 전 확인' },
+  { value: 'accept-edits', label: '편집 허용', desc: '셸 실행 전 확인' },
+  { value: 'plan', label: '계획', desc: '읽기와 계획만 허용' },
+  { value: 'strict', label: '읽기 전용', desc: '파일 편집과 셸 실행 차단' },
+];
 
 function translatePermissionOption(opt: { optionId: string; name: string; kind?: string }): string {
   if (opt.optionId.startsWith('video:')) return opt.name;
@@ -174,7 +182,7 @@ export interface ChatPaneViewProps extends PaneComponentProps<ChatTabState> {
   ctx: DeskClientContext<PaneChatConfig>;
 }
 
-export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, updateState, ctx, active, headerActions }) => {
+export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, updateState, ctx, active }) => {
   const state = tab.state;
   const sessionId = state.sessionId;
   const adapterId = state.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
@@ -275,17 +283,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const [pendingSwitch, setPendingSwitch] = useState<{ patch: Partial<ChatTabState>; label: string } | null>(null);
 
   const nearBottom = useRef(true);
-  const [showJump, setShowJump] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const referencePick = useRef<symbol | null>(null);
   React.useLayoutEffect(() => () => { referencePick.current = null; },
     [sessionId, adapterId, profileId, externalSessionId, state.cwd, isRunning]);
   const modelBtnRef = useRef<HTMLButtonElement | null>(null);
-  const addBtnRef = useRef<HTMLButtonElement>(null);
-  const modeBtnRef = useRef<HTMLButtonElement>(null);
-  const { position: addPosition, menuRef: addMenuRef } = useComposerPopup(plusMenuOpen, addBtnRef, 242);
-  const { position: modePosition, menuRef: modeMenuRef } = useComposerPopup(modeMenuOpen, modeBtnRef, 232, 'end');
   const dragDepthRef = useRef(0);
   const isComposingRef = useRef(false);
   const compositionDataRef = useRef('');
@@ -406,16 +409,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     permissionPrompt?.requestId,
   ]);
 
-  // Keep the last reply in view when a split, the inspector or the editor resizes.
-  React.useLayoutEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const observer = new ResizeObserver(() => {
-      if (nearBottom.current) el.scrollTop = el.scrollHeight;
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(160, Math.max(24, ta.scrollHeight))}px`;
+  }, [input]);
 
   useEffect(() => {
     setSlashDismissed(false);
@@ -431,10 +430,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       setPlusMenuOpen(false);
     };
     const escape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClick();
-        (plusMenuOpen ? addBtnRef : modeBtnRef).current?.focus();
-      }
+      if (e.key === 'Escape') { onClick(); textareaRef.current?.focus(); }
     };
     window.addEventListener('click', onClick);
     window.addEventListener('keydown', escape);
@@ -1222,7 +1218,9 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const currentEffortSuffix = !piSelectionMissing && displayedEffort
     ? ` · ${EFFORT_LABELS[displayedEffort] || displayedEffort}`
     : '';
-  const { modes, mode, label: currentModeLabel } = chatModeOptions(adapterId, state.mode);
+  const modes = pi ? PI_MODES : MODE_OPTIONS;
+  const mode = pi && state.mode === 'turbo' ? 'accept-edits' : state.mode;
+  const currentModeLabel = modes.find(m => m.value === mode)?.label || '실행 모드';
   const locked = !!externalSessionId || isRunning || queuedPrompts.length > 0 || messages.length > 0;
   const starting = !locked && adapterAvailable && !errorText;
   const totalGroups = Object.keys(groups).length;
@@ -1238,15 +1236,6 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     state.projectLabel && state.projectLabel !== cwdBaseName
       ? `${state.projectLabel} · ${state.cwd}`
       : state.cwd;
-
-  const identity = adapterAvailable && <ChatIdentity
-    adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
-    accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
-    path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
-    switchAdapter={handleSwitchAdapter} selectProfile={id => {
-      if (!locked && id !== profileId) updateState({ profileId: id, model: 'default', effort: 'default' });
-    }}
-    manage={manageProfiles} pickFolder={() => void handlePickCwd()} />;
 
   const handlePaneContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -1357,7 +1346,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
 
   return (
     <div
-      className={`chat-pane relative flex-1 min-w-0 min-h-0 flex flex-col @container ${starting ? 'chat-start' : ''}`}
+      className={`relative flex-1 min-w-0 min-h-0 flex flex-col @container ${starting ? 'chat-start' : ''}`}
       style={{ background: 'var(--bg)' }}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -1405,22 +1394,23 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
           </div>
         </div>
       )}
-      {!starting && (headerActions ? createPortal(identity, headerActions) : identity)}
-      {profiled && accounts.error && <div className="px-4 py-1 text-xs text-[var(--warn)]" role="alert">
-        {accounts.error} <button type="button" className="underline cursor-pointer" onClick={manageProfiles}>계정 관리</button>
-      </div>}
+      <div className="shrink-0 px-2 @[440px]:px-4 py-1 empty:hidden">
+        {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
+          accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
+          path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
+          switchAdapter={handleSwitchAdapter} selectProfile={id => { if (!locked && id !== profileId) updateState({ profileId: id, model: 'default', effort: 'default' }); }}
+          manage={manageProfiles} pickFolder={() => void handlePickCwd()} />}
+      </div>
       {/* 중앙 채팅 스크롤 영역 */}
       <div
         ref={scrollRef}
         onScroll={({ currentTarget: el }) => {
-          const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-          nearBottom.current = distance < 96;
-          setShowJump(!nearBottom.current);
+          nearBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
         }}
         onClick={handleMarkdownClick}
         className="chat-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden scroll-thin"
       >
-        <div className={`${colMaxWidthClass} chat-transcript mx-auto w-full space-y-6 min-w-0`}>
+        <div className={`${colMaxWidthClass} mx-auto w-full px-6 py-6 space-y-6 min-w-0`}>
           {!adapterAvailable && (
             <div
               className="rounded-2xl border px-4 py-3 flex items-center justify-between gap-3 text-xs"
@@ -1454,10 +1444,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
           )}
 
           {starting ? (
-            <div className="chat-welcome">
-              <h1>어떤 작업을 시작할까요?</h1>
-              {identity}
-            </div>
+            <h1 className="text-center text-[22px] @[460px]:text-[26px] font-semibold tracking-tight">무엇을 작업할까요?</h1>
           ) : (
             messages.map((m) =>
               m.role === 'user' ? (
@@ -1516,12 +1503,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       </div>
 
       {/* 하단 플로팅 영역: 배너 + 동적 위젯 슬롯(chat:above-composer) + 대기 중인 메시지 카드 + 컴포저 */}
-      <div className="relative shrink-0 w-full">
-        {showJump && !starting && <button type="button" className="chat-jump" aria-label="최신 메시지로 이동"
-          onClick={() => scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight })}>
-          <ArrowDown size={16} />
-        </button>}
-        <div className={`${colMaxWidthClass} composer-stack mx-auto w-full space-y-2`}>
+      <div className="shrink-0 w-full">
+        <div className={`${colMaxWidthClass} mx-auto w-full px-2.5 @[440px]:px-5 pb-4 pt-1 space-y-2`}>
           {pendingSwitch && (
             <div
               className="rounded-xl border px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
@@ -2040,8 +2023,14 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
             groupId={groupId} tab={tab} compactError />
           <form
             onSubmit={(e) => void handleSubmit(e)}
-            className="chat-composer"
-            data-drag={!!dragOverlayKind}
+            className="relative rounded-[18px] border px-3 @[440px]:px-4 pt-3.5 pb-2.5 transition-colors"
+            style={{
+              background: 'var(--card)',
+              borderColor: dragOverlayKind ? 'var(--accent)' : 'var(--border-strong)',
+              boxShadow: dragOverlayKind
+                ? '0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent), var(--shadow-composer)'
+                : 'var(--shadow-composer)',
+            }}
           >
             {/* `@` 워크스페이스 파일·폴더 멘션 자동완성 팝오버 */}
             {mentionMenuOpen && (
@@ -2296,13 +2285,13 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   ? '메시지 입력 · ⌘ Enter로 전송'
                   : '메시지 입력 · @ 파일 · / 명령'
               }
-              className="block w-full bg-transparent outline-none resize-none text-[15px] leading-relaxed scroll-thin"
+              className="w-full bg-transparent outline-none resize-none text-[14px] leading-relaxed"
               style={{ color: 'var(--fg)' }}
             />
 
             {/* 컴포저 내부 하단 컨트롤 바 */}
-            <div className="composer-actions flex items-end justify-between gap-1 min-w-0">
-              <div className="flex items-center gap-1 min-w-0 flex-1 relative">
+            <div className="mt-2 flex items-end justify-between gap-2 text-[12.5px] min-w-0">
+              <div className="flex items-center flex-wrap gap-x-1 gap-y-1.5 min-w-0 flex-1 relative">
                 {/* + 컨텍스트 추가 메뉴 (순정 Antigravity 동일 구성) */}
                 <div className="relative shrink-0">
                   <button
@@ -2313,18 +2302,27 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                       setModeMenuOpen(false);
                       setPlusMenuOpen((v) => !v);
                     }}
-                    ref={addBtnRef}
-                    className="composer-add shrink-0"
-                    aria-expanded={plusMenuOpen}
+                    className="p-1.5 rounded-full hover:bg-[var(--surface)] cursor-pointer transition-colors shrink-0"
+                    style={{ color: 'var(--muted)' }}
                     title="컨텍스트 추가"
                     aria-label="컨텍스트 추가"
                   >
-                    <Plus size={18} />
+                    <Plus size={16} />
                   </button>
 
-                  {addPosition && createPortal(
-                    <div ref={addMenuRef} role="group" aria-label="컨텍스트 추가" className="composer-menu scroll-thin"
-                      onClick={e => e.stopPropagation()} onKeyDown={movePopupFocus} style={addPosition}>
+                  {plusMenuOpen && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute bottom-full left-0 mb-2 w-56 max-h-[40vh] overflow-y-auto scroll-thin rounded-2xl border p-1.5 z-50 space-y-0.5"
+                      style={{
+                        background: 'var(--card)',
+                        borderColor: 'var(--border)',
+                        boxShadow: 'var(--shadow-popover)',
+                      }}
+                    >
+                      <div className="px-2.5 py-1 text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
+                        컨텍스트 추가
+                      </div>
                       <button
                         type="button"
                         onClick={() => void handlePickFiles()}
@@ -2398,7 +2396,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                           {workspaceChipLabel}
                         </span>
                       </button>
-                    </div>, document.body
+                    </div>
                   )}
                 </div>
 
@@ -2422,14 +2420,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                         return next;
                       });
                     }}
-                    className="composer-picker"
-                    aria-expanded={modelMenuOpen}
-                    title={state.model}
+                    className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors text-[12.5px] font-medium max-w-full min-w-0"
+                    style={{ color: 'var(--fg-soft)' }}
                   >
-                    {!starting && <ProviderIcon adapterId={adapterId} size={15} tone="brand" />}
                     <span className="truncate min-w-0">
                       {currentModelLabel}
-                      <span className="text-[var(--muted)]">{currentEffortSuffix}</span>
+                      {currentEffortSuffix}
                     </span>
                     <ChevronDown size={13} className="shrink-0" style={{ color: 'var(--muted)' }} />
                   </button>
@@ -2491,20 +2487,25 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                       setPlusMenuOpen(false);
                       setModeMenuOpen((v) => !v);
                     }}
-                    ref={modeBtnRef}
-                    className="composer-picker composer-mode"
-                    aria-expanded={modeMenuOpen}
-                    aria-label={`실행 모드 · ${currentModeLabel}`}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-[var(--surface)] cursor-pointer text-[12.5px]"
+                    style={{ color: 'var(--muted)' }}
                     title={`실행 모드: ${currentModeLabel}`}
                   >
-                    <Shield size={14} />
+                    <Shield size={12} />
                     <span className="hidden @[520px]:inline">{currentModeLabel}</span>
                     <ChevronDown size={12} />
                   </button>
 
-                  {modePosition && createPortal(
-                    <div ref={modeMenuRef} role="group" aria-label="실행 모드" className="composer-menu scroll-thin"
-                      onClick={e => e.stopPropagation()} onKeyDown={movePopupFocus} style={modePosition}>
+                  {modeMenuOpen && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute bottom-full right-0 mb-2 w-48 max-h-[40vh] overflow-y-auto scroll-thin rounded-xl border p-1.5 z-50 space-y-0.5"
+                      style={{
+                        background: 'var(--card)',
+                        borderColor: 'var(--border)',
+                        boxShadow: 'var(--shadow-popover)',
+                      }}
+                    >
                       {modes.map((m) => (
                         <button
                           key={m.value}
@@ -2513,19 +2514,22 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                             updateState({ mode: m.value });
                             setModeMenuOpen(false);
                           }}
-                          aria-pressed={mode === m.value}
-                          className="w-full text-left px-2.5 py-1.5 text-[13px] cursor-pointer flex items-center justify-between gap-2"
+                          className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs cursor-pointer hover:bg-[var(--surface)] flex items-center justify-between gap-2"
+                          style={{
+                            background: mode === m.value ? 'var(--surface-active)' : undefined,
+                            fontWeight: mode === m.value ? 600 : 400,
+                          }}
                         >
                           <div>
                             <div>{m.label}</div>
-                            <div className="text-[12px] font-normal text-[var(--muted)]">
+                            <div className="text-[10.5px] font-normal" style={{ color: 'var(--muted)' }}>
                               {m.desc}
                             </div>
                           </div>
                           {mode === m.value && <Check size={12} className="shrink-0" />}
                         </button>
                       ))}
-                    </div>, document.body
+                    </div>
                   )}
                 </div>
 
@@ -2541,7 +2545,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                       e.preventDefault();
                     }}
                     onClick={() => void cancelTurn(sessionId)}
-                    className="size-8 rounded-full flex items-center justify-center cursor-pointer transition-opacity hover:opacity-85"
+                    className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-opacity hover:opacity-85"
                     style={{ background: 'var(--surface)' }}
                     title="응답 중지 (⌃C)"
                     aria-label="응답 중지 (⌃C)"
@@ -2580,11 +2584,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     <button
                       type="submit"
                       disabled={!hasDraftContent || !adapterAvailable}
-                      className="composer-send"
+                      className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-all disabled:opacity-35 hover:opacity-90"
+                      style={{ background: 'var(--accent)', color: '#fff' }}
                       title={submitTitle}
                       aria-label={submitAria}
                     >
-                      <ArrowUp size={18} strokeWidth={2.25} />
+                      <ArrowRight size={15} strokeWidth={2.2} />
                     </button>
                   );
                 })()}

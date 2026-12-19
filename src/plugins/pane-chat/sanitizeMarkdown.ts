@@ -409,44 +409,5 @@ export function renderSanitizedMarkdown(
     if (safeChild) container.appendChild(safeChild);
   }
 
-  // These controls are generated only after the source markup has been sanitized.
-  for (const block of container.querySelectorAll('pre, table')) {
-    const wrapper = outDoc.createElement('div');
-    const code = block.matches('pre');
-    wrapper.className = code ? 'md-code' : 'md-table scroll-thin';
-    block.replaceWith(wrapper);
-    wrapper.append(block);
-    if (code) {
-      block.className += ' scroll-thin';
-      const button = outDoc.createElement('button');
-      button.type = 'button';
-      button.className = 'md-code-copy';
-      button.setAttribute('aria-label', '코드 복사');
-      wrapper.append(button);
-    }
-  }
   return container.innerHTML;
-}
-
-/** Event delegation for both the transcript and the Markdown file preview. */
-export function copyMarkdownCode(target: Element): boolean {
-  const button = target.closest<HTMLButtonElement>('button.md-code-copy');
-  if (!button) return false;
-  const text = button.previousElementSibling?.textContent;
-  if (!text || button.disabled) return true;
-  button.disabled = true;
-  const feedback = (label: string) => {
-    button.textContent = label;
-    button.setAttribute('aria-label', label);
-    setTimeout(() => {
-      button.textContent = '';
-      button.disabled = false;
-      button.setAttribute('aria-label', '코드 복사');
-    }, 1500);
-  };
-  if (!navigator.clipboard) feedback('복사 실패');
-  else void navigator.clipboard.writeText(text.replace(/\n$/, '')).then(
-    () => feedback('복사됨'), () => feedback('복사 실패'),
-  );
-  return true;
 }

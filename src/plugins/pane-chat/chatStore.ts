@@ -96,7 +96,6 @@ export interface QueuedPromptItem {
 
 export interface ChatTabState extends Record<string, unknown> {
   contextOpen?: boolean;
-  contextWidth?: number;
   profileId?: string;
   sessionId: string;
   adapterId: string;

@@ -1957,23 +1957,72 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const brakeOpen = snapshot != null && snapshot.brakeState !== 'closed';
       const busy = active > 0 || queued > 0;
 
-      const label = brakeOpen ? '브레이크' : cooldownCount ? '쿨다운 ' + cooldownCount
-        : busy ? '워커 ' + (active + queued) : !isEnabled ? '꺼짐' : ORCHESTRATION_MODE_META[mode].label;
-      const description = '멀티모델 협업 · ' + label + (moonshotBoost ? ' · 문샷 부스트' : '');
-      const signal = brakeOpen ? 'var(--sig-red)' : cooldownCount || moonshotBoost ? 'var(--sig-amber)' :
-        busy ? 'var(--accent)' : isEnabled && mode !== 'solo' && snapshot?.mcpListening ? 'var(--sig-green)' : null;
       return (
         <button
           type="button"
           data-orchestrator-sidebar-entry="true"
           onClick={() => openOrchestratorPane({ splitIfMissing: false })}
-          className="desk-icon-button relative"
-          data-active={isFocused}
-          aria-label={description}
-          title={description + ' (⌘⇧O)'}
+          className="desk-nav-row justify-between"
+          style={{
+            background: isFocused ? 'var(--surface-active)' : undefined,
+            color: isFocused ? 'var(--fg)' : 'var(--fg-soft)',
+            fontWeight: isFocused ? 600 : 500,
+          }}
+          title="멀티모델 협업 단독 페이지 열기 (⌘⇧O)"
         >
-          <Network size={16} />
-          {signal && <span className="desk-status-dot" style={{ background: signal }} />}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Network
+              size={15}
+              style={{
+                color: brakeOpen
+                  ? 'var(--sig-red)'
+                  : cooldownCount > 0
+                    ? 'var(--sig-amber)'
+                    : busy
+                      ? 'var(--accent)'
+                      : 'var(--fg-soft)',
+              }}
+              className="shrink-0"
+            />
+            <div className="truncate">멀티모델 협업</div>
+          </div>
+          <span className="flex items-center gap-1 shrink-0">
+            {brakeOpen ? (
+              <span className="text-[10.5px] font-semibold" style={{ color: 'var(--sig-red)' }}>
+                브레이크
+              </span>
+            ) : cooldownCount > 0 ? (
+              <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--sig-amber)' }}>
+                쿨다운 {cooldownCount}
+              </span>
+            ) : busy ? (
+              <>
+                <span
+                  className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
+                  style={{ background: 'var(--accent)' }}
+                />
+                <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--accent)' }}>
+                  워커 {active + queued}
+                </span>
+              </>
+            ) : (
+              <>
+                <span
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{
+                    background: isEnabled && mode !== 'solo' && snapshot?.mcpListening
+                      ? 'var(--sig-green)'
+                      : 'var(--muted)',
+                    opacity: isEnabled ? 0.9 : 0.45,
+                  }}
+                />
+                <span className="text-[10.5px] font-medium" style={{ color: 'var(--muted)' }}>
+                  {isEnabled ? ORCHESTRATION_MODE_META[mode].label : '꺼짐'}
+                </span>
+                {moonshotBoost && <Sparkles size={10} style={{ color: 'var(--sig-amber)' }} className="shrink-0" />}
+              </>
+            )}
+          </span>
         </button>
       );
     };
@@ -2058,7 +2107,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
     ctx.slots.register('sidebar.section', {
       id: 'orchestrator-nav',
-      zone: 'footer',
+      zone: 'top',
       order: 20,
       Component: SidebarOrchestratorEntryButton,
     });
