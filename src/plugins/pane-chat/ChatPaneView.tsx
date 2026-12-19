@@ -2012,11 +2012,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
               else ctx.ui.toast('입력 중인 명령을 정리한 뒤 다시 시도하세요.', 'warn');
             }} />}
 
-          <SlotOutlet slotId="pane.widget" targetPaneType="chat" anchor={PANE_WIDGET_ANCHORS.CHAT_COMPOSER_STATUS}
-            groupId={groupId} tab={tab} compactError />
-          <form
-            onSubmit={(e) => void handleSubmit(e)}
-            className="relative rounded-[18px] border px-3 @[440px]:px-4 pt-3.5 pb-2.5 transition-colors"
+          <div
+            className="rounded-[18px] border transition-colors"
             style={{
               background: 'var(--card)',
               borderColor: dragOverlayKind ? 'var(--accent)' : 'var(--border-strong)',
@@ -2025,6 +2022,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                 : 'var(--shadow-composer)',
             }}
           >
+            <SlotOutlet slotId="pane.widget" targetPaneType="chat" anchor={PANE_WIDGET_ANCHORS.CHAT_COMPOSER_STATUS}
+              groupId={groupId} tab={tab} compactError />
+            <form
+              onSubmit={(e) => void handleSubmit(e)}
+              className="relative px-3 @[440px]:px-4 pt-3.5 pb-2.5"
+            >
             {/* `@` 워크스페이스 파일·폴더 멘션 자동완성 팝오버 */}
             {mentionMenuOpen && (
               <div
@@ -2588,7 +2591,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                 })()}
               </div>
             </div>
-          </form>
+            </form>
+          </div>
           {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
             accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
             path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}

@@ -83,8 +83,8 @@ function TokenBand({ data, label, accent }: {
   });
   const speed = metrics?.tokPerSec ?? (elapsed > 0 && metrics?.lastTurnOutput
     ? metrics.lastTurnOutput * 1000 / elapsed : null);
-  const cell = 'flex flex-col gap-px min-w-0 px-2 @[340px]:px-3 even:border-l @[580px]:[&:nth-child(3)]:border-l border-[var(--border)]';
-  const value = 'text-[17px] font-semibold leading-[21px] text-[var(--fg)]';
+  const cell = 'flex flex-col gap-px min-w-0 px-3 @[440px]:px-4 even:border-l @[580px]:[&:nth-child(3)]:border-l border-[var(--border)] [&>:first-child]:font-medium [&>:first-child]:text-[var(--fg-soft)]';
+  const value = 'text-[16px] font-semibold leading-[21px] text-[var(--fg)]';
   return (
     <span className="grid grid-cols-2 @[580px]:grid-cols-[1.18fr_1.08fr_1fr_1.19fr] gap-y-2 py-2 leading-[14px]">
       <span className={cell}>
@@ -112,7 +112,7 @@ function TokenBand({ data, label, accent }: {
       <span className={cell}>
         <span>이 채팅 누적</span>
         <strong className={value}>{fmtKo(metrics?.sessionCumulative)}</strong>
-        <span className="mt-auto">캐시 적중률 {metrics?.invocations ? metrics.overallCacheHitPct + '%' : '—'}</span>
+        <span className="mt-auto">누적 적중률 {metrics?.invocations ? metrics.overallCacheHitPct + '%' : '—'}</span>
       </span>
       <span className={cell + " justify-between"}>
         {rows.length ? <>
@@ -179,8 +179,8 @@ export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
         el.style.bottom = below ? 'auto' : innerHeight - top + 8 + 'px';
         el.style.maxHeight = Math.max(120, Math.max(top, innerHeight - bottom) - 20) + 'px';
       }}
-      className={compact ? "flex items-center w-full min-w-0 gap-2 px-2 py-1.5 rounded-lg text-[11.5px] text-[var(--muted)] cursor-pointer hover:bg-[var(--surface)] num"
-        : "@container block w-full rounded-xl mb-1.5 bg-[var(--surface)] transition-colors hover:bg-[var(--surface-active)] text-left text-[11px] text-[var(--muted)] cursor-pointer num"}>
+      className={compact ? "flex items-center w-full min-w-0 gap-2 px-3 @[440px]:px-4 py-2 rounded-t-[17px] border-b border-[var(--border)] text-[11.5px] text-[var(--muted)] cursor-pointer hover:bg-[var(--surface)] num"
+        : "@container block w-full rounded-t-[17px] border-b border-[var(--border)] transition-colors hover:bg-[var(--surface)] text-left text-[11px] text-[var(--muted)] cursor-pointer num"}>
       {compact ? <>
         <span className="shrink-0 font-medium text-[var(--fg-soft)]">토큰</span>
         <span className="relative flex-1 h-1.5 rounded-full bg-[var(--surface-active)] overflow-hidden" aria-hidden>
