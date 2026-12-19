@@ -185,15 +185,6 @@ summary:focus:not(:focus-visible) {
   background: transparent;
 }
 
-/* 분할 시 세션 패널이 본문 위에 겹쳐도 탭 조작 영역은 가리지 않는다. */
-.desk-pane-group { --session-overlay-width: 20.75rem; }
-
-@container session (width < 35rem) {
-  .desk-pane-main:has(+ .desk-session-panel) > .desk-tab-bar {
-    margin-inline-end: min(100%, var(--session-overlay-width));
-  }
-}
-
 .desk-tab-bar {
   background: var(--bg);
   box-shadow: inset 0 -1px var(--border);

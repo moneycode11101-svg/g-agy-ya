@@ -218,6 +218,7 @@ export interface PersistedLayoutWorkspace {
   groups: Record<string, PaneGroupRecord>;
   focusedGroupId: string;
   sidebarOpen: boolean;
+  rightSidebarOpen?: boolean;
 }
 
 // ============================================================================

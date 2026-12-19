@@ -3,7 +3,7 @@ import { useProfileLabel, watchProfiles } from './useChatProfiles';
 import { registerAccountSetup } from './AccountSetup';
 import { sessionProfile, supportsProfiles } from '../../shared/chatProfiles';
 import { ProviderIcon, getProviderBrandMeta } from '../../components/ProviderIcon';
-import { MessageSquare, PanelRight } from 'lucide-react';
+import { MessageSquare } from 'lucide-react';
 import {
   BUILTIN_PLUGIN_IDS,
   useLayoutStore,
@@ -198,7 +198,6 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
       : typeof savedOrchPref?.moonshotBoost === 'boolean';
 
   return {
-    ...(raw.contextOpen === true && { contextOpen: true }),
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : uid('sess'),
     adapterId,
     ...(supportsProfiles(adapterId) && { profileId }),
@@ -346,20 +345,6 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         useChatSessionStore.getState().sendPrompt(groupId, tabId, state, prompt),
     });
 
-    ctx.slots.register('pane.header.action', {
-      id: 'chat-session-context', targetPaneTypes: ['chat'], order: 90,
-      Component: ({ groupId, activeTab }) => {
-        if (activeTab?.paneType !== 'chat') return null;
-        if (activeTab.state?.contextOpen) return null;
-        const label = '세션 맥락 열기';
-        return <button type="button" aria-expanded={false} title={label} aria-label={label}
-          className="inline-flex items-center justify-center size-7 rounded-lg cursor-pointer transition-colors text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] aria-expanded:text-[var(--accent)] aria-expanded:bg-[var(--surface-active)]"
-          onClick={() => useLayoutStore.getState().updateTabState(groupId, activeTab.id, { contextOpen: true })}>
-          <PanelRight size={15} />
-        </button>;
-      },
-    });
-
     const BoundChatPane: React.FC<PaneComponentProps<ChatTabState>> = (props) => (
       <ChatPaneView {...props} ctx={ctx} />
     );
@@ -493,14 +478,13 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
       TabIcon: ChatTabIcon,
       TabBadge: ChatTabBadge,
       Component: BoundChatPane,
-      SidePanel: ({ tab, groupId, top }) => {
+      SidePanel: ({ tab, top }) => {
         const state = tab.state;
-        const messages = useChatSessionStore(s => state.contextOpen ? s.messagesBySession[state.sessionId] : undefined);
-        if (!state.contextOpen) return null;
+        const messages = useChatSessionStore(s => s.messagesBySession[state.sessionId]);
         return <React.Suspense fallback={null}>
           <SessionContext key={JSON.stringify([state.sessionId, state.adapterId, state.externalSessionId, state.profileId, state.cwd])}
             top={top} ctx={ctx} state={state} messages={messages ?? []}
-            close={() => useLayoutStore.getState().updateTabState(groupId, tab.id, { contextOpen: false })} />
+            close={() => useLayoutStore.getState().setRightSidebarOpen(false)} />
         </React.Suspense>;
       },
     });

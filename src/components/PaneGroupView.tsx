@@ -71,6 +71,7 @@ function readTheme() {
 
 export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, top, start, end }) => {
   const sidebarOpen = useLayoutStore((s) => s.sidebarOpen);
+  const rightSidebarOpen = useLayoutStore((s) => s.rightSidebarOpen);
   const layout = useLayoutStore((s) => s.layout);
   const groups = useLayoutStore((s) => s.groups);
   const setFocusedGroup = useLayoutStore((s) => s.setFocusedGroup);
@@ -121,7 +122,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
   const activeTab = group.tabs.find((t) => t.id === group.activeTabId) || group.tabs[0];
-  const SidePanel = activeTab && paneTypesMap[activeTab.paneType]?.SidePanel;
   const activeTabIndex = group.tabs.findIndex((t) => t.id === activeTab?.id);
   const unpinnedCount = group.tabs.filter((tab) => !tab.pinned).length;
   const otherCount = group.tabs.filter((tab) => !tab.pinned && tab.id !== group.activeTabId).length;
@@ -214,7 +214,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', closePicker);
     };
-  }, [picker, newTabOpen, showAllTabs, sidebarOpen, layout]);
+  }, [picker, newTabOpen, showAllTabs, sidebarOpen, rightSidebarOpen, layout]);
 
   useEffect(() => {
     if (!draggedTab) {
@@ -535,7 +535,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   return (
     <div
       onMouseDown={() => setFocusedGroup(group.id)}
-      className="desk-pane-group flex-1 min-w-0 min-h-0 flex relative overflow-hidden @container/session"
+      className="desk-pane-group flex-1 min-w-0 min-h-0 flex relative overflow-hidden"
       style={{
         background: 'var(--bg)',
         boxShadow:
@@ -993,11 +993,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
         )}
       </div>
       </div>
-      {SidePanel && activeTab && (
-        <PluginErrorBoundary key={activeTab.id} pluginId={activeTab.ownerPluginId} slotId="pane.type" compact>
-          <SidePanel groupId={group.id} tab={activeTab} top={top} />
-        </PluginErrorBoundary>
-      )}
     </div>
   );
 };

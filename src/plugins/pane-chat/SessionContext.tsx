@@ -73,11 +73,11 @@ function Assets({ items }: { items: RuntimeContextAsset[] }) {
 
 type Props = { ctx: ChatPaneViewProps['ctx']; state: ChatTabState; messages: ChatMessage[]; close: () => void };
 
-export default function SessionContext({ close, top, ...props }: Props & { top?: boolean }) {
+export default function SessionContext({ close, ...props }: Props & { top?: boolean }) {
   const [revision, refresh] = useState(0);
-  return <aside aria-label="세션 맥락" className="desk-session-panel absolute right-0 inset-y-0 z-30 w-[min(100%,var(--session-overlay-width))] @[560px]/session:relative @[560px]/session:z-auto @[560px]/session:w-[30%] @[560px]/session:min-w-[272px] @[900px]/session:min-w-[304px] max-w-[380px] shrink-0 flex flex-col border-l border-[var(--border)] bg-[var(--sidebar)] text-[var(--fg)] text-[13px]"
+  return <aside aria-label="세션 맥락" className="w-[clamp(276px,24vw,356px)] shrink-0 h-full min-h-0 flex flex-col border-l border-[var(--border)] bg-[var(--sidebar)] text-[var(--fg)] text-[13px]"
     onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
-    <header className={`flex items-center gap-1 pl-3.5 pr-2 shrink-0 border-b border-[var(--border)] bg-[var(--bg)] ${top ? 'h-11 app-drag' : 'h-9'}`}>
+    <header className="h-11 app-drag flex items-center gap-1 pl-3.5 pr-2 shrink-0 border-b border-[var(--border)] bg-[var(--bg)]">
       <GitBranch size={14} className="text-[var(--accent)] shrink-0" />
       <h3 className="text-[13px] font-semibold tracking-[-0.01em] ml-1 mr-auto">세션 맥락</h3>
       <button type="button" className={action} title="세션 맥락 새로고침" aria-label="세션 맥락 새로고침"
