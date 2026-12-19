@@ -77,12 +77,11 @@ export function buildThemeTokens(cfg: Record<string, unknown>): {
         '--warn': '#f59e0b',
         '--danger': '#f87171',
         '--shadow-sm': '0 1px 2px rgba(0, 0, 0, 0.25)',
-        '--shadow-composer': '0 4px 18px rgba(0, 0, 0, 0.32)',
-        '--shadow-popover': '0 10px 30px rgba(0, 0, 0, 0.45)',
-        '--tab-divider': 'rgba(255, 255, 255, 0.09)',
+        '--shadow-md': '0 6px 18px rgba(0, 0, 0, 0.36)',
+        '--shadow-composer': '0 6px 24px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.24)',
+        '--shadow-popover': '0 12px 32px rgba(0, 0, 0, 0.48)',
         '--sidebar-row-active': 'rgba(255, 255, 255, 0.10)',
-        '--sidebar-row-active-shadow': 'inset 0 0 0 1px rgba(255, 255, 255, 0.06)',
-        '--shadow-tab': '0 1px 2px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.07)',
+        '--sidebar-row-active-shadow': 'inset 0 0 0 1px rgba(255, 255, 255, 0.08)',
       }
     : {
         '--sidebar': bg.toLowerCase() === '#ffffff' ? '#f7f7f9' : `color-mix(in srgb, ${bg} 96.5%, #0f172a 3.5%)`,
@@ -98,12 +97,11 @@ export function buildThemeTokens(cfg: Record<string, unknown>): {
         '--warn': '#b45309',
         '--danger': '#b91c1c',
         '--shadow-sm': '0 1px 2px rgba(15, 23, 42, 0.04)',
-        '--shadow-composer': '0 2px 12px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04)',
-        '--shadow-popover': '0 8px 28px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.06)',
-        '--tab-divider': 'rgba(15, 23, 42, 0.10)',
+        '--shadow-md': '0 4px 14px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04)',
+        '--shadow-composer': '0 4px 20px -2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04)',
+        '--shadow-popover': '0 10px 30px rgba(15, 23, 42, 0.11), 0 2px 6px rgba(15, 23, 42, 0.06)',
         '--sidebar-row-active': '#ffffff',
-        '--sidebar-row-active-shadow': '0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05)',
-        '--shadow-tab': '0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05)',
+        '--sidebar-row-active-shadow': '0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.06)',
       };
 
   return {
@@ -502,12 +500,12 @@ export const themeAppearanceClient: ClientPluginModule = {
         <button
           type="button"
           onClick={() => useDynamicSettingsModalStore.getState().openModal()}
-          className="shrink-0 h-[26px] w-[26px] inline-flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--fg)]"
+          className="shrink-0 size-7 inline-flex items-center justify-center rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--fg)]"
           style={{ color: 'var(--muted)' }}
           title="설정 (⌘,)"
           aria-label="설정"
         >
-          <Settings size={16} />
+          <Settings size={15} />
         </button>
       ),
     });

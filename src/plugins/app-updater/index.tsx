@@ -9,6 +9,7 @@ import {
   ExternalLink,
   GitCommitHorizontal,
   Loader2,
+  MoreVertical,
   RefreshCw,
   X,
 } from 'lucide-react';
@@ -33,7 +34,6 @@ import {
 interface AppUpdaterUiStore {
   snapshot: AppUpdaterStateSnapshot | null;
   popoverOpen: boolean;
-  failure?: string;
   setSnapshot: (snap: AppUpdaterStateSnapshot) => void;
   setPopoverOpen: (open: boolean) => void;
   togglePopover: () => void;
@@ -42,46 +42,40 @@ interface AppUpdaterUiStore {
 const useAppUpdaterStore = create<AppUpdaterUiStore>((set) => ({
   snapshot: null,
   popoverOpen: false,
-  setSnapshot: (snapshot) => set({ snapshot, failure: undefined }),
+  setSnapshot: (snapshot) => set({ snapshot }),
   setPopoverOpen: (popoverOpen) => set({ popoverOpen }),
   togglePopover: () => set((s) => ({ popoverOpen: !s.popoverOpen })),
 }));
 
-function failed(message = '업데이트 서비스에 연결할 수 없습니다. 다시 확인하세요.') {
-  useAppUpdaterStore.setState({ failure: message, popoverOpen: true });
-}
-
-async function invokeCheck(manual = true) {
+async function invokeCheck(manual = true): Promise<void> {
   const bridge = getDeskKernelBridge();
-  if (!bridge) return failed();
+  if (!bridge) return;
   try {
     const snap = await bridge.rpc.invoke<AppUpdaterStateSnapshot>(APP_UPDATER_RPC.CHECK, { manual });
     if (snap) useAppUpdaterStore.getState().setSnapshot(snap);
-  } catch { failed(); }
+  } catch {
+    // host handles error state
+  }
 }
 
-async function invokeApply(snapshot: AppUpdaterStateSnapshot) {
+async function invokeApply(autoRelaunch = false): Promise<void> {
   const bridge = getDeskKernelBridge();
-  if (!bridge) return failed();
-  if (snapshot.canMerge && !window.confirm(
-    '로컬 커밋 ' + snapshot.localOnlyCount + '개를 보존하고 ' + snapshot.remoteSha + ' 패치를 병합할까요? 원격으로 전송하지 않습니다.'
-  )) return;
+  if (!bridge) return;
   try {
-    const result = await bridge.rpc.invoke<{ ok: boolean; error?: string }>(APP_UPDATER_RPC.APPLY, {
-      expectedKey: snapshot.updateKey, confirmedMerge: !!snapshot.canMerge,
-    });
-    if (!result.ok && useAppUpdaterStore.getState().snapshot?.status !== 'error') failed(result.error);
-  } catch { failed(); }
+    await bridge.rpc.invoke<{ ok: boolean; error?: string }>(APP_UPDATER_RPC.APPLY, { autoRelaunch });
+  } catch {
+    // host handles error state
+  }
 }
 
-async function invokeRelaunch() {
+async function invokeRelaunch(): Promise<void> {
   const bridge = getDeskKernelBridge();
-  if (!bridge) return failed();
-  if (!window.confirm('제제이야를 지금 다시 시작할까요? 실행 중인 작업, 대기열과 저장하지 않은 초안은 종료됩니다.')) return;
+  if (!bridge) return;
   try {
-    const result = await bridge.rpc.invoke<{ ok: boolean }>(APP_UPDATER_RPC.RELAUNCH);
-    if (!result.ok) failed('빌드 상태가 바뀌었습니다. 다시 확인하세요.');
-  } catch { failed(); }
+    await bridge.rpc.invoke(APP_UPDATER_RPC.RELAUNCH);
+  } catch {
+    // ignore
+  }
 }
 
 async function invokeDismiss(): Promise<void> {
@@ -108,7 +102,6 @@ async function invokeOpenExternal(url?: string): Promise<void> {
 
 const TitlebarUpdateControl: React.FC = () => {
   const snap = useAppUpdaterStore((s) => s.snapshot);
-  const failure = useAppUpdaterStore((s) => s.failure);
   const open = useAppUpdaterStore((s) => s.popoverOpen);
   const setOpen = useAppUpdaterStore((s) => s.setPopoverOpen);
   const toggleOpen = useAppUpdaterStore((s) => s.togglePopover);
@@ -126,7 +119,17 @@ const TitlebarUpdateControl: React.FC = () => {
   const isUpdateAvailable = snap?.status === 'update-available';
   const isChecking = snap?.status === 'checking';
 
+  const hasVisibleReady = isReadyToRestart && !isDismissed;
   const reason = manualUpdateReason(snap);
+  const hasVisibleUpdate = isUpdateAvailable && !isDismissed && !reason;
+  const showUpdatePill = isUpdating || hasVisibleReady || hasVisibleUpdate;
+  const hasDismissedPatch = isDismissed && (isReadyToRestart || isUpdateAvailable);
+
+  const canOneClickApplyAndRestart = Boolean(
+    isUpdateAvailable &&
+      snap?.mode === 'git' &&
+      !reason
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -164,31 +167,112 @@ const TitlebarUpdateControl: React.FC = () => {
     }
   };
 
-  if (!isUpdating && !open && (isDismissed || !(isReadyToRestart || isUpdateAvailable || snap?.status === 'error'))) return null;
-  const label = isUpdating ? '준비 중' : isReadyToRestart ? '다시 시작' :
-    reason || snap?.status === 'error' ? '업데이트 확인' : '새 패치';
+  const handlePillClick = () => {
+    if (isUpdating) {
+      toggleOpen();
+      return;
+    }
+    if (isReadyToRestart) {
+      void invokeRelaunch();
+      return;
+    }
+    if (canOneClickApplyAndRestart) {
+      void invokeApply(true);
+      return;
+    }
+    setOpen(true);
+  };
+
+  const pillLabel = isUpdating
+    ? snap?.applyStage === 'restarting'
+      ? '다시 시작하는 중…'
+      : snap?.applyStage === 'building'
+        ? '빌드 중…'
+        : '업데이트 중…'
+    : isReadyToRestart || canOneClickApplyAndRestart
+      ? '다시 시작하여 업데이트'
+      : '업데이트 확인';
+
+  const pillTitle = isUpdating
+    ? snap?.progressText || '업데이트를 적용하는 중입니다'
+    : isReadyToRestart
+      ? snap?.updateSource === 'local-build'
+        ? '새 로컬 빌드가 준비되었습니다 — 클릭해서 바로 재시작'
+        : '업데이트 빌드 완료 — 클릭해서 바로 재시작'
+      : canOneClickApplyAndRestart
+        ? snap?.updateSource === 'local-commit'
+          ? `로컬 커밋 ${snap.aheadCount}건 빌드 후 바로 재시작`
+          : `새 패치 ${snap?.aheadCount || 1}건 적용 후 바로 재시작`
+        : '업데이트 상세 확인';
+
+  if (!showUpdatePill && !open && (!reason || isDismissed)) return null;
 
   return (
     <>
-      <div ref={anchorWrapRef} className="inline-flex items-center app-no-drag shrink-0">
-        <button type="button" onClick={handleTogglePopover} aria-expanded={open} aria-label="앱 업데이트 확인"
-          className="flex items-center px-2 h-7 gap-1.5 text-[11.5px] rounded-md cursor-pointer hover:bg-[var(--surface-active)]"
-          style={{ color: reason || snap?.status === 'error' ? 'var(--warn)' : 'var(--accent)' }}
-          title={reason || snap?.progressText || '제제이야 업데이트'}>
-          {isChecking || isUpdating ? <Loader2 size={14} className="animate-spin" /> : <ArrowUpCircle size={15} />}
-          <span className="hidden lg:block">{label}</span>
-        </button>
+      <div ref={anchorWrapRef} className="inline-flex items-center gap-0.5 app-no-drag shrink-0">
+        {showUpdatePill ? (
+          <>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={handlePillClick}
+              className="h-7 app-no-drag px-3 rounded-full inline-flex items-center gap-1.5 text-[12px] font-semibold cursor-pointer transition-all hover:brightness-95 active:scale-[0.98] whitespace-nowrap shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/45"
+              style={{
+                background: 'var(--accent)',
+                color: '#ffffff',
+                boxShadow: '0 1px 2px rgba(15, 23, 42, 0.14)',
+              }}
+              title={pillTitle}
+            >
+              {isUpdating && <Loader2 size={12} className="animate-spin shrink-0" />}
+              <span>{pillLabel}</span>
+              {!isUpdating && <ArrowRight size={13} strokeWidth={2.3} className="shrink-0" />}
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={handleTogglePopover}
+              className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/45"
+              style={{ color: open ? 'var(--fg)' : 'var(--muted)' }}
+              title="업데이트 상세 · 변경 내역 보기"
+              aria-label="업데이트 상세 보기"
+            >
+              <MoreVertical size={14} />
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={handleTogglePopover}
+            className="relative h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/45"
+            style={{ color: open ? 'var(--fg)' : 'var(--muted)' }}
+            title={reason || (hasDismissedPatch ? '대기 중인 업데이트가 있습니다' : '앱 업데이트 확인')}
+            aria-label="앱 업데이트 확인"
+          >
+            {isChecking ? (
+              <Loader2 size={14} className="animate-spin shrink-0" />
+            ) : (
+              <ArrowUpCircle size={14.5} className="shrink-0" />
+            )}
+            {hasDismissedPatch && (
+              <span
+                className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"
+                style={{ background: 'var(--accent)' }}
+              />
+            )}
+          </button>
+        )}
       </div>
 
       {open &&
         createPortal(
           <div
             ref={popoverRef}
-            role="dialog" aria-label="제제이야 업데이트"
-            className="fixed z-[95] app-no-drag w-[390px] max-w-[calc(100vw-24px)] rounded-xl border overflow-auto scroll-thin text-[12px]"
+            className="fixed z-[95] w-[404px] max-w-[calc(100vw-24px)] rounded-2xl border overflow-hidden text-[12px]"
             style={{
               right: `${pos.right}px`,
-              top: `${pos.top}px`, maxHeight: `calc(100vh - ${pos.top + 12}px)`,
+              top: `${pos.top}px`,
               background: 'var(--card)',
               borderColor: 'var(--border-strong)',
               boxShadow: 'var(--shadow-popover)',
@@ -223,7 +307,7 @@ const TitlebarUpdateControl: React.FC = () => {
             </div>
 
             {/* Body */}
-            <div className="p-3.5 space-y-3" aria-live="polite">
+            <div className="p-3.5 space-y-3">
               {isChecking && (
                 <div className="flex items-center gap-2 py-3 text-[12px]" style={{ color: 'var(--muted)' }}>
                   <Loader2 size={14} className="animate-spin" style={{ color: 'var(--accent)' }} />
@@ -244,7 +328,7 @@ const TitlebarUpdateControl: React.FC = () => {
                     <span>{snap?.progressText || '업데이트를 적용하는 중…'}</span>
                   </div>
                   <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                    준비가 끝나면 직접 다시 시작할 수 있습니다.
+                    완료될 때까지 창을 닫지 마세요. 빌드가 끝나면 바로 반영됩니다.
                   </div>
                 </div>
               )}
@@ -277,7 +361,7 @@ const TitlebarUpdateControl: React.FC = () => {
                         반영될 패치
                       </div>
                       <div
-                        className="max-h-[168px] overflow-y-auto scroll-thin rounded-xl border divide-y"
+                        className="max-h-[168px] overflow-y-auto scroll-thin rounded-xl border divide-y divide-[var(--border)]"
                         style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
                       >
                         {snap.commits.map((c) => (
@@ -326,10 +410,11 @@ const TitlebarUpdateControl: React.FC = () => {
                       )}
                     </div>
                     <p className="text-[11.5px] leading-snug" style={{ color: 'var(--fg-soft)' }}>
-                      {reason || (snap.updateSource === 'local-commit' ? '최신 로컬 커밋을 빌드합니다. 실행 중인 앱은 유지됩니다.'
-                        : snap.canMerge ? '로컬 커밋과 함께 병합할 수 있습니다. 기존 기록은 모두 유지됩니다.'
-                        : snap.mode === 'git' ? '패치를 적용하고 준비가 끝나면 직접 다시 시작할 수 있습니다.'
-                        : 'GitHub에서 최신 설치 파일을 받을 수 있습니다.')}
+                      {reason ? '현재 버전을 계속 사용할 수 있습니다.' : snap.updateSource === 'local-commit'
+                        ? '아래 버튼을 누르면 로컬 커밋을 빌드하고 바로 다시 시작합니다.'
+                        : snap.mode === 'git'
+                          ? '아래 버튼을 누르면 git pull · 빌드 후 바로 다시 시작합니다.'
+                          : 'GitHub 릴리즈 페이지에서 최신 설치 파일을 받을 수 있습니다.'}
                     </p>
                   </div>
 
@@ -339,7 +424,7 @@ const TitlebarUpdateControl: React.FC = () => {
                         변경된 패치
                       </div>
                       <div
-                        className="max-h-[168px] overflow-y-auto scroll-thin rounded-xl border divide-y"
+                        className="max-h-[168px] overflow-y-auto scroll-thin rounded-xl border divide-y divide-[var(--border)]"
                         style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
                       >
                         {snap.commits.map((c) => (
@@ -371,6 +456,19 @@ const TitlebarUpdateControl: React.FC = () => {
                     </pre>
                   )}
 
+                  {reason && (
+                    <div
+                      className="rounded-xl border px-2.5 py-2 flex items-start gap-2 text-[11px]"
+                      style={{
+                        background: 'color-mix(in srgb, var(--warn) 10%, var(--bg))',
+                        borderColor: 'color-mix(in srgb, var(--warn) 35%, var(--border))',
+                        color: 'var(--fg-soft)',
+                      }}
+                    >
+                      <AlertTriangle size={13} className="shrink-0 mt-0.5" style={{ color: 'var(--warn)' }} />
+                      <span>{reason}</span>
+                    </div>
+                  )}
                 </>
               )}
 
@@ -378,7 +476,7 @@ const TitlebarUpdateControl: React.FC = () => {
                 <div className="flex items-center gap-2 py-2 text-[12px]" style={{ color: 'var(--fg-soft)' }}>
                   <CheckCircle2 size={15} style={{ color: 'var(--ok)' }} className="shrink-0" />
                   <div>
-                    <div className="font-medium">{snap.progressText || '최신 버전을 사용 중입니다.'}</div>
+                    <div className="font-medium">최신 버전을 사용 중입니다.</div>
                     {snap.lastCheckedAt && (
                       <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
                         마지막 확인: {fmtAgo(Date.parse(snap.lastCheckedAt)) || '방금 전'}
@@ -402,37 +500,37 @@ const TitlebarUpdateControl: React.FC = () => {
                 </div>
               )}
 
-              {failure && <p role="alert" className="text-[var(--danger)] break-words">{failure}</p>}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <div className="flex items-center gap-1.5">
+              {/* Footer Actions */}
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     disabled={isChecking || isUpdating}
                     onClick={() => void invokeCheck(true)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11.5px] cursor-pointer hover:bg-[var(--surface)] disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11.5px] whitespace-nowrap cursor-pointer hover:bg-[var(--surface)] disabled:opacity-50"
                     style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--fg-soft)' }}
                   >
-                    <RefreshCw size={11} className={isChecking ? 'animate-spin' : ''} />
+                    <RefreshCw size={11} className={isChecking ? 'animate-spin shrink-0' : 'shrink-0'} />
                     <span>다시 확인</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => void invokeOpenExternal(snap?.mode === 'release' ? snap.releaseUrl : snap?.repoUrl)}
-                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11.5px] cursor-pointer hover:bg-[var(--surface)]"
+                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11.5px] whitespace-nowrap cursor-pointer hover:bg-[var(--surface)]"
                     style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--muted)' }}
                     title="GitHub 저장소 열기"
                   >
-                    <ExternalLink size={11} />
+                    <ExternalLink size={11} className="shrink-0" />
                     <span>GitHub</span>
                   </button>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 shrink-0">
                   {(snap?.status === 'update-available' || isReadyToRestart) && (
                     <button
                       type="button"
                       onClick={() => void invokeDismiss()}
-                      className="px-2 py-1.5 rounded-lg text-[11px] cursor-pointer hover:bg-[var(--surface)]"
+                      className="px-2 py-1.5 rounded-lg text-[11px] whitespace-nowrap cursor-pointer hover:bg-[var(--surface)]"
                       style={{ color: 'var(--muted)' }}
                     >
                       나중에
@@ -441,23 +539,23 @@ const TitlebarUpdateControl: React.FC = () => {
                   {snap?.status === 'update-available' && !reason && (
                     <button
                       type="button"
-                      onClick={() => void invokeApply(snap)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] font-semibold cursor-pointer hover:brightness-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                      onClick={() => void invokeApply(snap.mode === 'git')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap cursor-pointer hover:brightness-95 disabled:opacity-45 disabled:cursor-not-allowed"
                       style={{ background: 'var(--accent)', color: '#fff' }}
                     >
-                      <span>{snap.mode !== 'git' ? '다운로드' : snap.canMerge ? '병합하기' : snap.updateSource === 'local-commit' ? '빌드하기' : '적용하기'}</span>
-                      <ArrowRight size={12} strokeWidth={2.3} />
+                      <span>{snap.mode === 'git' ? '다시 시작하여 업데이트' : '다운로드'}</span>
+                      <ArrowRight size={12} strokeWidth={2.3} className="shrink-0" />
                     </button>
                   )}
                   {isReadyToRestart && (
                     <button
                       type="button"
                       onClick={() => void invokeRelaunch()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] font-semibold cursor-pointer hover:brightness-95"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap cursor-pointer hover:brightness-95"
                       style={{ background: 'var(--accent)', color: '#fff' }}
                     >
                       <span>다시 시작하여 업데이트</span>
-                      <ArrowRight size={12} strokeWidth={2.3} />
+                      <ArrowRight size={12} strokeWidth={2.3} className="shrink-0" />
                     </button>
                   )}
                 </div>
@@ -499,11 +597,11 @@ export const appUpdaterClient: ClientPluginModule<AppUpdaterConfig> = {
         prevNotifiedKey = notifyKey;
         const msg =
           snap.status === 'ready-to-restart'
-            ? '새 빌드가 준비되었습니다. 작업을 마치고 다시 시작하세요.'
+            ? '새 빌드가 준비되었습니다. 상단 "다시 시작하여 업데이트"를 누르면 바로 적용됩니다.'
             : snap.updateSource === 'local-commit'
-              ? `새 로컬 커밋 ${snap.aheadCount}건이 있습니다. 업데이트에서 빌드할 수 있습니다.`
+              ? `새 로컬 커밋 ${snap.aheadCount}건이 있습니다. 상단 버튼으로 빌드 후 바로 재시작할 수 있습니다.`
               : snap.mode === 'git'
-                ? `새 패치 ${snap.aheadCount}개가 있습니다. 상단에서 확인할 수 있습니다.`
+                ? `새 패치 ${snap.aheadCount}개가 있습니다. 상단 "다시 시작하여 업데이트"로 바로 적용할 수 있습니다.`
                 : `새 버전 ${snap.latestVersion}이 출시되었습니다.`;
         useIntrospectionStore.getState().pushToast(msg, 'info');
       }
@@ -522,13 +620,13 @@ export const appUpdaterClient: ClientPluginModule<AppUpdaterConfig> = {
       id: 'app-updater-settings',
       group: '시스템 · 알림',
       title: '앱 업데이트',
-      description: '패치 확인과 자동 준비를 설정합니다.',
+      description: 'GitHub 최신 패치 자동 확인 및 원클릭 업데이트를 설정합니다.',
       icon: ArrowUpCircle,
       order: 75,
       schema: appUpdaterManifest.configSchema,
     });
 
-    // Keep the command accessible when the title bar has no pending patch.
+    // Command Palette entry
     ctx.commands.register({
       id: 'app-updater:check',
       title: '앱 업데이트 지금 확인',

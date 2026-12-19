@@ -1,5 +1,13 @@
 import { quickPanes } from '../plugins/pane-launcher/types';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Tab, TabList } from '@astryxdesign/core/TabList';
+import { HStack } from '@astryxdesign/core/HStack';
+import { IconButton } from '@astryxdesign/core/IconButton';
+import { Icon as Glyph } from '@astryxdesign/core/Icon';
+import { Tooltip } from '@astryxdesign/core/Tooltip';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { Theme } from '@astryxdesign/core/theme';
+import { themes, defaultThemeSlug } from '../astryx-themes';
 import { createPortal } from 'react-dom';
 import {
   ArrowDown,
@@ -7,6 +15,7 @@ import {
   ArrowRight,
   ArrowUp,
   ChevronDown,
+  Circle,
   Columns2,
   Copy,
   Edit3,
@@ -48,8 +57,21 @@ type DropZone = SplitDirection | 'center' | null;
 
 const actionButton = 'h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors';
 
+// 테마 플러그인이 시스템 모드까지 반영해 문서에 설정한 값을 따른다.
+function subscribeToTheme(onChange: () => void) {
+  const observer = new MutationObserver(onChange);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  return () => observer.disconnect();
+}
+
+function readTheme() {
+  const mode = document.documentElement.dataset.theme;
+  return mode === 'light' || mode === 'dark' ? mode : 'system';
+}
+
 export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, top, start, end }) => {
   const sidebarOpen = useLayoutStore((s) => s.sidebarOpen);
+  const rightSidebarOpen = useLayoutStore((s) => s.rightSidebarOpen);
   const layout = useLayoutStore((s) => s.layout);
   const groups = useLayoutStore((s) => s.groups);
   const setFocusedGroup = useLayoutStore((s) => s.setFocusedGroup);
@@ -81,10 +103,11 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
 
   const [picker, setPicker] = useState<'new' | 'tabs' | null>(null);
   const newTabOpen = picker === 'new';
-  const [fadeStart, setFadeStart] = useState(false);
-  const [fadeEnd, setFadeEnd] = useState(false);
+  const themeMode = React.useSyncExternalStore(subscribeToTheme, readTheme);
+  const panelId = React.useId();
+  const solo = group.tabs.length === 1;
   const [isOverflowing, setIsOverflowing] = useState(false);
-  const showAllTabs = isOverflowing || group.tabs.length > 4;
+  const showAllTabs = group.tabs.length > 1 && (isOverflowing || group.tabs.length > 4);
   const [pickerQuery, setPickerQuery] = useState('');
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
@@ -94,11 +117,11 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
   const tabsBtnRef = useRef<HTMLButtonElement>(null);
   const pickerRef = useRef<HTMLDivElement>(null);
-  const stripRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
+  const stripRef = useRef<HTMLElement>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
   const activeTab = group.tabs.find((t) => t.id === group.activeTabId) || group.tabs[0];
-  const SidePanel = activeTab && paneTypesMap[activeTab.paneType]?.SidePanel;
   const activeTabIndex = group.tabs.findIndex((t) => t.id === activeTab?.id);
   const unpinnedCount = group.tabs.filter((tab) => !tab.pinned).length;
   const otherCount = group.tabs.filter((tab) => !tab.pinned && tab.id !== group.activeTabId).length;
@@ -113,16 +136,13 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   }, [getEntries, paneSlotEntries]);
 
   const measure = useCallback(() => {
-    const strip = stripRef.current;
-    if (!strip) return;
-    const { scrollWidth, clientWidth, scrollLeft } = strip;
-    setFadeStart(scrollLeft > 1);
-    setFadeEnd(scrollWidth - clientWidth - scrollLeft > 1);
-    setIsOverflowing(scrollWidth > clientWidth + 2);
+    const strip = stripRef.current?.querySelector('[role=tablist]');
+    if (strip) setIsOverflowing(strip.scrollWidth > strip.clientWidth + 2);
   }, []);
 
   useLayoutEffect(() => {
-    const strip = stripRef.current!;
+    const strip = stripRef.current?.querySelector<HTMLElement>('[role=tablist]');
+    if (!strip) return;
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
       const max = strip.scrollWidth - strip.clientWidth;
@@ -131,38 +151,17 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
       e.preventDefault();
       strip.scrollLeft += e.deltaY * unit;
     };
-    const observer = new ResizeObserver(() => {
-      const active = strip.querySelector('[role=tab][aria-selected=true]');
-      active?.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'instant' });
-      measure();
-    });
+    const observer = new ResizeObserver(measure);
     observer.observe(strip);
-    strip.addEventListener('scroll', measure);
+    if (headerRef.current) observer.observe(headerRef.current);
     strip.addEventListener('wheel', onWheel, { passive: false });
     return () => {
       observer.disconnect();
-      strip.removeEventListener('scroll', measure);
       strip.removeEventListener('wheel', onWheel);
     };
-  }, []);
+  }, [measure]);
 
-  useLayoutEffect(() => {
-    measure();
-  }, [group.tabs, activeTab?.id, measure]);
-
-  useEffect(() => {
-    const strip = stripRef.current;
-    const tab = strip?.children[activeTabIndex];
-    if (!strip || !tab) return;
-    const bounds = strip.getBoundingClientRect();
-    const rect = tab.getBoundingClientRect();
-    if (rect.left >= bounds.left && rect.right <= bounds.right) return;
-    tab.scrollIntoView({
-      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
-      inline: 'nearest',
-      block: 'nearest',
-    });
-  }, [activeTab?.id, activeTabIndex]);
+  useLayoutEffect(measure, [group.tabs, measure]);
 
   useLayoutEffect(() => {
     if (!picker) return;
@@ -174,12 +173,14 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
     }
     const updatePos = () => {
       const rect = anchor.getBoundingClientRect();
-      const below = window.innerHeight - rect.bottom - 14;
-      const above = rect.top - 14;
+      const row = headerRef.current?.getBoundingClientRect() ?? rect;
+      const below = window.innerHeight - row.bottom - 12;
+      const above = row.top - 12;
       const flip = below < 320 && above > below;
       popup.style.maxHeight = Math.max(0, Math.min(420, flip ? above : below)) + 'px';
-      popup.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - popup.offsetWidth - 8)) + 'px';
-      popup.style.top = (flip ? rect.top - 6 - popup.offsetHeight : rect.bottom + 6) + 'px';
+      const maxLeft = Math.min(row.right, window.innerWidth - 8) - popup.offsetWidth;
+      popup.style.left = Math.max(8, Math.min(rect.left, maxLeft)) + 'px';
+      popup.style.top = (flip ? row.top - 4 - popup.offsetHeight : row.bottom + 4) + 'px';
     };
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
@@ -200,7 +201,8 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
     updatePos();
     const observer = new ResizeObserver(updatePos);
     observer.observe(popup);
-    observer.observe(stripRef.current!);
+    if (headerRef.current) observer.observe(headerRef.current);
+    if (stripRef.current) observer.observe(stripRef.current);
     window.addEventListener('resize', updatePos);
     window.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey, true);
@@ -212,7 +214,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', closePicker);
     };
-  }, [picker, newTabOpen, showAllTabs, sidebarOpen, layout]);
+  }, [picker, newTabOpen, showAllTabs, sidebarOpen, rightSidebarOpen, layout]);
 
   useEffect(() => {
     if (!draggedTab) {
@@ -292,10 +294,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
         type: 'item',
         label: '이름 바꾸기',
         icon: <Edit3 size={13} />,
-        onSelect: () => {
-          setEditingTabId(tab.id);
-          setEditingTitle(tab.title);
-        },
+        onSelect: () => startRename(tab),
       },
       {
         type: 'color-picker',
@@ -406,9 +405,45 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const selectTab = (tab: PaneTabRecord) => {
     setPicker(null);
     setActiveTab(group.id, tab.id);
-    const selected = stripRef.current?.children[group.tabs.indexOf(tab)] as HTMLElement | undefined;
+    const selected = stripRef.current?.querySelectorAll<HTMLElement>('[role=tab]')[group.tabs.indexOf(tab)];
     selected?.focus({ preventScroll: true });
     if (tab.id === activeTab?.id) selected?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  };
+
+  // 방향키는 포커스 이동과 동시에 해당 작업 탭을 연다.
+  const handleTabKey = (e: React.KeyboardEvent, index: number) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.target !== e.currentTarget) return;
+    const count = group.tabs.length;
+    let next: number;
+    switch (e.key) {
+      case 'ArrowLeft': next = (index + count - 1) % count; break;
+      case 'ArrowRight': next = (index + 1) % count; break;
+      case 'Home': next = 0; break;
+      case 'End': next = count - 1; break;
+      default: return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    selectTab(group.tabs[next]);
+  };
+
+  useLayoutEffect(() => {
+    if (editingTabId) stripRef.current?.querySelector<HTMLInputElement>('.desk-tab-edit input')?.select();
+  }, [editingTabId]);
+
+  const startRename = (tab: PaneTabRecord) => {
+    setEditingTabId(tab.id);
+    setEditingTitle(tab.title);
+  };
+
+  const commitRename = (tabId: string) => {
+    renameTab(group.id, tabId, editingTitle);
+    setEditingTabId(null);
+  };
+
+  const togglePicker = (next: 'new' | 'tabs') => {
+    setPickerQuery('');
+    setPicker(picker === next ? null : next);
   };
 
   const qLower = q.toLowerCase();
@@ -500,7 +535,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   return (
     <div
       onMouseDown={() => setFocusedGroup(group.id)}
-      className="flex-1 min-w-0 min-h-0 flex relative overflow-hidden @container/session"
+      className="desk-pane-group flex-1 min-w-0 min-h-0 flex relative overflow-hidden"
       style={{
         background: 'var(--bg)',
         boxShadow:
@@ -509,11 +544,11 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
             : undefined,
       }}
     >
-      <div className="flex flex-col flex-1 min-w-0 min-h-0 relative overflow-hidden">
+      <div className="desk-pane-main flex flex-col flex-1 min-w-0 min-h-0 relative overflow-hidden">
       {/* 통합 패인 탭 바 */}
       <div
         onContextMenu={(e) => {
-          if (e.target === e.currentTarget) {
+          if (e.target === e.currentTarget || e.target === headerRef.current) {
             e.preventDefault();
             openPaneActionsMenu(e.clientX, e.clientY);
           }
@@ -529,209 +564,167 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
           setDraggedTab(null);
           setTabDropTargetId(null);
         }}
-        className={`${top ? 'h-11 app-drag' : 'h-9'} shrink-0 px-1.5 border-b flex items-center justify-between gap-1 select-none`}
-        style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}
+        className={`desk-tab-bar ${top ? 'h-11 app-drag' : 'h-9'} shrink-0 px-2 flex items-center gap-1 select-none`}
         data-desk-slot="pane.header.action"
       >
         {start}
-        {/* 좌측: 탭 목록 + '+' 동적 옴니박스 피커 */}
-        <div className="flex items-center gap-0.5 min-w-0 flex-1">
-          <div
-            ref={stripRef}
-            role="tablist"
-            aria-label="패인 탭"
-            data-fade-start={fadeStart}
-            data-fade-end={fadeEnd}
-            className="desk-tab-strip app-no-drag flex items-center gap-0.5 min-w-0 p-0.5"
-          >
-            {group.tabs.map((tab, idx) => {
-              const isActive = tab.id === activeTab?.id;
-              const isEditing = editingTabId === tab.id;
-              const isDropTarget = tabDropTargetId === tab.id;
-              const paneDef = paneTypesMap[tab.paneType];
-              const Icon = paneDef?.icon || LayoutGrid;
-              const TabIcon = paneDef?.TabIcon;
-              const TabBadge = paneDef?.TabBadge;
-              const closeButton = !tab.pinned && !isEditing && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void closeTab(group.id, tab.id);
-                  }}
-                  tabIndex={isActive ? 0 : -1}
-                  className={`h-[18px] w-[18px] inline-flex items-center justify-center rounded hover:bg-[var(--surface-active)] shrink-0 cursor-pointer ${
-                    isActive ? 'ml-auto opacity-55 hover:opacity-100 transition-opacity' : ''
-                  }`}
-                  title="탭 닫기 (⌘W)"
-                >
-                  <X size={11.5} />
-                </button>
-              );
-
-              return (
-                <div
-                  key={tab.id}
-                  role="tab"
-                  aria-selected={isActive}
-                  aria-label={tab.title}
-                  tabIndex={isActive ? 0 : -1}
-                  data-active={isActive}
-                  data-pinned={Boolean(tab.pinned)}
-                  onKeyDown={(e) => {
-                    if (isEditing || e.target !== e.currentTarget || e.metaKey || e.ctrlKey || e.altKey) return;
-                    const count = group.tabs.length;
-                    let next: number;
-                    switch (e.key) {
-                      case 'ArrowLeft': next = (idx + count - 1) % count; break;
-                      case 'ArrowRight': next = (idx + 1) % count; break;
-                      case 'Home': next = 0; break;
-                      case 'End': next = count - 1; break;
-                      default: return;
-                    }
-                    e.preventDefault();
-                    setActiveTab(group.id, group.tabs[next].id);
-                    (stripRef.current?.children[next] as HTMLElement)?.focus({ preventScroll: true });
-                  }}
-                  draggable={!isEditing}
-                  onDragStart={(e) => {
-                    e.dataTransfer.effectAllowed = 'move';
-                    e.dataTransfer.setData('text/plain', tab.id);
-                    setDraggedTab({ groupId: group.id, tabId: tab.id });
-                  }}
-                  onDragEnd={() => {
-                    setDraggedTab(null);
-                    setTabDropTargetId(null);
-                    setDropZone(null);
-                  }}
-                  onDragOver={(e) => {
-                    if (!draggedTab || draggedTab.tabId === tab.id) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setTabDropTargetId(tab.id);
-                  }}
-                  onDragLeave={() => {
-                    if (tabDropTargetId === tab.id) setTabDropTargetId(null);
-                  }}
-                  onDrop={(e) => {
-                    if (!draggedTab) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    moveTabToGroup(draggedTab.groupId, draggedTab.tabId, group.id, idx);
-                    setDraggedTab(null);
-                    setTabDropTargetId(null);
-                  }}
-                  onClick={() => setActiveTab(group.id, tab.id)}
-                  onDoubleClick={() => {
-                    setEditingTabId(tab.id);
-                    setEditingTitle(tab.title);
-                  }}
-                  onContextMenu={(e) => openTabContextMenu(e, tab)}
-                  className="desk-tab group flex items-center gap-1.5 px-2 rounded-md text-[12px] cursor-pointer transition-colors"
-                  style={{
-                    borderLeft: isDropTarget ? '2px solid var(--accent)' : undefined,
-                    opacity: !paneDef && tab.paneType !== CORE_EMPTY_PANE_TYPE ? 0.65 : 1,
-                  }}
-                  title={`${tab.title} (더블클릭 이름 변경 · 드래그로 분할 · 우클릭 메뉴)`}
-                >
-                  {tab.color && (
-                    <span className="w-2 h-2 rounded-full shrink-0" style={{ background: tab.color }} />
-                  )}
-                  {tab.pinned && <Pin size={10} className="shrink-0 opacity-70" />}
-                  <span className="shrink-0">
-                    {TabIcon ? (
-                      <PluginErrorBoundary pluginId={tab.ownerPluginId} slotId="pane.type" compact>
-                        <TabIcon tab={tab} active={isActive} size={12} />
-                      </PluginErrorBoundary>
-                    ) : (
-                      <Icon size={12} />
-                    )}
-                  </span>
-
-                  {isEditing ? (
-                    <input
-                      autoFocus
-                      value={editingTitle}
-                      onChange={(e) => setEditingTitle(e.target.value)}
-                      onClick={(e) => e.stopPropagation()}
-                      onBlur={() => {
-                        renameTab(group.id, tab.id, editingTitle);
-                        setEditingTabId(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          renameTab(group.id, tab.id, editingTitle);
-                          setEditingTabId(null);
-                        } else if (e.key === 'Escape') {
-                          setEditingTabId(null);
-                        }
-                      }}
-                      className="min-w-0 flex-1 bg-transparent outline-none border-b text-[12px] font-medium"
-                      style={{ borderColor: 'var(--accent)', color: 'var(--fg)' }}
-                    />
-                  ) : (
-                    <div className="relative flex-auto min-w-0 flex items-center">
-                      <span className="min-w-0 truncate font-medium">{tab.title}</span>
-                      {!isActive && closeButton && (
-                        <div className="desk-tab-close-overlay absolute right-0 hidden group-hover:flex group-focus-within:flex">
-                          {closeButton}
-                        </div>
+        <Theme theme={themes[defaultThemeSlug]} mode={themeMode}>
+          <HStack ref={headerRef} gap={1} vAlign="center" className="desk-tabs flex-1 min-w-0 h-full">
+            <HStack ref={stripRef} gap={0} className="desk-tab-strip app-no-drag">
+              <TabList
+                role="tablist"
+                aria-label="패인 탭"
+                value={activeTab?.id ?? ''}
+                onChange={(id) => setActiveTab(group.id, id)}
+                size="sm"
+                layout="hug"
+              >
+                {group.tabs.map((tab, idx) => {
+                  const isActive = tab.id === activeTab?.id;
+                  const isEditing = editingTabId === tab.id;
+                  const paneDef = paneTypesMap[tab.paneType];
+                  const PaneIcon = paneDef?.icon || LayoutGrid;
+                  const TabIcon = paneDef?.TabIcon;
+                  const TabBadge = paneDef?.TabBadge;
+                  return (
+                    <HStack
+                      key={tab.id}
+                      role="presentation"
+                      gap={0}
+                      vAlign="center"
+                      className="desk-tab"
+                      data-pinned={Boolean(tab.pinned)}
+                      data-drop={tabDropTargetId === tab.id}
+                      data-dormant={!paneDef && tab.paneType !== CORE_EMPTY_PANE_TYPE}
+                      onContextMenu={(e) => openTabContextMenu(e, tab)}
+                    >
+                      <Tooltip
+                        content={tab.title}
+                        placement="below"
+                        delay={650}
+                        isEnabled={!isEditing && !draggedTab}
+                      >
+                        <Tab
+                          value={tab.id}
+                          label={tab.title}
+                          aria-description="더블클릭으로 이름 변경, 드래그로 분할, 우클릭으로 메뉴 열기"
+                          panelId={panelId}
+                          draggable={!isEditing}
+                          onKeyDown={(e) => handleTabKey(e, idx)}
+                          onDoubleClick={() => startRename(tab)}
+                          onDragStart={(e) => {
+                            e.dataTransfer.effectAllowed = 'move';
+                            e.dataTransfer.setData('text/plain', tab.id);
+                            setDraggedTab({ groupId: group.id, tabId: tab.id });
+                          }}
+                          onDragEnd={() => {
+                            setDraggedTab(null);
+                            setTabDropTargetId(null);
+                            setDropZone(null);
+                          }}
+                          onDragOver={(e) => {
+                            if (!draggedTab || draggedTab.tabId === tab.id) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setTabDropTargetId(tab.id);
+                          }}
+                          onDragLeave={() => {
+                            if (tabDropTargetId === tab.id) setTabDropTargetId(null);
+                          }}
+                          onDrop={(e) => {
+                            if (!draggedTab) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            moveTabToGroup(draggedTab.groupId, draggedTab.tabId, group.id, idx);
+                            setDraggedTab(null);
+                            setTabDropTargetId(null);
+                          }}
+                          icon={
+                            <HStack as="span" className="desk-tab-leading" vAlign="center" gap={1}>
+                              {tab.color && <Glyph icon={Circle} className="desk-tab-color" style={{ color: tab.color }} />}
+                              {tab.pinned && <Glyph icon={Pin} size="xsm" />}
+                              {TabIcon ? (
+                                <PluginErrorBoundary pluginId={tab.ownerPluginId} slotId="pane.type" compact>
+                                  <TabIcon tab={tab} active={isActive} size={13} />
+                                </PluginErrorBoundary>
+                              ) : (
+                                <PaneIcon size={13} />
+                              )}
+                            </HStack>
+                          }
+                          endContent={TabBadge && (
+                            <PluginErrorBoundary pluginId={tab.ownerPluginId} slotId="pane.type" compact>
+                              <TabBadge tab={tab} active={isActive} tabs={group.tabs} />
+                            </PluginErrorBoundary>
+                          )}
+                        />
+                      </Tooltip>
+                      {isEditing ? (
+                        <TextInput
+                          label="탭 이름"
+                          isLabelHidden
+                          hasAutoFocus
+                          containerClassName="desk-tab-edit"
+                          size="sm"
+                          value={editingTitle}
+                          onChange={setEditingTitle}
+                          onBlur={() => commitRename(tab.id)}
+                          onEnter={() => commitRename(tab.id)}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.nativeEvent.isComposing) return;
+                            if (e.key === 'Escape') setEditingTabId(null);
+                          }}
+                        />
+                      ) : !tab.pinned && (
+                        <IconButton
+                          label={`${tab.title} 탭 닫기`}
+                          tooltip="탭 닫기 (⌘W)"
+                          size="sm"
+                          variant="ghost"
+                          icon={<Glyph icon={X} size="xsm" />}
+                          tabIndex={isActive ? 0 : -1}
+                          className="desk-tab-close"
+                          onClick={() => void closeTab(group.id, tab.id)}
+                        />
                       )}
-                    </div>
-                  )}
+                    </HStack>
+                  );
+                })}
+              </TabList>
+            </HStack>
 
-                  {TabBadge && (
-                    <PluginErrorBoundary pluginId={tab.ownerPluginId} slotId="pane.type" compact>
-                      <TabBadge tab={tab} active={isActive} />
-                    </PluginErrorBoundary>
-                  )}
-
-                  {isActive && closeButton}
-                </div>
-              );
-            })}
-          </div>
-
-          {/* '+' 동적 새 탭 옴니박스 피커 */}
-          <div className="relative shrink-0 ml-0.5 app-no-drag">
-            <button
+            <IconButton
               ref={plusBtnRef}
-              type="button"
+              label="새 탭"
+              tooltip="새 탭 추가"
+              aria-haspopup="dialog"
               aria-expanded={newTabOpen}
-              onClick={() => {
-                setPickerQuery('');
-                setPicker(newTabOpen ? null : 'new');
-              }}
-              className={actionButton}
-              style={{
-                color: newTabOpen ? 'var(--fg)' : 'var(--muted)',
-                background: newTabOpen ? 'var(--surface-active)' : undefined,
-              }}
-              title="새 탭 추가"
-              aria-label="새 탭"
-            >
-              <Plus size={14} />
-            </button>
-          </div>
-          {showAllTabs && (
-            <button
-              ref={tabsBtnRef}
-              type="button"
-              title="전체 탭"
-              aria-label={`전체 탭 ${group.tabs.length}개`}
-              aria-expanded={picker === 'tabs'}
-              className="app-no-drag h-7 px-1.5 inline-flex items-center gap-0.5 rounded-md text-[11px] num text-[var(--muted)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)] cursor-pointer transition-colors shrink-0"
-              onClick={() => {
-                setPickerQuery('');
-                setPicker(picker === 'tabs' ? null : 'tabs');
-              }}
-            >
-              <span>{group.tabs.length}</span>
-              <ChevronDown size={12} />
-            </button>
-          )}
+              variant="ghost"
+              size="sm"
+              icon={<Glyph icon={Plus} />}
+              className="desk-tab-add app-no-drag"
+              onClick={() => togglePicker('new')}
+            />
+            {showAllTabs && (
+              <IconButton
+                ref={tabsBtnRef}
+                tooltip={`전체 탭 ${group.tabs.length}개`}
+                label={`전체 탭 ${group.tabs.length}개`}
+                aria-haspopup="dialog"
+                aria-expanded={picker === 'tabs'}
+                variant="ghost"
+                size="sm"
+                icon={<Glyph icon={ChevronDown} />}
+                className="desk-tab-more app-no-drag"
+                onClick={() => togglePicker('tabs')}
+              />
+            )}
+          </HStack>
+        </Theme>
 
-          {picker && createPortal(
+        {picker &&
+          createPortal(
             <div
               key={picker}
               ref={pickerRef}
@@ -894,7 +887,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
             </div>,
             document.body
           )}
-        </div>
 
         <div className="flex items-center app-no-drag gap-0.5 shrink-0 pl-1">
           {end}
@@ -905,6 +897,9 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
       {/* 패인 본문: 일반화된 keepAlive + DormantPanePlaceholder + PluginErrorBoundary + X-Ray 계측 */}
       <div
         ref={bodyRef}
+        id={panelId}
+        role="tabpanel"
+        aria-label={activeTab?.title}
         onDragOver={handleBodyDragOver}
         onDragLeave={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
@@ -998,11 +993,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
         )}
       </div>
       </div>
-      {SidePanel && activeTab && (
-        <PluginErrorBoundary key={activeTab.id} pluginId={activeTab.ownerPluginId} slotId="pane.type" compact>
-          <SidePanel groupId={group.id} tab={activeTab} top={top} />
-        </PluginErrorBoundary>
-      )}
     </div>
   );
 };

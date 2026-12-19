@@ -8,6 +8,7 @@ import { PiUsageDialog } from './PiUsageDialog';
 import {
   AlertTriangle,
   ArrowRight,
+  ArrowUp,
   AtSign,
   Check,
   ChevronDown,
@@ -1394,13 +1395,6 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
           </div>
         </div>
       )}
-      <div className="shrink-0 px-2 @[440px]:px-4 py-1 empty:hidden">
-        {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
-          accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
-          path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
-          switchAdapter={handleSwitchAdapter} selectProfile={id => { if (!locked && id !== profileId) updateState({ profileId: id, model: 'default', effort: 'default' }); }}
-          manage={manageProfiles} pickFolder={() => void handlePickCwd()} />}
-      </div>
       {/* 중앙 채팅 스크롤 영역 */}
       <div
         ref={scrollRef}
@@ -1444,7 +1438,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
           )}
 
           {starting ? (
-            <h1 className="text-center text-[22px] @[460px]:text-[26px] font-semibold tracking-tight">무엇을 작업할까요?</h1>
+            <h1 className="text-center text-[24px] @[460px]:text-[28px] font-semibold tracking-[-0.03em] text-[var(--fg)]">무엇을 작업할까요?</h1>
           ) : (
             messages.map((m) =>
               m.role === 'user' ? (
@@ -1504,7 +1498,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
 
       {/* 하단 플로팅 영역: 배너 + 동적 위젯 슬롯(chat:above-composer) + 대기 중인 메시지 카드 + 컴포저 */}
       <div className="shrink-0 w-full">
-        <div className={`${colMaxWidthClass} mx-auto w-full px-2.5 @[440px]:px-5 pb-4 pt-1 space-y-2`}>
+        <div className={`${colMaxWidthClass} mx-auto w-full px-2.5 @[440px]:px-5 pb-2 pt-1 space-y-2`}>
           {pendingSwitch && (
             <div
               className="rounded-xl border px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
@@ -2019,11 +2013,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
               else ctx.ui.toast('입력 중인 명령을 정리한 뒤 다시 시도하세요.', 'warn');
             }} />}
 
-          <SlotOutlet slotId="pane.widget" targetPaneType="chat" anchor={PANE_WIDGET_ANCHORS.CHAT_COMPOSER_STATUS}
-            groupId={groupId} tab={tab} compactError />
-          <form
-            onSubmit={(e) => void handleSubmit(e)}
-            className="relative rounded-[18px] border px-3 @[440px]:px-4 pt-3.5 pb-2.5 transition-colors"
+          <div
+            className="rounded-[18px] border transition-all focus-within:border-[color-mix(in_srgb,var(--fg)_24%,var(--border-strong))]"
             style={{
               background: 'var(--card)',
               borderColor: dragOverlayKind ? 'var(--accent)' : 'var(--border-strong)',
@@ -2032,6 +2023,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                 : 'var(--shadow-composer)',
             }}
           >
+            <SlotOutlet slotId="pane.widget" targetPaneType="chat" anchor={PANE_WIDGET_ANCHORS.CHAT_COMPOSER_STATUS}
+              groupId={groupId} tab={tab} compactError />
+            <form
+              onSubmit={(e) => void handleSubmit(e)}
+              className="relative px-3.5 @[440px]:px-4 pt-3 pb-2.5"
+            >
             {/* `@` 워크스페이스 파일·폴더 멘션 자동완성 팝오버 */}
             {mentionMenuOpen && (
               <div
@@ -2290,7 +2287,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
             />
 
             {/* 컴포저 내부 하단 컨트롤 바 */}
-            <div className="mt-2 flex items-end justify-between gap-2 text-[12.5px] min-w-0">
+            <div className="mt-2.5 flex items-center justify-between gap-2 text-[12.5px] min-w-0">
               <div className="flex items-center flex-wrap gap-x-1 gap-y-1.5 min-w-0 flex-1 relative">
                 {/* + 컨텍스트 추가 메뉴 (순정 Antigravity 동일 구성) */}
                 <div className="relative shrink-0">
@@ -2302,12 +2299,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                       setModeMenuOpen(false);
                       setPlusMenuOpen((v) => !v);
                     }}
-                    className="p-1.5 rounded-full hover:bg-[var(--surface)] cursor-pointer transition-colors shrink-0"
+                    className="grid size-7 place-items-center rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors shrink-0"
                     style={{ color: 'var(--muted)' }}
                     title="컨텍스트 추가"
                     aria-label="컨텍스트 추가"
                   >
-                    <Plus size={16} />
+                    <Plus size={15.5} />
                   </button>
 
                   {plusMenuOpen && (
@@ -2420,14 +2417,14 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                         return next;
                       });
                     }}
-                    className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg hover:bg-[var(--surface)] cursor-pointer transition-colors text-[12.5px] font-medium max-w-full min-w-0"
+                    className="inline-flex items-center h-7 gap-1 px-2 rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors text-[12.5px] font-medium max-w-full min-w-0"
                     style={{ color: 'var(--fg-soft)' }}
                   >
                     <span className="truncate min-w-0">
                       {currentModelLabel}
                       {currentEffortSuffix}
                     </span>
-                    <ChevronDown size={13} className="shrink-0" style={{ color: 'var(--muted)' }} />
+                    <ChevronDown size={12.5} className="shrink-0" style={{ color: 'var(--muted)' }} />
                   </button>
 
                   <ModelPickerPopover
@@ -2487,11 +2484,11 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                       setPlusMenuOpen(false);
                       setModeMenuOpen((v) => !v);
                     }}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-[var(--surface)] cursor-pointer text-[12.5px]"
+                    className="inline-flex items-center h-7 gap-1 px-2 rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors text-[12px] font-medium"
                     style={{ color: 'var(--muted)' }}
                     title={`실행 모드: ${currentModeLabel}`}
                   >
-                    <Shield size={12} />
+                    <Shield size={12.5} />
                     <span className="hidden @[520px]:inline">{currentModeLabel}</span>
                     <ChevronDown size={12} />
                   </button>
@@ -2580,22 +2577,33 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     : isRunning && pendingMode !== 'immediate'
                       ? '대기열에 추가'
                       : '전송';
+                  const canSend = hasDraftContent && adapterAvailable;
                   return (
                     <button
                       type="submit"
-                      disabled={!hasDraftContent || !adapterAvailable}
-                      className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-all disabled:opacity-35 hover:opacity-90"
-                      style={{ background: 'var(--accent)', color: '#fff' }}
+                      disabled={!canSend}
+                      className="size-7 rounded-full flex items-center justify-center transition-all enabled:cursor-pointer enabled:hover:opacity-85 disabled:cursor-default"
+                      style={
+                        canSend
+                          ? { background: 'var(--fg)', color: 'var(--bg)' }
+                          : { background: 'var(--surface)', color: 'var(--placeholder)' }
+                      }
                       title={submitTitle}
                       aria-label={submitAria}
                     >
-                      <ArrowRight size={15} strokeWidth={2.2} />
+                      <ArrowUp size={15} strokeWidth={2.3} />
                     </button>
                   );
                 })()}
               </div>
             </div>
-          </form>
+            </form>
+          </div>
+          {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
+            accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
+            path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
+            switchAdapter={handleSwitchAdapter} selectProfile={id => { if (!locked && id !== profileId) updateState({ profileId: id, model: 'default', effort: 'default' }); }}
+            manage={manageProfiles} pickFolder={() => void handlePickCwd()} />}
 
           {/* 동적 플러그인 슬롯: chat:footer */}
           <SlotOutlet

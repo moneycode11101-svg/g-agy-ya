@@ -13,45 +13,76 @@ import { inspectorTarget } from '../runtime-context-inspector/target';
 import type { ChatPaneViewProps } from './ChatPaneView';
 import { useChatSessionStore, type ChatTabState } from './chatStore';
 
-const subtle = 'text-[11px] leading-5 text-[var(--muted)]';
-const action = 'app-no-drag p-1.5 rounded-md cursor-pointer hover:bg-[var(--surface-active)] text-[var(--muted)] hover:text-[var(--fg)]';
-const row = 'flex w-full items-center gap-2 py-1 text-left min-w-0';
+const subtle = 'text-[11.5px] leading-[1.45] text-[var(--muted)]';
+const action = 'app-no-drag grid size-7 place-items-center rounded-lg cursor-pointer transition-colors hover:bg-[var(--surface-active)] text-[var(--muted)] hover:text-[var(--fg)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40';
+const miniAction = 'app-no-drag inline-flex items-center justify-center h-6 min-w-6 px-1 rounded-md cursor-pointer transition-colors hover:bg-[var(--surface-active)] text-[var(--muted)] hover:text-[var(--fg)] text-[10.5px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40';
+const row = 'flex w-full items-center gap-2 py-1.5 text-left min-w-0';
+
+const ADAPTER_LABELS: Record<string, string> = {
+  'agent-agy': '반중력',
+  'agent-claude': 'Claude',
+  'agent-codex': 'Codex',
+  'agent-pi': 'Pi',
+};
+
+const MODE_LABELS: Record<string, string> = {
+  turbo: '터보',
+  auto: '자동',
+  'accept-edits': '편집 허용',
+  plan: '계획',
+  strict: '엄격',
+};
 
 function Branch({ icon: Icon, title, count, expanded, children }: {
   icon: LucideIcon; title: string; count?: number; expanded?: boolean; children: React.ReactNode;
 }) {
   const [open, setOpen] = useState(!!expanded);
-  return <div className="relative pl-4 before:absolute before:w-4 before:top-4 before:h-px before:left-0 before:bg-[var(--border)]">
+  const empty = count === 0;
+  return <div>
     <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
-      className="flex items-center w-full h-8 gap-2 px-1.5 rounded-md cursor-pointer hover:bg-[var(--surface-active)] font-medium">
-      <ChevronRight size={12} className={open ? 'rotate-90' : ''} />
-      <Icon size={14} className="text-[var(--muted)]" />{title}
-      {count != null && <span className={subtle + ' tabular-nums ml-auto'}>{count}</span>}
+      className="flex items-center w-full min-h-[36px] gap-2 px-3 py-2 text-left cursor-pointer transition-colors hover:bg-[color-mix(in_srgb,var(--fg)_3.5%,transparent)] outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]/40">
+      <ChevronRight size={13} className={`shrink-0 text-[var(--muted)] transition-transform duration-150 ${open ? 'rotate-90' : ''}`} />
+      <Icon size={14} className={`shrink-0 ${empty ? 'text-[var(--muted)] opacity-70' : 'text-[var(--fg-soft)]'}`} />
+      <span className={`truncate text-[12.5px] font-medium ${empty ? 'text-[var(--fg-soft)]' : 'text-[var(--fg)]'}`}>{title}</span>
+      {count != null && (
+        count > 0 ? (
+          <span
+            className="ml-auto shrink-0 min-w-[20px] px-1.5 py-0.5 rounded-md text-center text-[10.5px] font-semibold leading-none tabular-nums"
+            style={{ background: 'color-mix(in srgb, var(--accent) 12%, transparent)', color: 'var(--accent)' }}
+          >
+            {count}
+          </span>
+        ) : (
+          <span className="ml-auto shrink-0 text-[11px] tabular-nums text-[var(--muted)] opacity-60">{count}</span>
+        )
+      )}
     </button>
-    {open && <div className="ml-3 pl-3 pr-1 py-1 mb-1 border-l border-[var(--border)] text-[12px] [overflow-wrap:anywhere]">{children}</div>}
+    {open && <div className="px-3 pb-3 pt-1 text-[12px] text-[var(--fg-soft)] [overflow-wrap:anywhere]">{children}</div>}
   </div>;
 }
 
 function Assets({ items }: { items: RuntimeContextAsset[] }) {
   return <>{items.map(item => <div key={item.id} title={item.sourcePath} className={row}>
-    <span className="truncate">{item.name}</span>
-    <span className={subtle + ' ml-auto shrink-0'}>{item.pendingNextSession ? '다음 세션' :
-      !item.enabled ? '꺼짐' : item.authIssue?.required ? '인증 필요' : '설정됨'}</span>
+    <span className="truncate text-[var(--fg)]">{item.name}</span>
+    <span className="ml-auto shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium bg-[var(--surface)] text-[var(--fg-soft)]">
+      {item.pendingNextSession ? '다음 세션' :
+        !item.enabled ? '꺼짐' : item.authIssue?.required ? '인증 필요' : '설정됨'}
+    </span>
   </div>)}</>;
 }
 
 type Props = { ctx: ChatPaneViewProps['ctx']; state: ChatTabState; messages: ChatMessage[]; close: () => void };
 
-export default function SessionContext({ close, top, ...props }: Props & { top?: boolean }) {
+export default function SessionContext({ close, ...props }: Props & { top?: boolean }) {
   const [revision, refresh] = useState(0);
-  return <aside aria-label="세션 맥락" className="absolute right-0 inset-y-0 z-30 w-[min(100%,332px)] @[560px]/session:relative @[560px]/session:z-auto @[560px]/session:w-[30%] @[560px]/session:min-w-[260px] @[900px]/session:min-w-[292px] max-w-[360px] shrink-0 flex flex-col border-l border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] text-[13px]"
+  return <aside aria-label="세션 맥락" className="w-[clamp(276px,24vw,356px)] shrink-0 h-full min-h-0 flex flex-col border-l border-[var(--border)] bg-[var(--sidebar)] text-[var(--fg)] text-[13px]"
     onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
-    <header className={`flex items-center gap-1 pl-4 pr-2 shrink-0 ${top ? 'h-11 app-drag' : 'h-9'}`}>
-      <GitBranch size={15} className="text-[var(--accent)]" />
-      <h3 className="font-semibold ml-1 mr-auto">세션 맥락</h3>
+    <header className="h-11 app-drag flex items-center gap-1 pl-3.5 pr-2 shrink-0 border-b border-[var(--border)] bg-[var(--bg)]">
+      <GitBranch size={14} className="text-[var(--accent)] shrink-0" />
+      <h3 className="text-[13px] font-semibold tracking-[-0.01em] ml-1 mr-auto">세션 맥락</h3>
       <button type="button" className={action} title="세션 맥락 새로고침" aria-label="세션 맥락 새로고침"
-        onClick={() => refresh(v => v + 1)}><RefreshCw size={14} /></button>
-      <button type="button" className={action} title="세션 맥락 닫기" aria-label="세션 맥락 닫기" onClick={close}><PanelRight size={15} /></button>
+        onClick={() => refresh(v => v + 1)}><RefreshCw size={13.5} /></button>
+      <button type="button" className={action} title="세션 맥락 닫기" aria-label="세션 맥락 닫기" onClick={close}><PanelRight size={14.5} /></button>
     </header>
     <ContextTree key={revision} {...props} />
   </aside>;
@@ -75,16 +106,16 @@ function useGenerationPrompt(ctx: Props['ctx'], id: string | null, running: bool
 function GenerationPrompt({ record }: { record: AgyGenerationPrompt }) {
   const [selected, select] = useState('');
   const part = record.sections.find(s => s.name === selected);
-  return <>
+  return <div className="space-y-2">
     <p className={subtle}>{record.model} · 최근 저장 요청 #{record.generation}{record.step != null && ' · 단계 ' + record.step}</p>
     {!!record.sections.length && <select aria-label="시스템 프롬프트 섹션" value={part?.name ?? ''}
-      className="my-1 px-2 py-1.5 w-full rounded-md bg-[var(--sidebar)] cursor-pointer"
+      className="px-2.5 py-1.5 w-full rounded-lg border border-[var(--border)] bg-[var(--sidebar)] text-[12px] text-[var(--fg)] cursor-pointer outline-none focus-visible:border-[var(--accent)]"
       onChange={e => select(e.target.value)}>
       <option value="">전체 원문 · {record.sections.length}개 섹션</option>
       {record.sections.map(s => <option key={s.name} value={s.name}>{s.name}</option>)}
     </select>}
     <PromptText key={part?.name} title={part?.name ?? '반중력 요청 원문'} text={part?.text ?? record.prompt} />
-  </>;
+  </div>;
 }
 
 function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
@@ -143,78 +174,151 @@ function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
       {!count && <p className={subtle}>{project ? '발견된 파일 없음' : project === null ? '폴더 확인 실패' : '확인 중…'}</p>}
     </Branch>;
   }
-  return <div className="overflow-y-auto scroll-thin flex-1 min-h-0 px-3 py-4">
-    <div className="flex gap-2 items-center pl-1">
-      <span className="w-2 h-2 shrink-0 rounded-full bg-[var(--accent)]" />
-      <span className="font-semibold truncate" title={cwd}>{(state.projectLabel || cwd.split('/').filter(Boolean).at(-1) || cwd).normalize('NFC')}</span>
+  const folderName = (state.projectLabel || cwd.split('/').filter(Boolean).at(-1) || cwd).normalize('NFC');
+  const adapterLabel = ADAPTER_LABELS[adapterId] || adapterId.replace('agent-', '');
+  const modeLabel = pi && state.mode === 'auto' ? '승인 요청'
+    : pi && state.mode === 'strict' ? '읽기 전용'
+    : MODE_LABELS[state.mode] || state.mode;
+  const modelLabel = state.model && state.model !== 'default' ? state.model : '기본 모델';
+
+  return <div className="overflow-y-auto scroll-thin flex-1 min-h-0 p-3 space-y-4">
+    {/* 세션 요약 카드 */}
+    <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 space-y-1.5" style={{ boxShadow: 'var(--shadow-sm)' }}>
+      <div className="flex items-center gap-2 min-w-0">
+        <span className="size-2 shrink-0 rounded-full bg-[var(--accent)]" />
+        <span className="text-[13px] font-semibold text-[var(--fg)] truncate" title={cwd}>{folderName}</span>
+        <span className="ml-auto shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-semibold bg-[var(--surface)] text-[var(--fg-soft)]">
+          {adapterLabel}
+        </span>
+      </div>
+      <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--fg-soft)] min-w-0">
+        <span className="truncate font-medium">{modelLabel}</span>
+        <span className="text-[var(--muted)]">·</span>
+        <span className="shrink-0 text-[var(--muted)]">{modeLabel}</span>
+      </div>
     </div>
-    <div className="border-l border-[var(--border)] ml-2 pb-2">
-      <p className={subtle + ' pl-4 truncate'}>{adapterId.replace('agent-', '')} · {state.model || '기본 모델'} · {state.mode}</p>
-      <h4 className={subtle + ' pl-4 pt-4 pb-1 font-medium'}>{latest ? '최근 응답 · 요청 구성' : '현재 세션 · 요청 구성'}</h4>
-      <Branch title="시스템 프롬프트" icon={Terminal} expanded>
-        {generation ? <GenerationPrompt key={externalId} record={generation} /> : agy && <p className={subtle}>
-          {!externalId ? '첫 요청을 저장하면 원문이 표시됩니다.' :
-            result === undefined ? '반중력 요청 원문 읽는 중…' :
-            result === 'error' ? '요청 DB를 읽지 못했습니다. 새로고침해 주세요.' :
-            '이 세션의 최근 요청에 저장된 원문이 없습니다.'}
-        </p>}
-        <LocalPrompt ctx={ctx} state={state} snapshot={snapshot} />
-        {!pi && !generation && (!agy || result !== undefined) && !snapshot?.systemPrompt && <>
-          {!agy && latest && <p className={subtle}>기록에 기본 프롬프트 전문은 없습니다.</p>}
-          {!agy && !latest && !rules.length && <p className={subtle}>첫 요청 후 기록된 지시문이 표시됩니다.</p>}
-          {!!rules.length && <div className="mt-2">
-            <p className={subtle}>현재 엔진의 로컬 지침 · 파일 기준</p>
-            {rules.map((rule, i) => renderAsset(rule, i === 0 && !snapshot?.append))}
+
+    {/* 요청 구성 섹션 */}
+    <section className="space-y-1.5">
+      <div className="flex items-center justify-between px-1">
+        <h4 className="text-[11px] font-semibold tracking-[-0.01em] text-[var(--fg-soft)]">요청 구성</h4>
+        <span className="text-[10.5px] font-medium text-[var(--muted)]">{latest ? '최근 응답 기준' : '현재 세션'}</span>
+      </div>
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] divide-y divide-[var(--border)] overflow-hidden" style={{ boxShadow: 'var(--shadow-sm)' }}>
+        <Branch title="시스템 프롬프트" icon={Terminal} expanded>
+          <div className="space-y-2">
+            {generation ? <GenerationPrompt key={externalId} record={generation} /> : agy && <p className={subtle}>
+              {!externalId ? '첫 요청을 저장하면 원문이 표시됩니다.' :
+                result === undefined ? '반중력 요청 원문 읽는 중…' :
+                result === 'error' ? '요청 DB를 읽지 못했습니다. 새로고침해 주세요.' :
+                '이 세션의 최근 요청에 저장된 원문이 없습니다.'}
+            </p>}
+            <LocalPrompt ctx={ctx} state={state} snapshot={snapshot} />
+            {!pi && !generation && (!agy || result !== undefined) && !snapshot?.systemPrompt && <>
+              {!agy && latest && <p className={subtle}>기록에 기본 프롬프트 전문은 없습니다.</p>}
+              {!agy && !latest && !rules.length && <p className={subtle}>첫 요청 후 기록된 지시문이 표시됩니다.</p>}
+              {!!rules.length && <div className="space-y-1">
+                <p className={subtle}>현재 엔진의 로컬 지침 · 파일 기준</p>
+                {rules.map((rule, i) => renderAsset(rule, i === 0 && !snapshot?.append))}
+              </div>}
+            </>}
+            {snapshot?.requestMetadata && <PromptText title="요청 환경·설정 원문" text={snapshot.requestMetadata} />}
+          </div>
+        </Branch>
+        {!!snapshot?.resources?.length && <Branch title="읽은 지침과 스킬" icon={BookOpen} count={snapshot.resources.length} expanded>
+          <div className="divide-y divide-[var(--border)]">
+            {snapshot.resources.map((resource, i) => <div key={i} className={row}>
+              <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium bg-[var(--surface)] text-[var(--fg-soft)]">
+                {resource.scope === 'project' ? '프로젝트' : '전역'} · {resource.kind === 'skill' ? '스킬' : '지침'}
+              </span>
+              <span className="truncate text-[var(--fg)]">{resource.label}</span>
+            </div>)}
+          </div>
+        </Branch>}
+        <Branch title="도구 호출" icon={Wrench} count={calls.length} expanded={calls.length > 0}>
+          {!calls.length ? <p className={subtle}>기록된 호출 없음</p> : (
+            <div className="divide-y divide-[var(--border)]">
+              {calls.map((tool, i) => <div key={tool.id + i} className={row}>
+                <span className="text-[10.5px] font-mono text-[var(--muted)] tabular-nums w-4 shrink-0">{i + 1}</span>
+                <span className="font-mono text-[11.5px] text-[var(--fg)] truncate">{tool.name}</span>
+                <span
+                  className="shrink-0 ml-auto rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+                  style={{
+                    background: tool.status === 'error'
+                      ? 'color-mix(in srgb, var(--danger) 12%, transparent)'
+                      : tool.status === 'running'
+                        ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
+                        : 'color-mix(in srgb, var(--ok) 12%, transparent)',
+                    color: tool.status === 'error' ? 'var(--danger)' : tool.status === 'running' ? 'var(--accent)' : 'var(--ok)',
+                  }}
+                >
+                  {{ running: '실행 중', done: '완료', error: '오류' }[tool.status]}
+                </span>
+              </div>)}
+            </div>
+          )}
+        </Branch>
+        {(generation || snapshot?.activeTools) && <Branch title={generation ? '최근 요청에 포함된 도구' : '활성 도구'} icon={Wrench} count={active.length}>
+          <div className="flex flex-wrap gap-1">
+            {active.map(t => (
+              <code key={t} className="rounded-md bg-[var(--surface)] px-1.5 py-0.5 text-[11px] font-mono text-[var(--fg)]">{t}</code>
+            ))}
+          </div>
+          {!!inactive.length && <div className="mt-2.5 space-y-1">
+            <p className={subtle}>필요할 때 로드</p>
+            <div className="flex flex-wrap gap-1">
+              {inactive.map(t => (
+                <code key={t} className="rounded-md bg-[var(--sidebar)] border border-[var(--border)] px-1.5 py-0.5 text-[10.5px] font-mono text-[var(--muted)]">{t}</code>
+              ))}
+            </div>
           </div>}
-        </>}
-        {snapshot?.requestMetadata && <PromptText title="요청 환경·설정 원문" text={snapshot.requestMetadata} />}
-      </Branch>
-      {!!snapshot?.resources?.length && <Branch title="읽은 지침과 스킬" icon={BookOpen} count={snapshot.resources.length} expanded>
-        {snapshot.resources.map((resource, i) => <div key={i} className={row}>
-          <span className={subtle}>{resource.scope === 'project' ? '프로젝트' : '전역'} · {resource.kind === 'skill' ? '스킬' : '지침'}</span>
-          {resource.label}
-        </div>)}
-      </Branch>}
-      <Branch title="도구 호출" icon={Wrench} count={calls.length} expanded>
-        {!calls.length && <p className={subtle}>기록된 호출 없음</p>}
-        {calls.map((tool, i) => <div key={tool.id + i} className={row}>
-          <span className={subtle}>{i + 1}</span><span>{tool.name}</span>
-          <span className={subtle + ' shrink-0 ml-auto'}>{{ running: '실행 중', done: '완료', error: '오류' }[tool.status]}</span>
-        </div>)}
-      </Branch>
-      {(generation || snapshot?.activeTools) && <Branch title={generation ? '최근 요청에 포함된 도구' : '활성 도구'} icon={Wrench} count={active.length}>
-        {active.join(' · ')}
-        {!!inactive.length && <><p className={subtle + ' mt-2'}>필요할 때 로드</p>{inactive.join(' · ')}</>}
-      </Branch>}
-      <Branch title="MCP 서버" icon={Network} count={snapshot?.fromTranscript ? undefined : snapshot?.servers.length}>
-        {generation?.sections.filter(s => s.name === 'mcp_servers').map(s =>
-          <PromptText key={s.name} title="최근 요청 · mcp_servers" text={s.text} />)}
-        {(!generation || (snapshot && !snapshot.fromTranscript)) && <>
-          <p className={subtle}>앱이 요청에 지정한 서버</p>
-          {snapshot && !snapshot.fromTranscript ? snapshot.servers.join(' · ') || '없음' : '기록 없음'}
-        </>}
-        {!pi && <><p className={subtle + ' mt-2'}>현재 설정 · {runtime ? mcp.length + '개' : '미확인'}</p><Assets items={mcp} /></>}
-      </Branch>
-      <h4 className={subtle + ' pl-4 pt-5 pb-1 font-medium'}>현재 폴더와 설정</h4>
-      <p className={subtle + ' pl-4 mb-2'}>{pi ? 'Pi는 지침 파일과 스킬을 자동으로 읽지 않습니다.' : '발견된 파일과 설정입니다. 응답에 사용됐는지는 확인할 수 없습니다.'}</p>
-      {!pi && !runtime && <p className={subtle + ' pl-4'}>{!target || runtime === null ? '계정 설정 조회 불가' : '설정 확인 중…'}</p>}
-      <Branch title="프로젝트 디렉토리" icon={FolderTree}>
-        {[cwd, ...state.addDirs ?? []].map((dir, i) => <div key={dir}>
-          <button type="button" className="text-left text-[var(--accent)] cursor-pointer py-1" title="Finder에서 보기" onClick={() => reveal(dir)}>
-            {i ? '추가 · ' : ''}{dir.normalize('NFC')}
-          </button>
-          <Directory ctx={ctx} cwd={dir} parts={[]} />
-        </div>)}
-      </Branch>
-      {references('전역 지침', 'rule', 'global')}
-      {references('프로젝트 지침', 'rule', 'project')}
-      {references('프로젝트 스킬', 'skill', 'project')}
-      {references('전역 스킬', 'skill', 'global')}
-      <Branch title="의존성" icon={Boxes} count={project?.dependencies.length}>
-        {project ? <Dependencies ctx={ctx} cwd={cwd} data={project} /> : project === null ? '조회 실패' : '확인 중…'}
-      </Branch>
-      {project?.notes.map(note => <p key={note} className={subtle + ' pl-4'}>{note}</p>)}
-    </div>
+        </Branch>}
+        <Branch title="MCP 서버" icon={Network} count={snapshot?.fromTranscript ? undefined : snapshot?.servers.length}>
+          <div className="space-y-2">
+            {generation?.sections.filter(s => s.name === 'mcp_servers').map(s =>
+              <PromptText key={s.name} title="최근 요청 · mcp_servers" text={s.text} />)}
+            {(!generation || (snapshot && !snapshot.fromTranscript)) && <div>
+              <p className={subtle}>앱이 요청에 지정한 서버</p>
+              <p className="mt-0.5 text-[12px] text-[var(--fg)]">
+                {snapshot && !snapshot.fromTranscript ? snapshot.servers.join(' · ') || '없음' : '기록 없음'}
+              </p>
+            </div>}
+            {!pi && <div><p className={subtle}>현재 설정 · {runtime ? mcp.length + '개' : '미확인'}</p><Assets items={mcp} /></div>}
+          </div>
+        </Branch>
+      </div>
+    </section>
+
+    {/* 폴더와 설정 섹션 */}
+    <section className="space-y-1.5">
+      <div className="px-1">
+        <h4 className="text-[11px] font-semibold tracking-[-0.01em] text-[var(--fg-soft)]">현재 폴더와 설정</h4>
+      </div>
+      <p className="rounded-lg border border-[var(--border)] bg-[color-mix(in_srgb,var(--surface)_65%,var(--card))] px-2.5 py-1.5 text-[11px] leading-[1.5] text-[var(--fg-soft)]">
+        {pi ? 'Pi는 지침 파일과 스킬을 자동으로 읽지 않습니다.' : '발견된 파일과 설정입니다. 응답에 사용됐는지는 확인할 수 없습니다.'}
+      </p>
+      {!pi && !runtime && <p className={subtle + ' px-1'}>{!target || runtime === null ? '계정 설정 조회 불가' : '설정 확인 중…'}</p>}
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--card)] divide-y divide-[var(--border)] overflow-hidden" style={{ boxShadow: 'var(--shadow-sm)' }}>
+        <Branch title="프로젝트 디렉토리" icon={FolderTree}>
+          <div className="space-y-2">
+            {[cwd, ...state.addDirs ?? []].map((dir, i) => <div key={dir}>
+              <button type="button" className="text-left text-[11.5px] font-medium text-[var(--accent)] hover:underline cursor-pointer py-1 break-all" title="Finder에서 보기" onClick={() => reveal(dir)}>
+                {i ? '추가 · ' : ''}{dir.normalize('NFC')}
+              </button>
+              <Directory ctx={ctx} cwd={dir} parts={[]} />
+            </div>)}
+          </div>
+        </Branch>
+        {references('전역 지침', 'rule', 'global')}
+        {references('프로젝트 지침', 'rule', 'project')}
+        {references('프로젝트 스킬', 'skill', 'project')}
+        {references('전역 스킬', 'skill', 'global')}
+        <Branch title="의존성" icon={Boxes} count={project?.dependencies.length}>
+          {project ? <Dependencies ctx={ctx} cwd={cwd} data={project} /> : project === null ? '조회 실패' : '확인 중…'}
+        </Branch>
+      </div>
+      {project?.notes.map(note => <p key={note} className={subtle + ' px-1'}>{note}</p>)}
+    </section>
   </div>;
 }
 
@@ -226,26 +330,30 @@ function PromptText({ title, text }: { title: string; text: string }) {
     catch { setCopied('복사 실패'); }
     setTimeout(() => setCopied(''), 1500);
   };
-  const heading = <span className="flex items-center gap-1">
-    <span className={subtle + ' mr-auto'}>{title}</span>
-    <button type="button" className={action} title="원문 복사" aria-label="원문 복사" onClick={copy}>
-      {copied || <Copy size={13} />}
-    </button>
-  </span>;
-  const style = 'select-text whitespace-pre-wrap [overflow-wrap:anywhere] scroll-thin overflow-auto';
+  const style = 'select-text whitespace-pre-wrap [overflow-wrap:anywhere] scroll-thin overflow-auto font-mono text-[var(--fg)]';
   return <>
-    <div className="flex items-center"><div className="flex-1">{heading}</div>
-      <button type="button" className={action} title="크게 보기" aria-label="크게 보기"
-        onClick={() => dialog.current?.showModal()}><Maximize2 size={13} /></button>
+    <div className="rounded-lg border border-[var(--border)] bg-[var(--sidebar)] overflow-hidden">
+      <div className="flex items-center gap-1 px-2.5 py-1.5 border-b border-[var(--border)]" style={{ background: 'color-mix(in srgb, var(--surface) 65%, var(--card))' }}>
+        <span className="text-[11px] font-medium text-[var(--fg-soft)] truncate mr-auto">{title}</span>
+        <button type="button" className={miniAction} title="원문 복사" aria-label="원문 복사" onClick={copy}>
+          {copied || <Copy size={12.5} />}
+        </button>
+        <button type="button" className={miniAction} title="크게 보기" aria-label="크게 보기"
+          onClick={() => dialog.current?.showModal()}><Maximize2 size={12.5} /></button>
+      </div>
+      <pre className={style + ' text-[11.5px] leading-[1.6] max-h-60 p-2.5'}>{text}</pre>
     </div>
-    <pre className={style + ' text-[11.5px] leading-5 max-h-72 p-2.5 rounded-md bg-[var(--sidebar)]'}>{text}</pre>
     <dialog ref={dialog} aria-label={title} onKeyDown={e => e.stopPropagation()}
-      className="m-auto w-[min(850px,90vw)] rounded-xl bg-[var(--bg)] text-[var(--fg)] shadow-xl backdrop:bg-black/30">
-      <div className="flex items-center px-4 py-2 border-b border-[var(--border)]">
-        <div className="flex-1">{heading}</div>
+      className="m-auto w-[min(860px,90vw)] rounded-2xl border border-[var(--border-strong)] bg-[var(--card)] text-[var(--fg)] p-0 overflow-hidden backdrop:bg-black/45 backdrop:backdrop-blur-[2px]"
+      style={{ boxShadow: 'var(--shadow-popover)' }}>
+      <div className="flex items-center gap-1.5 px-4 py-2.5 border-b border-[var(--border)] bg-[var(--sidebar)]">
+        <span className="text-[13px] font-semibold text-[var(--fg)] truncate mr-auto">{title}</span>
+        <button type="button" className={miniAction} title="원문 복사" aria-label="원문 복사" onClick={copy}>
+          {copied || <Copy size={13.5} />}
+        </button>
         <button type="button" className={action} aria-label="닫기" onClick={() => dialog.current?.close()}><X size={15} /></button>
       </div>
-      <pre className={style + ' text-[13px] leading-6 p-5 max-h-[75vh]'}>{text}</pre>
+      <pre className={style + ' text-[12.5px] leading-[1.65] p-5 max-h-[75vh] bg-[var(--bg)]'}>{text}</pre>
     </dialog>
   </>;
 }
@@ -291,18 +399,18 @@ function Reference({ ctx, cwd, file, asset, adapterId, profileId, expanded }: {
       value => { if (live) setText(value); }, () => { if (live) setText(null); });
     return () => { live = false; };
   }, [ctx, cwd, file.path, open, asset?.id, adapterId, profileId]);
-  return <>
-    <div className="flex items-center">
+  return <div className="space-y-1.5">
+    <div className="flex items-center gap-1 rounded-lg px-1.5 -mx-1.5 hover:bg-[var(--surface)]/70 transition-colors">
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} title={file.path}
-        className={row + ' cursor-pointer hover:text-[var(--accent)]'}>
-        <ChevronRight size={12} className={open ? 'rotate-90 shrink-0' : 'shrink-0'} />
-        <span>{file.label.normalize('NFC')}</span>
-        {asset && !asset.enabled && <span className={subtle}>꺼짐</span>}
-        {file.path.endsWith('/SKILL.md') && <span className={subtle + ' ml-auto'}>{file.path.split('/skills/')[0].split('/').at(-1)}</span>}
+        className={row + ' cursor-pointer text-[var(--fg)] hover:text-[var(--accent)] outline-none'}>
+        <ChevronRight size={12} className={`shrink-0 text-[var(--muted)] transition-transform duration-150 ${open ? 'rotate-90' : ''}`} />
+        <span className="truncate font-medium text-[12px]">{file.label.normalize('NFC')}</span>
+        {asset && !asset.enabled && <span className="shrink-0 rounded px-1 py-0.5 text-[10px] bg-[var(--surface)] text-[var(--muted)]">꺼짐</span>}
+        {file.path.endsWith('/SKILL.md') && <span className="ml-auto shrink-0 rounded px-1.5 py-0.5 text-[10px] bg-[var(--surface)] text-[var(--muted)]">{file.path.split('/skills/')[0].split('/').at(-1)}</span>}
       </button>
-      <button type="button" className={action} title={'Finder에서 보기 · ' + file.path}
+      <button type="button" className={miniAction + ' shrink-0'} title={'Finder에서 보기 · ' + file.path}
         onClick={() => void ctx.rpc.invoke('kernel:shell:show-in-finder', { targetPath: file.path })}>
-        <FileText size={13} />
+        <FileText size={12.5} />
       </button>
     </div>
     {open && asset && <p className={subtle + ' select-text break-all'}>
@@ -311,5 +419,5 @@ function Reference({ ctx, cwd, file, asset, adapterId, profileId, expanded }: {
     {open && (text ? <PromptText title="파일 원문" text={text} /> : <p className={subtle}>
       {text === null ? '파일 경로와 크기(512 KiB 이하)를 확인하세요.' : text === '' ? '빈 파일' : '읽는 중…'}
     </p>)}
-  </>;
+  </div>;
 }

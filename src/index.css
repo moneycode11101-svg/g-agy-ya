@@ -1,4 +1,15 @@
+@layer reset, theme, base, astryx-base, astryx-theme, components, utilities;
+
 @import "tailwindcss";
+@import "@astryxdesign/core/reset.css";
+@import "@astryxdesign/core/astryx.css";
+
+/* Keep the existing app's Tailwind preflight outside Astryx surfaces. */
+@layer reset {
+  @scope (body) to ([data-astryx-theme]) {
+    * { all: revert-layer; }
+  }
+}
 
 :root {
   --bg: #ffffff;
@@ -30,12 +41,11 @@
   --warn: #b45309;
   --danger: #b91c1c;
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-composer: 0 2px 12px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-popover: 0 8px 28px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.06);
-  --tab-divider: rgba(15, 23, 42, 0.10);
+  --shadow-md: 0 4px 14px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-composer: 0 4px 20px -2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-popover: 0 10px 30px rgba(15, 23, 42, 0.11), 0 2px 6px rgba(15, 23, 42, 0.06);
   --sidebar-row-active: #ffffff;
-  --sidebar-row-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05);
-  --shadow-tab: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05);
+  --sidebar-row-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.06);
 }
 
 :root[data-theme="dark"] {
@@ -84,12 +94,11 @@
     --warn: #f59e0b;
     --danger: #f87171;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
-    --shadow-composer: 0 4px 18px rgba(0, 0, 0, 0.32);
-    --shadow-popover: 0 10px 30px rgba(0, 0, 0, 0.45);
-    --tab-divider: rgba(255, 255, 255, 0.09);
+    --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.36);
+    --shadow-composer: 0 6px 24px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.24);
+    --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.48);
     --sidebar-row-active: rgba(255, 255, 255, 0.10);
-    --sidebar-row-active-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-    --shadow-tab: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+    --sidebar-row-active-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   }
 }
 
@@ -105,16 +114,27 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
-.desk-nav-row {
-  @apply flex items-center w-full h-8 gap-2.5 px-2.5 rounded-lg text-[13px] font-medium cursor-pointer;
+button:focus:not(:focus-visible),
+[role="button"]:focus:not(:focus-visible),
+[role="tab"]:focus:not(:focus-visible),
+summary:focus:not(:focus-visible) {
+  outline: none;
 }
-.desk-nav-row:hover, .desk-nav-row:focus-visible { background: var(--surface-active); }
-.desk-nav-row kbd {
-  margin-left: auto;
+
+.desk-nav-row {
+  @apply flex items-center w-full h-[30px] gap-2.5 px-2.5 rounded-lg text-[12.5px] font-medium cursor-pointer transition-colors;
+  color: var(--fg-soft);
+}
+.desk-nav-row svg {
   color: var(--muted);
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 400;
+  transition: color 120ms ease;
+}
+.desk-nav-row:hover, .desk-nav-row:focus-visible {
+  background: var(--surface-active);
+  color: var(--fg);
+}
+.desk-nav-row:hover svg, .desk-nav-row:focus-visible svg {
+  color: var(--fg);
 }
 
 .app-drag {
@@ -156,101 +176,185 @@ body,
   background: transparent;
 }
 
-.desk-tab-strip {
-  width: max-content;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-  --tab-fade-start: 0px;
-  --tab-fade-end: 0px;
-  --tab-mask: linear-gradient(to right, transparent, black var(--tab-fade-start), black calc(100% - var(--tab-fade-end)), transparent);
-  -webkit-mask-image: var(--tab-mask);
-  mask-image: var(--tab-mask);
+.desk-tab-bar {
+  background: var(--bg);
+  box-shadow: inset 0 -1px var(--border);
 }
 
-.desk-tab-strip::-webkit-scrollbar {
+.desk-tabs {
+  container: pane-tabs / inline-size;
+  font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Inter", sans-serif;
+}
+
+/* Leave the space after the controls available to move the window. */
+.app-drag .desk-tabs { -webkit-app-region: drag; }
+
+.desk-tab-strip { width: max-content; }
+
+.desk-tab-strip,
+.desk-tab-strip :is(.astryx-tab-list, .astryx-tab-strip) {
+  height: 100%;
+  min-width: 0;
+  margin-block: 0;
+}
+
+.desk-tab-strip .astryx-tab-strip {
+  padding-block: 0;
+  gap: 3px;
+  align-items: center;
+}
+
+/* Wheel and trackpad scrolling share the existing searchable overflow menu. */
+.desk-tab-strip .astryx-tab-scroll-button {
   display: none;
-  width: 0;
-  height: 0;
 }
-
-.desk-tab-strip[data-fade-start="true"] { --tab-fade-start: 20px; }
-.desk-tab-strip[data-fade-end="true"] { --tab-fade-end: 20px; }
 
 .desk-tab {
-  box-sizing: border-box;
-  flex: 0 1 auto;
-  padding-inline: 10px;
-  min-width: 92px;
-  max-width: 196px;
-  height: 28px;
   position: relative;
+  height: 30px;
+  align-self: center;
+  max-width: min(17rem, 100%);
+  flex: none;
+  border-radius: 8px;
+}
+
+.desk-tab .astryx-tab {
+  justify-content: flex-start;
+  height: 30px;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 8px;
+  padding-inline: 10px 26px;
+  gap: 6px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
   color: var(--muted);
+  transition: background 120ms ease, color 120ms ease;
 }
 
-.desk-tab[data-active="true"] {
-  flex: 0 1 auto;
-  min-width: 136px;
-  background: var(--card);
+.desk-tab[data-pinned="true"] .astryx-tab {
+  padding-inline-end: 10px;
+}
+
+.desk-tab .astryx-tab:hover {
+  background: var(--surface-active);
   color: var(--fg);
-  box-shadow: var(--shadow-tab);
 }
 
-.desk-tab:has(.desk-account) {
-  min-width: 145px;
-  max-width: 228px;
+.desk-tab .astryx-tab[data-selected] {
+  background: var(--surface);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.desk-tab .astryx-tab-indicator { display: none; }
+.desk-tab[data-dormant="true"] { opacity: .65; }
+.desk-tab[data-drop="true"] { box-shadow: inset 2px 0 0 var(--accent); }
+
+/* Allow both weights of the Astryx label to truncate at the same width. */
+.desk-tab .astryx-tab > span { min-width: 0; }
+
+.desk-tab .astryx-tab > span > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.desk-tab .astryx-tab > :has(> .desk-tab-leading) {
+  width: auto;
+}
+
+.desk-tab .desk-tab-color {
+  height: var(--spacing-2);
+  width: var(--spacing-2);
+  fill: currentColor;
 }
 
 .desk-account {
-  display: inline-block;
-  flex: none;
-  max-width: 60px;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  border-radius: 5px;
-  padding: 1px 5px;
-  font-size: 10.5px;
-  font-weight: 550;
-  color: var(--fg-soft);
-  background: var(--surface-active);
+  max-width: 5em;
+  font-size: 0.6875rem;
+  font-weight: 450;
+  color: var(--muted);
 }
 
-.desk-tab[data-active="true"] .desk-account {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 9%, transparent);
+.desk-account + * { margin-inline-start: var(--spacing-1); }
+
+.desk-tab:only-child {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: min(26rem, 100%);
 }
 
-.desk-tab[data-pinned="true"]:not(:has(.desk-account)) {
-  flex: 0 0 auto;
-  min-width: 32px;
-  max-width: 124px;
+.desk-tab:only-child .astryx-tab {
+  font-weight: 600;
 }
 
-.desk-tab[data-active="false"]:is(:hover, :focus-within) {
-  background: var(--surface);
-  color: var(--fg-soft);
-}
-
-.desk-tab-close-overlay {
-  background: linear-gradient(to right, transparent, var(--surface) 12px);
-  padding-left: 12px;
-}
-
-.desk-tab + .desk-tab::before {
-  content: "";
+/* Keep the provider icon visible on the left; show close cleanly on the right. */
+.desk-tab .desk-tab-close {
   position: absolute;
-  left: -1px;
-  top: 7px;
-  bottom: 7px;
-  width: 1px;
-  background: var(--tab-divider);
+  inset-inline-end: 4px;
+  inset-inline-start: auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
 }
 
-.desk-tab:is([data-active="true"], :hover, :focus-within)::before,
-.desk-tab:is([data-active="true"], :hover, :focus-within) + .desk-tab::before {
-  display: none;
+.desk-tab:has(.astryx-tab[data-selected]) .desk-tab-close {
+  opacity: 0.45;
+  pointer-events: auto;
+}
+
+.desk-tab:is(:hover, :has(:focus-visible)) .desk-tab-close {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .desk-tab .desk-tab-close { opacity: 1; pointer-events: auto; }
+}
+
+.desk-tabs :is(.desk-tab-close, .desk-tab-add, .desk-tab-more) {
+  color: var(--muted);
+  flex: none;
+  border-radius: 7px;
+}
+
+.desk-tabs :is(.desk-tab-close, .desk-tab-add, .desk-tab-more):is(:hover, :focus-visible, [aria-expanded="true"]) {
+  background: var(--surface-active);
+  color: var(--fg);
+}
+
+.desk-tab:has(.desk-tab-edit) {
+  width: clamp(10rem, 32cqi, 18rem);
+}
+
+.desk-tab:has(.desk-tab-edit) .astryx-tab { visibility: hidden; }
+
+.desk-tab .desk-tab-edit {
+  position: absolute;
+  inset-inline: var(--spacing-1);
+}
+
+@container pane-tabs (width < 36rem) {
+  .desk-tab .desk-account,
+  .desk-tab .astryx-tab > :has(> .desk-account:only-child) { display: none; }
+}
+
+@container pane-tabs (width < 20rem) {
+  .desk-tab .astryx-tab {
+    padding-inline: 8px 24px;
+    gap: 4px;
+  }
+}
+
+@container pane-tabs (width < 12rem) {
+  .desk-tab-strip .astryx-tab-strip { mask-image: none; }
 }
 
 .desk-orch-branch {
@@ -357,8 +461,9 @@ body,
     animation: none;
   }
 
-  .desk-tab-strip, .desk-tab, .desk-tab *, .app-drag, .app-drag * {
+  .desk-tab-strip, .desk-tab, .desk-tab *, .app-drag, .app-drag *, .token-drawer-in {
     transition: none;
+    animation: none;
     scroll-behavior: auto;
   }
 }
@@ -393,10 +498,25 @@ body,
   animation: modelPickerSlideBack 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+@keyframes tokenDrawerIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.token-drawer-in {
+  animation: tokenDrawerIn 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
 /* Whisper-clean track bar matching reference HUD */
 .track {
   position: relative;
-  height: 5px;
+  height: 4px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--fg) 10%, transparent);
 }
@@ -412,7 +532,7 @@ body,
   position: absolute;
   top: -3px;
   width: 1.5px;
-  height: 11px;
+  height: 10px;
   background: color-mix(in srgb, var(--fg) 35%, transparent);
   border-radius: 1px;
 }
@@ -524,6 +644,12 @@ body,
 }
 .md-prose a:hover {
   text-decoration: underline;
+}
+.md-prose blockquote {
+  margin: 0.65em 0;
+  padding: 0.15em 0 0.15em 0.9em;
+  border-left: 2.5px solid var(--border-strong);
+  color: var(--fg-soft);
 }
 .md-prose table {
   width: 100%;

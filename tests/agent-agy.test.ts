@@ -1534,12 +1534,12 @@ if (args[0] === 'acp') {
   return { binPath, logPath };
 }
 
-describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () => {
-  it('resolves config defaults (enabled @ 400K), clamps bounds, and exposes manifest fields', () => {
+describe('Gemini 250K auto-compact policy, transcript CHECKPOINT & ACP E2E', () => {
+  it('resolves config defaults (enabled @ 250K, idle @ 8m / 160K), clamps bounds, and exposes manifest fields', () => {
     assert.deepEqual(resolveAutoCompactConfig(undefined), {
       enabled: true,
       thresholdK: DEFAULT_AUTO_COMPACT_THRESHOLD_K,
-      thresholdTokens: 400_000,
+      thresholdTokens: 250_000,
     });
     assert.deepEqual(resolveAutoCompactConfig({ autoCompactEnabled: false, autoCompactThresholdK: 300 }), {
       enabled: false,
@@ -1552,8 +1552,14 @@ describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
 
     const enabledField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'autoCompactEnabled');
     const thresholdField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'autoCompactThresholdK');
+    const idleEnabledField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'idleCompactionEnabled');
+    const idleMinField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'idleCompactionMinTokens');
+    const idleMinutesField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'idleCompactionMinutes');
     assert.equal(enabledField?.defaultValue, true);
-    assert.equal(thresholdField?.defaultValue, 400);
+    assert.equal(thresholdField?.defaultValue, 250);
+    assert.equal(idleEnabledField?.defaultValue, false);
+    assert.equal(idleMinField?.defaultValue, 160_000);
+    assert.equal(idleMinutesField?.defaultValue, 8);
     assert.equal(isCompactSlashCommand('/compact'), true);
     assert.equal(isCompactSlashCommand('  /compact focus on tests '), true);
     assert.equal(isCompactSlashCommand('/compactify'), false);
@@ -2566,7 +2572,7 @@ describe('Modern AGY maintenance with fake ACP', () => {
     await waitFor(() => prompts()[1]);
     assert.equal(metrics()?.compactRecoveryState, 'post_turn_compacting');
     assert.equal(events.filter(e => e.type === 'done').length, 1);
-    assert.equal(metrics()?.autoCompactThreshold, 400_000);
+    assert.equal(metrics()?.autoCompactThreshold, 250_000);
     await send('typed during background');
     await waitFor(() => events.filter(e => e.type === 'done')[1]);
     const ordered = calls().filter(c => c.method === 'session/prompt' || c.method === 'session/cancel')
@@ -2627,7 +2633,10 @@ describe('Modern AGY maintenance with fake ACP', () => {
   });
 
   it('ignores legacy rollover at 80% and compacts in place without adding a restore block', async t => {
-    const { events, send, calls, prompts, metrics } = setup(t, { precomputeRolloverEnabled: true });
+    const { events, send, calls, prompts, metrics } = setup(t, {
+      precomputeRolloverEnabled: true,
+      autoCompactThresholdK: 400,
+    });
     assert.equal(AGENT_AGY_MANIFEST.configSchema?.some(f => f.key === 'precomputeRolloverEnabled'), false);
     await send('HEAVY_330000');
     await waitFor(() => events.find(e => e.type === 'done'));
@@ -2892,7 +2901,7 @@ describe('Modern AGY maintenance with fake ACP', () => {
   });
 
   it('lets scheduled idle compaction finish before a shorter daemon TTL, then resumes the same ID', async t => {
-    const { send, events, calls, prompts } = setup(t, { idleCompactionMinutes: 0.002 }, 30, { idleTtlMs: 40 });
+    const { send, events, calls, prompts } = setup(t, { idleCompactionEnabled: true, idleCompactionMinutes: 0.002 }, 30, { idleTtlMs: 40 });
     await send('HEAVY_220000');
     await waitFor(() => calls().find(c => c.method === 'session/close'));
     const requests = calls().filter(c => c.method === 'session/prompt' || c.method === 'session/close');
@@ -2906,7 +2915,7 @@ describe('Modern AGY maintenance with fake ACP', () => {
   });
 
   it('executes an idle compact without a second visible turn', async t => {
-    const { events, send, prompts } = setup(t, { idleCompactionMinutes: 0.001 });
+    const { events, send, prompts } = setup(t, { idleCompactionEnabled: true, idleCompactionMinutes: 0.001 });
     await send('HEAVY_220000');
     await waitFor(() => events.find(e => e.type === 'metrics' && e.metrics.compactRecoveryState === 'idle_compacting'));
     await waitFor(() => events.find(e => e.type === 'usage_delta' && e.used < 40_000));

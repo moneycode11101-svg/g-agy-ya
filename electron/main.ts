@@ -48,6 +48,7 @@ function createWindow() {
     backgroundColor: isDark ? '#111317' : '#ffffff',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     trafficLightPosition: process.platform === 'darwin' ? { x: 16, y: 15 } : undefined,
+    acceptFirstMouse: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,

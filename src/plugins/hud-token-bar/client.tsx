@@ -40,12 +40,12 @@ const TokenBandButton: React.FC<{ alertOnly?: boolean }> = ({ alertOnly }) => {
     <button
       type="button"
       onClick={() => openGlobalTokenBandPane({ splitIfMissing: Boolean(alertOnly) })}
-      className={alertOnly ? 'relative h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer app-no-drag' : 'desk-nav-row'}
-      style={{ color: anyExhausted ? 'var(--danger)' : alertOnly ? 'var(--muted)' : 'var(--fg)' }}
+      className={alertOnly ? 'relative h-7 w-7 inline-flex items-center justify-center rounded-lg hover:bg-[var(--surface-active)] cursor-pointer app-no-drag' : 'desk-nav-row'}
+      style={{ color: anyExhausted ? 'var(--danger)' : alertOnly ? 'var(--muted)' : undefined }}
       title="토큰 사용량과 구독 한도 (⌘⇧U)" aria-label="토큰 사용량과 구독 한도"
     >
       <Gauge size={15} />
-      {!alertOnly && <>사용량<kbd>⌘⇧U</kbd></>}
+      {!alertOnly && '사용량'}
       {alertOnly && anyExhausted && (
         <span
           className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"

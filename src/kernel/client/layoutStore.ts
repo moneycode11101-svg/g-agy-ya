@@ -66,6 +66,7 @@ function createInitialWorkspace(): PersistedLayoutWorkspace {
     },
     focusedGroupId: g1,
     sidebarOpen: true,
+    rightSidebarOpen: false,
   };
 }
 
@@ -155,6 +156,7 @@ function migrateLegacyV3Workspace(raw: unknown): PersistedLayoutWorkspace | null
     groups,
     focusedGroupId: obj.focusedGroupId && groups[obj.focusedGroupId] ? obj.focusedGroupId : groupIds[0],
     sidebarOpen: typeof obj.sidebarOpen === 'boolean' ? obj.sidebarOpen : true,
+    rightSidebarOpen: false,
   };
 }
 
@@ -178,13 +180,16 @@ function readLocalWorkspaceSync(): PersistedLayoutWorkspace | null {
   return null;
 }
 
-function savePersistedLayout(state: Pick<PersistedLayoutWorkspace, 'layout' | 'groups' | 'focusedGroupId' | 'sidebarOpen'>): void {
+function savePersistedLayout(
+  state: Pick<PersistedLayoutWorkspace, 'layout' | 'groups' | 'focusedGroupId' | 'sidebarOpen' | 'rightSidebarOpen'>
+): void {
   const payload: PersistedLayoutWorkspace = {
     schemaVersion: 4,
     layout: state.layout,
     groups: state.groups,
     focusedGroupId: state.focusedGroupId,
     sidebarOpen: state.sidebarOpen,
+    rightSidebarOpen: Boolean(state.rightSidebarOpen),
   };
   try {
     if (typeof localStorage !== 'undefined') {
@@ -312,6 +317,7 @@ export interface LayoutStoreState {
   groups: Record<string, PaneGroupRecord>;
   focusedGroupId: string;
   sidebarOpen: boolean;
+  rightSidebarOpen: boolean;
   draggedTab: { groupId: string; tabId: string } | null;
   draggingOverlay: boolean;
   savedLayoutSnapshot: PersistedLayoutWorkspace | null; // for Creator Mode layout restore
@@ -322,6 +328,8 @@ export interface LayoutStoreState {
   setDraggingOverlay: (active: boolean) => void;
   toggleSidebar: () => void;
   setSidebarOpen: (open: boolean) => void;
+  toggleRightSidebar: () => void;
+  setRightSidebarOpen: (open: boolean) => void;
   saveLayoutSnapshot: () => void;
   restoreLayoutSnapshot: () => void;
 
@@ -381,6 +389,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       groups: s.groups,
       focusedGroupId: s.focusedGroupId,
       sidebarOpen: s.sidebarOpen,
+      rightSidebarOpen: s.rightSidebarOpen,
     });
   };
 
@@ -495,6 +504,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
     groups: initialSeed.groups,
     focusedGroupId: initialSeed.focusedGroupId,
     sidebarOpen: initialSeed.sidebarOpen,
+    rightSidebarOpen: Boolean(initialSeed.rightSidebarOpen),
     draggedTab: null,
     draggingOverlay: false,
     savedLayoutSnapshot: null,
@@ -525,6 +535,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
           groups: { 'grp-main': { id: 'grp-main', activeTabId: tab.id, tabs: [tab] } },
           focusedGroupId: 'grp-main',
           sidebarOpen: true,
+          rightSidebarOpen: false,
         };
       } else {
         // Run optional per-plugin state migrations WITHOUT ever deleting unknown/disabled tabs!
@@ -549,6 +560,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
         groups: loaded.groups,
         focusedGroupId: loaded.focusedGroupId,
         sidebarOpen: loaded.sidebarOpen,
+        rightSidebarOpen: Boolean(loaded.rightSidebarOpen),
       });
       persist();
     },
@@ -580,6 +592,17 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       persist();
     },
 
+    toggleRightSidebar: () => {
+      set((s) => ({ rightSidebarOpen: !s.rightSidebarOpen }));
+      persist();
+    },
+
+    setRightSidebarOpen: (rightSidebarOpen) => {
+      if (get().rightSidebarOpen === rightSidebarOpen) return;
+      set({ rightSidebarOpen });
+      persist();
+    },
+
     saveLayoutSnapshot: () => {
       const s = get();
       set({
@@ -589,6 +612,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
           groups: s.groups,
           focusedGroupId: s.focusedGroupId,
           sidebarOpen: s.sidebarOpen,
+          rightSidebarOpen: s.rightSidebarOpen,
         }),
       });
     },
@@ -601,6 +625,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
         groups: snap.groups,
         focusedGroupId: snap.focusedGroupId,
         sidebarOpen: snap.sidebarOpen,
+        rightSidebarOpen: Boolean(snap.rightSidebarOpen),
         savedLayoutSnapshot: null,
       });
       persist();
@@ -617,6 +642,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
         groups: fresh.groups,
         focusedGroupId: fresh.focusedGroupId,
         sidebarOpen: s.sidebarOpen,
+        rightSidebarOpen: s.rightSidebarOpen,
       });
       persist();
     },

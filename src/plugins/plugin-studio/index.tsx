@@ -41,14 +41,13 @@ const SidebarStudioEntryButton: React.FC = () => {
       className="desk-nav-row"
       style={{
         background: isStudioFocused ? 'var(--surface-active)' : undefined,
-        color: 'var(--fg)',
+        color: isStudioFocused ? 'var(--fg)' : undefined,
       }}
       title={`라이브 플러그인 스튜디오 열기 (⌘⇧P) · 로컬 ${localCount}개 · 오류 ${errorCount}개`}
       aria-label="플러그인 스튜디오"
     >
       <Blocks size={15} />플러그인
-      {errorCount > 0 && <span className="text-[11px] text-[var(--sig-red)]">오류 {errorCount}</span>}
-      <kbd>⌘⇧P</kbd>
+      {errorCount > 0 && <span className="ml-auto text-[11px] text-[var(--sig-red)]">오류 {errorCount}</span>}
     </button>
   );
 };

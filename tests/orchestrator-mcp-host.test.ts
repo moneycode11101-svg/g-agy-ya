@@ -2062,11 +2062,12 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
         mode: 'auto',
       });
       assert.ok(effInj);
-      assert.match(effInj.systemPromptAppend ?? '', /Mode: EFFICIENCY/);
+      assert.ok((effInj.systemPromptAppend ?? '').length < 1000, 'systemPromptAppend should stay compact');
       assert.match(effInj.systemPromptAppend ?? '', /Start immediately with the final deliverable/);
-      assert.equal((effInj.systemPromptAppend ?? '').includes('Moonshot Boost'), false);
+      assert.match(effInj.turnDirective ?? '', /Active Mode: EFFICIENCY/);
+      assert.equal((effInj.turnDirective ?? '').includes('Moonshot Boost'), false);
 
-      // 3. performance + moonshotBoost -> injects 3-provider auto-switch + Moonshot + Opus audit guidance
+      // 3. performance + moonshotBoost -> keeps systemPromptAppend cache-invariant and delivers mode/Moonshot via turnDirective
       cfg = { ...DEFAULT_ORCHESTRATOR_CONFIG, orchestrationMode: 'performance', moonshotBoost: true };
       const perfMoonInj = service.prepareSessionInjection({
         tabSessionId: 'tab-perf',
@@ -2075,10 +2076,10 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
         mode: 'auto',
       });
       assert.ok(perfMoonInj);
-      assert.match(perfMoonInj.systemPromptAppend ?? '', /Mode: PERFORMANCE \(3-provider cross-check\)/);
-      assert.match(perfMoonInj.systemPromptAppend ?? '', /Codex limit -> Opus x2/);
-      assert.match(perfMoonInj.systemPromptAppend ?? '', /Moonshot Boost \(ON\)/);
-      assert.match(perfMoonInj.systemPromptAppend ?? '', /bug-audit/);
+      assert.equal(perfMoonInj.systemPromptAppend, effInj.systemPromptAppend);
+      assert.match(perfMoonInj.turnDirective ?? '', /Active Mode: PERFORMANCE/);
+      assert.match(perfMoonInj.turnDirective ?? '', /Moonshot Boost is ON/);
+      assert.match(perfMoonInj.turnDirective ?? '', /bug-audit/);
 
       // 4. CLI_CHECK with all 3 installed -> activeRecipeId = performance_3way
       const checkAll = await service.checkCliConnections();
@@ -2355,11 +2356,12 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
 
       assert.equal(soloInj, null, 'solo session must receive zero MCP injection even when global mode is efficiency');
       assert.ok(effInj);
-      assert.match(effInj.systemPromptAppend ?? '', /Mode: EFFICIENCY/);
-      assert.equal((effInj.systemPromptAppend ?? '').includes('Moonshot Boost'), false);
+      assert.match(effInj.turnDirective ?? '', /Active Mode: EFFICIENCY/);
+      assert.equal((effInj.turnDirective ?? '').includes('Moonshot Boost'), false);
       assert.ok(perfInj);
-      assert.match(perfInj.systemPromptAppend ?? '', /Mode: PERFORMANCE/);
-      assert.match(perfInj.systemPromptAppend ?? '', /Moonshot Boost \(ON\)/);
+      assert.equal(perfInj.systemPromptAppend, effInj.systemPromptAppend);
+      assert.match(perfInj.turnDirective ?? '', /Active Mode: PERFORMANCE/);
+      assert.match(perfInj.turnDirective ?? '', /Moonshot Boost is ON/);
 
       // Snapshot keeps global default untouched while tracking per-session overrides
       const snap = service.getStatusSnapshot();
@@ -2483,11 +2485,119 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
           orchestrationMode: 'efficiency',
         });
         assert.ok(effPrompt);
-        assert.match(effPrompt.systemPromptAppend ?? '', /Mode: EFFICIENCY/);
-        assert.equal((effPrompt.systemPromptAppend ?? '').includes('Opus x2'), false);
+        assert.match(effPrompt.turnDirective ?? '', /Active Mode: EFFICIENCY/);
+        assert.equal((effPrompt.turnDirective ?? '').includes('Opus x2'), false);
       } finally {
         await opusService.dispose();
       }
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('keeps prompt prefix and MCP token stable across mode switches and lazy-loads auxiliary orchestrator tools', async () => {
+    const { registry } = makeHealthyRegistry(() => {});
+    const service = new OrchestratorCoreService({
+      adapters: registry,
+      getConfig: () => ({ ...DEFAULT_ORCHESTRATOR_CONFIG, orchestrationMode: 'efficiency' }),
+      stdioBridgePath: resolveBuiltStdioBridgePath(),
+    });
+    await service.start();
+    try {
+      const eff = service.prepareSessionInjection({
+        tabSessionId: 'sess-cache-lazy',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'efficiency',
+        moonshotBoost: false,
+      });
+      assert.ok(eff);
+      const perf = service.prepareSessionInjection({
+        tabSessionId: 'sess-cache-lazy',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        orchestrationMode: 'performance',
+        moonshotBoost: true,
+      });
+      assert.ok(perf);
+      // Same systemPromptAppend + same Bearer token -> zero ACP reconnect & zero prefix cache reset
+      assert.equal(perf.systemPromptAppend, eff.systemPromptAppend);
+      assert.equal(perf.mcpServer.http?.headers?.Authorization, eff.mcpServer.http?.headers?.Authorization);
+      assert.match(perf.turnDirective ?? '', /Active Mode: PERFORMANCE/);
+      assert.match(perf.turnDirective ?? '', /Moonshot Boost is ON/);
+
+      const auth = { Authorization: eff.mcpServer.http!.headers!.Authorization! };
+      // Root session starts with 7 core tools instead of all 14
+      const initialListRes = await httpPostRaw(
+        service.mcpEndpointUrl,
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+        auth
+      );
+      const initialNames = JSON.parse(initialListRes.body).result.tools.map((t: { name: string }) => t.name);
+      assert.deepEqual(initialNames, [
+        'delegate_task',
+        'delegate_parallel',
+        'wait_tasks',
+        'task_status',
+        'task_cancel',
+        'send_message',
+        'load_orchestrator_tools',
+      ]);
+
+      // Calling load_orchestrator_tools reveals session tools and returns their schemas
+      const loadRes = await httpPostRaw(
+        service.mcpEndpointUrl,
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'load_orchestrator_tools', arguments: { group: 'sessions' } },
+        }),
+        auth
+      );
+      const loadPayload = JSON.parse(JSON.parse(loadRes.body).result.content[0].text);
+      assert.equal(loadPayload.ok, true);
+      assert.ok(loadPayload.loaded.includes('start_session'));
+      assert.ok(loadPayload.loaded.includes('list_sessions'));
+
+      const expandedListRes = await httpPostRaw(
+        service.mcpEndpointUrl,
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
+        auth
+      );
+      const expandedNames = JSON.parse(expandedListRes.body).result.tools.map((t: { name: string }) => t.name);
+      assert.ok(expandedNames.includes('start_session'));
+      assert.ok(expandedNames.includes('search_session_transcripts'));
+      assert.equal(expandedNames.includes('orchestrator_capabilities'), false);
+
+      // Leaf delegated worker (depth === maxDepth) exposes only 2 minimal tools
+      const leaf = service.prepareSessionInjection({
+        tabSessionId: 'sess-leaf-worker',
+        adapterId: 'agent-agy',
+        cwd: '/tmp/ws',
+        mode: 'auto',
+        delegatedFrom: {
+          taskId: 'task-leaf-1',
+          parentSessionId: 'sess-cache-lazy',
+          parentAdapterId: 'agent-agy',
+          parentMode: 'auto',
+          role: 'coder',
+          depth: 3,
+          maxDepth: 3,
+          isUnattended: true,
+          priority: 'work',
+        },
+      });
+      assert.ok(leaf);
+      const leafListRes = await httpPostRaw(
+        service.mcpEndpointUrl,
+        JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/list' }),
+        { Authorization: leaf.mcpServer.http!.headers!.Authorization! }
+      );
+      const leafNames = JSON.parse(leafListRes.body).result.tools.map((t: { name: string }) => t.name);
+      assert.deepEqual(leafNames, ['task_status', 'send_message']);
     } finally {
       await service.dispose();
     }

@@ -2,22 +2,24 @@
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
 }
 
 .chat-identity {
-  justify-content: space-between;
-  font-size: 12.5px;
+  padding: 2px 4px 0;
+  font-size: 11.5px;
   font-weight: 500;
-  color: var(--fg-soft);
+  color: var(--muted);
 }
 
 .identity-picker {
   position: relative;
-  padding: 6px 8px;
-  border-radius: 8px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 7px;
   line-height: 16px;
   white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
 }
 
 .identity-picker svg {
@@ -35,8 +37,8 @@
   color: var(--fg);
 }
 
-.identity-picker:focus-within {
-  outline: 2px solid var(--accent);
+.identity-picker:focus-within:has(:focus-visible) {
+  outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
   outline-offset: 1px;
 }
 
@@ -57,16 +59,28 @@
   background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
+.identity-locked {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  color: var(--fg-soft);
+}
+
 .identity-divider {
+  flex: none;
   width: 1px;
-  height: 12px;
+  height: 11px;
+  margin-inline: 2px;
   background: var(--border-strong);
 }
 
 .identity-folder {
   max-width: 40%;
-  color: var(--muted);
 }
+
+.identity-group { gap: 4px; }
+.identity-group > :first-child { flex: none; }
 
 .chat-start::after {
   content: '';
@@ -80,7 +94,7 @@
 
 .chat-start .chat-scroll > div {
   margin-top: auto;
-  padding-block: 12px 18px;
+  padding-block: 16px 24px;
 }
 
 .chat-start textarea {

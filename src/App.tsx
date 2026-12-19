@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { PanelLeft, RotateCcw, ShieldAlert } from 'lucide-react';
+import { GitBranch, PanelLeft, PanelRight, RotateCcw, ShieldAlert } from 'lucide-react';
 import { GlobalContextMenu } from './components/ContextMenu';
 import { SplitTree } from './components/SplitTree';
 import {
   bootstrapClientKernel,
   getDeskKernelBridge,
+  PluginErrorBoundary,
   SlotOutlet,
   useCommandRegistry,
   useIntrospectionStore,
@@ -59,10 +60,16 @@ export const App: React.FC = () => {
   const bootPhase = useLayoutStore((s) => s.bootPhase);
   const layout = useLayoutStore((s) => s.layout);
   const groups = useLayoutStore((s) => s.groups);
+  const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
   const sidebarOpen = useLayoutStore((s) => s.sidebarOpen);
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
+  const rightSidebarOpen = useLayoutStore((s) => s.rightSidebarOpen);
+  const toggleRightSidebar = useLayoutStore((s) => s.toggleRightSidebar);
+  const setRightSidebarOpen = useLayoutStore((s) => s.setRightSidebarOpen);
   const resetLayout = useLayoutStore((s) => s.resetLayout);
   const sidebarEntries = useSlotRegistry((s) => s.bySlot['sidebar.section']);
+  const paneTypesMap = useSlotRegistry((s) => s.paneTypes);
+  const [lastPanelTarget, setLastPanelTarget] = useState<{ groupId: string; tabId: string } | null>(null);
   const [ssdAlert, setSsdAlert] = useState<SsdAlert | null>(null);
   const alertColor = ssdAlert?.level === 'critical' ? 'var(--danger)' : 'var(--warn)';
   const [safeModeDismissed, setSafeModeDismissed] = useState(false);
@@ -157,12 +164,67 @@ export const App: React.FC = () => {
   const splitCount = Object.keys(groups).length;
   const hasSidebarSections = (sidebarEntries?.length || 0) > 0;
   const showSidebar = sidebarOpen && hasSidebarSections;
+
+  const focusedGroup = groups[focusedGroupId] || Object.values(groups)[0];
+  const focusedTab = focusedGroup?.tabs.find((t) => t.id === focusedGroup.activeTabId) || focusedGroup?.tabs[0];
+  const focusedSidePanel = focusedTab ? paneTypesMap[focusedTab.paneType]?.SidePanel : undefined;
+
+  useEffect(() => {
+    if (focusedGroup && focusedTab && focusedSidePanel) {
+      setLastPanelTarget((prev) =>
+        prev?.groupId === focusedGroup.id && prev.tabId === focusedTab.id
+          ? prev
+          : { groupId: focusedGroup.id, tabId: focusedTab.id }
+      );
+    }
+  }, [focusedGroup, focusedTab, focusedSidePanel]);
+
+  const resolvedSidePanel = (() => {
+    if (focusedGroup && focusedTab && focusedSidePanel) {
+      return { groupId: focusedGroup.id, tab: focusedTab, SidePanel: focusedSidePanel };
+    }
+    if (lastPanelTarget) {
+      const grp = groups[lastPanelTarget.groupId];
+      const tab = grp?.tabs.find((t) => t.id === lastPanelTarget.tabId);
+      const SidePanel = tab ? paneTypesMap[tab.paneType]?.SidePanel : undefined;
+      if (grp && tab && SidePanel) {
+        return { groupId: grp.id, tab, SidePanel };
+      }
+    }
+    return null;
+  })();
+
+  const hasAnySidePanelTab = Boolean(resolvedSidePanel) || Object.values(groups).some((g) =>
+    g.tabs.some((t) => Boolean(paneTypesMap[t.paneType]?.SidePanel))
+  );
+
+  const sidebarToggleBtn = hasSidebarSections && (
+    <button
+      type="button"
+      onClick={toggleSidebar}
+      className="grid size-7 place-items-center rounded-lg text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+      aria-label="사이드바 토글"
+      title="사이드바 토글 (⌘B)"
+    >
+      <PanelLeft size={15} />
+    </button>
+  );
+  const rightSidebarToggleBtn = !rightSidebarOpen && hasAnySidePanelTab && (
+    <button
+      type="button"
+      onClick={toggleRightSidebar}
+      aria-expanded={false}
+      aria-label="세션 맥락 열기"
+      title="세션 맥락 열기"
+      className="grid size-7 place-items-center rounded-lg text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+    >
+      <PanelRight size={15} />
+    </button>
+  );
   const windowButtons = (
     <div className="flex items-center h-full shrink-0" style={{ paddingLeft: isMac ? 78 : 6 }}>
-      <div className="flex items-center app-no-drag">
-        {hasSidebarSections && <button type="button" onClick={toggleSidebar}
-          className="grid size-7 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-active)] cursor-pointer"
-          aria-label="사이드바 토글" title="사이드바 토글 (⌘B)"><PanelLeft size={15} /></button>}
+      <div className="flex items-center gap-0.5 app-no-drag">
+        {sidebarToggleBtn}
         <SlotOutlet slotId="titlebar.actions" zone="left" compactError />
       </div>
     </div>
@@ -174,6 +236,7 @@ export const App: React.FC = () => {
       {splitCount > 1 && <button type="button" onClick={() => void resetLayout()}
         className="grid size-7 place-items-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-active)] cursor-pointer"
         title="단일 화면으로 복귀"><RotateCcw size={14} /></button>}
+      {rightSidebarToggleBtn}
     </div>
   );
 
@@ -259,17 +322,23 @@ export const App: React.FC = () => {
             style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}
             data-desk-slot="sidebar.section"
           >
-            <header className="h-11 app-drag shrink-0 flex items-center pr-4 justify-between">
-              {windowButtons}
-              <span className="text-[13px] font-semibold tracking-tight">제제이야</span>
+            <header
+              className="h-11 app-drag shrink-0 flex items-center justify-between pr-2.5 border-b"
+              style={{ paddingLeft: isMac ? 78 : 14, borderColor: 'var(--border)' }}
+            >
+              <span className="text-[13px] font-semibold tracking-[-0.015em] text-[var(--fg)]">제제이야</span>
+              <div className="flex items-center gap-0.5 app-no-drag">
+                <SlotOutlet slotId="titlebar.actions" zone="left" compactError />
+                {sidebarToggleBtn}
+              </div>
             </header>
-            <div className="empty:hidden px-3 pt-2 pb-1 shrink-0 flex flex-col gap-0.5">
+            <div className="empty:hidden px-2.5 pt-2 pb-1 shrink-0 flex flex-col gap-0.5">
               <SlotOutlet slotId="sidebar.section" zone="top" />
             </div>
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
               <SlotOutlet slotId="sidebar.section" zone="body" />
             </div>
-            <div className="h-12 px-3 border-t shrink-0 flex items-center justify-between" style={{ borderColor: 'var(--border)' }}>
+            <div className="h-11 px-2.5 border-t shrink-0 flex items-center justify-between" style={{ borderColor: 'var(--border)' }}>
               <SlotOutlet slotId="sidebar.section" zone="footer" />
             </div>
           </aside>
@@ -284,6 +353,51 @@ export const App: React.FC = () => {
             </div>
           )}
         </main>
+
+        {bootPhase === 'hydrated' && rightSidebarOpen && (
+          resolvedSidePanel ? (
+            <PluginErrorBoundary
+              key={resolvedSidePanel.tab.id}
+              pluginId={resolvedSidePanel.tab.ownerPluginId}
+              slotId="pane.type"
+              compact
+            >
+              <resolvedSidePanel.SidePanel
+                groupId={resolvedSidePanel.groupId}
+                tab={resolvedSidePanel.tab}
+                top
+              />
+            </PluginErrorBoundary>
+          ) : (
+            <aside
+              aria-label="세션 맥락"
+              className="w-[clamp(276px,24vw,356px)] shrink-0 h-full min-h-0 flex flex-col border-l border-[var(--border)] bg-[var(--sidebar)] text-[var(--fg)] text-[13px]"
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  setRightSidebarOpen(false);
+                }
+              }}
+            >
+              <header className="h-11 app-drag flex items-center gap-1 pl-3.5 pr-2 shrink-0 border-b border-[var(--border)] bg-[var(--bg)]">
+                <GitBranch size={14} className="text-[var(--accent)] shrink-0" />
+                <h3 className="text-[13px] font-semibold tracking-[-0.01em] ml-1 mr-auto">세션 맥락</h3>
+                <button
+                  type="button"
+                  onClick={() => setRightSidebarOpen(false)}
+                  aria-label="세션 맥락 닫기"
+                  title="세션 맥락 닫기"
+                  className="app-no-drag grid size-7 place-items-center rounded-lg text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+                >
+                  <PanelRight size={14.5} />
+                </button>
+              </header>
+              <div className="flex-1 flex items-center justify-center px-5 text-center text-[12px] text-[var(--muted)]">
+                채팅 탭을 선택하면 세션 맥락이 표시됩니다.
+              </div>
+            </aside>
+          )
+        )}
       </div>
 
       {/* 전역 오버레이 슬롯 (SettingsModal, CommandPalette, UI X-Ray, Toast HUD) */}

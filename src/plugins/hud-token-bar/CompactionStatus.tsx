@@ -19,14 +19,20 @@ const flagLabel = (enabled?: boolean) => enabled == null ? '미확인' : enabled
 
 export function CompactionDetails({ hud }: { hud: CompactionHud }) {
   return (
-    <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]" style={{ color: 'var(--muted)' }}>
-      <span>
+    <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]" style={{ color: 'var(--muted)' }}>
+      <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface)] px-1.5 py-0.5 text-[var(--fg-soft)]">
         자동 압축 {flagLabel(hud.auto)}
-        {hud.threshold != null && ` · 기준 ${fmtKo(hud.threshold)}토큰`}
-        {hud.remaining != null && ` (잔여 ${hud.remaining.toLocaleString('ko-KR')})`}
+        {hud.threshold != null && <span className="text-[var(--muted)]">· {fmtKo(hud.threshold)}</span>}
+        {hud.remaining != null && <span className="text-[var(--muted)]">(잔여 {fmtKo(hud.remaining)})</span>}
       </span>
-      {hud.precompute != null && <span>선제 압축 {flagLabel(hud.precompute)}</span>}
-      <span>유휴 압축 {flagLabel(hud.idle)}</span>
+      {hud.precompute != null && (
+        <span className="rounded-md bg-[var(--surface)] px-1.5 py-0.5 text-[var(--fg-soft)]">
+          선제 압축 {flagLabel(hud.precompute)}
+        </span>
+      )}
+      <span className="rounded-md bg-[var(--surface)] px-1.5 py-0.5 text-[var(--fg-soft)]">
+        유휴 압축 {flagLabel(hud.idle)}
+      </span>
     </div>
   );
 }

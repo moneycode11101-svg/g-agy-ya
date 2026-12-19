@@ -205,6 +205,7 @@ export type RouteFallbackVerdict = 'stay' | 'hop' | 'context_overflow';
 // ============================================================================
 
 export type McpToolName =
+  | 'load_orchestrator_tools'
   | 'orchestrator_capabilities'
   | 'delegate_task'
   | 'delegate_parallel'
@@ -233,6 +234,8 @@ export interface McpCallerScope {
   readonly parentTaskId: string | null;
   /** `['*']` allows all orchestrator tools; explicit list restricts per-tool. */
   readonly allowedTools: readonly string[];
+  /** Optional subset returned by `tools/list` for lazy loading; expanded on demand via `load_orchestrator_tools`. */
+  readonly visibleTools?: readonly string[];
   readonly createdAtMs: number;
 }
 

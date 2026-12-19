@@ -10,7 +10,7 @@ export const appUpdaterManifest: PluginManifest = {
   version: '1.0.0',
   apiVersion: `^${KERNEL_API_VERSION}`,
   description:
-    'GitHub 최신 패치와 릴리즈를 자동 확인하고, 변경 사항이 없는 추적 브랜치에서 패치를 준비합니다. 재시작은 직접 선택합니다.',
+    'GitHub 최신 패치와 릴리즈를 자동 확인하고, git clone 환경에서는 원클릭 업데이트(pull · 빌드 · 재시작)를 지원합니다.',
   layer: 'app',
   category: 'system-ux',
   icon: 'download',
@@ -31,16 +31,6 @@ export const appUpdaterManifest: PluginManifest = {
       widget: 'toggle',
       defaultValue: true,
       keywords: ['업데이트', '패치', '자동 확인', 'update', 'github'],
-    },
-    {
-      key: 'autoPrepare',
-      label: '안전하게 적용 가능한 패치 자동 준비',
-      description: '로컬 변경과 분기가 없는 추적 브랜치에서만 자동으로 반영하고 빌드합니다. 의존성 변경과 병합은 직접 확인합니다. 실행 중인 앱은 유지됩니다.',
-      group: '앱 업데이트',
-      type: 'boolean',
-      widget: 'toggle',
-      defaultValue: true,
-      keywords: ['업데이트', '패치', '자동 적용', '빌드'],
     },
     {
       key: 'checkIntervalMinutes',
