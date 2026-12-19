@@ -17,6 +17,7 @@ import {
   ORCHESTRATOR_SERVICE_TOKEN,
   type OrchestratorHostService,
 } from '../../../src/plugins/agent-orchestrator/types';
+import { readGenerationPrompt } from './generationPrompt';
 import { AgyPluginBridge } from './bridge';
 import { ensureBundledAgyPluginsInstalled } from './bundledPlugins';
 import { AgyQuotaService } from './quota';
@@ -220,6 +221,10 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
     ctx.rpc.handle<{ limit?: number } | undefined, ReturnType<typeof listRecentSessions>>(
       AGY_RPC.SESSIONS_LIST,
       (payload) => listRecentSessions(payload?.limit ?? 40)
+    );
+    ctx.rpc.handle<{ conversationId: string }>(
+      AGY_RPC.SESSIONS_PROMPT,
+      ({ conversationId }) => readGenerationPrompt(conversationId)
     );
     ctx.rpc.handle<{ conversationId: string }, ReturnType<typeof adapterService.loadSession>>(
       AGY_RPC.SESSIONS_LOAD,

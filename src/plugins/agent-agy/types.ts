@@ -61,7 +61,17 @@ export const FALLBACK_AGY_MODELS: AgyModelOption[] = [
   { value: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Medium)' },
 ];
 
+export interface AgyGenerationPrompt {
+  generation: number;
+  step?: number;
+  model?: string;
+  prompt: string;
+  sections: { name: string; text: string }[];
+  tools: string[];
+}
+
 export const AGY_RPC = {
+  SESSIONS_PROMPT: 'agent-agy:sessions.prompt',
   SESSIONS_LIST: 'agent-agy:sessions.list',
   SESSIONS_LOAD: 'agent-agy:sessions.load',
   SESSIONS_WATCH: 'agent-agy:sessions.watch',
