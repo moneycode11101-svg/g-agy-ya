@@ -715,6 +715,8 @@ export interface PaneComponentProps<TState extends Record<string, unknown> = Rec
   readonly groupId: string;
   readonly tab: PaneTabRecord<TState>;
   readonly active: boolean;
+  /** Optional portal target for the active pane's inline controls next to the tabs. */
+  readonly headerHost?: HTMLElement | null;
   readonly updateState: (patch: Partial<TState>) => void;
   readonly updateTabMeta: (patch: Partial<Pick<PaneTabRecord, 'title' | 'color' | 'pinned'>>) => void;
 }
@@ -738,7 +740,7 @@ export interface PaneTypeDefinition<TState extends Record<string, unknown> = Rec
   onTabDispose?(tab: PaneTabRecord<TState>): void | Promise<void>;
   matchOmnibox?(query: string): { score: number; label: string; init: Record<string, unknown> } | null;
   TabIcon?: React.ComponentType<{ tab: PaneTabRecord<TState>; active: boolean; size?: number }>;
-  TabBadge?: React.ComponentType<{ tab: PaneTabRecord<TState>; active: boolean }>;
+  TabBadge?: React.ComponentType<{ tab: PaneTabRecord<TState>; active: boolean; tabs: readonly PaneTabRecord[] }>;
   Component: React.ComponentType<PaneComponentProps<TState>>;
   /** Mounted next to the whole pane, including the tab strip. */
   SidePanel?: React.ComponentType<{ tab: PaneTabRecord<TState>; groupId: string; top?: boolean }>;

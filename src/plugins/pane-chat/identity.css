@@ -7,6 +7,10 @@
 
 .chat-identity {
   justify-content: space-between;
+}
+
+.chat-identity,
+.desk-tabs .identity-picker {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--fg-soft);
@@ -66,6 +70,24 @@
 .identity-folder {
   max-width: 40%;
   color: var(--muted);
+}
+
+.desk-tabs .identity-folder {
+  max-width: min(16cqi, 9rem);
+  color: var(--muted);
+}
+
+.desk-tab-tools .identity-group {
+  gap: var(--spacing-0-5);
+}
+
+.desk-tab-tools .identity-group .identity-picker {
+  max-width: min(21cqi, 8rem);
+}
+
+@container pane-tabs (width < 36rem) {
+  .desk-tabs .identity-folder > span { display: none; }
+  .desk-tabs .identity-picker { padding-inline: var(--spacing-1-5); }
 }
 
 .chat-start::after {

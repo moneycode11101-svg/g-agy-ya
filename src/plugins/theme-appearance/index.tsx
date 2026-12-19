@@ -79,10 +79,8 @@ export function buildThemeTokens(cfg: Record<string, unknown>): {
         '--shadow-sm': '0 1px 2px rgba(0, 0, 0, 0.25)',
         '--shadow-composer': '0 4px 18px rgba(0, 0, 0, 0.32)',
         '--shadow-popover': '0 10px 30px rgba(0, 0, 0, 0.45)',
-        '--tab-divider': 'rgba(255, 255, 255, 0.09)',
         '--sidebar-row-active': 'rgba(255, 255, 255, 0.10)',
         '--sidebar-row-active-shadow': 'inset 0 0 0 1px rgba(255, 255, 255, 0.06)',
-        '--shadow-tab': '0 1px 2px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.07)',
       }
     : {
         '--sidebar': bg.toLowerCase() === '#ffffff' ? '#f7f7f9' : `color-mix(in srgb, ${bg} 96.5%, #0f172a 3.5%)`,
@@ -100,10 +98,8 @@ export function buildThemeTokens(cfg: Record<string, unknown>): {
         '--shadow-sm': '0 1px 2px rgba(15, 23, 42, 0.04)',
         '--shadow-composer': '0 2px 12px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04)',
         '--shadow-popover': '0 8px 28px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.06)',
-        '--tab-divider': 'rgba(15, 23, 42, 0.10)',
         '--sidebar-row-active': '#ffffff',
         '--sidebar-row-active-shadow': '0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05)',
-        '--shadow-tab': '0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05)',
       };
 
   return {

@@ -1,4 +1,15 @@
+@layer reset, theme, base, astryx-base, astryx-theme, components, utilities;
+
 @import "tailwindcss";
+@import "@astryxdesign/core/reset.css";
+@import "@astryxdesign/core/astryx.css";
+
+/* Keep the existing app's Tailwind preflight outside Astryx surfaces. */
+@layer reset {
+  @scope (body) to ([data-astryx-theme]) {
+    * { all: revert-layer; }
+  }
+}
 
 :root {
   --bg: #ffffff;
@@ -32,10 +43,8 @@
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-composer: 0 2px 12px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-popover: 0 8px 28px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.06);
-  --tab-divider: rgba(15, 23, 42, 0.10);
   --sidebar-row-active: #ffffff;
   --sidebar-row-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05);
-  --shadow-tab: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05);
 }
 
 :root[data-theme="dark"] {
@@ -86,10 +95,8 @@
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
     --shadow-composer: 0 4px 18px rgba(0, 0, 0, 0.32);
     --shadow-popover: 0 10px 30px rgba(0, 0, 0, 0.45);
-    --tab-divider: rgba(255, 255, 255, 0.09);
     --sidebar-row-active: rgba(255, 255, 255, 0.10);
     --sidebar-row-active-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-    --shadow-tab: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
   }
 }
 
@@ -156,101 +163,187 @@ body,
   background: transparent;
 }
 
-.desk-tab-strip {
-  width: max-content;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-  --tab-fade-start: 0px;
-  --tab-fade-end: 0px;
-  --tab-mask: linear-gradient(to right, transparent, black var(--tab-fade-start), black calc(100% - var(--tab-fade-end)), transparent);
-  -webkit-mask-image: var(--tab-mask);
-  mask-image: var(--tab-mask);
+/* 분할 시 세션 패널이 본문 위에 겹쳐도 탭 조작 영역은 가리지 않는다. */
+.desk-pane-group { --session-overlay-width: 20.75rem; }
+
+@container session (width < 35rem) {
+  .desk-pane-main:has(+ .desk-session-panel) > .desk-tab-bar {
+    margin-inline-end: min(100%, var(--session-overlay-width));
+  }
 }
 
-.desk-tab-strip::-webkit-scrollbar {
+.desk-tab-bar {
+  background: var(--bg);
+  box-shadow: inset 0 -1px var(--border);
+}
+
+.desk-tabs {
+  container: pane-tabs / inline-size;
+}
+
+/* Leave the space after the controls available to move the window. */
+.app-drag .desk-tabs { -webkit-app-region: drag; }
+
+.desk-tab-tools:empty { display: none; }
+
+.desk-tab-tools:not(:empty) {
+  flex: none;
+  margin-inline-start: var(--spacing-2);
+}
+
+.desk-tab-tools:not(:empty)::before {
+  content: '';
+  height: var(--spacing-4);
+  margin-inline-end: var(--spacing-1);
+  border-inline-start: 1px solid var(--border-strong);
+}
+
+.desk-tab-strip { width: max-content; }
+
+.desk-tab-strip,
+.desk-tab-strip :is(.astryx-tab-list, .astryx-tab-strip) {
+  height: 100%;
+  min-width: 0;
+  margin-block: 0;
+}
+
+.desk-tab-strip .astryx-tab-strip {
+  padding-block: 0;
+}
+
+/* Wheel and trackpad scrolling share the existing searchable overflow menu. */
+.desk-tab-strip .astryx-tab-scroll-button {
   display: none;
-  width: 0;
-  height: 0;
 }
-
-.desk-tab-strip[data-fade-start="true"] { --tab-fade-start: 20px; }
-.desk-tab-strip[data-fade-end="true"] { --tab-fade-end: 20px; }
 
 .desk-tab {
-  box-sizing: border-box;
-  flex: 0 1 auto;
-  padding-inline: 10px;
-  min-width: 92px;
-  max-width: 196px;
-  height: 28px;
   position: relative;
-  color: var(--muted);
+  height: 100%;
+  max-width: min(18rem, 100%);
+  flex: none;
 }
 
-.desk-tab[data-active="true"] {
-  flex: 0 1 auto;
-  min-width: 136px;
-  background: var(--card);
-  color: var(--fg);
-  box-shadow: var(--shadow-tab);
+.desk-tab .astryx-tab {
+  justify-content: flex-start;
+  height: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding-inline: var(--spacing-3) var(--spacing-2);
+  gap: var(--spacing-1-5);
+  font-family: inherit;
+  font-size: 0.8125rem;
+  color: var(--fg-soft);
 }
 
-.desk-tab:has(.desk-account) {
-  min-width: 145px;
-  max-width: 228px;
+.desk-tab .astryx-tab[data-selected] { color: var(--fg); }
+.desk-tab .astryx-tab-indicator { inset-block-end: 0; background: var(--accent); }
+.desk-tab[data-dormant="true"] { opacity: .65; }
+.desk-tab[data-drop="true"] { box-shadow: inset var(--spacing-0-5) 0 var(--accent); }
+
+/* Allow both weights of the Astryx label to truncate at the same width. */
+.desk-tab .astryx-tab > span { min-width: 0; }
+
+.desk-tab .astryx-tab > span > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.desk-tab .astryx-tab > :has(> .desk-tab-leading) {
+  width: auto;
+}
+
+.desk-tab .desk-tab-color {
+  height: var(--spacing-2);
+  width: var(--spacing-2);
+  fill: currentColor;
 }
 
 .desk-account {
-  display: inline-block;
-  flex: none;
-  max-width: 60px;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  border-radius: 5px;
-  padding: 1px 5px;
-  font-size: 10.5px;
-  font-weight: 550;
-  color: var(--fg-soft);
-  background: var(--surface-active);
+  max-width: 5em;
+  font-size: 0.6875rem;
+  font-weight: 400;
+  color: color-mix(in srgb, var(--muted) 80%, var(--fg));
 }
 
-.desk-tab[data-active="true"] .desk-account {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 9%, transparent);
+.desk-account + * { margin-inline-start: var(--spacing-1); }
+
+.desk-tab:only-child {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: min(28rem, 100%);
 }
 
-.desk-tab[data-pinned="true"]:not(:has(.desk-account)) {
-  flex: 0 0 auto;
-  min-width: 32px;
-  max-width: 124px;
+.desk-tab:only-child .astryx-tab {
+  font-weight: 600;
 }
 
-.desk-tab[data-active="false"]:is(:hover, :focus-within) {
-  background: var(--surface);
-  color: var(--fg-soft);
-}
-
-.desk-tab-close-overlay {
-  background: linear-gradient(to right, transparent, var(--surface) 12px);
-  padding-left: 12px;
-}
-
-.desk-tab + .desk-tab::before {
-  content: "";
-  position: absolute;
-  left: -1px;
-  top: 7px;
-  bottom: 7px;
-  width: 1px;
-  background: var(--tab-divider);
-}
-
-.desk-tab:is([data-active="true"], :hover, :focus-within)::before,
-.desk-tab:is([data-active="true"], :hover, :focus-within) + .desk-tab::before {
+.desk-tab:only-child .astryx-tab-indicator {
   display: none;
+}
+
+/* Swap the leading icon for close without moving the label or the add button. */
+.desk-tab .desk-tab-close {
+  position: absolute;
+  inset-inline-start: var(--spacing-1-5);
+  width: var(--spacing-6);
+  height: var(--spacing-6);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.desk-tab[data-pinned="false"]:is(:hover, :has(:focus-visible)) .desk-tab-leading {
+  visibility: hidden;
+}
+
+.desk-tab:is(:hover, :has(:focus-visible)) .desk-tab-close {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .desk-tab[data-pinned="false"] .desk-tab-leading { visibility: hidden; }
+  .desk-tab .desk-tab-close { opacity: 1; pointer-events: auto; }
+}
+
+.desk-tabs :is(.desk-tab-close, .desk-tab-add, .desk-tab-more) {
+  color: var(--muted);
+  flex: none;
+}
+
+.desk-tabs :is(.desk-tab-close, .desk-tab-add, .desk-tab-more):is(:hover, :focus-visible, [aria-expanded="true"]) {
+  background: var(--surface-active);
+  color: var(--fg);
+}
+
+.desk-tab:has(.desk-tab-edit) {
+  width: clamp(10rem, 32cqi, 18rem);
+}
+
+.desk-tab:has(.desk-tab-edit) .astryx-tab { visibility: hidden; }
+
+.desk-tab .desk-tab-edit {
+  position: absolute;
+  inset-inline: var(--spacing-1);
+}
+
+@container pane-tabs (width < 36rem) {
+  .desk-tab .desk-account,
+  .desk-tab .astryx-tab > :has(> .desk-account:only-child) { display: none; }
+}
+
+@container pane-tabs (width < 20rem) {
+  .desk-tab .desk-tab-close { inset-inline-start: var(--spacing-0-5); }
+
+  .desk-tab .astryx-tab {
+    padding-inline: var(--spacing-2);
+    gap: var(--spacing-1);
+  }
+}
+
+@container pane-tabs (width < 12rem) {
+  .desk-tab-strip .astryx-tab-strip { mask-image: none; }
 }
 
 .desk-orch-branch {

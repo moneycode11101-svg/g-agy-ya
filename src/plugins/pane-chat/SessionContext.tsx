@@ -44,7 +44,7 @@ type Props = { ctx: ChatPaneViewProps['ctx']; state: ChatTabState; messages: Cha
 
 export default function SessionContext({ close, top, ...props }: Props & { top?: boolean }) {
   const [revision, refresh] = useState(0);
-  return <aside aria-label="세션 맥락" className="absolute right-0 inset-y-0 z-30 w-[min(100%,332px)] @[560px]/session:relative @[560px]/session:z-auto @[560px]/session:w-[30%] @[560px]/session:min-w-[260px] @[900px]/session:min-w-[292px] max-w-[360px] shrink-0 flex flex-col border-l border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] text-[13px]"
+  return <aside aria-label="세션 맥락" className="desk-session-panel absolute right-0 inset-y-0 z-30 w-[min(100%,var(--session-overlay-width))] @[560px]/session:relative @[560px]/session:z-auto @[560px]/session:w-[30%] @[560px]/session:min-w-[260px] @[900px]/session:min-w-[292px] max-w-[360px] shrink-0 flex flex-col border-l border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] text-[13px]"
     onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
     <header className={`flex items-center gap-1 pl-4 pr-2 shrink-0 ${top ? 'h-11 app-drag' : 'h-9'}`}>
       <GitBranch size={15} className="text-[var(--accent)]" />

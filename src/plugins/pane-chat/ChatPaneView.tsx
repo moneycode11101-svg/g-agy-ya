@@ -182,7 +182,7 @@ export interface ChatPaneViewProps extends PaneComponentProps<ChatTabState> {
   ctx: DeskClientContext<PaneChatConfig>;
 }
 
-export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, updateState, ctx, active }) => {
+export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, updateState, ctx, active, headerHost }) => {
   const state = tab.state;
   const sessionId = state.sessionId;
   const adapterId = state.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
@@ -1395,7 +1395,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
         </div>
       )}
       <div className="shrink-0 px-2 @[440px]:px-4 py-1 empty:hidden">
-        {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
+        {adapterAvailable && <ChatIdentity headerHost={headerHost} adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
           accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
           path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
           switchAdapter={handleSwitchAdapter} selectProfile={id => { if (!locked && id !== profileId) updateState({ profileId: id, model: 'default', effort: 'default' }); }}

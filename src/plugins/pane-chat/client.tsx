@@ -379,14 +379,22 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
       );
     };
 
-    const ChatTabBadge: React.FC<{ tab: PaneTabRecord<ChatTabState>; active: boolean }> = ({ tab }) => {
+    const profileForTab = (state: Partial<ChatTabState>) => {
+      const external = state.externalSessionId || state.agyConversationId;
+      return external ? sessionProfile(state.adapterId ?? '', external) : state.profileId;
+    };
+
+    const ChatTabBadge: React.FC<{ tab: PaneTabRecord<ChatTabState>; tabs: readonly PaneTabRecord[] }> = ({ tab, tabs }) => {
       const running = useChatSessionStore((s) => Boolean(s.runningSessions[tab.state?.sessionId]));
       const adapterId = tab.state?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
-      const external = tab.state?.externalSessionId || tab.state?.agyConversationId;
-      const id = external ? sessionProfile(adapterId, external) : tab.state?.profileId;
+      const id = profileForTab(tab.state);
       const label = useProfileLabel(adapterId, id);
+      // The active account is already shown in the picker. Label tabs only to tell accounts apart.
+      const distinguish = id && tabs.some(other =>
+        other.paneType === 'chat' && other.state.adapterId === adapterId && profileForTab(other.state) !== id
+      );
       return <>
-        {id && <span className="desk-account" title={label || '계정 확인 필요'}>{label || '?'}</span>}
+        {distinguish && <span className="desk-account" title={label || '계정 확인 필요'}>{label || '?'}</span>}
         {running && <span className="w-1.5 h-1.5 rounded-full motion-safe:animate-pulse shrink-0"
           style={{ background: getProviderBrandMeta(adapterId).brandColor }} title="응답 생성 중" />}
       </>;

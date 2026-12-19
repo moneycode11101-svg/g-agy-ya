@@ -1,7 +1,7 @@
+import './index.css';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
-import './index.css';
 import { initSharedPluginRuntime, KERNEL_PUBLIC_SDK } from './kernel/client';
 
 initSharedPluginRuntime(KERNEL_PUBLIC_SDK);
