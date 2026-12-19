@@ -479,8 +479,9 @@ summary:focus:not(:focus-visible) {
     animation: none;
   }
 
-  .desk-tab-strip, .desk-tab, .desk-tab *, .app-drag, .app-drag * {
+  .desk-tab-strip, .desk-tab, .desk-tab *, .app-drag, .app-drag *, .token-drawer-in {
     transition: none;
+    animation: none;
     scroll-behavior: auto;
   }
 }
@@ -513,6 +514,21 @@ summary:focus:not(:focus-visible) {
 
 .model-picker-slide-back {
   animation: modelPickerSlideBack 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes tokenDrawerIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.token-drawer-in {
+  animation: tokenDrawerIn 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 /* Whisper-clean track bar matching reference HUD */
