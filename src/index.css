@@ -360,7 +360,7 @@ summary:focus:not(:focus-visible) {
 .desk-orch-branch {
   margin-left: 12px;
   padding-left: 8px;
-  border-left: 1px solid var(--border);
+  border-left: 1px solid color-mix(in srgb, var(--border-strong) 72%, var(--border));
 }
 
 .desk-orch-node {
@@ -371,9 +371,9 @@ summary:focus:not(:focus-visible) {
   content: '';
   position: absolute;
   left: -8px;
-  top: 16px;
+  top: 15px;
   width: 8px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid color-mix(in srgb, var(--border-strong) 72%, var(--border));
 }
 
 .desk-orch-chip {

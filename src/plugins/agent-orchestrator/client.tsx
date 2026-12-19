@@ -195,6 +195,7 @@ export interface OrchestratorActivityService {
   getSnapshot(): {
     enabled: boolean;
     mode: OrchestrationMode;
+    mcpListening?: boolean;
     activeTaskCount: number;
     queuedTaskCount: number;
     tasks: readonly OrchestratorTaskRecord[];
@@ -202,6 +203,7 @@ export interface OrchestratorActivityService {
   subscribe(listener: () => void): () => void;
   refresh(): Promise<void>;
   openOrchestratorPage(): void;
+  patchConfig?(patch: Partial<OrchestratorPluginConfig>): void;
 }
 
 interface OrchestratorUiStoreState {
@@ -1837,6 +1839,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           activity = snap && {
             enabled: snap.enabled,
             mode: normalizeOrchMode(snap.orchestrationMode, ctx.config.get().orchestrationMode),
+            mcpListening: snap.mcpListening,
             activeTaskCount: snap.activeTaskCount,
             queuedTaskCount: snap.queuedTaskCount,
             tasks: snap.tasks,
@@ -1849,6 +1852,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       }),
       refresh: refreshStatus,
       openOrchestratorPage: () => openOrchestratorPane({ splitIfMissing: false }),
+      patchConfig: handlePatchConfig,
     });
 
     // Initial snapshot load & real-time bus subscriptions (cleaned up automatically via ctx.scope)
@@ -2348,345 +2352,6 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       );
     };
 
-    // 4B. 왼쪽 사이드바 컴팩트 위임 방식 & AGY 에이전트 컨트롤 (Mixdog 좌측 사이드바 패턴)
-    const SidebarSessionControls: React.FC = () => {
-      const groups = useLayoutStore((s) => s.groups);
-      const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
-      const agyProfiles = useOrchestratorUiStore((s) => s.agyProfiles);
-      const snapshot = useOrchestratorUiStore((s) => s.snapshot);
-      const agyDefaultProfile = usePluginConfigStore(
-        (s) => s.configsByPlugin['agent-agy']?.defaultAgentProfile
-      );
-      const cfg = ctx.config.useConfig();
-      const [openMenu, setOpenMenu] = useState<'mode' | 'profile' | null>(null);
-      const [autoSwitchNote, setAutoSwitchNote] = useState<string | null>(null);
-
-      const focused = resolveFocusedChatOrchestration(groups, focusedGroupId, cfg);
-      const focusedChat = focused.focusedTab?.paneType === 'chat' ? focused.focusedTab : null;
-      const focusedState = (focused.focusedChatState || {}) as {
-        adapterId?: string;
-        sessionId?: string;
-        externalSessionId?: string | null;
-        agyConversationId?: string | null;
-        agentProfile?: string;
-      };
-      const isEnabled = cfg.enabled !== false && (snapshot ? snapshot.enabled : true);
-      const isPiChat = focusedState.adapterId === 'agent-pi';
-      const isAgyChat = focusedState.adapterId === 'agent-agy';
-      const showModeRow = isEnabled && !isPiChat;
-      const showProfileRow =
-        agyProfiles.length > 0 && (isAgyChat || !focusedChat);
-
-      useEffect(() => {
-        setAutoSwitchNote(null);
-      }, [focusedChat?.id]);
-
-      if (!showModeRow && !showProfileRow) return null;
-
-      const activeMode = focused.mode;
-      const moonshotOn = focused.moonshotBoost;
-      const defaultProfileId =
-        typeof agyDefaultProfile === 'string' && agyDefaultProfile ? agyDefaultProfile : 'default';
-      const activeProfileId =
-        isAgyChat
-          ? focusedState.agentProfile || defaultProfileId
-          : defaultProfileId;
-      const activeProfileObj = agyProfiles.find((p) => p.id === activeProfileId);
-      const isCoordinator = Boolean(
-        activeProfileObj?.isCoordinator || activeProfileId.toLowerCase() === 'coordinator'
-      );
-      const scopeHint = focusedChat ? '이 대화' : '새 채팅 기본';
-
-      const handleToggleMoonshot = () => {
-        if (focusedChat && focused.focusedChatState) {
-          const nextMoonshot = !focused.rawMoonshot;
-          useLayoutStore.getState().updateTabState(focused.focusedGroupId, focusedChat.id, {
-            moonshotBoost: nextMoonshot,
-            moonshotBoostPinned: true,
-          });
-          const sid = typeof focusedState.sessionId === 'string' ? focusedState.sessionId : '';
-          if (sid) {
-            void ctx.rpc
-              .invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
-                tabSessionId: sid,
-                orchestrationMode: activeMode,
-                moonshotBoost: nextMoonshot,
-              })
-              .catch(() => {});
-          }
-          const convId = focusedState.externalSessionId || focusedState.agyConversationId;
-          if (convId) {
-            saveSessionOrchestrationPref(convId, {
-              orchestrationMode: activeMode,
-              moonshotBoost: nextMoonshot,
-            });
-          }
-          return;
-        }
-        handlePatchConfig({ moonshotBoost: !focused.rawMoonshot });
-      };
-
-      const handleSelectProfile = (profileId: string) => {
-        if (focusedChat && isAgyChat) {
-          const res = selectAgentProfileForTab(focused.focusedGroupId, focusedChat, profileId);
-          setAutoSwitchNote(
-            res.autoSwitchedToEfficiency
-              ? '단독 → 효율 · 오케 MCP 연결'
-              : null
-          );
-        } else {
-          setAutoSwitchNote(null);
-          void setDefaultAgentProfile(profileId);
-        }
-        setOpenMenu(null);
-      };
-
-      return (
-        <div
-          data-sidebar-session-controls="true"
-          className="mt-1 pt-1.5 border-t flex flex-col gap-0.5"
-          style={{ borderColor: 'var(--border)' }}
-        >
-          {showModeRow && (
-            <div>
-              <button
-                type="button"
-                data-sidebar-mode-trigger="true"
-                aria-expanded={openMenu === 'mode'}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => setOpenMenu((v) => (v === 'mode' ? null : 'mode'))}
-                className={`w-full h-7 px-2.5 rounded-lg flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
-                title={`위임 방식 (${scopeHint})`}
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  <Network
-                    size={13.5}
-                    className="shrink-0"
-                    style={{ color: activeMode !== 'solo' ? 'var(--accent)' : 'var(--muted)' }}
-                  />
-                  <span className="text-[12px] font-medium truncate" style={{ color: 'var(--fg-soft)' }}>
-                    위임 방식
-                  </span>
-                </span>
-                <span className="flex items-center gap-1 shrink-0">
-                  <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                    style={{
-                      background:
-                        activeMode !== 'solo' && snapshot?.mcpListening
-                          ? 'var(--sig-green)'
-                          : 'var(--muted)',
-                      opacity: activeMode !== 'solo' ? 0.95 : 0.45,
-                    }}
-                  />
-                  <span
-                    className="text-[11.5px] font-medium whitespace-nowrap"
-                    style={{ color: activeMode !== 'solo' ? 'var(--accent)' : 'var(--fg-soft)' }}
-                  >
-                    {ORCHESTRATION_MODE_META[activeMode].label}
-                  </span>
-                  {moonshotOn && <Sparkles size={10} style={{ color: 'var(--sig-amber)' }} className="shrink-0" />}
-                  <ChevronDown
-                    size={12}
-                    className={`transition-transform duration-150 ${openMenu === 'mode' ? 'rotate-180' : ''}`}
-                    style={{ color: 'var(--muted)' }}
-                  />
-                </span>
-              </button>
-
-              {openMenu === 'mode' && (
-                <div
-                  className="mt-0.5 mb-1 rounded-lg border p-1 space-y-0.5"
-                  style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
-                  role="group"
-                  aria-label="위임 방식 선택"
-                >
-                  <div className="px-2 pt-0.5 pb-1 flex items-center justify-between text-[10px]" style={{ color: 'var(--muted)' }}>
-                    <span>위임 방식</span>
-                    <span>{scopeHint}</span>
-                  </div>
-                  {MODE_POPOVER_OPTIONS.map((opt) => {
-                    const selected = activeMode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        aria-pressed={selected}
-                        data-sidebar-mode-option={opt.id}
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => {
-                          setAutoSwitchNote(null);
-                          selectModeForFocusedOrGlobal(opt.id);
-                          setOpenMenu(null);
-                        }}
-                        className={`w-full px-2 py-1.5 rounded-md flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
-                        style={{ background: selected ? 'var(--surface)' : 'transparent' }}
-                      >
-                        <div className="min-w-0">
-                          <div
-                            className="text-[11.5px] leading-tight"
-                            style={{ color: 'var(--fg)', fontWeight: selected ? 600 : 500 }}
-                          >
-                            {opt.label}
-                          </div>
-                          <div className="text-[10px] leading-snug mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
-                            {opt.desc}
-                          </div>
-                        </div>
-                        <span className="w-3.5 flex items-center justify-center shrink-0">
-                          {selected && <Check size={12.5} strokeWidth={2.2} style={{ color: 'var(--fg)' }} />}
-                        </span>
-                      </button>
-                    );
-                  })}
-                  {activeMode !== 'solo' && (
-                    <button
-                      type="button"
-                      aria-pressed={moonshotOn}
-                      data-sidebar-moonshot-toggle="true"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={handleToggleMoonshot}
-                      className={`mt-0.5 w-full px-2 py-1 rounded-md flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
-                    >
-                      <span
-                        className="inline-flex items-center gap-1.5 text-[11px]"
-                        style={{ color: moonshotOn ? 'var(--accent)' : 'var(--fg-soft)' }}
-                      >
-                        <Sparkles size={10.5} />
-                        <span>문샷 부스트</span>
-                      </span>
-                      <span
-                        className="px-1.5 py-px rounded text-[9.5px] font-medium"
-                        style={{
-                          background: moonshotOn
-                            ? 'color-mix(in srgb, var(--accent) 14%, var(--surface))'
-                            : 'var(--surface)',
-                          color: moonshotOn ? 'var(--accent)' : 'var(--muted)',
-                        }}
-                      >
-                        {moonshotOn ? '켬' : '끔'}
-                      </span>
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {showProfileRow && (
-            <div>
-              <button
-                type="button"
-                data-sidebar-agent-trigger="true"
-                aria-expanded={openMenu === 'profile'}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => setOpenMenu((v) => (v === 'profile' ? null : 'profile'))}
-                className={`w-full h-7 px-2.5 rounded-lg flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
-                title={`AGY 에이전트 프로필 (${isAgyChat ? '이 대화' : '새 채팅 기본'})`}
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  {isCoordinator ? (
-                    <Lock size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
-                  ) : (
-                    <Cpu
-                      size={13.5}
-                      className="shrink-0"
-                      style={{ color: activeProfileId !== 'default' ? 'var(--accent)' : 'var(--muted)' }}
-                    />
-                  )}
-                  <span className="text-[12px] font-medium truncate" style={{ color: 'var(--fg-soft)' }}>
-                    AGY 에이전트
-                  </span>
-                </span>
-                <span className="flex items-center gap-1 shrink-0">
-                  <span
-                    className="text-[11.5px] font-medium whitespace-nowrap"
-                    style={{ color: activeProfileId !== 'default' ? 'var(--accent)' : 'var(--fg-soft)' }}
-                  >
-                    {formatProfileNoticeLabel(activeProfileId)}
-                  </span>
-                  <ChevronDown
-                    size={12}
-                    className={`transition-transform duration-150 ${openMenu === 'profile' ? 'rotate-180' : ''}`}
-                    style={{ color: 'var(--muted)' }}
-                  />
-                </span>
-              </button>
-
-              {openMenu === 'profile' && (
-                <div
-                  className="mt-0.5 mb-1 rounded-lg border p-1 space-y-0.5"
-                  style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
-                  role="group"
-                  aria-label="AGY 에이전트 프로필 선택"
-                >
-                  <div className="px-2 pt-0.5 pb-1 flex items-center justify-between text-[10px]" style={{ color: 'var(--muted)' }}>
-                    <span>AGY 에이전트</span>
-                    <span>{isAgyChat ? '이 대화' : '새 채팅 기본'}</span>
-                  </div>
-                  {agyProfiles.map((profile) => {
-                    const selected = activeProfileId === profile.id;
-                    return (
-                      <button
-                        key={profile.id}
-                        type="button"
-                        aria-pressed={selected}
-                        data-sidebar-agent-option={profile.id}
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => handleSelectProfile(profile.id)}
-                        className={`w-full px-2 py-1.5 rounded-md flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
-                        style={{ background: selected ? 'var(--surface)' : 'transparent' }}
-                        title={profile.sourcePath || profile.description}
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1">
-                            <span
-                              className="text-[11.5px] leading-tight truncate"
-                              style={{ color: 'var(--fg)', fontWeight: selected ? 600 : 500 }}
-                            >
-                              {profile.id === 'default' ? '기본' : profile.name}
-                            </span>
-                            {profile.isCoordinator && (
-                              <Lock size={10} style={{ color: 'var(--muted)' }} className="shrink-0" />
-                            )}
-                            {profile.tools && profile.tools.length > 0 && (
-                              <span
-                                className="text-[9px] px-1 py-px rounded font-mono shrink-0"
-                                style={{ background: 'var(--bg)', color: 'var(--muted)' }}
-                              >
-                                {profile.tools.length}툴
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] leading-snug mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
-                            {formatProfileSubtitle(profile)}
-                          </div>
-                        </div>
-                        <span className="w-3.5 flex items-center justify-center shrink-0">
-                          {selected && <Check size={12.5} strokeWidth={2.2} style={{ color: 'var(--fg)' }} />}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {(isCoordinator || autoSwitchNote) && openMenu !== 'profile' && (
-                <div
-                  data-sidebar-coordinator-note="true"
-                  className="px-2.5 pb-1 flex items-center gap-1.5 text-[10.5px]"
-                  style={{ color: 'var(--accent)' }}
-                >
-                  <Lock size={10} className="shrink-0" />
-                  <span className="truncate">{autoSwitchNote || '오케 MCP 자동 연결'}</span>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      );
-    };
-
     // 5. 설정 섹션 (`settings.section` — 핵심 3설정 + CLI 연결 확인 + 우승 레시피 + 14-Way 벤치 + 접이식 고급 설정)
     const OrchestratorSettingsSection: React.FC = () => {
       const cfg = ctx.config.useConfig();
@@ -2770,13 +2435,6 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       zone: 'top',
       order: 20,
       Component: SidebarOrchestratorEntryButton,
-    });
-
-    ctx.slots.register('sidebar.section', {
-      id: 'orchestrator-sidebar-controls',
-      zone: 'top',
-      order: 28,
-      Component: SidebarSessionControls,
     });
 
     ctx.commands.register({

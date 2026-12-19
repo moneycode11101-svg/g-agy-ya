@@ -31,12 +31,19 @@ import {
   agentRpc,
   type ClientAgentAdapterDescriptor,
 } from '../../shared/agentProtocol';
-import type { AgentEvent, SessionSummary } from '../../shared/types';
-import { fmtAgo } from '../../utils/formatKo';
+import type { AgentEvent, OrchestrationMode, SessionSummary } from '../../shared/types';
+import { fmtAgo, shortModelLabel } from '../../utils/formatKo';
 import { AGY_BUS } from '../agent-agy/types';
 import type { ChatTabState } from '../pane-chat/chatStore';
 import { SIDEBAR_CONVERSATION_MIME, type MentionedConversation } from '../pane-chat/composerMentions';
 import type { OrchestratorActivityService } from '../agent-orchestrator/client';
+import { normalizeOrchMode } from '../agent-orchestrator/sessionSync';
+import {
+  ORCHESTRATOR_RPC,
+  type OrchestratorRole,
+  type RouteResolutionDecision,
+} from '../agent-orchestrator/types';
+import { OrchestrationSidebarControls } from './OrchestrationSidebarControls';
 import {
   buildOrchestrationHierarchy,
   conversationKey,
@@ -640,22 +647,46 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
           </button>}
         </div>
         {orchestration && (
-          <div className="mt-1.5 flex items-center gap-1 text-[11px] text-[var(--muted)]">
-            <button type="button" aria-pressed={leadOnly} className="rounded px-1.5 py-1 cursor-pointer hover:bg-[var(--surface-active)] aria-pressed:bg-[var(--surface-active)] aria-pressed:text-[var(--fg)]"
-              onClick={() => void ctx.config.set({ leadOnly: !leadOnly })}>리드만</button>
-            <button type="button" aria-pressed={autoExpandAttention} className="rounded px-1.5 py-1 cursor-pointer hover:bg-[var(--surface-active)] aria-pressed:bg-[var(--surface-active)] aria-pressed:text-[var(--fg)]"
-              onClick={() => void ctx.config.set({ autoExpandAttention: !autoExpandAttention })}>승인 대기 펼치기</button>
-            <button type="button" onClick={openBoard} title="협업 보드 열기 (⌘⇧O)" aria-label="협업 보드 열기"
-              className="ml-auto rounded-md p-1.5 cursor-pointer hover:bg-[var(--surface-active)] hover:text-[var(--fg)]">
-              <SwarmIcon size={14} style={{ color: '#8b5cf6' }} />
-            </button>
-          </div>
+          <>
+            <OrchestrationSidebarControls ctx={ctx} mcpListening={snapshot?.mcpListening} />
+            <div className="mt-1.5 flex items-center gap-1 text-[11px] text-[var(--muted)]">
+              <button
+                type="button"
+                aria-pressed={leadOnly}
+                onMouseDown={(e) => e.preventDefault()}
+                className="rounded px-1.5 py-1 cursor-pointer hover:bg-[var(--surface-active)] aria-pressed:bg-[var(--surface-active)] aria-pressed:text-[var(--fg)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40"
+                onClick={() => void ctx.config.set({ leadOnly: !leadOnly })}
+              >
+                리드만
+              </button>
+              <button
+                type="button"
+                aria-pressed={autoExpandAttention}
+                onMouseDown={(e) => e.preventDefault()}
+                className="rounded px-1.5 py-1 cursor-pointer hover:bg-[var(--surface-active)] aria-pressed:bg-[var(--surface-active)] aria-pressed:text-[var(--fg)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40"
+                onClick={() => void ctx.config.set({ autoExpandAttention: !autoExpandAttention })}
+              >
+                승인 대기 펼치기
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={openBoard}
+                title="협업 보드 열기 (⌘⇧O)"
+                aria-label="협업 보드 열기"
+                className="ml-auto rounded-md p-1.5 cursor-pointer hover:bg-[var(--surface-active)] hover:text-[var(--fg)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40"
+              >
+                <SwarmIcon size={14} style={{ color: '#8b5cf6' }} />
+              </button>
+            </div>
+          </>
         )}
       </div>
 
       {orchestration ? (
         <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 py-1.5">
           <HierarchyTree
+            ctx={ctx}
             hierarchy={hierarchy}
             leadOnly={leadOnly}
             autoExpandAttention={autoExpandAttention}
@@ -956,8 +987,14 @@ function useActivity<T>(
 }
 
 const roleLabels = {
-  planner: '기획', coder: '구현', reviewer: '리뷰', researcher: '탐색', fast: '빠름', general: '워커',
+  planner: '기획', coder: '워커', reviewer: '검수', researcher: '탐색', fast: '고속', general: '워커',
 };
+const TREE_SLOT_ROLES: readonly { readonly role: OrchestratorRole; readonly label: string }[] = [
+  { role: 'coder', label: '워커' },
+  { role: 'reviewer', label: '검수' },
+  { role: 'planner', label: '기획' },
+  { role: 'researcher', label: '탐색' },
+];
 const statusLabels = {
   attention: '승인 필요', failed: '실패', running: '실행 중', queued: '대기',
   done: '완료', completed: '완료', cancelled: '취소', idle: '유휴',
@@ -981,6 +1018,7 @@ function nodeProgress(node: HierarchyNode, now: number) {
 }
 
 interface HierarchyTreeProps {
+  ctx: DeskClientContext<SidebarWorkspaceConfig>;
   hierarchy: ReturnType<typeof buildOrchestrationHierarchy>;
   leadOnly: boolean;
   autoExpandAttention: boolean;
@@ -991,11 +1029,23 @@ interface HierarchyTreeProps {
 }
 
 function HierarchyTree({
-  hierarchy, leadOnly, autoExpandAttention, activeTabId, query, openBoard, onOpen,
+  ctx, hierarchy, leadOnly, autoExpandAttention, activeTabId, query, openBoard, onOpen,
 }: HierarchyTreeProps) {
+  const orchCfg = usePluginConfigStore((s) => s.configsByPlugin['agent-orchestrator'] || {});
+  const agyDefaultProfile = usePluginConfigStore(
+    (s) => s.configsByPlugin['agent-agy']?.defaultAgentProfile
+  );
+  const globalMode = normalizeOrchMode(orchCfg.orchestrationMode, 'efficiency');
+  const defaultProfileId =
+    typeof agyDefaultProfile === 'string' && agyDefaultProfile ? agyDefaultProfile : 'default';
+
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [previewsByMode, setPreviewsByMode] = useState<
+    Partial<Record<'efficiency' | 'performance', Partial<Record<OrchestratorRole, RouteResolutionDecision>>>>
+  >({});
   const [now, setNow] = useState(Date.now);
   const ticking = !leadOnly && hierarchy.counts.runningCount > 0;
+
   useEffect(() => {
     if (!ticking) return;
     setNow(Date.now());
@@ -1003,63 +1053,255 @@ function HierarchyTree({
     return () => window.clearInterval(timer);
   }, [ticking]);
 
+  const roleConfigSignature = [
+    orchCfg.plannerAdapter,
+    orchCfg.coderAdapter,
+    orchCfg.reviewerAdapter,
+    orchCfg.researcherAdapter,
+    orchCfg.fastAdapter,
+    orchCfg.quotaAutoOptimize,
+    orchCfg.usageReservePolicy,
+    orchCfg.recipePreset,
+    globalMode,
+  ].join('|');
+
+  useEffect(() => {
+    let live = true;
+    const modesToFetch = ['efficiency', 'performance'] as const;
+    void Promise.all(
+      modesToFetch.map(async (m) => {
+        const entries = await Promise.allSettled(
+          TREE_SLOT_ROLES.map(async ({ role }) => {
+            const dec = await ctx.rpc.invoke<RouteResolutionDecision>(
+              ORCHESTRATOR_RPC.ROUTING_PREVIEW,
+              { role, orchestrationMode: m }
+            );
+            return [role, dec] as const;
+          })
+        );
+        const map: Partial<Record<OrchestratorRole, RouteResolutionDecision>> = {};
+        for (const r of entries) {
+          if (r.status === 'fulfilled' && r.value[1]) {
+            map[r.value[0]] = r.value[1];
+          }
+        }
+        return [m, map] as const;
+      })
+    )
+      .then((results) => {
+        if (!live) return;
+        const next: Partial<
+          Record<'efficiency' | 'performance', Partial<Record<OrchestratorRole, RouteResolutionDecision>>>
+        > = {};
+        for (const [m, map] of results) next[m] = map;
+        setPreviewsByMode(next);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [ctx.rpc, roleConfigSignature]);
+
   const search = query.trim().normalize('NFC').toLowerCase();
+
+  function resolveLeadMeta(node: HierarchyNode): {
+    isLead: boolean;
+    isPi: boolean;
+    isCoordinator: boolean;
+    mode: OrchestrationMode;
+  } {
+    const isLead = !node.task;
+    const st = (node.tab?.state || {}) as {
+      adapterId?: string;
+      agentProfile?: string;
+      orchestrationMode?: OrchestrationMode;
+    };
+    const adapterId =
+      node.task?.adapterId || st.adapterId || node.summary?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
+    const isPi = adapterId === 'agent-pi';
+    const effectiveProfile =
+      adapterId === 'agent-agy' ? st.agentProfile || defaultProfileId : 'default';
+    const isCoordinator =
+      isLead && adapterId === 'agent-agy' && effectiveProfile.toLowerCase() === 'coordinator';
+    const baseMode = isPi ? 'solo' : normalizeOrchMode(st.orchestrationMode, globalMode);
+    const mode: OrchestrationMode = isCoordinator ? 'efficiency' : baseMode;
+    return { isLead, isPi, isCoordinator, mode };
+  }
+
   function renderNode(node: HierarchyNode): React.ReactElement | null {
     const { task, status, key, title, attentionCount } = node;
-    const branch = node.children.length > 0;
-    const isOpen = shouldExpandHierarchyNode({
-      leadOnly, autoExpandAttention, attentionCount, manuallyExpanded: expanded[key] || !!search,
-    });
-    const children = branch && isOpen ? node.children.map(renderNode).filter(Boolean) : [];
-    if (search && !children.length && !title.normalize('NFC').toLowerCase().includes(search)) return null;
+    const { isLead, isPi, isCoordinator, mode } = resolveLeadMeta(node);
+    const showRoutedSlots = isLead && !isPi && mode !== 'solo' && orchCfg.enabled !== false;
+    const showSoloLeafNote = isLead && !showRoutedSlots && node.children.length === 0;
+    const hasExpandable = node.children.length > 0 || showRoutedSlots || showSoloLeafNote;
+
+    const explicitExpanded = expanded[key];
+    const defaultOpen = showRoutedSlots || (autoExpandAttention && attentionCount > 0);
+    const isOpen = leadOnly
+      ? false
+      : search
+        ? true
+        : explicitExpanded !== undefined
+          ? explicitExpanded
+          : shouldExpandHierarchyNode({
+              leadOnly,
+              autoExpandAttention,
+              attentionCount,
+              manuallyExpanded: defaultOpen,
+            });
+
+    const liveChildren =
+      node.children.length > 0 && isOpen ? node.children.map(renderNode).filter(Boolean) : [];
+    const activeWorkerRoles = new Set<string>(
+      node.children
+        .filter(
+          (c) =>
+            c.ownStatus === 'running' ||
+            c.ownStatus === 'attention' ||
+            c.ownStatus === 'queued'
+        )
+        .map((c) => c.task?.role)
+        .filter((r): r is OrchestratorRole => Boolean(r))
+    );
+
+    const routedSlotNodes =
+      showRoutedSlots && isOpen && !search
+        ? TREE_SLOT_ROLES.filter(({ role }) => !activeWorkerRoles.has(role)).map(({ role, label }) => {
+            const dec = previewsByMode[mode as 'efficiency' | 'performance']?.[role];
+            const slotAdapter =
+              dec?.selected?.adapterId ||
+              (role === 'coder'
+                ? 'agent-codex'
+                : role === 'reviewer' || role === 'planner' || role === 'researcher'
+                  ? 'agent-claude'
+                  : 'agent-agy');
+            const modelText = dec?.selected?.model ? shortModelLabel(dec.selected.model) : '';
+            const slotProvider = getProviderBrandMeta(slotAdapter);
+            return (
+              <div key={`${key}:slot:${role}`} className="desk-orch-node">
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={openBoard}
+                  title={`${label} 슬롯 · ${slotProvider.label}${modelText ? ' ' + modelText : ''} (클릭해 협업 보드 열기)`}
+                  className="flex h-7 w-full items-center gap-1.5 rounded-md pl-2 pr-2 text-left text-[11.5px] cursor-pointer text-[var(--muted)] hover:bg-[var(--surface-active)] hover:text-[var(--fg-soft)] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40"
+                >
+                  <ProviderIcon
+                    adapterId={slotAdapter}
+                    size={12}
+                    tone="brand"
+                    className="shrink-0 opacity-75"
+                  />
+                  <span className="font-medium shrink-0 text-[var(--fg-soft)]">{label}</span>
+                  <span className="truncate flex-1 text-[10.5px] opacity-85">
+                    {modelText || slotProvider.label}
+                  </span>
+                  <span className="shrink-0 text-[10px] opacity-75">대기</span>
+                </button>
+              </div>
+            );
+          })
+        : [];
+
+    const soloNoteNode =
+      showSoloLeafNote && isOpen && !search ? (
+        <div key={`${key}:solo`} className="desk-orch-node">
+          <div className="flex h-6 items-center gap-1.5 pl-2 pr-2 text-[10.5px] text-[var(--muted)] opacity-80">
+            <span>{isPi ? '독립 세션 · 오케 미연결' : '단독 실행 · 위임 끔'}</span>
+          </div>
+        </div>
+      ) : null;
+
+    const allChildren = [
+      ...liveChildren,
+      ...routedSlotNodes,
+      ...(soloNoteNode ? [soloNoteNode] : []),
+    ];
+
+    if (search && !liveChildren.length && !title.normalize('NFC').toLowerCase().includes(search)) {
+      return null;
+    }
 
     const locked = !!search || (autoExpandAttention && attentionCount > 0);
     const selected = !!node.tab && node.tab.tabId === activeTabId;
-    const nodeAdapterId = task?.adapterId || node.tab?.state?.adapterId || node.summary?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
+    const nodeAdapterId =
+      task?.adapterId || node.tab?.state?.adapterId || node.summary?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
     const provider = getProviderBrandMeta(nodeAdapterId);
-    const role = !task ? '리드' : branch ? '오케' : roleLabels[task.role];
+    const role = !task
+      ? isCoordinator
+        ? '코디'
+        : showRoutedSlots
+          ? '오케'
+          : '리드'
+      : node.children.length > 0
+        ? '오케'
+        : roleLabels[task.role];
+
     return (
       <div key={key} className="desk-orch-node">
         <div
           className="flex h-8 items-center rounded-lg pr-2 text-[var(--fg-soft)] hover:bg-[var(--surface-active)]"
           style={selected ? { background: 'var(--sidebar-row-active, var(--surface-active))' } : undefined}
         >
-          {branch && !leadOnly ? (
+          {hasExpandable && !leadOnly ? (
             <button
               type="button"
               aria-expanded={isOpen}
               aria-label={title + (isOpen ? ' 접기' : ' 펼치기')}
               disabled={locked}
               title={locked ? '검색 또는 막힘 자동펼침 적용 중' : undefined}
-              className="grid h-6 w-6 shrink-0 place-items-center cursor-pointer disabled:cursor-default"
-              onClick={() => setExpanded(prev => ({ ...prev, [key]: !prev[key] }))}
+              onMouseDown={(e) => e.preventDefault()}
+              className="grid h-6 w-5 shrink-0 place-items-center cursor-pointer disabled:cursor-default outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40 rounded"
+              onClick={() => setExpanded((prev) => ({ ...prev, [key]: !isOpen }))}
             >
-              {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              {isOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
             </button>
-          ) : <span className="w-2 shrink-0" />}
+          ) : (
+            <span className="w-2 shrink-0" />
+          )}
           <button
             type="button"
             aria-current={selected || undefined}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => onOpen(node)}
             title={title + ' · ' + statusLabels[status] + (task ? ' · ' + provider.label : '')}
-            className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] cursor-pointer"
+            className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40 rounded"
           >
             <ProviderIcon
               adapterId={nodeAdapterId}
               size={13.5}
               tone="brand"
-              className={status === 'running' ? 'motion-safe:animate-pulse' : undefined}
+              className={status === 'running' ? 'motion-safe:animate-pulse shrink-0' : 'shrink-0'}
               title={provider.label}
             />
-            <span className="rounded bg-[var(--surface-active)] text-[10px] px-1 shrink-0 text-[var(--muted)]">{role}</span>
-            <span className="truncate flex-1">{title}</span>
-            <span className="flex items-center gap-1 tabular-nums shrink-0 text-[10.5px]" style={{ color: statusColors[status] }}>
+            <span
+              className="rounded text-[10px] px-1 py-px shrink-0 font-medium"
+              style={
+                role === '코디'
+                  ? {
+                      background: 'color-mix(in srgb, var(--accent) 14%, var(--surface))',
+                      color: 'var(--accent)',
+                    }
+                  : role === '오케'
+                    ? { background: 'var(--surface-active)', color: 'var(--fg-soft)' }
+                    : { background: 'var(--surface-active)', color: 'var(--muted)' }
+              }
+            >
+              {role}
+            </span>
+            <span className="truncate flex-1" style={{ color: selected ? 'var(--fg)' : undefined }}>
+              {title}
+            </span>
+            <span
+              className="flex items-center gap-1 tabular-nums shrink-0 text-[10.5px]"
+              style={{ color: statusColors[status] }}
+            >
               <StatusIcon status={status} />
               {nodeProgress(node, now)}
             </span>
           </button>
         </div>
-        {children.length > 0 && <div className="desk-orch-branch">{children}</div>}
+        {allChildren.length > 0 && <div className="desk-orch-branch">{allChildren}</div>}
       </div>
     );
   }
@@ -1067,7 +1309,7 @@ function HierarchyTree({
   const leads = hierarchy.leads.map(renderNode).filter(Boolean);
   const orphans = leadOnly ? [] : hierarchy.orphans.map(renderNode).filter(Boolean);
   return (
-    <div className="pt-1.5 text-[12px] text-[var(--muted)]">
+    <div className="pt-1 text-[12px] text-[var(--muted)]">
       {leads}
       {orphans.length > 0 && (
         <>
@@ -1075,16 +1317,19 @@ function HierarchyTree({
           {orphans}
         </>
       )}
-      {!leads.length && !orphans.length && (search || hierarchy.counts.totalTasks > 0) && (
-        <div className="px-2 py-3">{search ? '일치하는 대화나 작업이 없습니다.' : '열린 리드가 없습니다.'}</div>
-      )}
-      {!search && !hierarchy.counts.totalTasks && (
-        <div className="px-2 py-3 leading-relaxed">
-          멀티모델 협업(효율/성능)으로 대화를 시작하면 리드·워커 계층이 실시간으로 표시됩니다.
-          <button type="button" onClick={openBoard}
-            className="mt-2 flex items-center gap-1.5 cursor-pointer text-[var(--fg-soft)] hover:underline">
-            <SwarmIcon size={13} />멀티모델 협업 열기
-          </button>
+      {!leads.length && !orphans.length && (
+        <div className="px-2 py-3 text-[11.5px] leading-relaxed">
+          {search ? '일치하는 대화나 작업이 없습니다.' : '열린 대화가 없습니다.'}
+          {!search && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={openBoard}
+              className="mt-2 flex items-center gap-1.5 cursor-pointer text-[var(--fg-soft)] hover:underline"
+            >
+              <SwarmIcon size={13} />멀티모델 협업 열기
+            </button>
+          )}
         </div>
       )}
     </div>
