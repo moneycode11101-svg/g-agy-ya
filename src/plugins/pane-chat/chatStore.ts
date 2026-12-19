@@ -528,7 +528,16 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           const live = old[i];
           if (!live?.turnContext || live === message || !sameContent(live, message) ||
               (live.id !== message.id && (!i || !sameContent(old[i - 1], merged[i - 1])))) return message;
-          return { ...message, turnContext: live.turnContext, tools: message.tools?.length ? message.tools : live.tools };
+          const disk = message.turnContext;
+          const turnContext = !disk ? live.turnContext : live.turnContext.fromTranscript ? disk : {
+            ...live.turnContext,
+            systemPrompt: disk.systemPrompt ?? live.turnContext.systemPrompt,
+            directive: live.turnContext.directive || disk.directive,
+            activeTools: disk.activeTools ?? live.turnContext.activeTools,
+            recordedMessages: disk.recordedMessages,
+            requestMetadata: disk.requestMetadata,
+          };
+          return { ...message, turnContext, tools: message.tools?.length ? message.tools : live.tools };
         });
       }
       const last = old?.at(-1);
@@ -536,7 +545,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       const replace = changedSource || !old?.length ||
         (opts?.revision !== undefined && opts.revision !== prev.syncRevisionBySession[sid]) ||
         old.length !== messages.length || last?.id !== next?.id || last?.role !== next?.role ||
-        last?.text !== next?.text || last?.blocks?.length !== next?.blocks?.length;
+        last?.text !== next?.text || last?.blocks?.length !== next?.blocks?.length ||
+        last?.turnContext?.systemPrompt !== next?.turnContext?.systemPrompt ||
+        last?.turnContext?.recordedMessages !== next?.turnContext?.recordedMessages;
       return {
         keepHistoryBySession: changedSource ? withoutKey(prev.keepHistoryBySession, sid) : prev.keepHistoryBySession,
         unflushedTurnBySession: completed ? withoutKey(prev.unflushedTurnBySession, sid) : prev.unflushedTurnBySession,

@@ -343,6 +343,9 @@ export class AgyRuntimeAssetProvider implements RuntimeAssetProvider {
       }
     };
 
+    // Keep the logical name even when GEMINI.md points at a shared instruction file.
+    addRuleFile(path.join(HOME, '.gemini', 'GEMINI.md'), '~/.gemini/GEMINI.md', 'global', undefined, true);
+
     // 1) Installed user/marketplace plugins in `~/.gemini/config/plugins` (symlink-safe!)
     if (fs.existsSync(PLUGINS_ROOT)) {
       try {

@@ -48,8 +48,8 @@ export const HUD_TOKEN_BAR_MANIFEST: PluginManifest = {
     },
     {
       key: 'forceCompact',
-      label: '사용량을 아이콘으로만 표시',
-      description: '자동 압축이 가까워지면 사용률도 함께 표시합니다.',
+      label: '토큰 밴드 간략히 표시',
+      description: '사용률과 막대만 표시하고 압축이 가까워지면 상세 수치를 함께 표시합니다.',
       group: '토큰 바 HUD',
       type: 'boolean',
       widget: 'toggle',

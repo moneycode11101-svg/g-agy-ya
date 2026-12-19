@@ -11,7 +11,6 @@ import {
   Copy,
   Edit3,
   LayoutGrid,
-  MoreHorizontal,
   Pin,
   PinOff,
   Plus,
@@ -900,19 +899,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
         <div className="flex items-center app-no-drag gap-0.5 shrink-0 pl-1">
           {end}
           <SlotOutlet slotId="pane.header.action" groupId={group.id} tab={activeTab} compactError />
-          <button
-            type="button"
-            onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              openPaneActionsMenu(r.right - 210, r.bottom + 4);
-            }}
-            className={actionButton}
-            style={{ color: 'var(--muted)' }}
-            title="화면 분할 및 탭 관리"
-            aria-label="창 작업"
-          >
-            <MoreHorizontal size={14} />
-          </button>
         </div>
       </div>
 

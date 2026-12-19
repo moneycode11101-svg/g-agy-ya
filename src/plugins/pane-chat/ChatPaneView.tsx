@@ -1378,6 +1378,13 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
           </div>
         </div>
       )}
+      <div className="shrink-0 px-2 @[440px]:px-4 py-1 empty:hidden">
+        {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
+          accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
+          path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
+          switchAdapter={handleSwitchAdapter} selectProfile={id => { if (!locked && id !== profileId) updateState({ profileId: id, model: 'default', effort: 'default' }); }}
+          manage={manageProfiles} pickFolder={() => void handlePickCwd()} />}
+      </div>
       {/* 중앙 채팅 스크롤 영역 */}
       <div
         ref={scrollRef}
@@ -1996,11 +2003,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
               else ctx.ui.toast('입력 중인 명령을 정리한 뒤 다시 시도하세요.', 'warn');
             }} />}
 
-          {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
-            accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
-            path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
-            switchAdapter={handleSwitchAdapter} selectProfile={id => { if (!locked && id !== profileId) updateState({ profileId: id, model: 'default', effort: 'default' }); }}
-            manage={manageProfiles} pickFolder={() => void handlePickCwd()} />}
+          <SlotOutlet slotId="pane.widget" targetPaneType="chat" anchor={PANE_WIDGET_ANCHORS.CHAT_COMPOSER_STATUS}
+            groupId={groupId} tab={tab} compactError />
           <form
             onSubmit={(e) => void handleSubmit(e)}
             className="relative rounded-[18px] border px-3 @[440px]:px-4 pt-3.5 pb-2.5 transition-colors"
@@ -2449,8 +2453,6 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
-                <SlotOutlet slotId="pane.widget" targetPaneType="chat" anchor={PANE_WIDGET_ANCHORS.CHAT_COMPOSER_STATUS}
-                  groupId={groupId} tab={tab} compactError />
                 <div className="relative">
                   <button
                     type="button"

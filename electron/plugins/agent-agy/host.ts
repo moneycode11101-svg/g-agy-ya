@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { assetText, type AssetRead } from '../agent-core/assetText';
 import type { DeskHostContext, HostPluginModule } from '../../../src/kernel/shared/types';
 import {
   AGENT_BUS,
@@ -271,6 +272,8 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
       bridge.listModels(Boolean(payload?.force))
     );
     ctx.rpc.handle<void>(AGY_RPC.RUNTIME_INFO, () => adapterService.getRuntimeInfo());
+    ctx.rpc.handle<AssetRead>('agent-agy:assets.read', async request =>
+      assetText(await assetProvider.scanAssets(request.cwd), request));
     ctx.rpc.handle<{ cwd?: string } | undefined>(AGY_RPC.ASSETS_SCAN, (payload) =>
       assetProvider.scanAssets(payload?.cwd)
     );

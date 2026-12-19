@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { safeTruncateUtf16 } from '../../../src/shared/agentProtocol';
+import { recordedDirective, safeTruncateUtf16 } from '../../../src/shared/agentProtocol';
 import { listAntigravityProjects, normalizePathComparisonKey } from '../shared/projectStore';
 import type {
   AccountQuotaSnapshot,
@@ -757,12 +757,17 @@ export function loadTranscriptMessagesWithMeta(conversationId: string, quota?: A
   };
 }
 
-function messagesFromSteps(steps: RawStep[]): ChatMessage[] {
+export function messagesFromSteps(steps: RawStep[]): ChatMessage[] {
+  let metadata = '';
+  let directive: string | undefined;
+  let notices: string[] = [];
+  let beforeReply = 0;
   const messages: ChatMessage[] = [];
 
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
     const ts = s.created_at ? Date.parse(s.created_at) : Date.now();
+    if (s.type === 'SYSTEM_MESSAGE' && s.content) notices.push(s.content);
     if (s.type === 'USER_INPUT' && (s.content || (Array.isArray(s.media) && s.media.length > 0))) {
       const text = (s.content || '')
         .replace(/<USER_REQUEST>\s*/gi, '')
@@ -800,6 +805,10 @@ function messagesFromSteps(steps: RawStep[]): ChatMessage[] {
         }
         if (nextNonSystemType === 'CHECKPOINT') continue;
       }
+      notices = [];
+      beforeReply = 0;
+      directive = recordedDirective(s.content || '');
+      metadata = ((s.content || '').match(/<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/\1>/gi) || []).join('\n\n');
       messages.push({
         id: `u-${s.step_index ?? i}`,
         role: 'user',
@@ -862,6 +871,7 @@ function messagesFromSteps(steps: RawStep[]): ChatMessage[] {
       }
 
       if (stepBlocks.length === 0) continue;
+      beforeReply = notices.length;
 
       const prev = messages[messages.length - 1];
       if (prev && prev.role === 'assistant') {
@@ -883,6 +893,13 @@ function messagesFromSteps(steps: RawStep[]): ChatMessage[] {
         });
       }
     }
+  }
+  const last = messages.at(-1);
+  if (last?.role === 'assistant' && (metadata || directive || beforeReply)) {
+    last.turnContext = {
+      fromTranscript: true, append: '', servers: [], directive, requestMetadata: metadata,
+      recordedMessages: notices.slice(0, beforeReply).join('\n\n'),
+    };
   }
   return messages.slice(-80);
 }

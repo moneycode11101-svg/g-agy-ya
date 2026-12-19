@@ -1,3 +1,4 @@
+import { threadPrompt } from './localPrompt';
 import { turnContextEvent } from '../agent-core/turnContext';
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -25,6 +26,7 @@ import {
   type AgentSteerRefusalReason,
   type McpServerInjection,
   safeTruncateUtf16,
+  recordedDirective,
   stripInjectedSystemMessages,
 } from '../../../src/shared/agentProtocol';
 import { FALLBACK_CODEX_MODELS, type CodexPluginConfig } from '../../../src/plugins/agent-codex/types';
@@ -810,6 +812,7 @@ export class CodexPluginBridge {
         thread?: {
           id?: string;
           model?: string;
+          path?: string;
           turns?: Array<{
             id?: string;
             startedAt?: number;
@@ -818,7 +821,9 @@ export class CodexPluginBridge {
         };
       };
       const messages: ChatMessage[] = [];
+      let directive: string | undefined;
       for (const turn of resp?.thread?.turns || []) {
+        directive = undefined;
         const ts = typeof turn.startedAt === 'number' ? (turn.startedAt > 1e12 ? turn.startedAt : turn.startedAt * 1000) : Date.now();
         const blocks: ChatBlock[] = [];
         const tools: ToolCallItem[] = [];
@@ -829,12 +834,12 @@ export class CodexPluginBridge {
           const iType = String(item.type || '');
           if (iType === 'userMessage') {
             const content = Array.isArray(item.content) ? (item.content as Array<Record<string, unknown>>) : [];
-            const txt = stripInjectedSystemMessages(
-              content
-                .map((c) => (typeof c.text === 'string' ? c.text : ''))
-                .filter(Boolean)
-                .join('\n')
-            );
+            const rawText = content
+              .map((c) => (typeof c.text === 'string' ? c.text : ''))
+              .filter(Boolean)
+              .join('\n');
+            directive = recordedDirective(rawText);
+            const txt = stripInjectedSystemMessages(rawText);
             if (txt) {
               messages.push({
                 id: String(item.id || `u-${messages.length}`),
@@ -873,6 +878,11 @@ export class CodexPluginBridge {
             endedAt: ts,
           });
         }
+      }
+      const last = messages.at(-1);
+      if (last?.role === 'assistant') {
+        const systemPrompt = await threadPrompt(resolveCodexHome(this.getConfig().codexHome), threadId, resp.thread?.path);
+        if (systemPrompt || directive) last.turnContext = { fromTranscript: true, systemPrompt, directive, append: '', servers: [] };
       }
       return { messages: messages.slice(-80), metrics: null };
     } catch {

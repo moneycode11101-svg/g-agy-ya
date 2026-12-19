@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { assetText, type AssetRead } from '../agent-core/assetText';
 import type { DeskHostContext, HostPluginModule } from '../../../src/kernel/shared/types';
 import {
   AGENT_BUS,
@@ -202,6 +203,8 @@ export const agentClaudeHostPlugin: HostPluginModule<ClaudePluginConfig> = {
       adapterService.listModels(Boolean(payload?.force))
     );
     ctx.rpc.handle<void>(CLAUDE_RPC.RUNTIME_INFO, () => adapterService.getRuntimeInfo());
+    ctx.rpc.handle<AssetRead>('agent-claude:assets.read', async request =>
+      assetText(await assetProvider.scanAssets(request.cwd), request));
     ctx.rpc.handle<{ cwd?: string } | undefined>(CLAUDE_RPC.ASSETS_SCAN, (payload) =>
       assetProvider.scanAssets(payload?.cwd)
     );

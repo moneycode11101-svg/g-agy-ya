@@ -10,7 +10,7 @@ import { Dependencies, Directory } from '../pane-launcher/ProjectOverview';
 import { PROJECT_CONTEXT, PROJECT_REFERENCE, type ProjectContext, type ProjectReference } from '../pane-launcher/types';
 import { inspectorTarget } from '../runtime-context-inspector/target';
 import type { ChatPaneViewProps } from './ChatPaneView';
-import type { ChatTabState } from './chatStore';
+import { useChatSessionStore, type ChatTabState } from './chatStore';
 
 const subtle = 'text-[11px] leading-5 text-[var(--muted)]';
 const action = 'app-no-drag p-1.5 rounded-md cursor-pointer hover:bg-[var(--surface-active)] text-[var(--muted)] hover:text-[var(--fg)]';
@@ -48,7 +48,7 @@ export default function SessionContext({ close, top, ...props }: Props & { top?:
     <header className={`flex items-center gap-1 pl-4 pr-2 shrink-0 ${top ? 'h-11 app-drag' : 'h-9'}`}>
       <GitBranch size={15} className="text-[var(--accent)]" />
       <h3 className="font-semibold ml-1 mr-auto">세션 맥락</h3>
-      <button type="button" className={action} title="파일과 설정 새로고침" aria-label="파일과 설정 새로고침"
+      <button type="button" className={action} title="세션 맥락 새로고침" aria-label="세션 맥락 새로고침"
         onClick={() => refresh(v => v + 1)}><RefreshCw size={14} /></button>
       <button type="button" className={action} title="세션 맥락 닫기" aria-label="세션 맥락 닫기" onClick={close}><PanelRight size={15} /></button>
     </header>
@@ -75,21 +75,37 @@ function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
   let index = messages.length - 1;
   while (index >= 0 && (messages[index].role === 'system' || messages[index].steered)) index--;
   const latest = messages[index]?.role === 'assistant' ? messages[index] : undefined;
+  const externalId = state.externalSessionId ?? state.agyConversationId;
+  const running = useChatSessionStore(s => !!s.runningSessions[state.sessionId]);
+  useEffect(() => {
+    if (!externalId || running || pi) return;
+    void useChatSessionStore.getState().syncSessionFromDisk(state.sessionId, adapterId, externalId);
+  }, [state.sessionId, adapterId, externalId, running, pi]);
   const snapshot = latest?.turnContext;
   const calls = latest?.tools ?? [];
   const active = snapshot?.activeTools ?? [];
   const inactive = snapshot?.availableTools?.filter(t => !active.includes(t)) ?? [];
   const assets = runtime?.assets ?? [];
   const mcp = assets.filter(a => a.kind === 'mcp');
+  const rules = assets.filter(a => a.kind === 'rule' && a.enabled && (a.scope === 'global' || a.scope === 'workspace'));
+  const renderAsset = (asset: RuntimeContextAsset, expanded = false) => <Reference
+    key={asset.sourcePath} ctx={ctx} cwd={cwd} adapterId={adapterId} profileId={target?.profileId}
+    asset={asset} expanded={expanded} file={{ path: asset.sourcePath, label: asset.name,
+      scope: asset.scope === 'workspace' ? 'project' : 'global' }} />;
   const reveal = (targetPath: string) => void ctx.rpc.invoke('kernel:shell:show-in-finder', { targetPath });
   function references(title: string, kind: 'rule' | 'skill', scope: ProjectReference['scope']) {
-    const files = (kind === 'rule' ? project?.instructions : project?.skills)?.filter(f => f.scope === scope) ?? [];
+    // Pi's resource picker spans engines. Other adapters own their own profile roots.
+    const files = (kind === 'rule' ? project?.instructions : project?.skills)?.filter(f =>
+      f.scope === scope && (pi || (adapterId === 'agent-codex' && (
+        (kind === 'skill' && /\/\.agents\/skills\//.test(f.path)) ||
+        (scope === 'project' && (kind === 'rule' ? /^AGENTS(\.override)?\.md$/.test(f.label) : f.path.includes('/.codex/skills/')))
+      )))) ?? [];
     const extras = assets.filter(a => a.kind === kind && (a.scope === 'workspace') === (scope === 'project')
       && !files.some(f => f.path === a.sourcePath));
     const count = files.length + extras.length;
     return <Branch title={title} icon={kind === 'rule' ? BookOpen : Sparkles} count={project || count ? count : undefined}>
       {files.map(file => <Reference key={file.path} ctx={ctx} cwd={cwd} file={file} />)}
-      <Assets items={extras} />
+      {extras.map(asset => renderAsset(asset))}
       {!count && <p className={subtle}>{project ? '발견된 파일 없음' : project === null ? '폴더 확인 실패' : '확인 중…'}</p>}
     </Branch>;
   }
@@ -103,6 +119,15 @@ function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
       <h4 className={subtle + ' pl-4 pt-4 pb-1 font-medium'}>{latest ? '최근 응답 · 요청 구성' : '현재 세션 · 요청 구성'}</h4>
       <Branch title="시스템 프롬프트" icon={Terminal} expanded>
         <LocalPrompt ctx={ctx} state={state} snapshot={snapshot} />
+        {!pi && !snapshot?.systemPrompt && <>
+          {latest && <p className={subtle}>기록에 기본 프롬프트 전문은 없습니다.</p>}
+          {!latest && !rules.length && <p className={subtle}>첫 요청 후 기록된 지시문이 표시됩니다.</p>}
+          {!!rules.length && <div className="mt-2">
+            <p className={subtle}>현재 엔진의 로컬 지침 · 파일 기준</p>
+            {rules.map((rule, i) => renderAsset(rule, i === 0 && !snapshot?.append))}
+          </div>}
+        </>}
+        {snapshot?.requestMetadata && <PromptText title="요청 환경·설정 원문" text={snapshot.requestMetadata} />}
       </Branch>
       {!!snapshot?.resources?.length && <Branch title="읽은 지침과 스킬" icon={BookOpen} count={snapshot.resources.length} expanded>
         {snapshot.resources.map((resource, i) => <div key={i} className={row}>
@@ -121,9 +146,9 @@ function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
         {active.join(' · ')}
         {!!inactive.length && <><p className={subtle + ' mt-2'}>필요할 때 로드</p>{inactive.join(' · ')}</>}
       </Branch>}
-      <Branch title="MCP 서버" icon={Network} count={snapshot?.servers.length}>
+      <Branch title="MCP 서버" icon={Network} count={snapshot?.fromTranscript ? undefined : snapshot?.servers.length}>
         <p className={subtle}>앱이 요청에 지정한 서버</p>
-        {snapshot ? snapshot.servers.join(' · ') || '없음' : '기록 없음'}
+        {snapshot && !snapshot.fromTranscript ? snapshot.servers.join(' · ') || '없음' : '기록 없음'}
         {!pi && <><p className={subtle + ' mt-2'}>현재 설정 · {runtime ? mcp.length + '개' : '미확인'}</p><Assets items={mcp} /></>}
       </Branch>
       <h4 className={subtle + ' pl-4 pt-5 pb-1 font-medium'}>현재 폴더와 설정</h4>
@@ -194,32 +219,41 @@ function LocalPrompt({ ctx, state, snapshot }: Pick<Props, 'ctx' | 'state'> & { 
     return () => { live = false; };
   }, [ctx, needsPreview, cwd, model, effort, mode, addDirs]);
   return <>
-    {snapshot?.systemPrompt ? <PromptText title="Pi 요청 원문" text={snapshot.systemPrompt} />
+    {snapshot?.systemPrompt ? <PromptText title={adapterId === 'agent-codex' ? 'Codex 세션 기본 지침' :
+      adapterId === 'agent-claude' ? 'Claude 요청 원문' : 'Pi 요청 원문'} text={snapshot.systemPrompt} />
       : needsPreview ? preview ? <PromptText title="Pi 미리보기 · 현재 설정" text={preview} />
         : <p className={subtle}>{preview === null ? 'Pi 미리보기를 불러오지 못했습니다.' : 'Pi 원문 생성 중…'}</p>
-      : snapshot?.append ? <PromptText title="앱 추가 지침" text={snapshot.append} />
-      : !snapshot?.directive && <p className={subtle}>{snapshot ? '앱 추가 지침 없음' : '로컬 요청 기록 없음'}</p>}
+      : null}
+    {adapterId !== 'agent-pi' && snapshot?.append && <PromptText title="앱 추가 지침" text={snapshot.append} />}
+    {snapshot?.recordedMessages && <PromptText title="응답 전 시스템 메시지" text={snapshot.recordedMessages} />}
     {snapshot?.directive && <PromptText title="이번 요청의 추가 지시" text={snapshot.directive} />}
   </>;
 }
 
-function Reference({ ctx, cwd, file }: { ctx: Props['ctx']; cwd: string; file: ProjectReference }) {
-  const [open, setOpen] = useState(false);
+function Reference({ ctx, cwd, file, asset, adapterId, profileId, expanded }: {
+  ctx: Props['ctx']; cwd: string; file: ProjectReference; asset?: RuntimeContextAsset;
+  adapterId?: string; profileId?: string; expanded?: boolean;
+}) {
+  const [open, setOpen] = useState(!!expanded);
   const [text, setText] = useState<string | null>();
   useEffect(() => {
     if (!open) return;
     let live = true;
     setText(undefined);
-    void ctx.rpc.invoke<string>(PROJECT_REFERENCE, { cwd, file: file.path }).then(
+    const request = asset && adapterId
+      ? ctx.rpc.invoke<string>(agentRpc(adapterId, 'assets.read'), { cwd, profileId, file: file.path, id: asset.id })
+      : ctx.rpc.invoke<string>(PROJECT_REFERENCE, { cwd, file: file.path });
+    void request.then(
       value => { if (live) setText(value); }, () => { if (live) setText(null); });
     return () => { live = false; };
-  }, [ctx, cwd, file.path, open]);
+  }, [ctx, cwd, file.path, open, asset?.id, adapterId, profileId]);
   return <>
     <div className="flex items-center">
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} title={file.path}
         className={row + ' cursor-pointer hover:text-[var(--accent)]'}>
         <ChevronRight size={12} className={open ? 'rotate-90 shrink-0' : 'shrink-0'} />
         <span>{file.label.normalize('NFC')}</span>
+        {asset && !asset.enabled && <span className={subtle}>꺼짐</span>}
         {file.path.endsWith('/SKILL.md') && <span className={subtle + ' ml-auto'}>{file.path.split('/skills/')[0].split('/').at(-1)}</span>}
       </button>
       <button type="button" className={action} title={'Finder에서 보기 · ' + file.path}
@@ -227,6 +261,9 @@ function Reference({ ctx, cwd, file }: { ctx: Props['ctx']; cwd: string; file: P
         <FileText size={13} />
       </button>
     </div>
+    {open && asset && <p className={subtle + ' select-text break-all'}>
+      {asset.sourcePath}{asset.realPath && asset.realPath !== asset.sourcePath && ' → ' + asset.realPath}
+    </p>}
     {open && (text ? <PromptText title="파일 원문" text={text} /> : <p className={subtle}>
       {text === null ? '파일 경로와 크기(512 KiB 이하)를 확인하세요.' : text === '' ? '빈 파일' : '읽는 중…'}
     </p>)}

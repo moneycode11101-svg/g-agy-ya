@@ -99,6 +99,9 @@ export type ChatBlock =
   | { id: string; type: 'plan'; text: string };
 
 export interface TurnContext {
+  recordedMessages?: string;
+  requestMetadata?: string;
+  fromTranscript?: boolean;
   systemPrompt?: string;
   directive?: string;
   append: string;

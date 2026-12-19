@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { assetText, type AssetRead } from '../agent-core/assetText';
 import type { DeskHostContext, HostPluginModule } from '../../../src/kernel/shared/types';
 import {
   AGENT_BUS,
@@ -196,11 +197,13 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
       bridge.read(bridge.resolve(payload?.profileId), b => b.listModels(Boolean(payload?.force)))
     );
     ctx.rpc.handle<void>(CODEX_RPC.RUNTIME_INFO, () => adapterService.getRuntimeInfo());
-    ctx.rpc.handle<{ cwd?: string; profileId?: string } | undefined>(CODEX_RPC.ASSETS_SCAN, async payload => {
+    const scanAssets = async (payload?: { cwd?: string; profileId?: string }) => {
       if (!payload?.profileId) return assetProvider.scanAssets(payload?.cwd);
       const profile = bridge.resolve(payload.profileId);
       const scan = await new CodexRuntimeAssetProvider({ getCodexHome: () => profile.homePath }).scanAssets(payload.cwd);
       return { ...scan, adapterLabel: 'Codex · ' + profile.label };
-    });
+    };
+    ctx.rpc.handle(CODEX_RPC.ASSETS_SCAN, scanAssets);
+    ctx.rpc.handle<AssetRead>('agent-codex:assets.read', async request => assetText(await scanAssets(request), request));
   },
 };

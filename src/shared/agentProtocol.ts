@@ -207,6 +207,7 @@ export type AgentRpcMethod =
   | 'quota.get'
   | 'models.list'
   | 'runtime.info'
+  | 'assets.read'
   | 'assets.scan'
   | 'assets.toggle';
 
@@ -292,6 +293,9 @@ export function stripAnsi(input: string): string {
 }
 
 const SYSTEM_MESSAGE_BLOCK_RE = /<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi;
+export function recordedDirective(input: string) {
+  return input.match(SYSTEM_MESSAGE_BLOCK_RE)?.join('\n\n');
+}
 const TRAILING_UNCLOSED_SYSTEM_MESSAGE_RE = /\s*<SYSTEM_MESSAGE>[\s\S]*$/i;
 
 /**

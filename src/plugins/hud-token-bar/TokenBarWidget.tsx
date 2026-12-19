@@ -75,11 +75,13 @@ export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
     return () => window.removeEventListener('resize', close);
   }, [open]);
 
-  if (!metrics && !isCompacting) return null;
+
   const pct = Math.min(100, Math.max(0, Math.round(usedPct)));
   const label = isCompacting ? '압축 중' : ctxTokens && !pct ? '<1%' : pct + '%';
+  const compact = cfg.forceCompact && !hud.imminent;
+  const used = Math.max(0, Math.min(100, usedPct));
   const title = `컨텍스트 ${metrics?.contextEstimated ? '약 ' : ''}${label} · ${fmtKo(ctxTokens)} / ${fmtKo(win)} 토큰`;
-  const accent = hud.imminent || pct >= 90 ? 'var(--warn)' : pct >= (cfg.newRoomWarnPct ?? 35) ? 'var(--accent)' : 'var(--muted)';
+  const accent = hud.imminent || pct >= 90 ? 'var(--warn)' : pct >= (cfg.newRoomWarnPct ?? 35) ? 'var(--accent)' : 'var(--fg-soft)';
   return <>
     <button type="button" aria-label={title} title={title} popoverTarget={id} aria-expanded={open}
       onClick={event => {
@@ -90,13 +92,21 @@ export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
         el.style.bottom = Math.max(12, innerHeight - top + 8) + 'px';
         el.style.maxHeight = Math.max(120, top - 20) + 'px';
       }}
-      className="inline-flex items-center gap-1.5 text-[11px] num cursor-pointer px-1.5 py-1.5 rounded-lg hover:bg-[var(--surface)]"
-      style={{ color: accent }}>
-      <svg width="15" height="15" viewBox="0 0 18 18" fill="none" strokeWidth="2.5" aria-hidden>
-        <circle cx="9" cy="9" r="7" stroke="var(--border-strong)" />
-        <circle cx="9" cy="9" r="7" pathLength="100" stroke="currentColor" transform="rotate(-90 9 9)" strokeDasharray={`${pct} 100`} />
-      </svg>
-      {(!cfg.forceCompact || hud.imminent) && <span className="hidden @[420px]:inline">{label}</span>}
+      className="flex items-center w-full min-w-0 gap-2 px-2 py-1.5 rounded-lg text-[11.5px] text-[var(--muted)] cursor-pointer hover:bg-[var(--surface)] num">
+      <span className="shrink-0 font-medium text-[var(--fg-soft)]">토큰</span>
+      {!compact && <span className="shrink-0">{metrics?.contextEstimated && '약 '}{fmtKo(ctxTokens)} / {!metrics?.contextWindow && '약 '}{fmtKo(win)}</span>}
+      <span className="relative flex-1 h-1.5 rounded-full bg-[var(--surface-active)] overflow-hidden" aria-hidden>
+        <span className="absolute inset-y-0 left-0 rounded-full" style={{
+          width: used + '%', minWidth: used > 0 ? 2 : 0, background: pct >= 90 || hud.imminent ? accent : 'var(--accent)',
+        }} />
+        {hud.thresholdPct != null && <span className="absolute inset-y-0 w-px bg-[var(--muted)]" style={{ left: hud.thresholdPct + '%' }} />}
+      </span>
+      <span className="shrink-0 font-medium" style={{ color: accent }}>{label}</span>
+      {!compact && metrics && <>
+        <span className="hidden @[490px]:inline border-l border-[var(--border)] pl-2">최근 {fmtKo(metrics.lastTurnTokens)}</span>
+        <span className="hidden @[590px]:inline">캐시 {Math.round(metrics.overallCacheHitPct)}%</span>
+      </>}
+      <ArrowUpRight size={13} className="shrink-0" />
     </button>
     <div popover="auto" id={id} ref={panel} role="dialog" aria-label="컨텍스트와 사용량"
       onToggle={e => setOpen(e.currentTarget.matches(':popover-open'))}

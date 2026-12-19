@@ -8,7 +8,7 @@ import type {
   SessionSummary,
   ToolCallItem,
 } from '../../../src/shared/types';
-import { safeTruncateUtf16, stripInjectedSystemMessages } from '../../../src/shared/agentProtocol';
+import { recordedDirective, safeTruncateUtf16, stripInjectedSystemMessages } from '../../../src/shared/agentProtocol';
 import { resolveClaudeConfigDir } from './env';
 
 interface ClaudeSessionEntry {
@@ -275,6 +275,10 @@ export function loadClaudeTranscript(
   let latestCallAt: number | null = null;
   let lastTurnTokens = 0;
   let lastTurnOutput = 0;
+  let directive: string | undefined;
+  const shapes = new Map<string, { systemPrompt: string; activeTools: string[] }>();
+  let requestShape: string | undefined;
+  let replyShape: string | undefined;
 
   for (const line of raw.split('\n')) {
     const trimmed = line.trim();
@@ -289,6 +293,18 @@ export function loadClaudeTranscript(
     if (!obj || typeof obj !== 'object' || obj.isSidechain === true) continue;
     const ts = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : Date.now();
     const safeTs = Number.isNaN(ts) ? Date.now() : ts;
+
+    if (obj.sessionId === sessionId && typeof obj.shapeHash === 'string') {
+      if (obj.type === 'api-request-shape') {
+        const shape = obj.shape as { system?: unknown; tools?: unknown } | undefined;
+        const systemPrompt = Array.isArray(shape?.system)
+          ? shape.system.flatMap(b => b?.type === 'text' && typeof b.text === 'string' ? [b.text] : []).join('\n\n')
+          : typeof shape?.system === 'string' ? shape.system : '';
+        const activeTools = Array.isArray(shape?.tools)
+          ? shape.tools.flatMap(t => typeof t?.name === 'string' ? [t.name] : []) : [];
+        shapes.set(obj.shapeHash, { systemPrompt, activeTools });
+      } else if (obj.type === 'api-request') requestShape = obj.shapeHash;
+    }
 
     if (obj.type === 'user' && !obj.isMeta) {
       const msg = obj.message as Record<string, unknown> | undefined;
@@ -320,6 +336,8 @@ export function loadClaudeTranscript(
 
       const txt = stripInjectedSystemMessages(extractTextFromContent(content));
       if (!txt || txt.startsWith('<local-command-stdout>')) continue;
+      requestShape = undefined;
+      directive = recordedDirective(extractTextFromContent(content));
       messages.push({
         id: String(obj.uuid || `u-${messages.length}`),
         role: 'user',
@@ -394,6 +412,7 @@ export function loadClaudeTranscript(
       }
 
       if (blocks.length === 0) continue;
+      replyShape = requestShape;
       const prev = messages[messages.length - 1];
       if (prev && prev.role === 'assistant') {
         prev.blocks = [...(prev.blocks || []), ...blocks];
@@ -447,5 +466,10 @@ export function loadClaudeTranscript(
     quotaUpdatedAt: quota.updatedAt,
   };
 
+  const last = messages.at(-1);
+  const shape = replyShape && shapes.get(replyShape);
+  if (last?.role === 'assistant' && (directive || shape)) {
+    last.turnContext = { fromTranscript: true, append: '', servers: [], directive, ...(shape || {}) };
+  }
   return { messages: messages.slice(-80), metrics, revision };
 }
