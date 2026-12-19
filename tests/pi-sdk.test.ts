@@ -55,6 +55,8 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
           }));
         };
         const load = () => msg([call('load_tools', { groups: ['edit'] })], { stopReason: 'toolUse' });
+        const use = (name, args) => msg([call(name, args)], { stopReason: 'toolUse' });
+        let foldId;
         const responses = [
           load(),
           msg([call('write', { path: 'refused.txt', content: 'blocked' })], { stopReason: 'toolUse' }),
@@ -84,15 +86,28 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
           msg([call('delegate_review', { question: 'test' })], { stopReason: 'toolUse' }), inspect,
           inspect,
           msg('planned'), msg('returned'), msg('independent'),
+          use('load_tools', { groups: ['files', 'context'] }),
+          use('read', { path: 'table.csv' }), use('read', { path: 'table.csv' }),
+          use('manage_context', { action: 'list' }),
+          context => {
+            const listed = JSON.parse(context.messages.at(-1).content[0].text);
+            foldId = listed[0].id;
+            return use('manage_context', { action: 'fold', ids: [foldId] });
+          },
+          () => use('manage_context', { action: 'restore', ids: [foldId] }),
+          msg('replayed'),
         ];
         model.setResponses(responses);
         runtime.streamSimple = (selected, context, opts) => {
           const { requestTools, input } = prepareResponsesPrompt(selected, context, new Set(['openai-codex']), selected.compat);
+          const wire = [...requestTools, ...input.filter(x => x.type === 'additional_tools').flatMap(x => x.tools)];
           appendFileSync(${JSON.stringify(trace)}, JSON.stringify({
             prompt: getCurrentSystemPrompt(context.messages), tools: getCurrentTools(context.messages).map(t => t.name),
             tail: input.slice(-2).map(x => x.type || x.role),
             prefix: input.map(x => createHash('sha256').update(JSON.stringify(x)).digest('hex')),
-            wire: [...requestTools, ...input.filter(x => x.type === 'additional_tools').flatMap(x => x.tools)].map(t => t.name),
+            wire: wire.map(t => t.name),
+            guidelines: wire.filter(t => ['edit', 'write'].includes(t.name)).map(t => t.description).join(' '),
+            reads: context.messages.filter(m => m.role === 'toolResult' && m.toolName === 'read').map(m => m.content[0].text.slice(0, 10)),
           }) + '\\n');
           return model.streamSimple(selected, context, opts);
         };
@@ -177,7 +192,10 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   const core = ['bash', 'find', 'load_tools', 'ls', 'read'];
   const editing = [...core, 'edit', 'write'].sort();
   assert.deepEqual(requests[1].tail, ['function_call', 'function_call_output']);
+  assert.match(requests[1].guidelines, /Batch changes to one file/);
+  assert.match(requests[1].guidelines, /only for new files or complete rewrites/);
   for (const [i, row] of requests.entries()) {
+    assert.equal(row.prompt, preview);
     assert.match(row.prompt, /running inside pi/);
     assert.ok(row.prompt.includes(root));
     assert.ok(!row.prompt.includes('unexpected-project-prompt'));
@@ -270,5 +288,27 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.equal((await waitFor('done')).exitCode, 0);
   assert.deepEqual(readTrace().at(-1).tools.sort(), core);
   assert.notEqual((await waitFor('session_init')).agyConversationId, request.agyConversationId);
+  const source = 'id,quantity\n' + 'x,10\n'.repeat(128);
+  fs.writeFileSync(path.join(root, 'table.csv'), source);
+  events.length = 0;
+  assert.ok((await bridge.send({ ...request, tabSessionId: 'new-tab', agyConversationId: null, prompt: 'check' })).ok);
+  const end = await waitFor('done');
+  assert.equal(end.exitCode, 0, end.error);
+  const results = events.filter(e => e.type === 'tool_result');
+  assert.deepEqual(results.filter(e => e.isError).map(e => e.output), []);
+  assert.deepEqual(results.slice(1, 3).map(e => e.output), [source, source]);
+  const [start, enabled, first, second, list, folded, restored] = readTrace().slice(-7);
+  const full = source.slice(0, 10);
+  assert.deepEqual(first.reads, [full]);
+  assert.deepEqual(second.reads, [full, '[Identical']);
+  assert.match(folded.reads[0], /^\[Folded /);
+  assert.equal(folded.reads[1], full);
+  assert.deepEqual(restored.reads, second.reads);
+  assert.ok(enabled.tools.includes('grep') && enabled.tools.includes('manage_context'));
+  for (const row of [enabled, first, second, list, folded, restored]) {
+    assert.equal(row.prompt, start.prompt);
+    assert.deepEqual(row.prefix.slice(0, enabled.prefix.length), enabled.prefix);
+  }
+  assert.deepEqual(restored.prefix.slice(0, list.prefix.length), list.prefix);
   assert.equal(fs.existsSync(path.join(accounts.profile(profileId).homePath, 'auth.json')), false);
 });

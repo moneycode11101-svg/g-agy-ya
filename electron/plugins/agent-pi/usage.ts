@@ -19,13 +19,15 @@ type ToolRow = { name: string; count: number; errors: number; elapsedMs: number;
 type ToolEvent = { toolCallId?: string; toolName?: string; isError?: boolean; elapsedMs?: number };
 
 const tokens = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+// Do not display a sub-99% result as having reached 99%. Always aggregate
+// integer token counts first, including cache writes in fresh input.
+const hitPct = (read: number, total: number) => total ? Math.floor(100_000 * read / total) / 1000 : 0;
 
 export class PiUsage {
   metrics?: SessionMetrics;
   limits?: Limits;
   private first = true;
-  private cached = 0;
-  private received = 0;
+  private initial?: { received: number; cached: number };
   private conversationId: string;
   private readonly detail = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, compactions: 0, toolCalls: 0, toolErrors: 0 };
   private readonly video = { files: 0, input: 0, output: 0, cacheRead: 0 };
@@ -37,8 +39,16 @@ export class PiUsage {
     this.conversationId = conversationId;
   }
 
+  private get received() {
+    return this.detail.input + this.detail.cacheRead + this.detail.cacheWrite;
+  }
+
   private snapshot() {
-    return { ...this.detail, folded: this.folded.size, video: { ...this.video },
+    const first = this.initial;
+    const afterFirstCacheHitPct = first && this.received > first.received
+      ? hitPct(this.detail.cacheRead - first.cached, this.received - first.received) : undefined;
+    return { ...this.detail, firstInput: first?.received, afterFirstCacheHitPct,
+      folded: this.folded.size, video: { ...this.video },
       tools: [...this.counts.values()].map(tool => ({ ...tool })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)) };
   }
 
@@ -51,6 +61,7 @@ export class PiUsage {
     this.detail.output += usage.output;
     this.detail.cacheRead += usage.cacheRead;
     this.detail.cacheWrite += usage.cacheWrite;
+    this.initial ??= { received: this.received, cached: this.detail.cacheRead };
   }
 
   private tool(data: ToolEvent) {
@@ -102,13 +113,11 @@ export class PiUsage {
       if (!prior || !usage || ![usage.input, usage.output, usage.cacheRead, usage.cacheWrite].every(tokens)) return;
       this.accumulate(usage);
       const spent = usage.input + usage.cacheWrite + usage.output;
-      this.cached += usage.cacheRead;
-      this.received += usage.input + usage.cacheWrite + usage.cacheRead;
       this.metrics = {
         ...prior, piStats: this.snapshot(), invocations: prior.invocations + 1, lastTurnCalls: prior.lastTurnCalls + 1,
         lastTurnOutput: prior.lastTurnOutput + usage.output, lastTurnTokens: prior.lastTurnTokens + spent,
         sessionCumulative: prior.sessionCumulative + spent,
-        overallCacheHitPct: this.received ? Math.round(100 * this.cached / this.received) : 0,
+        overallCacheHitPct: hitPct(this.detail.cacheRead, this.received),
       };
       return this.metrics;
     }
@@ -142,10 +151,8 @@ export class PiUsage {
     if (usage) this.accumulate(usage);
     const current = estimate ?? received + output;
     const size = this.limits?.size ?? 0;
-    const hitRate = received ? Math.round(100 * cacheRead / received) : 0;
+    const hitRate = hitPct(cacheRead, received);
     const calls = (previous?.invocations ?? 0) + (usage ? 1 : 0);
-    this.cached += cacheRead;
-    this.received += received;
     const priorTurn = this.first || compacted ? undefined : previous;
     this.first = compacted;
     const recentTurns = [{
@@ -163,7 +170,7 @@ export class PiUsage {
       lastTurnCalls: (usage ? 1 : 0) + (priorTurn?.lastTurnCalls ?? 0),
       lastTurnOutput: output + (priorTurn?.lastTurnOutput ?? 0),
       sessionCumulative: (previous?.sessionCumulative ?? 0) + uncached + output,
-      overallCacheHitPct: this.received ? Math.round(100 * this.cached / this.received) : 0,
+      overallCacheHitPct: hitPct(this.detail.cacheRead, this.received),
       toolDeltas: [], quotaBuckets: [], quotaUpdatedAt: null,
     };
     return this.metrics;

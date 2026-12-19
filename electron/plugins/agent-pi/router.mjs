@@ -30,6 +30,33 @@ export function initialTools(groups) {
     ...(groups.clock ?? []), ...(groups.review ?? [])];
 }
 
+// Loading a builtin normally replays the entire tools/rules sections. Keep
+// Pi's instructions for deferred tools on the new declarations themselves.
+export function deferredPrompt(groups) {
+  const core = new Set(initialTools(groups));
+  const deferred = [...groups.files, ...(groups.edit ?? [])].filter(name => !core.has(name));
+  let supported = false;
+  return {
+    prepareLoadout({ declared, getPromptGuidelines }) {
+      if (typeof getPromptGuidelines !== 'function') return;
+      const descriptions = {};
+      for (const tool of declared) {
+        if (!deferred.includes(tool.name)) continue;
+        descriptions[tool.name] = [tool.description, ...getPromptGuidelines(tool.name)].join(' ');
+      }
+      supported = true;
+      return { descriptions };
+    },
+    apply(options) {
+      if (!supported) return;
+      for (const name of deferred) {
+        options.toolSnippets[name] = '';
+        options.toolGuidelines[name] = [];
+      }
+    },
+  };
+}
+
 // Replay only names from this branch. Always use the current registry and
 // permission policy, never persisted definitions or a previous tool approval.
 export function sessionTools(groups, messages) {

@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { PiUsage } from '../electron/plugins/agent-pi/usage';
+import { referenceDraft } from '../electron/plugins/agent-pi/reference';
 import { initialTools, projectToolLoads, routerDefinition, sessionTools, toolGroups } from '../electron/plugins/agent-pi/router.mjs';
-import { contextTool, resourceTools } from '../electron/plugins/agent-pi/runtimeTools.mjs';
+import { contextTool, projectRepeatedResults, resourceTools } from '../electron/plugins/agent-pi/runtimeTools.mjs';
 import { toolPolicy } from '../electron/plugins/agent-pi/worker.mjs';
 
 function workspace(t: TestContext) {
@@ -16,6 +17,35 @@ function workspace(t: TestContext) {
   fs.mkdirSync(cwd);
   return { root, cwd };
 }
+
+test('Pi reference drafts are bounded, explicit UTF-8 snapshots without local paths', async t => {
+  const { cwd } = workspace(t);
+  const selected = path.join(cwd, '입고.md');
+  const data = '첫 행\n```txt\n값\n```\n';
+  fs.writeFileSync(selected, data);
+  const draft = await referenceDraft(selected);
+  assert.equal(draft, '[참고자료] 입고.md\n````\n' + data + '````');
+  fs.writeFileSync(selected, 'changed');
+  assert.ok(draft.includes(data));
+  const linked = path.join(cwd, 'linked.txt');
+  fs.symlinkSync(selected, linked);
+  await assert.rejects(referenceDraft(linked));
+  const hard = path.join(cwd, 'another.txt');
+  fs.linkSync(selected, hard);
+  await assert.rejects(referenceDraft(hard));
+  fs.mkdirSync(path.join(cwd, '.codex-workers'));
+  for (const [name, value] of [
+    ['too-big.csv', 'x'.repeat(32769)], ['blank.txt', ' \n'], ['invalid.txt', Buffer.from([0xff, 0x00])],
+    ['binary.md', 'text\0'], ['.hidden.txt', 'text'], ['.codex-workers/data.md', 'text'], ['other.json', '{}'],
+  ] as const) {
+    const file = path.join(cwd, name);
+    fs.writeFileSync(file, value);
+    await assert.rejects(referenceDraft(file));
+  }
+  const tsv = path.join(cwd, '가.TSV');
+  fs.writeFileSync(tsv, 'x'.repeat(32768));
+  assert.ok((await referenceDraft(tsv)).includes('x'.repeat(32768)));
+});
 
 test('Pi rebuilds a branch loadout from its deltas within the current mode and model', () => {
   const tools = (...names: string[]) => names.map(name => ({ name }));
@@ -89,6 +119,57 @@ test('Pi only offers available groups and cannot place files from a second root 
   }
 });
 
+test('Pi only references an identical, recently visible full result and preserves past requests', () => {
+  const text = '0123456789'.repeat(60);
+  const changed = text.slice(0, -1) + 'x';
+  const user = { role: 'user', content: 'check again' };
+  const pair = (id: string, output = text, name = 'bash', arg = 'cat x', extra = {}) => [
+    { role: 'assistant', content: [{ type: 'toolCall', id, name, arguments: { command: arg } }] },
+    { role: 'toolResult', toolName: name, toolCallId: id, content: [{ type: 'text', text: output }], ...extra },
+  ];
+  const history = [...pair('a'), user, ...pair('b'), ...pair('c', changed), ...pair('d', changed), ...pair('e')];
+  const saved = structuredClone(history);
+  const result = projectRepeatedResults(history);
+  assert.deepEqual(history, saved);
+  for (const index of [4, 8]) assert.match(result[index].content[0].text, /Identical/);
+  for (const index of [1, 5, 6, 10]) assert.equal(result[index], history[index]);
+  for (let i = 1; i <= history.length; i++) {
+    assert.deepEqual(projectRepeatedResults(history.slice(0, i)), result.slice(0, i));
+  }
+  assert.equal(projectRepeatedResults(result), result);
+  const table = Array.from({ length: 70 }, (_, i) => 'row ' + i + ',one').join('\n');
+  const edited = table.replace('row 11,one', 'row 11,사과');
+  const again = edited.replace('row 20,one', 'row 20,two');
+  const updates = [...pair('1', table), ...pair('2', edited), ...pair('3', edited), ...pair('4', again)];
+  const sparse = projectRepeatedResults(updates);
+  assert.match(sparse[3].content[0].text, /Only line 12 changed from "row 11,one" to "row 11,사과"/);
+  assert.match(sparse[5].content[0].text, /Identical/);
+  assert.equal(sparse[7], updates[7]);
+  for (const value of [again, table + '\n', table.replace('row 11,one', ''), table.replace('row 11,one', text)]) {
+    const keep = [...pair('1', table), ...pair('2', value)];
+    assert.equal(projectRepeatedResults(keep), keep);
+  }
+  for (const name of ['grep', 'read', 'find', 'ls']) {
+    const same = [...pair('a', text, name), ...pair('b', text, name)];
+    assert.match(projectRepeatedResults(same)[3].content[0].text, /Identical/);
+  }
+  for (const extra of [{ isError: true }, { details: { truncation: {} } }, { details: { fullOutputPath: '/tmp/x' } },
+    { content: [{ type: 'text', text }, { type: 'image', data: '' }] }, { toolCallId: 'unrelated' }]) {
+    const keep = [...pair('a'), ...pair('b', text, 'bash', 'cat x', extra)];
+    assert.equal(projectRepeatedResults(keep), keep);
+  }
+  for (const keep of [
+    [...pair('a'), ...pair('b', text, 'bash', 'cat y')],
+    [...pair('a', 'short'), ...pair('b', 'short')],
+    [...pair('a', text, 'write'), ...pair('b', text, 'write')],
+    [...pair('a'), { role: 'system' }, ...pair('b')],
+    [...pair('a'), { role: 'compactionSummary' }, ...pair('b')],
+    [...pair('a'), ...Array(33).fill(user), ...pair('b')],
+    [...pair('a'), ...pair('b', 'error', 'bash', 'cat x', { isError: true }), ...pair('c')],
+    pair('b'),
+  ]) assert.equal(projectRepeatedResults(keep), keep);
+});
+
 test('Pi context folding is reversible, branch-local and cannot remove instructions or routing', async () => {
   const log: any[] = [];
   const remember = (data: unknown) => log.push({ type: 'custom', customType: 'desk.pi.fold', data });
@@ -153,6 +234,26 @@ test('Pi resource discovery discloses names only, and read checks permission and
   await assert.rejects(read.execute('call', { id }), /changed/);
 });
 
+test('Pi cache reports include the first call and never round a miss up to 99%', () => {
+  const meter = new PiUsage('tab');
+  const add = (input: number, cacheRead: number, cacheWrite = 0) => meter.record({ type: 'message', message: {
+    role: 'assistant', timestamp: 1, usage: { input, cacheRead, cacheWrite, output: 1 },
+  } })!;
+  const first = add(500, 500);
+  assert.equal(first.piStats?.afterFirstCacheHitPct, undefined);
+  const second = add(10_000, 989_999, 1);
+  assert.equal(second.piStats?.firstInput, 1000);
+  assert.equal(second.piStats?.afterFirstCacheHitPct, 98.999);
+  assert.equal(second.lastCacheHitPct, 98.999);
+  assert.equal(second.overallCacheHitPct, 98.95);
+  const third = add(0, 100);
+  assert.equal(third.piStats?.afterFirstCacheHitPct, 99);
+  assert.ok(third.overallCacheHitPct < 99);
+  for (let i = 0; i < 30; i++) add(1, 99);
+  assert.equal(meter.metrics?.piStats?.firstInput, 1000);
+  assert.equal(meter.metrics?.piStats?.afterFirstCacheHitPct, 99);
+});
+
 test('Pi live and restored totals count tool timings once, separating uploads and review contexts', () => {
   const usage = { input: 80, cacheRead: 300, cacheWrite: 20, output: 5 };
   const custom = (key: string, data: any) => ({ type: 'custom' as const, customType: 'desk.pi.' + key, data });
@@ -175,6 +276,7 @@ test('Pi live and restored totals count tool timings once, separating uploads an
   assert.equal(m.overallCacheHitPct, 75);
   assert.equal(m.sessionCumulative, 210);
   assert.deepEqual(m.piStats, { input: 160, cacheRead: 600, cacheWrite: 40, output: 10, toolCalls: 1, toolErrors: 1,
+    firstInput: 400, afterFirstCacheHitPct: 75,
     compactions: 0, folded: 1, video: { files: 1, input: 1234, cacheRead: 300, output: 5 },
     tools: [{ name: 'video_view', count: 1, errors: 1, elapsedMs: 42, timed: 1 }] });
   meter.record(custom('fold', { action: 'restore', ids: ['fedcba9876543210'] }));

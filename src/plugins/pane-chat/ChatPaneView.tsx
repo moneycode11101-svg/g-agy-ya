@@ -285,6 +285,9 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const nearBottom = useRef(true);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const referencePick = useRef<symbol | null>(null);
+  React.useLayoutEffect(() => () => { referencePick.current = null; },
+    [sessionId, adapterId, profileId, externalSessionId, state.cwd, isRunning]);
   const modelBtnRef = useRef<HTMLButtonElement | null>(null);
   const dragDepthRef = useRef(0);
   const isComposingRef = useRef(false);
@@ -749,6 +752,19 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       }
     } catch {
       // ignore
+    }
+  };
+
+  const handlePickReference = async () => {
+    setPlusMenuOpen(false);
+    const pick = Symbol();
+    referencePick.current = pick;
+    try {
+      const text = await ctx.rpc.invoke<string | null>('agent-pi:reference.pick');
+      if (!text || referencePick.current !== pick) return;
+      if (!appendDraft(text + '\n\n')) ctx.ui.toast('일반 메시지 초안에서 다시 시도하세요.', 'warn');
+    } catch {
+      if (referencePick.current === pick) ctx.ui.toast('32 KiB 이하의 UTF-8 텍스트 파일을 선택하세요.', 'warn');
     }
   };
 
@@ -2316,6 +2332,15 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                         <Paperclip size={15} style={{ color: 'var(--muted)' }} />
                         <span>파일</span>
                       </button>
+                      {pi && !externalSessionId && !isRunning && !messages.length && (
+                        <button type="button" onClick={() => void handlePickReference()}
+                          title="TXT, MD, CSV, TSV · 첫 메시지에 직접 넣기 · 최대 32 KiB"
+                          className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
+                          style={{ color: 'var(--fg)' }}>
+                          <FileText size={15} style={{ color: 'var(--muted)' }} />
+                          <span>참고자료 본문 넣기</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => void handleAddExtraDir()}

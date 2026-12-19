@@ -192,6 +192,9 @@ export interface PiSessionStats {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** First provider request only. The overall rate always includes it. */
+  firstInput?: number;
+  afterFirstCacheHitPct?: number;
   compactions: number;
   folded: number;
   toolCalls: number;

@@ -267,7 +267,7 @@ test('Pi resumes only the requested account and transcript, and refuses moved pa
   assert.equal((await bridge.send(request(other, 'linked'))).ok, false);
 });
 
-test('Pi keeps the latest identical media and retains motion, timing, sound and user boundaries', () => {
+test('Pi keeps cached media stable across batches and retains motion, timing, sound and user boundaries', () => {
   for (const name of ['video_read', 'audio_read']) {
     const type = name === 'video_read' ? 'input_image' : 'input_audio';
     const call = (id: string, data = 'original', start = 0, caption = '0–1') => [
@@ -277,11 +277,18 @@ test('Pi keeps the latest identical media and retains motion, timing, sound and 
     const payload = { input: [...call('first'), ...call('second')] };
     const saved = structuredClone(payload);
     const reduced = trimDuplicateMedia(payload);
-    assert.equal(reduced.input[1].call_id, 'first');
-    assert.equal(typeof reduced.input[1].output, 'string');
-    assert.deepEqual(reduced.input[3], payload.input[3]);
+    assert.deepEqual(reduced.input.slice(0, 3), payload.input.slice(0, 3));
+    assert.equal(reduced.input[3].call_id, 'second');
+    assert.match(reduced.input[3].output, /earlier/);
     assert.deepEqual(payload, saved);
     assert.equal(trimDuplicateMedia(reduced), reduced);
+    const [a, b, c, d] = payload.input;
+    const batch = trimDuplicateMedia({ input: [a, c, b, d] });
+    assert.match(batch.input[2].output, /later/);
+    assert.deepEqual(batch.input[3], d);
+    const next = trimDuplicateMedia({ input: [a, c, b, d, ...call('third')] });
+    assert.deepEqual(next.input.slice(0, 4), batch.input);
+    assert.match(next.input[5].output, /earlier/);
     for (const later of [call('b', 'originaL'), call('b', 'original', 1), call('b', 'original', 0, '1–2'),
       [{ role: 'user', content: 'repeat' }, ...call('b')], [{ type: 'function_call_output', call_id: 'other', output: 'missing audio' }]]) {
       const keep = { input: [...call('a'), ...later] };
@@ -297,7 +304,8 @@ test('Pi counts cache writes once, preserves cold starts and weights cache hits 
     role: 'assistant', timestamp: 123, stopReason, usage: { input, cacheRead, cacheWrite: 10, output: 8 },
   } });
   assert.equal(add(9990, 0)?.recentTurns[0].cacheMiss, false);
-  assert.equal(add(80, 10)?.overallCacheHitPct, 0);
+  assert.equal(add(80, 10)?.overallCacheHitPct, 0.099);
+  assert.equal(meter.metrics?.piStats?.afterFirstCacheHitPct, 10);
   assert.equal(add(0, 0, 'aborted'), undefined);
   assert.equal(add(0, 0, 'error'), undefined);
   assert.equal(meter.metrics?.invocations, 2);

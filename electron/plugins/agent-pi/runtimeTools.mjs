@@ -8,6 +8,79 @@ const json = (data, details = {}) => ({ content: [{ type: 'text', text: JSON.str
 const params = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required, additionalProperties: false });
 const keyOf = value => createHash('sha256').update(value).digest('hex').slice(0, 16);
 
+const repeatable = new Set(['read', 'ls', 'find', 'grep', 'bash']);
+
+// An exact line replacement keeps both values visible. Refuse ambiguous or
+// expensive patches. A second change always establishes a new full copy.
+function changedLine(before, after, name) {
+  if (before.includes('\r') || after.includes('\r')) return;
+  const old = before.split('\n');
+  const lines = after.split('\n');
+  if (old.length !== lines.length) return;
+  let index = -1;
+  for (let i = 0; i < old.length; i++) {
+    if (old[i] === lines[i]) continue;
+    if (index !== -1) return;
+    index = i;
+  }
+  if (index < 0 || !old[index].trim() || !lines[index].trim() || old.indexOf(old[index]) !== old.lastIndexOf(old[index])) return;
+  const change = '[Same ' + name + ' arguments. Only line ' + (index + 1) + ' changed from ' +
+    JSON.stringify(old[index]) + ' to ' + JSON.stringify(lines[index]) + '.]';
+  if (change.length * 4 < after.length) return change;
+}
+
+// Project the current branch only, after explicit folds. Tools have already run
+// with normal permissions. Never replace an earlier request's copy or write the
+// reference to the transcript, which is also the source for later restores.
+export function projectRepeatedResults(messages) {
+  const visible = new Map();
+  const calls = new Map();
+  let projected;
+  for (const [i, message] of messages.entries()) {
+    if (message.role === 'assistant') {
+      calls.clear();
+      for (const part of Array.isArray(message.content) ? message.content : []) {
+        if (part.type === 'toolCall' && repeatable.has(part.name) && typeof part.id === 'string' && part.arguments) {
+          calls.set(part.id, part);
+        }
+      }
+      continue;
+    }
+    if (message.role !== 'toolResult') {
+      calls.clear();
+      if (message.role !== 'user') visible.clear();
+      continue;
+    }
+    const call = calls.get(message.toolCallId);
+    if (!call || call.name !== message.toolName) continue;
+    calls.delete(message.toolCallId);
+    const key = call.name + ':' + JSON.stringify(call.arguments);
+    const [part] = message.content ?? [];
+    const previous = visible.get(key);
+    if (message.isError || message.details?.truncation || message.details?.fullOutputPath ||
+        message.content?.length !== 1 || part?.type !== 'text' || typeof part.text !== 'string' || part.text.length < 512) {
+      visible.delete(key);
+      continue;
+    }
+    let text;
+    if (previous && i - previous.index <= 32) {
+      if (previous.text === part.text) {
+        text = '[Identical to last ' + call.name + ' result for these arguments.]';
+      } else if (!previous.patched) {
+        text = changedLine(previous.text, part.text, call.name);
+        if (text) visible.set(key, { text: part.text, index: previous.index, patched: true });
+      }
+    }
+    if (!text) {
+      visible.set(key, { text: part.text, index: i, patched: false });
+      continue;
+    }
+    projected ??= messages.slice();
+    projected[i] = { ...message, content: [{ type: 'text', text }] };
+  }
+  return projected ?? messages;
+}
+
 // Only a real extension next to the installed entry and isolated worker folders qualify.
 export function officialEntry(entry) {
   if (typeof entry !== 'string') return;

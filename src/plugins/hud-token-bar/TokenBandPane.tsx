@@ -108,7 +108,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
               ? Number(((ctxTokens / ctxWin) * 100).toFixed(1))
               : 0;
         const invocations = metrics?.invocations ?? 0;
-        const hitPct = Math.round(metrics?.lastCacheHitPct ?? 0);
+        const hitPct = metrics?.lastCacheHitPct ?? 0;
         const { justCompacted, cacheBroken } = resolveTokenBarCacheStatus(metrics);
 
         rows.push({
@@ -139,7 +139,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
   const workspaceTotals = useMemo(() => {
     let totalCum = 0;
     let runningCount = 0;
-    let hitSum = 0;
+    let hitThousandths = 0;
     let hitCount = 0;
     let maxPct = 0;
     const toolMap = new Map<string, { count: number; deltaTokens: number }>();
@@ -150,7 +150,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
       if (s.usedPct > maxPct) maxPct = s.usedPct;
       const m = metricsBySession[s.sessionId];
       if (m && m.invocations > 0) {
-        hitSum += m.overallCacheHitPct;
+        hitThousandths += Math.round(m.overallCacheHitPct * 1000);
         hitCount += 1;
       }
       if (m?.toolDeltas) {
@@ -177,7 +177,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
     return {
       totalCum,
       runningCount,
-      avgHitPct: hitCount > 0 ? Math.round(hitSum / hitCount) : 0,
+      avgHitPct: hitCount > 0 ? Math.floor(hitThousandths / hitCount) / 1000 : 0,
       maxPct: Number(maxPct.toFixed(1)),
       toolRank,
     };
@@ -501,7 +501,7 @@ export const TokenBandPane: React.FC<PaneComponentProps & { ctx: DeskClientConte
               <div className="num text-[18px] font-bold mt-0.5">{fmtKo(workspaceTotals.totalCum)}</div>
             </div>
             <div className="rounded-xl border px-3.5 py-2.5" style={{ background: 'var(--card)', borderColor: 'var(--border)' }}>
-              <div className="text-[11px]" style={{ color: 'var(--muted)' }}>평균 캐시 적중률</div>
+              <div className="text-[11px]" style={{ color: 'var(--muted)' }}>세션별 평균 적중률</div>
               <div className="num text-[18px] font-bold mt-0.5">{workspaceTotals.avgHitPct}%</div>
             </div>
             <div className="rounded-xl border px-3.5 py-2.5" style={{ background: 'var(--card)', borderColor: 'var(--border)' }}>

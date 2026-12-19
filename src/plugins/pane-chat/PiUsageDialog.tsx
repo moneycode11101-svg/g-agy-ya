@@ -81,10 +81,14 @@ export function PiUsageDialog({ metrics, label, running, onDismiss }: {
           <>
             <section className="pum-summary">
               <div>
-                <h3>입력 캐시 적중률</h3>
-                <strong>{received ? metrics.overallCacheHitPct + '%' : '—'}</strong>
+                <h3>전체 입력 캐시 적중률</h3>
+                <strong>{received ? metrics.overallCacheHitPct.toFixed(3) + '%' : '—'}</strong>
                 <div className="pum-meter"><i style={track(metrics.overallCacheHitPct)} /></div>
                 <p>입력 {num(received)} 중 {num(data.cacheRead)} 재사용</p>
+                {data.firstInput !== undefined && <p className="pum-initial">
+                  <span>첫 입력 {num(data.firstInput)}</span>
+                  {data.afterFirstCacheHitPct !== undefined && <span>이후 적중률 {data.afterFirstCacheHitPct.toFixed(3)}%</span>}
+                </p>}
               </div>
               <div>
                 <h3>현재 컨텍스트</h3>

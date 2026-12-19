@@ -6,8 +6,8 @@ import { createServer } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { contextTool, mediaTools, officialEntry, resourceTools } from './runtimeTools.mjs';
-import { initialTools, projectToolLoads, routerDefinition, sessionTools, toolGroups } from './router.mjs';
+import { contextTool, mediaTools, officialEntry, projectRepeatedResults, resourceTools } from './runtimeTools.mjs';
+import { deferredPrompt, initialTools, projectToolLoads, routerDefinition, sessionTools, toolGroups } from './router.mjs';
 import { PiUsage } from './usage.ts';
 import { isSubscriptionModel, loadSubscriptionModels, provider } from './catalog.mjs';
 import { createClock, createReview, modeInstructions, reasoningPayload, reasoningPlan } from './reasoning.mjs';
@@ -96,24 +96,33 @@ export function trimDuplicateMedia(payload) {
     }
   }
   if (calls.size < 2) return payload;
-  const latest = new Map();
+  const kept = new Map();
   let input;
-  for (let i = payload.input.length - 1; i >= 0; i--) {
-    const item = payload.input[i];
-    if (item?.role === 'user') latest.clear();
-    if (item?.type !== 'function_call_output' || !Array.isArray(item.output)) continue;
+  let batchStart = 0;
+  for (const [i, item] of payload.input.entries()) {
+    if (item?.role === 'user') kept.clear();
+    if (item?.type !== 'function_call_output') {
+      batchStart = i + 1;
+      continue;
+    }
+    if (!Array.isArray(item.output)) continue;
     const call = calls.get(item.call_id);
     if (!call) continue;
     const kind = call.name === 'audio_read' ? 'input_audio' : 'input_image';
     if (!item.output.some(part => part?.type === kind)) continue;
     const key = call.name + ':' + call.arguments;
-    const next = latest.get(key);
-    if (next && next.call_id !== item.call_id && isDeepStrictEqual(item.output, next.output)) {
+    const prior = kept.get(key);
+    if (prior && prior.item.call_id !== item.call_id && isDeepStrictEqual(item.output, prior.item.output)) {
+      // Preserve the last copy within a parallel batch. A prior batch is
+      // already part of a cached request and must never be rewritten.
+      const sameBatch = prior.index >= batchStart;
+      const index = sameBatch ? prior.index : i;
       input ??= payload.input.slice();
-      input[i] = { ...item, output: 'Identical media included in the later ' + call.name + ' result.' };
-    } else {
-      latest.set(key, item);
+      input[index] = { ...payload.input[index],
+        output: 'Identical media included in the ' + (sameBatch ? 'later ' : 'earlier ') + call.name + ' result.' };
+      if (!sameBatch) continue;
     }
+    kept.set(key, { index: i, item });
   }
   return input ? { ...payload, input } : payload;
 }
@@ -184,6 +193,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   }) : undefined;
   const groups = toolGroups(mode, !!mediaEntry, audio, modeTools, mediaRuntime?.official);
   const router = routerDefinition(groups);
+  const deferred = deferredPrompt(groups);
   const tools = [router.name, ...Object.values(groups).flat()];
   const history = file ? sessionManager.getBranch() : [];
   const memory = contextTool(history, data => log('fold', data));
@@ -211,7 +221,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         active = next;
         if (notify) reportContext();
       };
-      pi.registerTool({ ...router, async execute(_id, input) {
+      pi.registerTool({ ...router, prepareLoadout: deferred.prepareLoadout, async execute(_id, input) {
         if (!Array.isArray(input.groups) || !input.groups.length || input.groups.some(key => !Object.hasOwn(groups, key))) {
           throw Error('Select an available group.');
         }
@@ -221,7 +231,6 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
       } });
       for (const tool of [...modeTools, ...resources, memory.tool, ...(mediaRuntime?.tools ?? [])]) pi.registerTool(tool);
       pi.on('session_shutdown', () => mediaRuntime?.clear());
-      pi.on('context', event => ({ messages: memory.project(event.messages) }));
       pi.on('context_with_system', (event, ctx) => {
         const prompt = new PiPrompt();
         for (const message of event.messages) prompt.apply(message);
@@ -230,7 +239,10 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
           systemPrompt = text;
           reportContext();
         }
-        return { messages: projectToolLoads(event.messages) };
+        // A changed 'context' array collapses Pi's historic system updates into
+        // the first message. Keep them in place when folding a later result.
+        const visible = memory.project(event.messages);
+        return { messages: projectToolLoads(projectRepeatedResults(visible)) };
       });
       pi.on('before_agent_start', event => {
         clock?.begin();
@@ -238,6 +250,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         // Keep the tab's loadout across turns. Attachments may add tools.
         enable(required, false);
         event.systemPromptOptions.selectedTools = [...active];
+        deferred.apply(event.systemPromptOptions);
         // Keep Pi's own prompt and workspace. Extra policy text is conditional on the selected mode.
         event.systemPromptOptions.appendSystemPrompt = [
           mode === 'plan' ? 'Read and plan only. Do not make changes.' : '',

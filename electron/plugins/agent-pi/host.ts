@@ -1,4 +1,4 @@
-import { safeStorage } from 'electron';
+import { BrowserWindow, dialog, safeStorage } from 'electron';
 import os from 'node:os';
 import path from 'node:path';
 import type { HostPluginModule } from '../../../src/kernel/shared/types';
@@ -9,6 +9,7 @@ import { previewPiPrompt } from './process';
 import { PiBridge } from './bridge';
 import { listPiSessions, loadPiSession } from './history';
 import { discoverPi } from './runtime';
+import { referenceDraft, referenceFormats } from './reference';
 
 export const agentPiHostPlugin: HostPluginModule = {
   activate(ctx) {
@@ -23,6 +24,17 @@ export const agentPiHostPlugin: HostPluginModule = {
       return { version, media: !!media, ffmpeg, keychain: accounts.keychain };
     });
     ctx.rpc.handle('agent-pi:prompt.preview', (input: Parameters<typeof previewPiPrompt>[0]) => previewPiPrompt(input));
+    ctx.rpc.handle<void, string | null>('agent-pi:reference.pick', async () => {
+      const win = BrowserWindow.getFocusedWindow();
+      if (!win) return null;
+      const result = await dialog.showOpenDialog(win, {
+        title: '참고자료 본문 넣기', buttonLabel: '초안에 넣기',
+        message: '첫 메시지에 파일 전체가 들어갑니다. 전송 전에 내용을 확인하세요. UTF-8, 최대 32 KiB.',
+        properties: ['openFile'], filters: [{ name: '텍스트 자료', extensions: referenceFormats }],
+      });
+      if (result.canceled || !result.filePaths[0]) return null;
+      return referenceDraft(result.filePaths[0]).catch(() => { throw Error('reference'); });
+    });
     ctx.rpc.handle('agent-pi:profiles.list', () => accounts.list());
     ctx.rpc.handle<{ name: string; profileId?: string }>('agent-pi:profiles.add', async input => {
       const result = await bridge.startLogin(input.name.trim(), input.profileId);

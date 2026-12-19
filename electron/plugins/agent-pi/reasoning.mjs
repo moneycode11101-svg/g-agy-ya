@@ -29,8 +29,7 @@ export function createClock(budget, now = Date.now) {
       const current = now();
       if (interval && current - start >= interval) start += Math.floor((current - start) / interval) * interval;
       const deadline = utc(start + budget.seconds * 1000);
-      return '<current_time_reminder>' + utc(current) + '</current_time_reminder>\n' +
-        '<developer_instructions>Current task deadline: ' + deadline + '. This supersedes any earlier deadline.</developer_instructions>';
+      return 'Now: ' + utc(current) + '\nCurrent task deadline: ' + deadline + ' (overrides earlier deadlines).';
     },
     wake() {
       wake.abort();

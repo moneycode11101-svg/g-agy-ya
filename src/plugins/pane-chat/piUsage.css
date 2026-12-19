@@ -42,7 +42,8 @@
 .pum-meter { background: var(--surface); height: 6px; border-radius: 8px; overflow: hidden; }
 .pum-meter i { height: 100%; display: block; border-radius: inherit; background: var(--fresh); }
 .pum-summary > div:first-child .pum-meter i { background: var(--reuse); }
-.pum-summary p { margin-top: 7px; }
+.pum-summary p { margin-top: 7px; word-break: keep-all; }
+.pum-initial { display: flex; flex-wrap: wrap; gap: 2px 10px; }
 .pum-totals { grid-template-columns: repeat(4, 1fr); gap: 12px; background: var(--surface); border-radius: 11px; padding: 12px 16px; margin: 18px 0; }
 .pum dd { margin: 3px 0 0; font-size: 15px; font-weight: 590; }
 .pum-heading { justify-content: space-between; flex-wrap: wrap; margin-bottom: 10px; }

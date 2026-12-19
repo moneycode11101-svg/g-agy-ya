@@ -104,7 +104,7 @@ export function TokenBarWidget({ groupId, tab, ctx }: TokenBarWidgetProps) {
       <span className="shrink-0 font-medium" style={{ color: accent }}>{label}</span>
       {!compact && metrics && <>
         <span className="hidden @[490px]:inline border-l border-[var(--border)] pl-2">최근 {fmtKo(metrics.lastTurnTokens)}</span>
-        <span className="hidden @[590px]:inline">캐시 {Math.round(metrics.overallCacheHitPct)}%</span>
+        <span className="hidden @[590px]:inline">캐시 {metrics.overallCacheHitPct}%</span>
       </>}
       <ArrowUpRight size={13} className="shrink-0" />
     </button>
@@ -141,7 +141,7 @@ function TokenDetails({ data, groupId, tab, ctx, close }: TokenBarWidgetProps & 
   const turnCalls = metrics?.lastTurnCalls ?? 0;
   const tps = metrics?.tokPerSec;
   const cum = metrics?.sessionCumulative ?? 0;
-  const overallHit = Math.round(metrics?.overallCacheHitPct ?? 0);
+  const overallHit = metrics?.overallCacheHitPct ?? 0;
 
   const handleOpenGlobalBand = (e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -369,8 +369,8 @@ function TokenDetails({ data, groupId, tab, ctx, close }: TokenBarWidgetProps & 
                   {t.compacted
                     ? '압축됨'
                     : t.cacheMiss
-                      ? `캐시 깨짐 ${Math.round(t.cacheHitPct)}%`
-                      : `캐시 ${Math.round(t.cacheHitPct)}%`}
+                      ? `캐시 깨짐 ${t.cacheHitPct}%`
+                      : `캐시 ${t.cacheHitPct}%`}
                 </span>
                 <span className="flex-1 text-right num" style={{ color: 'var(--muted)' }}>
                   {t.tokPerSec != null ? `${Math.round(t.tokPerSec)} tok/s` : '-'}
