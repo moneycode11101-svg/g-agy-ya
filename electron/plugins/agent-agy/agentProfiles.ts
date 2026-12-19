@@ -126,6 +126,9 @@ export function parseAgentProfileMarkdown(
   const mainAgentVal = frontmatter.has('mainAgent') ? parseBool(frontmatter.get('mainAgent')!) : undefined;
   if (mainAgentVal === false) return null;
 
+  const subagentVal = frontmatter.has('subagent') ? parseBool(frontmatter.get('subagent')!) : undefined;
+  if (subagentVal === true) return null;
+
   const excludeDefaultComponents = frontmatter.has('excludeDefaultComponents')
     ? parseBool(frontmatter.get('excludeDefaultComponents')!)
     : undefined;

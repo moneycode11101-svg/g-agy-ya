@@ -91,6 +91,16 @@ tools: [read_file]
 Subagent only.
 `;
     assert.equal(parseAgentProfileMarkdown(helperRaw, 'worker'), null);
+    const hybridSubagentRaw = `---
+name: advisor
+mainAgent: true
+subagent: true
+commandExecutionPolicy: off
+tools: [read_file]
+---
+Subagent advisor.
+`;
+    assert.equal(parseAgentProfileMarkdown(hybridSubagentRaw, 'advisor'), null);
     assert.equal(parseAgentProfileMarkdown(LEAN_SAMPLE, '../escape'), null);
     assert.equal(parseAgentProfileMarkdown(LEAN_SAMPLE, 'bad name'), null);
     assert.equal(parseAgentProfileMarkdown(LEAN_SAMPLE, 'a;rm'), null);
