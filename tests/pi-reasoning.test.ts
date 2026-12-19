@@ -67,12 +67,12 @@ test('persistent requests use a rolling clock, keep history and retire older eff
   assert.deepEqual(initial.reasoning, { effort: 'disabled', summary: 'auto' });
   assert.equal(initial.input.length, 2);
   assert.equal(initial.input[0].content, 'A');
-  assert.match(initial.input.at(-1).content, /2026-01-02 00:00:00 UTC/);
+  assert.equal(initial.input.at(-1).content, 'UTC 20260101T000000 deadline 20260102T000000');
   ms += 43200000;
-  assert.match(clock.reminder(), /2026-01-02 12:00:00 UTC/);
+  assert.equal(clock.reminder(), 'UTC 20260101T120000 deadline 20260102T120000');
   ms += 5000;
   clock.begin();
-  assert.match(clock.reminder(), /2026-01-02 12:00:05 UTC/);
+  assert.equal(clock.reminder(), 'UTC 20260101T120005 deadline 20260102T120005');
   const waiting = clock.tools[1].execute('1', { duration_ms: 60000 });
   clock.wake();
   assert.equal(JSON.parse((await waiting).content[0].text).interrupted, true);
@@ -86,6 +86,43 @@ test('persistent requests use a rolling clock, keep history and retire older eff
   assert.equal(original.reasoning.effort, 'max');
   assert.throws(() => reasoningPlan(astra, { effort: 'persistent' }), /effort/);
   assert.throws(() => reasoningPlan(astra, { effort: 'unknown' }), /effort/);
+});
+
+test('persistent clock keeps one volatile tail, stable history, and separate deadlines across tabs', () => {
+  let ms = Date.UTC(2028, 1, 28, 23, 59, 59, 500);
+  const budget = { seconds: 86400, refreshSeconds: 43200 };
+  const a = createClock(budget, () => ms);
+  const b = createClock(budget, () => ms);
+  const plan = reasoningPlan(astra, { ...PI_MODELS[0], effort: 'persistent' });
+  const history = [{ role: 'user', content: 'keep this' }];
+  const input = { input: history, reasoning: { effort: 'low' }, prompt_cache_key: 'tab-a' };
+  const first = reasoningPayload(input, plan, a);
+  assert.equal(first.input.at(-1).content, 'UTC 20280228T235959 deadline 20280229T235959');
+  assert.deepEqual(reasoningPayload(input, plan, a), first);
+  ms += 1000;
+  b.begin();
+  const next = reasoningPayload(input, plan, a);
+  assert.equal(next.input.at(-1).content, 'UTC 20280229T000000 deadline 20280229T235959');
+  assert.equal(b.reminder(), 'UTC 20280229T000000 deadline 20280301T000000');
+  assert.deepEqual(first.input.slice(0, -1), next.input.slice(0, -1));
+  assert.equal(next.input.length, 2);
+  assert.equal(next.prompt_cache_key, 'tab-a');
+  assert.equal(history.length, 1);
+  // Several missed refresh periods produce a single fresh budget on wake.
+  ms += 3 * 43200000 + 79000;
+  assert.equal(a.reminder(), 'UTC 20280301T120119 deadline 20280302T120119');
+  ms += 43199999;
+  assert.match(a.reminder(), /deadline 20280302T120119$/);
+  ms++;
+  assert.equal(a.reminder(), 'UTC 20280302T000119 deadline 20280303T000119');
+});
+
+test('a fixed persistent deadline does not slide when reminders are requested or a year changes', () => {
+  let ms = Date.UTC(2026, 11, 31, 23, 59, 50);
+  const clock = createClock({ seconds: 30, refreshSeconds: 0 }, () => ms);
+  assert.equal(clock.reminder(), 'UTC 20261231T235950 deadline 20270101T000020');
+  ms += 31000;
+  assert.equal(clock.reminder(), 'UTC 20270101T000021 deadline 20270101T000020');
 });
 
 test('Ultra follows the catalog effort and bounds its independent reviews', async () => {

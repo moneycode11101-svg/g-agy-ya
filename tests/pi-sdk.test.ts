@@ -49,7 +49,8 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
           const tools = getCurrentTools(context.messages).map(t => t.name);
           return msg(JSON.stringify({
             wire: payload.reasoning.effort,
-            budget: payload.input.some(x => typeof x.content === 'string' && x.content.includes('Current task deadline')),
+            budget: payload.input.some(x => x.role === 'developer' && typeof x.content === 'string' &&
+              /^UTC [0-9]{8}T[0-9]{6} deadline [0-9]{8}T[0-9]{6}$/.test(x.content)),
             clock: tools.includes('clock_now'), review: tools.includes('delegate_review'),
             last: context.messages.at(-1).toolName,
           }));

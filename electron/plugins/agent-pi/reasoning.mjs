@@ -2,6 +2,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fixedEfforts } from './catalog.mjs';
 
 const utc = ms => new Date(ms).toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+// ISO 8601 basic format to whole seconds. Both instants are absolute UTC,
+// so a model can recover the deadline even on a fresh or compacted request.
+const stamp = ms => new Date(ms).toISOString().slice(0, 19).replace(/[-:]/g, '');
 const text = value => ({ content: [{ type: 'text', text: value }], details: {} });
 
 // Pi 1.10 clamps unknown levels to the first supported value. Keep the two
@@ -27,9 +30,9 @@ export function createClock(budget, now = Date.now) {
     begin() { start = now(); },
     reminder() {
       const current = now();
-      if (interval && current - start >= interval) start += Math.floor((current - start) / interval) * interval;
-      const deadline = utc(start + budget.seconds * 1000);
-      return 'Now: ' + utc(current) + '\nCurrent task deadline: ' + deadline + ' (overrides earlier deadlines).';
+      // Like Codex, renew once at the observed wake time after a long pause.
+      if (interval && current - start >= interval) start = current;
+      return 'UTC ' + stamp(current) + ' deadline ' + stamp(start + budget.seconds * 1000);
     },
     wake() {
       wake.abort();
