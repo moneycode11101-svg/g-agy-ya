@@ -263,13 +263,13 @@ export const App: React.FC = () => {
               {windowButtons}
               <span className="text-[13px] font-semibold tracking-tight">제제이야</span>
             </header>
-            <div className="empty:hidden px-2.5 pt-2 pb-1.5 shrink-0">
+            <div className="empty:hidden px-3 pt-2 pb-1 shrink-0 flex flex-col gap-0.5">
               <SlotOutlet slotId="sidebar.section" zone="top" />
             </div>
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
               <SlotOutlet slotId="sidebar.section" zone="body" />
             </div>
-            <div className="h-9 px-2 border-t shrink-0 flex items-center gap-1" style={{ borderColor: 'var(--border)' }}>
+            <div className="h-12 px-3 border-t shrink-0 flex items-center justify-between" style={{ borderColor: 'var(--border)' }}>
               <SlotOutlet slotId="sidebar.section" zone="footer" />
             </div>
           </aside>

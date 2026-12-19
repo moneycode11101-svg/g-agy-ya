@@ -40,12 +40,13 @@ const TokenBandButton: React.FC<{ alertOnly?: boolean }> = ({ alertOnly }) => {
     <button
       type="button"
       onClick={() => openGlobalTokenBandPane({ splitIfMissing: Boolean(alertOnly) })}
-      className="relative h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag"
-      style={{ color: anyExhausted ? 'var(--danger)' : 'var(--muted)' }}
+      className={alertOnly ? 'relative h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer app-no-drag' : 'desk-nav-row'}
+      style={{ color: anyExhausted ? 'var(--danger)' : alertOnly ? 'var(--muted)' : 'var(--fg)' }}
       title="토큰 사용량과 구독 한도 (⌘⇧U)" aria-label="토큰 사용량과 구독 한도"
     >
-      <Gauge size={14.5} />
-      {anyExhausted && (
+      <Gauge size={15} />
+      {!alertOnly && <>사용량<kbd>⌘⇧U</kbd></>}
+      {alertOnly && anyExhausted && (
         <span
           className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"
           style={{ background: 'var(--danger)' }}
@@ -117,10 +118,10 @@ export const hudTokenBarClientPlugin: ClientPluginModule<HudTokenBarConfig> = {
       Component: BoundTokenBandPane,
     });
 
-    // 3. Sidebar Footer Entry
+    // 3. Sidebar navigation
     ctx.slots.register('sidebar.section', {
       id: 'token-band-nav',
-      zone: 'footer',
+      zone: 'top',
       order: 24,
       Component: TokenBandButton,
     });

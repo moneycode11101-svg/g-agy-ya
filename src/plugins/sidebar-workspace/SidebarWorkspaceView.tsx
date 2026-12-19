@@ -54,7 +54,7 @@ import {
 } from './types';
 
 import {
-  CheckCircleIcon, ComposeIcon, DashedSpinnerIcon, FilterLinesIcon,
+  CheckCircleIcon, DashedSpinnerIcon, FilterLinesIcon,
   ShieldAlertIcon, SwarmIcon, WorkspacePlusIcon,
 } from './SidebarIcons';
 import {
@@ -538,10 +538,6 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
       <div className="shrink-0 px-3 pt-2 pb-1 relative z-10">
-        <button type="button" className="w-full flex items-center gap-2 mb-2 px-2.5 h-9 rounded-lg text-[13px] font-medium cursor-pointer bg-[var(--surface-active)] hover:bg-[var(--card)]" title="새 채팅 (⌘N)" onClick={() => ctx.workspace.openTab('chat')}>
-          <ComposeIcon size={15} /><span>새 채팅</span>
-          <kbd className="ml-auto font-normal text-[11px] text-[var(--muted)]">⌘N</kbd>
-        </button>
         <div className="flex items-center gap-1 text-[var(--fg-soft)]">
           <div className="flex flex-1 min-w-0 h-7 items-center gap-1.5 px-2 rounded-md border border-[var(--border)] focus-within:border-[var(--border-strong)] text-[var(--muted)]">
             <Search size={12.5} className="shrink-0" />

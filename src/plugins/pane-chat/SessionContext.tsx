@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   BookOpen, Boxes, ChevronRight, Copy, Maximize2, FileText, FolderTree, GitBranch, Network,
-  RefreshCw, Sparkles, Terminal, Wrench, X, type LucideIcon,
+  PanelRight, RefreshCw, Sparkles, Terminal, Wrench, X, type LucideIcon,
 } from 'lucide-react';
 import type { RuntimeAssetsProjection, RuntimeContextAsset } from '../../kernel/client';
 import { agentRpc } from '../../shared/agentProtocol';
@@ -13,7 +13,7 @@ import type { ChatPaneViewProps } from './ChatPaneView';
 import type { ChatTabState } from './chatStore';
 
 const subtle = 'text-[11px] leading-5 text-[var(--muted)]';
-const action = 'p-1.5 rounded-md cursor-pointer hover:bg-[var(--surface-active)] text-[var(--muted)] hover:text-[var(--fg)]';
+const action = 'app-no-drag p-1.5 rounded-md cursor-pointer hover:bg-[var(--surface-active)] text-[var(--muted)] hover:text-[var(--fg)]';
 const row = 'flex w-full items-center gap-2 py-1 text-left min-w-0';
 
 function Branch({ icon: Icon, title, count, expanded, children }: {
@@ -41,16 +41,16 @@ function Assets({ items }: { items: RuntimeContextAsset[] }) {
 
 type Props = { ctx: ChatPaneViewProps['ctx']; state: ChatTabState; messages: ChatMessage[]; close: () => void };
 
-export default function SessionContext({ close, ...props }: Props) {
+export default function SessionContext({ close, top, ...props }: Props & { top?: boolean }) {
   const [revision, refresh] = useState(0);
-  return <aside aria-label="세션 맥락" className="absolute right-0 inset-y-0 z-30 w-[min(100%,332px)] @[760px]/session:relative @[760px]/session:z-auto @[760px]/session:w-[32%] @[760px]/session:min-w-[290px] max-w-[392px] shrink-0 flex flex-col border-l border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] text-[13px]"
+  return <aside aria-label="세션 맥락" className="absolute right-0 inset-y-0 z-30 w-[min(100%,332px)] @[560px]/session:relative @[560px]/session:z-auto @[560px]/session:w-[30%] @[560px]/session:min-w-[260px] @[900px]/session:min-w-[292px] max-w-[360px] shrink-0 flex flex-col border-l border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] text-[13px]"
     onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } }}>
-    <header className="flex items-center gap-1 pl-4 pr-2 h-11 shrink-0 border-b border-[var(--border)]">
+    <header className={`flex items-center gap-1 pl-4 pr-2 shrink-0 ${top ? 'h-11 app-drag' : 'h-9'}`}>
       <GitBranch size={15} className="text-[var(--accent)]" />
       <h3 className="font-semibold ml-1 mr-auto">세션 맥락</h3>
       <button type="button" className={action} title="파일과 설정 새로고침" aria-label="파일과 설정 새로고침"
         onClick={() => refresh(v => v + 1)}><RefreshCw size={14} /></button>
-      <button type="button" className={action} title="세션 맥락 닫기" aria-label="세션 맥락 닫기" onClick={close}><X size={15} /></button>
+      <button type="button" className={action} title="세션 맥락 닫기" aria-label="세션 맥락 닫기" onClick={close}><PanelRight size={15} /></button>
     </header>
     <ContextTree key={revision} {...props} />
   </aside>;

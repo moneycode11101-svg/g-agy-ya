@@ -740,6 +740,8 @@ export interface PaneTypeDefinition<TState extends Record<string, unknown> = Rec
   TabIcon?: React.ComponentType<{ tab: PaneTabRecord<TState>; active: boolean; size?: number }>;
   TabBadge?: React.ComponentType<{ tab: PaneTabRecord<TState>; active: boolean }>;
   Component: React.ComponentType<PaneComponentProps<TState>>;
+  /** Mounted next to the whole pane, including the tab strip. */
+  SidePanel?: React.ComponentType<{ tab: PaneTabRecord<TState>; groupId: string; top?: boolean }>;
 }
 
 export interface SettingsSearchEntry {

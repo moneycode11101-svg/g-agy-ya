@@ -89,6 +89,8 @@ function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+const SessionContext = React.lazy(() => import('./SessionContext'));
+
 function getDefaultCwd(ctx: DeskClientContext<PaneChatConfig>): string {
   const configured = ctx.config.get().defaultCwd;
   if (configured) return configured;
@@ -348,11 +350,11 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
       id: 'chat-session-context', targetPaneTypes: ['chat'], order: 90,
       Component: ({ groupId, activeTab }) => {
         if (activeTab?.paneType !== 'chat') return null;
-        const open = activeTab.state?.contextOpen === true;
-        const label = open ? '세션 맥락 닫기' : '세션 맥락 열기';
-        return <button type="button" aria-expanded={open} title={label} aria-label={label}
+        if (activeTab.state?.contextOpen) return null;
+        const label = '세션 맥락 열기';
+        return <button type="button" aria-expanded={false} title={label} aria-label={label}
           className="inline-flex items-center justify-center h-7 w-7 rounded-md cursor-pointer text-[var(--muted)] hover:bg-[var(--surface-active)] aria-expanded:text-[var(--accent)] aria-expanded:bg-[var(--surface-active)]"
-          onClick={() => useLayoutStore.getState().updateTabState(groupId, activeTab.id, { contextOpen: !open })}>
+          onClick={() => useLayoutStore.getState().updateTabState(groupId, activeTab.id, { contextOpen: true })}>
           <PanelRight size={15} />
         </button>;
       },
@@ -483,6 +485,16 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
       TabIcon: ChatTabIcon,
       TabBadge: ChatTabBadge,
       Component: BoundChatPane,
+      SidePanel: ({ tab, groupId, top }) => {
+        const state = tab.state;
+        const messages = useChatSessionStore(s => state.contextOpen ? s.messagesBySession[state.sessionId] : undefined);
+        if (!state.contextOpen) return null;
+        return <React.Suspense fallback={null}>
+          <SessionContext key={JSON.stringify([state.sessionId, state.adapterId, state.externalSessionId, state.profileId, state.cwd])}
+            top={top} ctx={ctx} state={state} messages={messages ?? []}
+            close={() => useLayoutStore.getState().updateTabState(groupId, tab.id, { contextOpen: false })} />
+        </React.Suspense>;
+      },
     });
 
     ctx.commands.register({

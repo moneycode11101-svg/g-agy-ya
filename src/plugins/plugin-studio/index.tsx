@@ -33,27 +33,22 @@ const SidebarStudioEntryButton: React.FC = () => {
     ? Object.values(snapshot.plugins).filter((p) => p.origin === 'local-dev').length
     : 0;
 
-  if (!isStudioFocused && !errorCount && !localCount) return null;
 
   return (
     <button
       type="button"
       onClick={() => toggleStudio()}
-      className="relative shrink-0 h-[26px] w-[26px] inline-flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+      className="desk-nav-row"
       style={{
         background: isStudioFocused ? 'var(--surface-active)' : undefined,
-        color: isStudioFocused ? 'var(--fg)' : 'var(--muted)',
+        color: 'var(--fg)',
       }}
       title={`라이브 플러그인 스튜디오 열기 (⌘⇧P) · 로컬 ${localCount}개 · 오류 ${errorCount}개`}
       aria-label="플러그인 스튜디오"
     >
-      <Blocks size={14} style={{ color: '#6366f1' }} />
-      {(errorCount > 0 || localCount > 0) && (
-        <span
-          className="w-1.5 h-1.5 rounded-full absolute top-1 right-1"
-          style={{ background: errorCount > 0 ? 'var(--sig-red)' : 'var(--fg-soft)' }}
-        />
-      )}
+      <Blocks size={15} />플러그인
+      {errorCount > 0 && <span className="text-[11px] text-[var(--sig-red)]">오류 {errorCount}</span>}
+      <kbd>⌘⇧P</kbd>
     </button>
   );
 };
@@ -235,11 +230,11 @@ const pluginStudioClient: ClientPluginModule = {
       Component: PluginStudioPane,
     });
 
-    // 2. Register Sidebar footer entry button ("플러그인 스튜디오")
+    // 2. Register Sidebar navigation entry button ("플러그인 스튜디오")
     ctx.slots.register('sidebar.section', {
       id: 'plugin-studio-nav',
-      zone: 'footer',
-      order: 30,
+      zone: 'top',
+      order: 10,
       Component: SidebarStudioEntryButton,
     });
 

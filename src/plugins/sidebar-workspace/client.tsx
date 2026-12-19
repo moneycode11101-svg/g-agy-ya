@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { ComposeIcon } from './SidebarIcons';
 import { FolderKanban } from 'lucide-react';
 import type { ClientPluginModule, DeskClientContext } from '../../kernel/shared/types';
 import { SIDEBAR_WORKSPACE_MANIFEST, type SidebarWorkspaceConfig } from './manifest';
@@ -53,6 +54,15 @@ export const sidebarWorkspaceClientPlugin: ClientPluginModule<SidebarWorkspaceCo
   activate(ctx: DeskClientContext<SidebarWorkspaceConfig>) {
     const BoundSidebar: React.FC = () => <SidebarWorkspaceView ctx={ctx} />;
     const BoundModalOverlay: React.FC = () => <ProjectModalOverlay ctx={ctx} />;
+
+    ctx.slots.register('sidebar.section', {
+      id: 'sidebar-workspace:new-chat', zone: 'top', order: 1,
+      Component: () => (
+        <button type="button" className="desk-nav-row" title="새 채팅 (⌘N)" onClick={() => ctx.workspace.openTab('chat')}>
+          <ComposeIcon size={15} />새 채팅<kbd>⌘N</kbd>
+        </button>
+      ),
+    });
 
     ctx.slots.register('sidebar.section', {
       id: 'sidebar-workspace:body',

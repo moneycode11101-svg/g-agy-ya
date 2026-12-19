@@ -507,7 +507,7 @@ export const themeAppearanceClient: ClientPluginModule = {
           title="설정 (⌘,)"
           aria-label="설정"
         >
-          <Settings size={13.5} />
+          <Settings size={16} />
         </button>
       ),
     });

@@ -105,6 +105,18 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+.desk-nav-row {
+  @apply flex items-center w-full h-8 gap-2.5 px-2.5 rounded-lg text-[13px] font-medium cursor-pointer;
+}
+.desk-nav-row:hover, .desk-nav-row:focus-visible { background: var(--surface-active); }
+.desk-nav-row kbd {
+  margin-left: auto;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 400;
+}
+
 .app-drag {
   -webkit-app-region: drag;
 }

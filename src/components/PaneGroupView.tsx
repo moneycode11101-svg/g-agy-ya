@@ -99,6 +99,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
   const activeTab = group.tabs.find((t) => t.id === group.activeTabId) || group.tabs[0];
+  const SidePanel = activeTab && paneTypesMap[activeTab.paneType]?.SidePanel;
   const activeTabIndex = group.tabs.findIndex((t) => t.id === activeTab?.id);
   const unpinnedCount = group.tabs.filter((tab) => !tab.pinned).length;
   const otherCount = group.tabs.filter((tab) => !tab.pinned && tab.id !== group.activeTabId).length;
@@ -500,7 +501,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   return (
     <div
       onMouseDown={() => setFocusedGroup(group.id)}
-      className="flex-1 min-w-0 min-h-0 flex flex-col relative overflow-hidden"
+      className="flex-1 min-w-0 min-h-0 flex relative overflow-hidden @container/session"
       style={{
         background: 'var(--bg)',
         boxShadow:
@@ -509,6 +510,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
             : undefined,
       }}
     >
+      <div className="flex flex-col flex-1 min-w-0 min-h-0 relative overflow-hidden">
       {/* 통합 패인 탭 바 */}
       <div
         onContextMenu={(e) => {
@@ -1009,6 +1011,12 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
           </div>
         )}
       </div>
+      </div>
+      {SidePanel && activeTab && (
+        <PluginErrorBoundary key={activeTab.id} pluginId={activeTab.ownerPluginId} slotId="pane.type" compact>
+          <SidePanel groupId={group.id} tab={activeTab} top={top} />
+        </PluginErrorBoundary>
+      )}
     </div>
   );
 };

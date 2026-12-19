@@ -1936,7 +1936,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       );
     };
 
-    // 4. 사이드바 하단 유틸리티
+    // 4. 사이드바 상단 협업 메뉴
     const SidebarOrchestratorEntryButton: React.FC = () => {
       const groups = useLayoutStore((s) => s.groups);
       const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
@@ -1962,7 +1962,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           type="button"
           data-orchestrator-sidebar-entry="true"
           onClick={() => openOrchestratorPane({ splitIfMissing: false })}
-          className="flex-1 min-w-0 h-[26px] flex items-center justify-between gap-1.5 px-2 rounded-md text-[11.5px] cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+          className="desk-nav-row justify-between"
           style={{
             background: isFocused ? 'var(--surface-active)' : undefined,
             color: isFocused ? 'var(--fg)' : 'var(--fg-soft)',
@@ -1970,9 +1970,9 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           }}
           title="멀티모델 협업 단독 페이지 열기 (⌘⇧O)"
         >
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <Network
-              size={13.5}
+              size={15}
               style={{
                 color: brakeOpen
                   ? 'var(--sig-red)'
@@ -1980,7 +1980,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
                     ? 'var(--sig-amber)'
                     : busy
                       ? 'var(--accent)'
-                      : '#8b5cf6',
+                      : 'var(--fg-soft)',
               }}
               className="shrink-0"
             />
@@ -2107,7 +2107,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
 
     ctx.slots.register('sidebar.section', {
       id: 'orchestrator-nav',
-      zone: 'footer',
+      zone: 'top',
       order: 20,
       Component: SidebarOrchestratorEntryButton,
     });
