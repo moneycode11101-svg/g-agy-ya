@@ -192,7 +192,7 @@ export class PiBridge {
       if (event.metrics.conversationId === tab.conversationId) this.emit(sid, event);
     } else if (event.type === 'permission_request') {
       if (active.permissions.push(event.request) === 1) this.emit(sid, event);
-    } else if (['turn_state', 'text_delta', 'thinking_delta', 'tool_use', 'tool_result'].includes(event.type)) {
+    } else if (['turn_context', 'turn_state', 'text_delta', 'thinking_delta', 'tool_use', 'tool_result'].includes(event.type)) {
       this.emit(sid, event);
     }
   }

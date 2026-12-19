@@ -1,3 +1,4 @@
+import { turnContextEvent } from '../agent-core/turnContext';
 import { ChildProcess, execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -1911,6 +1912,7 @@ export class AgyPluginBridge {
       return { ok: true, turnId };
     }
 
+    this.emit(turnContextEvent(req.tabSessionId, 'agent-agy', sessionMeta ? req.systemPromptAppend : undefined, acpMcpServers));
     const contentBlocks = this.buildPromptBlocks(trimmed, req.images);
     const autoCfg = resolveAutoCompactConfig(cfg);
     const effectiveModel = activeBinding.model || desiredModel || cfg.defaultModel || '';

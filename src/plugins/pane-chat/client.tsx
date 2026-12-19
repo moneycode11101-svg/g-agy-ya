@@ -3,7 +3,7 @@ import { useProfileLabel, watchProfiles } from './useChatProfiles';
 import { registerAccountSetup } from './AccountSetup';
 import { sessionProfile, supportsProfiles } from '../../shared/chatProfiles';
 import { ProviderIcon, getProviderBrandMeta } from '../../components/ProviderIcon';
-import { MessageSquare } from 'lucide-react';
+import { MessageSquare, PanelRight } from 'lucide-react';
 import {
   BUILTIN_PLUGIN_IDS,
   useLayoutStore,
@@ -196,6 +196,7 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
       : typeof savedOrchPref?.moonshotBoost === 'boolean';
 
   return {
+    ...(raw.contextOpen === true && { contextOpen: true }),
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : uid('sess'),
     adapterId,
     ...(supportsProfiles(adapterId) && { profileId }),
@@ -341,6 +342,20 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         useChatSessionStore.getState().refreshAccountQuota(force, adapterId),
       sendPromptToTab: (groupId: string, tabId: string, state: ChatTabState, prompt: string) =>
         useChatSessionStore.getState().sendPrompt(groupId, tabId, state, prompt),
+    });
+
+    ctx.slots.register('pane.header.action', {
+      id: 'chat-session-context', targetPaneTypes: ['chat'], order: 90,
+      Component: ({ groupId, activeTab }) => {
+        if (activeTab?.paneType !== 'chat') return null;
+        const open = activeTab.state?.contextOpen === true;
+        const label = open ? '세션 맥락 닫기' : '세션 맥락 열기';
+        return <button type="button" aria-expanded={open} title={label} aria-label={label}
+          className="inline-flex items-center justify-center h-7 w-7 rounded-md cursor-pointer text-[var(--muted)] hover:bg-[var(--surface-active)] aria-expanded:text-[var(--accent)] aria-expanded:bg-[var(--surface-active)]"
+          onClick={() => useLayoutStore.getState().updateTabState(groupId, activeTab.id, { contextOpen: !open })}>
+          <PanelRight size={15} />
+        </button>;
+      },
     });
 
     const BoundChatPane: React.FC<PaneComponentProps<ChatTabState>> = (props) => (

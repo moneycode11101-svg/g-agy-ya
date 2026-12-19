@@ -1,3 +1,4 @@
+import { turnContextEvent } from '../agent-core/turnContext';
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1571,6 +1572,7 @@ export class CodexPluginBridge {
       const { input: _input, ...continuation } = turnParams;
       // Orchestrated workers have their own retry controller and concurrency lease.
       state.auto.params = req.delegatedFrom ? undefined : continuation;
+      this.emit(turnContextEvent(req.tabSessionId, 'agent-codex', req.systemPromptAppend, req.mcpServers));
       return await this.startTurn(state, client, turnParams);
     } catch (err) {
       const msg = this.formatFriendlyCodexError(err);

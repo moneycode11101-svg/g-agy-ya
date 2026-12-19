@@ -95,6 +95,7 @@ export interface QueuedPromptItem {
 }
 
 export interface ChatTabState extends Record<string, unknown> {
+  contextOpen?: boolean;
   profileId?: string;
   sessionId: string;
   adapterId: string;
@@ -521,7 +522,14 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           const index = old.indexOf(completed);
           if (!merged.some((m, i) => i >= index && sameContent(completed, m))) return prev;
         }
-        messages = merged;
+        // The disk transcript can omit in-memory context and tool metadata.
+        // Keep it only for the same response at the same position in this session.
+        messages = merged.map((message, i) => {
+          const live = old[i];
+          if (!live?.turnContext || live === message || !sameContent(live, message) ||
+              (live.id !== message.id && (!i || !sameContent(old[i - 1], merged[i - 1])))) return message;
+          return { ...message, turnContext: live.turnContext, tools: message.tools?.length ? message.tools : live.tools };
+        });
       }
       const last = old?.at(-1);
       const next = messages.at(-1);
@@ -1234,6 +1242,18 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     }
 
     const sid = ev.tabSessionId;
+
+    if (ev.type === 'turn_context') {
+      set(prev => {
+        const list = prev.messagesBySession[sid] || [];
+        const index = findActiveAssistantIndex(list);
+        if (index < 0 || !list[index].streaming) return prev;
+        const next = list.slice();
+        next[index] = { ...list[index], turnContext: ev.context };
+        return { messagesBySession: { ...prev.messagesBySession, [sid]: next } };
+      });
+      return;
+    }
 
     if (ev.type === 'session_init') {
       const currentTab = cbs?.findTabBySessionId(sid);

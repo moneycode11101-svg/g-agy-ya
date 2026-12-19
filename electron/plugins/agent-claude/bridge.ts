@@ -1,3 +1,4 @@
+import { turnContextEvent } from '../agent-core/turnContext';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -1202,6 +1203,7 @@ export class ClaudePluginBridge {
     this.evictedSessions.delete(req.tabSessionId);
     this.resumeTargets.set(req.tabSessionId, { sessionId: worker.sessionId, cwd, profile });
     worker.delegated = Boolean(req.delegatedFrom);
+    this.emit(turnContextEvent(req.tabSessionId, 'agent-claude', req.systemPromptAppend, req.mcpServers));
     return this.enqueueTurn(worker, this.formatPrompt(req), crypto.randomUUID(), false);
   }
 

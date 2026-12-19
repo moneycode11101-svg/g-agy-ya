@@ -178,6 +178,8 @@ function readFileAsDataUrl(file: File): Promise<string | null> {
   });
 }
 
+const SessionContext = React.lazy(() => import('./SessionContext'));
+
 export interface ChatPaneViewProps extends PaneComponentProps<ChatTabState> {
   ctx: DeskClientContext<PaneChatConfig>;
 }
@@ -1329,8 +1331,9 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   };
 
   return (
+    <div className="relative flex flex-1 min-w-0 min-h-0 @container/session">
     <div
-      className={`relative flex-1 min-h-0 flex flex-col @container ${starting ? 'chat-start' : ''}`}
+      className={`relative flex-1 min-w-0 min-h-0 flex flex-col @container ${starting ? 'chat-start' : ''}`}
       style={{ background: 'var(--bg)' }}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -2580,6 +2583,11 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
           />
         </div>
       </div>
+    </div>
+    {state.contextOpen && active && <React.Suspense fallback={null}>
+      <SessionContext key={JSON.stringify([sessionId, adapterId, profileId, state.cwd])}
+        ctx={ctx} state={state} messages={messages} close={() => updateState({ contextOpen: false })} />
+    </React.Suspense>}
     </div>
   );
 };

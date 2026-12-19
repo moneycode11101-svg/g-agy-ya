@@ -189,6 +189,11 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   const resources = resourceTools(cwd, approve);
   let required = [];
   let active = new Set([router.name]);
+  let append = '';
+  let reads = [];
+  const reportContext = () => emit({ type: 'turn_context', context: {
+    append, servers: [], resources: [...reads], activeTools: [...active], availableTools: tools,
+  } });
   let enable;
   const begin = names => { required = names; };
   const resourceLoader = new sdk.DefaultResourceLoader({
@@ -201,6 +206,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         if (next.size === active.size) return;
         pi.setActiveTools([...next]);
         active = next;
+        reportContext();
       };
       pi.registerTool({ ...router, async execute(_id, input) {
         if (!Array.isArray(input.groups) || !input.groups.length || input.groups.some(key => !Object.hasOwn(groups, key))) {
@@ -224,6 +230,9 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
           mode === 'plan' ? 'Read and plan only. Do not make changes.' : '',
           modeInstructions(plan),
         ].filter(Boolean).join('\n');
+        reads = [];
+        append = event.systemPromptOptions.appendSystemPrompt;
+        reportContext();
         if (addDirs.length) event.systemPromptOptions.sections.additional_workspaces = JSON.stringify(addDirs);
       });
       pi.on('before_provider_request', event => {
@@ -269,6 +278,12 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         emit({ type: 'tool_use', tool: { id: event.toolCallId, name: event.toolName,
           argsSummary: summary(event.args), status: 'running', startedAt: Date.now() } });
       } else if (event.type === 'tool_execution_end') {
+        const resource = event.result?.details?.deskResource;
+        if (event.toolName === 'read_resource' && !event.isError && resource) {
+          const { label, kind, scope } = resource;
+          reads.push({ label, kind, scope });
+          reportContext();
+        }
         const start = started.get(event.toolCallId);
         started.delete(event.toolCallId);
         log('tool', { toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError,

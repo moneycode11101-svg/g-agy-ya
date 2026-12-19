@@ -20,7 +20,7 @@ function reveal(ctx: Context, targetPath: string) {
   void ctx.rpc.invoke('kernel:shell:show-in-finder', { targetPath });
 }
 
-function Directory({ ctx, cwd, parts }: { ctx: Context; cwd: string; parts: string[] }) {
+export function Directory({ ctx, cwd, parts }: { ctx: Context; cwd: string; parts: string[] }) {
   const [page, setPage] = useState<DirectoryPage | null>(null);
   const [offset, setOffset] = useState(0);
   const [error, setError] = useState(false);
@@ -81,7 +81,7 @@ function References({ ctx, entries }: { ctx: Context; entries: ProjectReference[
   </>;
 }
 
-function Dependencies({ ctx, cwd, data }: { ctx: Context; cwd: string; data: ProjectContext }) {
+export function Dependencies({ ctx, cwd, data }: { ctx: Context; cwd: string; data: ProjectContext }) {
   return <>
     <p className={hint + ' px-2 py-1.5'}>{data.manifests.length ? '파일에 선언된 의존성' : '지원하는 의존성 파일이 없습니다.'}</p>
     {data.manifests.map(name => <button key={name} type="button" className={row + ' font-medium'}

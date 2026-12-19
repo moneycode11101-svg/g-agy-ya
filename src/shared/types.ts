@@ -98,7 +98,16 @@ export type ChatBlock =
   | { id: string; type: 'steps'; items: ChatStepItem[] }
   | { id: string; type: 'plan'; text: string };
 
+export interface TurnContext {
+  append: string;
+  servers: string[];
+  activeTools?: string[];
+  availableTools?: string[];
+  resources?: { label: string; kind: 'instruction' | 'skill'; scope: 'project' | 'global' }[];
+}
+
 export interface ChatMessage {
+  turnContext?: TurnContext;
   id: string;
   role: 'user' | 'assistant' | 'system';
   text: string;
@@ -303,6 +312,7 @@ export type AgentErrorClass =
   | 'unknown';
 
 export type AgyEvent =
+  | { type: 'turn_context'; adapterId?: string; tabSessionId: string; context: TurnContext }
   | { type: 'session_init'; adapterId?: string; tabSessionId: string; agyConversationId: string; model?: string }
   | { type: 'session_title'; adapterId?: string; tabSessionId: string; title: string }
   | { type: 'commands_update'; adapterId?: string; commands: Array<{ name: string; description: string }> }
