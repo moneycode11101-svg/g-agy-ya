@@ -1,4 +1,4 @@
-import type { SessionMetrics } from '../../../src/shared/types';
+import type { PiSessionStats, SessionMetrics } from '../../../src/shared/types';
 
 type Usage = {
   input: number;
@@ -13,6 +13,7 @@ type Entry =
   | { type: 'message'; message: { role: string; stopReason?: string; usage?: Usage; model?: string; timestamp: number;
       toolCallId?: string; toolName?: string; isError?: boolean } }
   | { type: 'custom'; customType: string; data: Partial<Limits> & { estimate?: number; usage?: Usage; timestamp?: number;
+      phase?: string; idleMs?: number; quietMs?: number;
       toolCallId?: string; toolName?: string; isError?: boolean; elapsedMs?: number; action?: string; ids?: string[] } };
 
 type ToolRow = { name: string; count: number; errors: number; elapsedMs: number; timed: number };
@@ -31,6 +32,10 @@ export class PiUsage {
   private conversationId: string;
   private readonly detail = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, compactions: 0, toolCalls: 0, toolErrors: 0 };
   private readonly video = { files: 0, input: 0, output: 0, cacheRead: 0 };
+  private readonly interruptions: NonNullable<PiSessionStats['interruptions']> = {
+    errors: 0, cancelled: 0, unmetered: 0, input: 0, cacheRead: 0, output: 0,
+    disconnects: 0, retries: 0, resumed: 0,
+  };
   private readonly counts = new Map<string, ToolRow>();
   private readonly timedCalls = new Map<string, { name: string; timed: boolean }>();
   private readonly folded = new Set<string>();
@@ -48,6 +53,8 @@ export class PiUsage {
     const afterFirstCacheHitPct = first && this.received > first.received
       ? hitPct(this.detail.cacheRead - first.cached, this.received - first.received) : undefined;
     return { ...this.detail, firstInput: first?.received, afterFirstCacheHitPct,
+      ...(this.interruptions.errors || this.interruptions.cancelled
+        ? { interruptions: { ...this.interruptions } } : {}),
       folded: this.folded.size, video: { ...this.video },
       tools: [...this.counts.values()].map(tool => ({ ...tool })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)) };
   }
@@ -87,6 +94,18 @@ export class PiUsage {
   }
 
   record(entry: Entry) {
+    if (entry.type === 'custom' && entry.customType === 'desk.pi.recovery') {
+      const d = entry.data;
+      const counts = this.interruptions;
+      if (d?.phase === 'disconnect' && tokens(d.idleMs) && tokens(d.quietMs)) {
+        counts.disconnects++;
+        counts.idleMs = d.idleMs;
+        counts.quietMs = d.quietMs;
+      } else if (d?.phase === 'retry' && counts.retries < counts.disconnects) counts.retries++;
+      else if (d?.phase === 'resumed' && counts.resumed < counts.retries) counts.resumed++;
+      else return;
+      return this.publish();
+    }
     if (entry.type === 'custom' && entry.customType === 'desk.pi.tool' && entry.data) return this.tool(entry.data);
     if (entry.type === 'custom' && entry.customType === 'desk.pi.fold') {
       const { action, ids } = entry.data ?? {};
@@ -135,7 +154,32 @@ export class PiUsage {
     const message = entry.message;
     if (message.role === 'toolResult') return this.tool(message);
     if (message.role === 'user') this.first = true;
-    if (message.role !== 'assistant' || message.stopReason === 'aborted' || message.stopReason === 'error') return;
+    if (message.role !== 'assistant') return;
+    if (message.stopReason === 'aborted' || message.stopReason === 'error') {
+      const counts = this.interruptions;
+      if (message.stopReason === 'aborted') counts.cancelled++;
+      else counts.errors++;
+      const u = message.usage;
+      // A default all-zero usage object on a truncated stream is not evidence
+      // that the request was free. Do not advance the last known context.
+      if (u && [u.input, u.output, u.cacheRead, u.cacheWrite].every(tokens)
+          && u.input + u.cacheRead + u.cacheWrite + u.output > 0) {
+        counts.input += u.input + u.cacheWrite;
+        counts.output += u.output;
+        counts.cacheRead += u.cacheRead;
+      } else counts.unmetered++;
+      if (!this.metrics) {
+        this.metrics = {
+          conversationId: this.conversationId, model: this.limits?.model ?? message.model ?? '',
+          invocations: 0, currentContext: 0, contextWindow: this.limits?.size ?? 0,
+          contextEstimated: true, usedPct: 0, lastCacheRead: 0, lastInputTokens: 0, lastCacheHitPct: 0,
+          lastCallAt: null, lastTurnTokens: 0, lastTurnCalls: 0, lastTurnOutput: 0, tokPerSec: null,
+          sessionCumulative: 0, overallCacheHitPct: 0, toolDeltas: [], recentTurns: [],
+          quotaBuckets: [], quotaUpdatedAt: null,
+        };
+      }
+      return this.publish();
+    }
     return this.update(message.usage, this.limits?.model ?? message.model ?? '', message.timestamp);
   }
 

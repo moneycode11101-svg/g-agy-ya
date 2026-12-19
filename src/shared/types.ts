@@ -202,6 +202,13 @@ export interface PiSessionStats {
   tools: Array<{ name: string; count: number; errors: number; elapsedMs: number; timed: number }>;
   /** Registrations are billed separately by the chosen Codex account. */
   video: { files: number; input: number; output: number; cacheRead: number };
+  /** Kept separate from completed responses and the current context size. */
+  interruptions?: {
+    errors: number; cancelled: number; unmetered: number;
+    input: number; cacheRead: number; output: number;
+    disconnects: number; retries: number; resumed: number;
+    idleMs?: number; quietMs?: number;
+  };
 }
 
 export interface SessionMetrics {

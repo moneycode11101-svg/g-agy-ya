@@ -55,6 +55,7 @@ const failures: Record<string, string> = {
   subscription: '구독 정보가 바뀌었습니다. Pi 계정을 확인해 주세요.',
   limit: 'ChatGPT 구독 사용량 한도에 도달했습니다.',
   provider: '구독 모델에서 요청을 처리하지 못했습니다. 로그인과 네트워크를 확인해 주세요.',
+  interrupted: 'Pi 응답이 끝나기 전에 중단됐습니다. 마지막 작업 결과를 확인해 주세요.',
   runtime: 'Pi 실행 중 오류가 발생했습니다. SDK와 작업 폴더를 확인해 주세요.',
   disconnect: 'Pi 연결이 종료됐습니다. 대화 기록을 확인한 뒤 다시 시도해 주세요.',
 };
@@ -184,8 +185,10 @@ export class PiBridge {
     const active = tab?.active;
     if (!tab || !active || active.runner !== runner || active.id !== message.turn) return;
     if (message.type === 'done') return this.finish(sid, tab, message.result);
-    if (active.stopped) return;
     const event = message.event;
+    // The SDK reports final usage during cancellation. The runner, tab, turn
+    // and conversation checks still apply. Suppress all delayed content.
+    if (active.stopped && event.type !== 'metrics') return;
     if (event.type === 'opened') {
       tab.opened = true;
       this.emit(sid, { type: 'session_init', tabSessionId: sid, agyConversationId: tab.conversationId, model: active.model });
@@ -193,7 +196,7 @@ export class PiBridge {
       if (event.metrics.conversationId === tab.conversationId) this.emit(sid, event);
     } else if (event.type === 'permission_request') {
       if (active.permissions.push(event.request) === 1) this.emit(sid, event);
-    } else if (['turn_context', 'turn_state', 'text_delta', 'thinking_delta', 'tool_use', 'tool_result'].includes(event.type)) {
+    } else if (['turn_context', 'turn_state', 'text_delta', 'thinking_delta', 'tool_use', 'tool_result', 'notice'].includes(event.type)) {
       this.emit(sid, event);
     }
   }

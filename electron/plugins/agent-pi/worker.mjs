@@ -15,6 +15,7 @@ import { createClock, createReview, modeInstructions, reasoningPayload, reasonin
 import { piHarnessMode } from '../../../src/shared/piHarness.ts';
 import { specialistInstructions, specialistCheck } from './specialists.mjs';
 import { projectSpecialist } from './specialistContext.mjs';
+import { streamRecovery } from './streamRecovery.mjs';
 
 const readonly = ['read', 'ls', 'grep', 'find'];
 const editing = ['edit', 'write'];
@@ -184,7 +185,10 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
     if (metrics) emit({ type: 'metrics', metrics });
   });
   const modeTools = clock?.tools ?? (review ? [review.tool] : []);
-  const settingsManager = sdk.SettingsManager.inMemory({ transport: 'auto', cacheWarming: 'off', retry: { enabled: false } });
+  const recovery = streamRecovery();
+  const settingsManager = sdk.SettingsManager.inMemory({
+    transport: 'auto', cacheWarming: 'off', retry: { enabled: false, maxRetries: 1, baseDelayMs: 800 },
+  });
   const roots = [cwd, ...addDirs];
   const audio = modelId === 'gpt-6.3-astra';
   const log = (kind, data) => {
@@ -215,11 +219,17 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   let append = '';
   let systemPrompt = '';
   let reads = [];
+  let retryPending = false;
   const reportContext = () => emit({ type: 'turn_context', context: {
     append, systemPrompt, servers: [], resources: [...reads], activeTools: [...active], availableTools: tools,
   } });
   let enable;
-  const begin = names => { required = names; };
+  const begin = names => {
+    required = names;
+    retryPending = false;
+    recovery.begin();
+    if (settingsManager.getRetryEnabled()) settingsManager.setRetryEnabled(false);
+  };
   const resourceLoader = new sdk.DefaultResourceLoader({
     cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true,
     noThemes: true, noPromptTemplates: true, appendSystemPrompt: [], systemPrompt: legacy ? '' : deskPreamble,
@@ -293,7 +303,17 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
       pi.on('before_provider_request', event => {
         const payload = mediaRuntime ? trimDuplicateMedia(mediaRuntime.attach(event.payload)) : event.payload;
         if (payload?.model !== modelId || !Array.isArray(payload.input)) return payload;
+        // auto_retry_start precedes the cancellable delay. Count only attempts
+        // that actually reach the next model request.
+        if (retryPending) {
+          retryPending = false;
+          log('recovery', { phase: 'retry' });
+        }
+        recovery.start();
         return reasoningPayload(payload, plan, clock);
+      });
+      pi.on('provider_stream_event', event => {
+        if (event.model === modelId) recovery.receive(event.data?.type);
       });
       pi.on('tool_result', event => {
         if (check && !checkRecorded && !event.isError && !event.parentToolCallId &&
@@ -350,7 +370,14 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
     session.subscribe(event => {
       if (event.type === 'message_update') {
         const part = event.assistantMessageEvent;
+        recovery.progress(part);
         if (part.type === 'text_delta' || part.type === 'thinking_delta') emit({ type: part.type, delta: part.delta });
+      } else if (event.type === 'auto_retry_start') {
+        session.setAutoRetryEnabled(false);
+        retryPending = true;
+        emit({ type: 'notice', level: 'info', text: 'Pi 응답이 시작되기 전에 연결이 끊겨 마지막 모델 요청만 한 번 다시 보냅니다.' });
+      } else if (event.type === 'auto_retry_end' && event.success) {
+        log('recovery', { phase: 'resumed' });
       } else if (event.type === 'tool_execution_start') {
         started.set(event.toolCallId, performance.now());
         emit({ type: 'tool_use', tool: { id: event.toolCallId, name: event.toolName,
@@ -369,6 +396,14 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         const output = event.result?.content?.filter(item => item.type === 'text').map(item => item.text).join('\n') ?? '';
         emit({ type: 'tool_result', toolId: event.toolCallId, isError: event.isError, output: output.slice(0, 4000) });
       } else if (event.type === 'message_end') {
+        if (event.message.role === 'assistant') {
+          const fault = recovery.finish(event.message);
+          // Let the SDK continue at the exact tool result boundary, preserving
+          // approvals and context. Never call prompt() again to replay a job.
+          const retry = !!fault?.retry;
+          if (session.autoRetryEnabled !== retry) session.setAutoRetryEnabled(retry);
+          if (fault) log('recovery', { phase: 'disconnect', idleMs: fault.idleMs, quietMs: fault.quietMs });
+        }
         if (!opened && event.message.role === 'user') {
           queueMicrotask(() => {
             if (!opened && session.sessionFile && fs.existsSync(session.sessionFile)) {
@@ -389,7 +424,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         emit({ type: 'turn_state', phase: success ? 'compacted' : event.willRetry ? 'retrying' : 'idle' });
       }
     });
-    return { session, clock, begin, enable: names => enable(names) };
+    return { session, clock, begin, recovery, enable: names => enable(names) };
   } catch (error) {
     session.dispose();
     throw error;
@@ -513,6 +548,8 @@ function startWorker() {
       if (last?.stopReason === 'error') {
         result = /401|403|oauth|login|authentication|invalid_grant/i.test(last.errorMessage) ? 'login' :
           /429|usage_limit|rate limit/i.test(last.errorMessage) ? 'limit' : 'provider';
+      } else if (last?.stopReason === 'aborted' || last?.stopReason === 'length') {
+        result = 'interrupted';
       }
     } catch (error) {
       result = ['model', 'effort', 'compact', 'image', 'attachment', 'audio', 'media', 'workspace', 'extensions', 'subscription'].includes(error?.message) ? error.message : 'runtime';
@@ -563,6 +600,7 @@ function startWorker() {
     }
     if (message.type === 'cancel' && current) {
       current.cancelled = true;
+      sessions.get(message.tab)?.recovery.stop();
       for (const resolve of current.pending.values()) resolve(false);
       current.session?.abortCompaction();
       void current.session?.abort();

@@ -58,6 +58,9 @@ export function PiUsageDialog({ metrics, label, running, onDismiss }: {
     return () => el.close();
   }, []);
   const data = metrics?.piStats;
+  const interrupted = data?.interruptions;
+  const hasResponse = !!(metrics?.invocations || metrics?.currentContext);
+  const hasPartialUsage = interrupted && interrupted.errors + interrupted.cancelled > interrupted.unmetered;
   const received = data ? data.input + data.cacheRead + data.cacheWrite : 0;
   return (
     <dialog className="pum" ref={ref} aria-labelledby={title}
@@ -79,9 +82,9 @@ export function PiUsageDialog({ metrics, label, running, onDismiss }: {
           </div>
         ) : (
           <>
-            <section className="pum-summary">
+            {hasResponse && <section className="pum-summary">
               <div>
-                <h3>전체 입력 캐시 적중률</h3>
+                <h3>{interrupted ? '완료 응답 캐시 적중률' : '전체 입력 캐시 적중률'}</h3>
                 <strong>{received ? metrics.overallCacheHitPct.toFixed(3) + '%' : '—'}</strong>
                 <div className="pum-meter"><i style={track(metrics.overallCacheHitPct)} /></div>
                 <p>입력 {num(received)} 중 {num(data.cacheRead)} 재사용</p>
@@ -98,16 +101,27 @@ export function PiUsageDialog({ metrics, label, running, onDismiss }: {
                 <div className="pum-meter"><i style={track(metrics.usedPct)} /></div>
                 <p>{metrics.contextWindow ? metrics.usedPct + '% 사용' : '용량 미확인'} · 압축 {data.compactions}회 · 접힌 결과 {data.folded}개</p>
               </div>
-            </section>
-            <dl className="pum-totals">
-              <div><dt>모델 요청</dt><dd>{num(metrics.invocations)}회</dd></div>
+            </section>}
+            {hasResponse && <dl className="pum-totals">
+              <div><dt>{interrupted ? '완료 응답' : '모델 요청'}</dt><dd>{num(metrics.invocations)}회</dd></div>
               <div><dt>신규 입력</dt><dd>{num(data.input + data.cacheWrite)}</dd></div>
               <div title="신규 입력에 포함됩니다. 별도 쓰기 수치가 없으면 — 로 표시합니다.">
                 <dt>그중 캐시 쓰기</dt><dd>{num(data.cacheWrite || undefined)}</dd>
               </div>
               <div><dt>출력</dt><dd>{num(data.output)}</dd></div>
-            </dl>
+            </dl>}
             <RequestChart metrics={metrics} />
+            {interrupted && <aside>
+              <strong>오류 {num(interrupted.errors)}회 · 취소 {num(interrupted.cancelled)}회</strong>
+              {hasPartialUsage && <p>중단된 응답에서 확인된 신규 입력 {num(interrupted.input)} · 출력 {num(interrupted.output)} · 캐시 읽기 {num(interrupted.cacheRead)}</p>}
+              {hasResponse || hasPartialUsage ? <p>중단 포함 · 신규 입력과 출력 {interrupted.unmetered > 0 && '최소 '}
+                {num(metrics.sessionCumulative + interrupted.input + interrupted.output)}토큰
+                {interrupted.unmetered > 0 && ' · 사용량 미확인 ' + num(interrupted.unmetered) + '회'}</p>
+                : <p>사용량 미확인 {num(interrupted.unmetered)}회 · 토큰 기록을 받기 전에 응답이 중단됐습니다.</p>}
+              {interrupted.disconnects > 0 && <p>연결 중단 {num(interrupted.disconnects)}회 · 재시도 {num(interrupted.retries)}회 · 응답 복구 {num(interrupted.resumed)}회</p>}
+              {interrupted.idleMs !== undefined && interrupted.quietMs !== undefined &&
+                <p>최근 연결 중단 직전 · 수신 공백 {elapsed(interrupted.idleMs)} · 출력 공백 {elapsed(interrupted.quietMs)}</p>}
+            </aside>}
             <section className="pum-tools">
               <div className="pum-heading"><h3>도구 호출 <small>{num(data.toolCalls)}회</small></h3>
                 <span>실패·거절 {num(data.toolErrors)}회</span>
