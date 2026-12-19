@@ -1,4 +1,3 @@
-import { createPortal } from 'react-dom';
 import { ChevronDown, FolderOpen, LockKeyhole } from 'lucide-react';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import type { ClientAgentAdapterDescriptor } from '../../shared/agentProtocol';
@@ -7,7 +6,6 @@ import type { useChatProfiles } from './useChatProfiles';
 import './identity.css';
 
 interface Props {
-  headerHost?: HTMLElement | null;
   adapters: readonly ClientAgentAdapterDescriptor[];
   adapterId: string;
   profileId?: string;
@@ -22,7 +20,7 @@ interface Props {
   pickFolder: () => void;
 }
 
-export function ChatIdentity({ headerHost, adapters, adapterId, profileId, accounts, folder, path, locked,
+export function ChatIdentity({ adapters, adapterId, profileId, accounts, folder, path, locked,
   legacy, switchAdapter, selectProfile, manage, pickFolder }: Props) {
   const name = adapters.find(item => item.id === adapterId)?.shortLabel || adapterId;
   const profiled = supportsProfiles(adapterId);
@@ -33,7 +31,7 @@ export function ChatIdentity({ headerHost, adapters, adapterId, profileId, accou
   const controls = (
     <div className="identity-group">
       <span className="identity-picker" title={name}>
-        {!headerHost && <ProviderIcon adapterId={adapterId} size={14} tone="brand" />}
+        <ProviderIcon adapterId={adapterId} size={14} tone="brand" />
         <span>{name}</span>
         {chooseEngine && <>
           <ChevronDown size={12} />
@@ -43,7 +41,6 @@ export function ChatIdentity({ headerHost, adapters, adapterId, profileId, accou
         </>}
       </span>
       {profiled && <>
-        {!headerHost && <span className="identity-divider" />}
         {locked ? (
           <button type="button" className="identity-picker" onClick={manage}
             title={`${hint || label} · 이 탭의 계정은 고정되어 있습니다. 계정 관리 열기`}>
@@ -74,9 +71,11 @@ export function ChatIdentity({ headerHost, adapters, adapterId, profileId, accou
     </button>
   );
   return <>
-    {headerHost
-      ? createPortal(<>{location}{controls}</>, headerHost)
-      : <div className="chat-identity">{controls}{location}</div>}
+    <div className="chat-identity">
+      {location}
+      <span className="identity-divider" />
+      {controls}
+    </div>
     {profiled && accounts.error && <div className="px-2 text-xs text-[var(--warn)]" role="alert">
       {accounts.error} <button type="button" className="underline cursor-pointer" onClick={manage}>계정 관리</button>
     </div>}

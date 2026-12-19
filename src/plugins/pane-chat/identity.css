@@ -6,19 +6,15 @@
 }
 
 .chat-identity {
-  justify-content: space-between;
-}
-
-.chat-identity,
-.desk-tabs .identity-picker {
-  font-size: 12.5px;
+  padding-inline: 2px;
+  font-size: 12px;
   font-weight: 500;
-  color: var(--fg-soft);
+  color: var(--muted);
 }
 
 .identity-picker {
   position: relative;
-  padding: 6px 8px;
+  padding: 6px 7px;
   border-radius: 8px;
   line-height: 16px;
   white-space: nowrap;
@@ -62,6 +58,7 @@
 }
 
 .identity-divider {
+  flex: none;
   width: 1px;
   height: 12px;
   background: var(--border-strong);
@@ -69,26 +66,10 @@
 
 .identity-folder {
   max-width: 40%;
-  color: var(--muted);
 }
 
-.desk-tabs .identity-folder {
-  max-width: min(16cqi, 9rem);
-  color: var(--muted);
-}
-
-.desk-tab-tools .identity-group {
-  gap: var(--spacing-0-5);
-}
-
-.desk-tab-tools .identity-group .identity-picker {
-  max-width: min(21cqi, 8rem);
-}
-
-@container pane-tabs (width < 36rem) {
-  .desk-tabs .identity-folder > span { display: none; }
-  .desk-tabs .identity-picker { padding-inline: var(--spacing-1-5); }
-}
+.identity-group { gap: 0; }
+.identity-group > :first-child { flex: none; }
 
 .chat-start::after {
   content: '';

@@ -715,8 +715,6 @@ export interface PaneComponentProps<TState extends Record<string, unknown> = Rec
   readonly groupId: string;
   readonly tab: PaneTabRecord<TState>;
   readonly active: boolean;
-  /** Optional portal target for the active pane's inline controls next to the tabs. */
-  readonly headerHost?: HTMLElement | null;
   readonly updateState: (patch: Partial<TState>) => void;
   readonly updateTabMeta: (patch: Partial<Pick<PaneTabRecord, 'title' | 'color' | 'pinned'>>) => void;
 }

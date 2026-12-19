@@ -184,20 +184,6 @@ body,
 /* Leave the space after the controls available to move the window. */
 .app-drag .desk-tabs { -webkit-app-region: drag; }
 
-.desk-tab-tools:empty { display: none; }
-
-.desk-tab-tools:not(:empty) {
-  flex: none;
-  margin-inline-start: var(--spacing-2);
-}
-
-.desk-tab-tools:not(:empty)::before {
-  content: '';
-  height: var(--spacing-4);
-  margin-inline-end: var(--spacing-1);
-  border-inline-start: 1px solid var(--border-strong);
-}
-
 .desk-tab-strip { width: max-content; }
 
 .desk-tab-strip,

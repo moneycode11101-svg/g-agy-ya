@@ -182,7 +182,7 @@ export interface ChatPaneViewProps extends PaneComponentProps<ChatTabState> {
   ctx: DeskClientContext<PaneChatConfig>;
 }
 
-export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, updateState, ctx, active, headerHost }) => {
+export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, updateState, ctx, active }) => {
   const state = tab.state;
   const sessionId = state.sessionId;
   const adapterId = state.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY;
@@ -1394,13 +1394,6 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
           </div>
         </div>
       )}
-      <div className="shrink-0 px-2 @[440px]:px-4 py-1 empty:hidden">
-        {adapterAvailable && <ChatIdentity headerHost={headerHost} adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
-          accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
-          path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
-          switchAdapter={handleSwitchAdapter} selectProfile={id => { if (!locked && id !== profileId) updateState({ profileId: id, model: 'default', effort: 'default' }); }}
-          manage={manageProfiles} pickFolder={() => void handlePickCwd()} />}
-      </div>
       {/* 중앙 채팅 스크롤 영역 */}
       <div
         ref={scrollRef}
@@ -1504,7 +1497,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
 
       {/* 하단 플로팅 영역: 배너 + 동적 위젯 슬롯(chat:above-composer) + 대기 중인 메시지 카드 + 컴포저 */}
       <div className="shrink-0 w-full">
-        <div className={`${colMaxWidthClass} mx-auto w-full px-2.5 @[440px]:px-5 pb-4 pt-1 space-y-2`}>
+        <div className={`${colMaxWidthClass} mx-auto w-full px-2.5 @[440px]:px-5 pb-2 pt-1 space-y-2`}>
           {pendingSwitch && (
             <div
               className="rounded-xl border px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
@@ -2596,6 +2589,11 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
               </div>
             </div>
           </form>
+          {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
+            accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
+            path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
+            switchAdapter={handleSwitchAdapter} selectProfile={id => { if (!locked && id !== profileId) updateState({ profileId: id, model: 'default', effort: 'default' }); }}
+            manage={manageProfiles} pickFolder={() => void handlePickCwd()} />}
 
           {/* 동적 플러그인 슬롯: chat:footer */}
           <SlotOutlet

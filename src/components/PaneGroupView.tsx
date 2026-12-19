@@ -55,7 +55,6 @@ interface PaneGroupViewProps {
 
 type DropZone = SplitDirection | 'center' | null;
 
-const MIN_INLINE_HEADER_WIDTH = 420;
 const actionButton = 'h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors';
 
 // 테마 플러그인이 시스템 모드까지 반영해 문서에 설정한 값을 따른다.
@@ -106,7 +105,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const themeMode = React.useSyncExternalStore(subscribeToTheme, readTheme);
   const panelId = React.useId();
   const solo = group.tabs.length === 1;
-  const [headerHost, setHeaderHost] = useState<HTMLElement | null>(null);
   const [isOverflowing, setIsOverflowing] = useState(false);
   const showAllTabs = group.tabs.length > 1 && (isOverflowing || group.tabs.length > 4);
   const [pickerQuery, setPickerQuery] = useState('');
@@ -119,7 +117,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const tabsBtnRef = useRef<HTMLButtonElement>(null);
   const pickerRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLElement>(null);
-  const toolsRef = useRef<HTMLElement>(null);
   const stripRef = useRef<HTMLElement>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
@@ -141,9 +138,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const measure = useCallback(() => {
     const strip = stripRef.current?.querySelector('[role=tablist]');
     if (strip) setIsOverflowing(strip.scrollWidth > strip.clientWidth + 2);
-    // Measure the usable row after the native window buttons and the side panel.
-    const fits = (headerRef.current?.clientWidth ?? 0) >= MIN_INLINE_HEADER_WIDTH;
-    setHeaderHost(fits ? toolsRef.current : null);
   }, []);
 
   useLayoutEffect(() => {
@@ -220,7 +214,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', closePicker);
     };
-  }, [picker, newTabOpen, showAllTabs, sidebarOpen, layout, headerHost]);
+  }, [picker, newTabOpen, showAllTabs, sidebarOpen, layout]);
 
   useEffect(() => {
     if (!draggedTab) {
@@ -726,7 +720,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
                 onClick={() => togglePicker('tabs')}
               />
             )}
-            <HStack ref={toolsRef} gap={1} vAlign="center" className="desk-tab-tools app-no-drag" />
           </HStack>
         </Theme>
 
@@ -960,7 +953,6 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
                 groupId={group.id}
                 tab={tab}
                 active={isActive}
-                headerHost={isActive ? headerHost : null}
                 updateState={(patch) => updateTabState(group.id, tab.id, patch)}
                 updateTabMeta={(patch) => updateTabMeta(group.id, tab.id, patch)}
               />
