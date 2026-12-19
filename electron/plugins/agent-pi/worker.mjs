@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { PiPrompt } from './prompt.ts';
+import { PiPrompt, deskPreamble, hasDeskPreamble } from './prompt.ts';
 import path from 'node:path';
 import os from 'node:os';
 import { createServer } from 'node:net';
@@ -193,10 +193,13 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
     record: stats => log('video', { usage: stats, timestamp: Date.now() }),
   }) : undefined;
   const groups = toolGroups(mode, !!mediaEntry, audio, modeTools, mediaRuntime?.official);
-  const router = routerDefinition(groups);
-  const deferred = deferredPrompt(groups);
-  const tools = [router.name, ...Object.values(groups).flat()];
   const history = file ? sessionManager.getBranch() : [];
+  // Read-only sessions have a smaller starting tool set. Keep their stock
+  // prefix, and keep the starting choice when a tab later changes mode.
+  const legacy = file ? !hasDeskPreamble(history) : !groups.shell;
+  const router = routerDefinition(groups, legacy);
+  const deferred = deferredPrompt(groups, legacy);
+  const tools = [router.name, ...Object.values(groups).flat()];
   const memory = contextTool(history, data => log('fold', data));
   const resources = resourceTools(cwd, approve);
   let required = [];
@@ -211,7 +214,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   const begin = names => { required = names; };
   const resourceLoader = new sdk.DefaultResourceLoader({
     cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true,
-    noThemes: true, noPromptTemplates: true, appendSystemPrompt: [], systemPrompt: '',
+    noThemes: true, noPromptTemplates: true, appendSystemPrompt: [], systemPrompt: legacy ? '' : deskPreamble,
     extensionFactories: [pi => {
       enable = (names, notify = true) => {
         if (!names.length) return;
@@ -255,7 +258,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         enable(required, false);
         event.systemPromptOptions.selectedTools = [...active];
         deferred.apply(event.systemPromptOptions);
-        // Keep Pi's own prompt and workspace. Extra policy text is conditional on the selected mode.
+        // Keep dynamic mode instructions separate from the conversation preamble.
         event.systemPromptOptions.appendSystemPrompt = [
           mode === 'plan' ? 'Read and plan only. Do not make changes.' : '',
           modeInstructions(plan),
@@ -302,7 +305,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   });
   try {
     await session.bindExtensions({});
-    active = sessionTools(groups, session.messages);
+    active = sessionTools(groups, session.messages, legacy);
     // Pi keeps the order of already active names. Start from an empty set so
     // reopening a worker uses the same order as the original conversation.
     session.setActiveToolsByName([]);
@@ -549,12 +552,14 @@ if (!process.send && process.argv[2] === '--preview-prompt' && path.resolve(proc
   const { cwd, addDirs, model, effort, mode } = JSON.parse(process.argv[4]);
   const plan = { budget: effort === 'persistent' && model.persistentBudget, reviewers: effort === 'ultra' };
   const groups = toolGroups(mode, false, false);
-  const router = routerDefinition(groups);
+  const legacy = !groups.shell;
+  const router = routerDefinition(groups, legacy);
   const builtins = await import(pathToFileURL(path.join(path.dirname(process.argv[3]), 'core/tools/index.js')).href);
-  const selected = initialTools(groups);
+  const selected = initialTools(groups, legacy);
   const definitions = [router, ...selected.filter(name => builtins.allToolNames.has(name))
     .map(name => builtins.createToolDefinition(name, cwd))];
   process.stdout.write(buildSystemPrompt({
+    customPrompt: legacy ? undefined : deskPreamble,
     cwd, model: { id: model.value, name: model.label, provider },
     selectedTools: [...selected, ...(plan.budget ? ['clock_now', 'clock_sleep'] : plan.reviewers ? ['delegate_review'] : [])],
     toolSnippets: Object.fromEntries(definitions.map(t => [t.name, t.promptSnippet])),

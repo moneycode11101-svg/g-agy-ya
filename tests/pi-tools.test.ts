@@ -6,6 +6,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { PiUsage } from '../electron/plugins/agent-pi/usage';
 import { referenceDraft } from '../electron/plugins/agent-pi/reference';
+import { deskPreamble, hasDeskPreamble } from '../electron/plugins/agent-pi/prompt';
 import { initialTools, projectToolLoads, routerDefinition, sessionTools, toolGroups } from '../electron/plugins/agent-pi/router.mjs';
 import { contextTool, projectRepeatedResults, resourceTools } from '../electron/plugins/agent-pi/runtimeTools.mjs';
 import { toolPolicy } from '../electron/plugins/agent-pi/worker.mjs';
@@ -47,10 +48,23 @@ test('Pi reference drafts are bounded, explicit UTF-8 snapshots without local pa
   assert.ok((await referenceDraft(tsv)).includes('x'.repeat(32768)));
 });
 
+test('Pi restores the prompt version from the branch, ignoring user content and unrelated metadata', () => {
+  const start = { role: 'system', sections: { preamble: deskPreamble } };
+  const legacy = { role: 'system', sections: { preamble: 'old Pi preamble' } };
+  const delta = { role: 'system', sections: { additional_workspaces: '[]' } };
+  assert.equal(hasDeskPreamble([]), false);
+  assert.equal(hasDeskPreamble([{ type: 'message', message: legacy }]), false);
+  assert.equal(hasDeskPreamble([{ type: 'message', message: { ...start, role: 'user' } }]), false);
+  assert.equal(hasDeskPreamble([{ type: 'custom', message: start }]), false);
+  assert.equal(hasDeskPreamble([{ type: 'message', message: start }, { type: 'message', message: delta }]), true);
+  assert.equal(hasDeskPreamble([{ type: 'compaction', systemMessage: start }]), true);
+  assert.equal(hasDeskPreamble([{ type: 'message', message: start }, { type: 'compaction', systemMessage: legacy }]), false);
+});
+
 test('Pi rebuilds a branch loadout from its deltas within the current mode and model', () => {
   const tools = (...names: string[]) => names.map(name => ({ name }));
   const auto = toolGroups('auto', true, true, [], true);
-  const fresh = ['load_tools', 'read', 'ls', 'find', 'bash'];
+  const fresh = ['load_tools', 'read', 'ls', 'find', 'bash', 'grep'];
   const readOnly = ['load_tools', 'read', 'ls', 'find', 'grep'];
   const branch = [
     { role: 'system', toolsAdded: tools('video_view', 'clock_now', 'grep', 'edit', 'write', 'unknown') },
@@ -58,14 +72,20 @@ test('Pi rebuilds a branch loadout from its deltas within the current mode and m
     { role: 'system', toolsRemoved: tools('edit', 'write'), toolsAdded: tools('edit', 'audio_read') },
   ];
   assert.deepEqual(initialTools(auto), fresh);
-  assert.deepEqual([...sessionTools(auto, branch)], [...fresh, 'video_view', 'grep', 'edit', 'audio_read']);
+  assert.deepEqual(initialTools(auto, true), fresh.slice(0, 5));
+  assert.deepEqual(initialTools(toolGroups('plan', false, false), true), readOnly);
+  assert.equal(routerDefinition(auto).description.includes('files adds text search'), false);
+  assert.equal(routerDefinition(auto, true).description.includes('files adds text search'), true);
+  assert.deepEqual([...sessionTools(auto, branch)], [...fresh, 'video_view', 'edit', 'audio_read']);
+  assert.deepEqual([...sessionTools(auto, branch, true)],
+    ['load_tools', 'read', 'ls', 'find', 'bash', 'video_view', 'grep', 'edit', 'audio_read']);
   assert.deepEqual([...sessionTools(auto, [])], fresh);
   assert.deepEqual([...sessionTools(toolGroups('plan', false, false), branch)], readOnly);
   assert.deepEqual([...sessionTools(toolGroups('strict', true, false), branch)], readOnly);
   assert.deepEqual([...sessionTools(toolGroups('auto', false, false, tools('clock_now', 'clock_sleep')), [])],
     [...fresh, 'clock_now', 'clock_sleep']);
   assert.deepEqual([...sessionTools(toolGroups('auto', false, false, tools('delegate_review')), branch)],
-    [...fresh, 'delegate_review', 'grep', 'edit']);
+    [...fresh, 'delegate_review', 'edit']);
 });
 
 test('Pi anchors only confirmed tool additions and preserves the saved transcript and prior request prefix', () => {

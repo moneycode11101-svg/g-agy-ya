@@ -13,11 +13,13 @@ export function toolGroups(mode, media, audio, modeTools = [], official = false)
   return groups;
 }
 
-export function routerDefinition(groups) {
+export function routerDefinition(groups, legacy = false) {
   return {
     name: 'load_tools', label: '도구 열기',
     promptSnippet: 'Add missing tools to this conversation.',
-    description: 'Enable missing tool groups once. Use active tools directly. files adds text search, skills includes instructions, context folds or restores tool results. Each action still follows workspace permissions.',
+    description: legacy
+      ? 'Enable missing tool groups once. Use active tools directly. files adds text search, skills includes instructions, context folds or restores tool results. Each action still follows workspace permissions.'
+      : 'Enable missing groups once. Use active tools directly. skills includes instructions, context folds or restores tool results. Workspace permissions still apply.',
     parameters: { type: 'object', properties: { groups: { type: 'array', minItems: 1, maxItems: Object.keys(groups).length,
       items: { type: 'string', enum: Object.keys(groups) } } }, required: ['groups'], additionalProperties: false },
   };
@@ -25,15 +27,16 @@ export function routerDefinition(groups) {
 
 // Keep common declarations in the stable prefix. The SDK appends a prompt change
 // and a tool declaration each time a previously removed tool is enabled again.
-export function initialTools(groups) {
-  return ['load_tools', 'read', 'ls', 'find', ...(groups.shell ?? ['grep']),
+export function initialTools(groups, legacy = false) {
+  return ['load_tools', 'read', 'ls', 'find', ...(groups.shell ?? []),
+    ...(!legacy || !groups.shell ? ['grep'] : []),
     ...(groups.clock ?? []), ...(groups.review ?? [])];
 }
 
 // Loading a builtin normally replays the entire tools/rules sections. Keep
 // Pi's instructions for deferred tools on the new declarations themselves.
-export function deferredPrompt(groups) {
-  const core = new Set(initialTools(groups));
+export function deferredPrompt(groups, legacy = false) {
+  const core = new Set(initialTools(groups, legacy));
   const deferred = [...groups.files, ...(groups.edit ?? [])].filter(name => !core.has(name));
   let supported = false;
   return {
@@ -59,7 +62,7 @@ export function deferredPrompt(groups) {
 
 // Replay only names from this branch. Always use the current registry and
 // permission policy, never persisted definitions or a previous tool approval.
-export function sessionTools(groups, messages) {
+export function sessionTools(groups, messages, legacy = false) {
   const allowed = new Set(Object.values(groups).flat());
   const restored = new Set();
   for (const message of messages) {
@@ -69,7 +72,7 @@ export function sessionTools(groups, messages) {
       if (allowed.has(tool.name)) restored.add(tool.name);
     }
   }
-  return new Set([...initialTools(groups), ...restored]);
+  return new Set([...initialTools(groups, legacy), ...restored]);
 }
 
 // On replay, keep a successful standalone call and its result adjacent and

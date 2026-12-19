@@ -114,6 +114,7 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
             return use('manage_context', { action: 'page', ids: [id], query: 'other=' });
           },
           context => msg(context.messages.at(-1).content[0].text.includes('other=93') ? 'found both' : 'missing'),
+          msg('read only'), msg('continued'),
         ];
         model.setResponses(responses);
         runtime.streamSimple = (selected, context, opts) => {
@@ -206,9 +207,12 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.equal(loaded.messages.at(-1)?.turnContext?.systemPrompt, requests.at(-1).prompt);
   const preview = await previewPiPrompt(request, path.resolve('electron/plugins/agent-pi/worker.mjs'));
   assert.match(preview, /running inside pi/);
+  assert.doesNotMatch(preview, /You are a coding assistant|<docs>/);
+  assert.match(preview, /Reuse confirmed facts/);
+  assert.match(preview, /output format/);
   assert.equal(preview, requests[0].prompt);
   assert.ok(preview.includes(root) && preview.includes('load_tools'));
-  const core = ['bash', 'find', 'load_tools', 'ls', 'read'];
+  const core = ['bash', 'find', 'grep', 'load_tools', 'ls', 'read'];
   const editing = [...core, 'edit', 'write'].sort();
   assert.deepEqual(requests[1].tail, ['function_call', 'function_call_output']);
   assert.match(requests[1].guidelines, /Batch changes to one file/);
@@ -266,6 +270,7 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.deepEqual(readTrace()[5].prefix.slice(0, requests[4].prefix.length), requests[4].prefix);
   assert.deepEqual(readTrace()[5].tools.sort(), resumed);
   assert.deepEqual(readTrace()[5].wire.sort(), resumed);
+  assert.equal(readTrace()[5].prompt, preview);
   const compact = await send('/compact');
   assert.deepEqual(events.filter(e => e.type === 'turn_state').map(e => e.phase), ['compacting', 'compacted']);
   assert.equal(compact.contextEstimated, true);
@@ -296,11 +301,14 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   request.mode = 'plan';
   await send('plan without edits');
   const planning = readTrace().at(-1).tools;
+  assert.match(readTrace().at(-1).prompt, /Read and plan only/);
+  assert.match(readTrace().at(-1).prompt, /Reuse confirmed facts/);
   assert.ok(planning.includes('grep'));
   for (const name of ['bash', 'edit', 'write', 'clock_now', 'delegate_review']) assert.ok(!planning.includes(name));
   request.mode = 'auto';
   await send('return to auto');
   const reopened = readTrace().at(-1).tools;
+  assert.doesNotMatch(readTrace().at(-1).prompt, /Read and plan only/);
   assert.ok(reopened.includes('bash') && !reopened.includes('write') && !reopened.includes('edit'));
   events.length = 0;
   assert.ok((await bridge.send({ ...request, tabSessionId: 'new-tab', agyConversationId: null, prompt: 'unrelated' })).ok);
@@ -367,5 +375,26 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.match(rows[1].output, /other=93/);
   const focused = await loadPiSession(accounts, (await waitFor('session_init')).agyConversationId!);
   assert.equal(focused.messages.at(-1)?.text, 'found both');
+  // A session started with a smaller, read-only tool set keeps Pi's stock
+  // preamble, even if the tab later permits shell use.
+  const planned = { ...request, tabSessionId: 'initial-plan', agyConversationId: null,
+    mode: 'plan' as const, prompt: 'read only' };
+  const planPreview = await previewPiPrompt(planned, path.resolve('electron/plugins/agent-pi/worker.mjs'));
+  events.length = 0;
+  assert.ok((await bridge.send(planned)).ok);
+  assert.equal((await waitFor('done')).exitCode, 0);
+  const firstPlan = readTrace().at(-1);
+  assert.equal(firstPlan.prompt, planPreview);
+  assert.match(planPreview, /Read and plan only/);
+  assert.doesNotMatch(planPreview, /Reuse confirmed facts/);
+  assert.ok(!firstPlan.tools.includes('bash') && firstPlan.tools.includes('grep'));
+  const planId = (await waitFor('session_init')).agyConversationId;
+  events.length = 0;
+  assert.ok((await bridge.send({ ...planned, agyConversationId: planId, mode: 'auto', prompt: 'continue' })).ok);
+  assert.equal((await waitFor('done')).exitCode, 0);
+  const continued = readTrace().at(-1);
+  assert.ok(continued.tools.includes('bash'));
+  assert.doesNotMatch(continued.prompt, /Read and plan only|Reuse confirmed facts/);
+  assert.deepEqual(continued.prefix.slice(0, firstPlan.prefix.length), firstPlan.prefix);
   assert.equal(fs.existsSync(path.join(accounts.profile(profileId).homePath, 'auth.json')), false);
 });
