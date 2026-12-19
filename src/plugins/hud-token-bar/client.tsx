@@ -45,7 +45,7 @@ const TokenBandButton: React.FC<{ alertOnly?: boolean }> = ({ alertOnly }) => {
       title="토큰 사용량과 구독 한도 (⌘⇧U)" aria-label="토큰 사용량과 구독 한도"
     >
       <Gauge size={15} />
-      {!alertOnly && <>사용량<kbd>⌘⇧U</kbd></>}
+      {!alertOnly && '사용량'}
       {alertOnly && anyExhausted && (
         <span
           className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"

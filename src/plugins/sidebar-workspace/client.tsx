@@ -58,8 +58,8 @@ export const sidebarWorkspaceClientPlugin: ClientPluginModule<SidebarWorkspaceCo
     ctx.slots.register('sidebar.section', {
       id: 'sidebar-workspace:new-chat', zone: 'top', order: 1,
       Component: () => (
-        <button type="button" className="desk-nav-row" style={{ color: 'var(--fg)' }} title="새 채팅 (⌘N)" onClick={() => ctx.workspace.openTab('chat')}>
-          <ComposeIcon size={15} />새 채팅<kbd>⌘N</kbd>
+        <button type="button" className="desk-nav-row" style={{ color: 'var(--fg)' }} title="새 채팅" onClick={() => ctx.workspace.openTab('chat')}>
+          <ComposeIcon size={15} />새 채팅
         </button>
       ),
     });

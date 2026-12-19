@@ -136,15 +136,6 @@ summary:focus:not(:focus-visible) {
 .desk-nav-row:hover svg, .desk-nav-row:focus-visible svg {
   color: var(--fg);
 }
-.desk-nav-row kbd {
-  margin-left: auto;
-  color: var(--muted);
-  opacity: 0.72;
-  font-family: inherit;
-  font-size: 10.5px;
-  font-weight: 450;
-  letter-spacing: 0.01em;
-}
 
 .app-drag {
   -webkit-app-region: drag;

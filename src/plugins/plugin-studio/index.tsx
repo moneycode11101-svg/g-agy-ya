@@ -47,8 +47,7 @@ const SidebarStudioEntryButton: React.FC = () => {
       aria-label="플러그인 스튜디오"
     >
       <Blocks size={15} />플러그인
-      {errorCount > 0 && <span className="text-[11px] text-[var(--sig-red)]">오류 {errorCount}</span>}
-      <kbd>⌘⇧P</kbd>
+      {errorCount > 0 && <span className="ml-auto text-[11px] text-[var(--sig-red)]">오류 {errorCount}</span>}
     </button>
   );
 };
