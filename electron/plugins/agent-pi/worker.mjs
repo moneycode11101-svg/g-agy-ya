@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { PiPrompt } from './prompt.ts';
 import path from 'node:path';
 import os from 'node:os';
 import { createServer } from 'node:net';
@@ -190,9 +191,10 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   let required = [];
   let active = new Set([router.name]);
   let append = '';
+  let systemPrompt = '';
   let reads = [];
   const reportContext = () => emit({ type: 'turn_context', context: {
-    append, servers: [], resources: [...reads], activeTools: [...active], availableTools: tools,
+    append, systemPrompt, servers: [], resources: [...reads], activeTools: [...active], availableTools: tools,
   } });
   let enable;
   const begin = names => { required = names; };
@@ -219,6 +221,15 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
       for (const tool of [...modeTools, ...resources, memory.tool, ...(mediaRuntime?.tools ?? [])]) pi.registerTool(tool);
       pi.on('session_shutdown', () => mediaRuntime?.clear());
       pi.on('context', event => ({ messages: memory.project(event.messages) }));
+      pi.on('context_with_system', (event, ctx) => {
+        const prompt = new PiPrompt();
+        for (const message of event.messages) prompt.apply(message);
+        const text = prompt.render() || ctx.getSystemPrompt();
+        if (text !== systemPrompt) {
+          systemPrompt = text;
+          reportContext();
+        }
+      });
       pi.on('before_agent_start', event => {
         clock?.begin();
         review?.begin();
@@ -230,6 +241,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
           mode === 'plan' ? 'Read and plan only. Do not make changes.' : '',
           modeInstructions(plan),
         ].filter(Boolean).join('\n');
+        systemPrompt = '';
         reads = [];
         append = event.systemPromptOptions.appendSystemPrompt;
         reportContext();
@@ -493,3 +505,18 @@ function startWorker() {
 }
 
 if (process.send && path.resolve(process.argv[1]) === import.meta.filename) startWorker();
+
+// Preview a fresh turn with the installed SDK, without opening a profile or sending a message.
+if (!process.send && process.argv[2] === '--preview-prompt' && path.resolve(process.argv[1]) === import.meta.filename) {
+  const { buildSystemPrompt } = await import(pathToFileURL(path.join(path.dirname(process.argv[3]), 'core/system-prompt.js')).href);
+  const { cwd, addDirs, model, effort, mode } = JSON.parse(process.argv[4]);
+  const router = routerDefinition({});
+  const plan = { budget: effort === 'persistent' && model.persistentBudget, reviewers: effort === 'ultra' };
+  process.stdout.write(buildSystemPrompt({
+    cwd, model: { id: model.value, name: model.label, provider },
+    selectedTools: [router.name, ...(plan.budget ? ['clock_now', 'clock_sleep'] : plan.reviewers ? ['delegate_review'] : [])],
+    toolSnippets: { [router.name]: router.promptSnippet },
+    sections: addDirs?.length ? { additional_workspaces: JSON.stringify(addDirs) } : {},
+    appendSystemPrompt: [mode === 'plan' ? 'Read and plan only. Do not make changes.' : '', modeInstructions(plan)].filter(Boolean).join('\n'),
+  }));
+}

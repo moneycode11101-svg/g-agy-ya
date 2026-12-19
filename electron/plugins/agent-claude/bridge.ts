@@ -1203,7 +1203,7 @@ export class ClaudePluginBridge {
     this.evictedSessions.delete(req.tabSessionId);
     this.resumeTargets.set(req.tabSessionId, { sessionId: worker.sessionId, cwd, profile });
     worker.delegated = Boolean(req.delegatedFrom);
-    this.emit(turnContextEvent(req.tabSessionId, 'agent-claude', req.systemPromptAppend, req.mcpServers));
+    this.emit(turnContextEvent(req.tabSessionId, 'agent-claude', req.systemPromptAppend, req.mcpServers, req.turnDirective));
     return this.enqueueTurn(worker, this.formatPrompt(req), crypto.randomUUID(), false);
   }
 

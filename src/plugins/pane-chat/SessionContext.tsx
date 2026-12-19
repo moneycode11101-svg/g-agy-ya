@@ -1,13 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import {
-  BookOpen, Boxes, ChevronRight, FileText, FolderTree, GitBranch, Network,
+  BookOpen, Boxes, ChevronRight, Copy, Maximize2, FileText, FolderTree, GitBranch, Network,
   RefreshCw, Sparkles, Terminal, Wrench, X, type LucideIcon,
 } from 'lucide-react';
 import type { RuntimeAssetsProjection, RuntimeContextAsset } from '../../kernel/client';
 import { agentRpc } from '../../shared/agentProtocol';
 import type { ChatMessage } from '../../shared/types';
 import { Dependencies, Directory } from '../pane-launcher/ProjectOverview';
-import { PROJECT_CONTEXT, type ProjectContext, type ProjectReference } from '../pane-launcher/types';
+import { PROJECT_CONTEXT, PROJECT_REFERENCE, type ProjectContext, type ProjectReference } from '../pane-launcher/types';
 import { inspectorTarget } from '../runtime-context-inspector/target';
 import type { ChatPaneViewProps } from './ChatPaneView';
 import type { ChatTabState } from './chatStore';
@@ -88,11 +88,7 @@ function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
       && !files.some(f => f.path === a.sourcePath));
     const count = files.length + extras.length;
     return <Branch title={title} icon={kind === 'rule' ? BookOpen : Sparkles} count={project || count ? count : undefined}>
-      {files.map(f => <button type="button" key={f.path} title={'Finder에서 보기 · ' + f.path}
-        onClick={() => reveal(f.path)} className={row + ' cursor-pointer hover:text-[var(--accent)]'}>
-        <FileText size={13} className="shrink-0" /><span>{f.label.normalize('NFC')}</span>
-        {kind === 'skill' && <span className={subtle + ' ml-auto'}>{f.path.split('/skills/')[0].split('/').at(-1)}</span>}
-      </button>)}
+      {files.map(file => <Reference key={file.path} ctx={ctx} cwd={cwd} file={file} />)}
       <Assets items={extras} />
       {!count && <p className={subtle}>{project ? '발견된 파일 없음' : project === null ? '폴더 확인 실패' : '확인 중…'}</p>}
     </Branch>;
@@ -104,13 +100,9 @@ function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
     </div>
     <div className="border-l border-[var(--border)] ml-2 pb-2">
       <p className={subtle + ' pl-4 truncate'}>{adapterId.replace('agent-', '')} · {state.model || '기본 모델'} · {state.mode}</p>
-      <h4 className={subtle + ' pl-4 pt-4 pb-1 font-medium'}>최근 응답 · 요청 구성</h4>
+      <h4 className={subtle + ' pl-4 pt-4 pb-1 font-medium'}>{latest ? '최근 응답 · 요청 구성' : '현재 세션 · 요청 구성'}</h4>
       <Branch title="시스템 프롬프트" icon={Terminal} expanded>
-        <p className={subtle}>기본 지침은 제공자가 관리하며 원문은 확인할 수 없습니다.</p>
-        {snapshot?.append ? <details className="mt-1">
-          <summary className="cursor-pointer text-[var(--accent)]">앱 추가 지침 보기</summary>
-          <pre className="mt-2 whitespace-pre-wrap text-[11px] leading-5 select-text">{snapshot.append}</pre>
-        </details> : <p className={subtle}>{snapshot ? '앱 추가 지침 없음' : '이 응답에 저장된 요청 정보 없음'}</p>}
+        <LocalPrompt ctx={ctx} state={state} snapshot={snapshot} />
       </Branch>
       {!!snapshot?.resources?.length && <Branch title="읽은 지침과 스킬" icon={BookOpen} count={snapshot.resources.length} expanded>
         {snapshot.resources.map((resource, i) => <div key={i} className={row}>
@@ -155,4 +147,88 @@ function ContextTree({ ctx, state, messages }: Omit<Props, 'close'>) {
       {project?.notes.map(note => <p key={note} className={subtle + ' pl-4'}>{note}</p>)}
     </div>
   </div>;
+}
+
+function PromptText({ title, text }: { title: string; text: string }) {
+  const dialog = React.useRef<HTMLDialogElement>(null);
+  const [copied, setCopied] = useState('');
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(text); setCopied('복사됨'); }
+    catch { setCopied('복사 실패'); }
+    setTimeout(() => setCopied(''), 1500);
+  };
+  const heading = <span className="flex items-center gap-1">
+    <span className={subtle + ' mr-auto'}>{title}</span>
+    <button type="button" className={action} title="원문 복사" aria-label="원문 복사" onClick={copy}>
+      {copied || <Copy size={13} />}
+    </button>
+  </span>;
+  const style = 'select-text whitespace-pre-wrap [overflow-wrap:anywhere] scroll-thin overflow-auto';
+  return <>
+    <div className="flex items-center"><div className="flex-1">{heading}</div>
+      <button type="button" className={action} title="크게 보기" aria-label="크게 보기"
+        onClick={() => dialog.current?.showModal()}><Maximize2 size={13} /></button>
+    </div>
+    <pre className={style + ' text-[11.5px] leading-5 max-h-72 p-2.5 rounded-md bg-[var(--sidebar)]'}>{text}</pre>
+    <dialog ref={dialog} aria-label={title} onKeyDown={e => e.stopPropagation()}
+      className="m-auto w-[min(850px,90vw)] rounded-xl bg-[var(--bg)] text-[var(--fg)] shadow-xl backdrop:bg-black/30">
+      <div className="flex items-center px-4 py-2 border-b border-[var(--border)]">
+        <div className="flex-1">{heading}</div>
+        <button type="button" className={action} aria-label="닫기" onClick={() => dialog.current?.close()}><X size={15} /></button>
+      </div>
+      <pre className={style + ' text-[13px] leading-6 p-5 max-h-[75vh]'}>{text}</pre>
+    </dialog>
+  </>;
+}
+
+function LocalPrompt({ ctx, state, snapshot }: Pick<Props, 'ctx' | 'state'> & { snapshot?: ChatMessage['turnContext'] }) {
+  const { adapterId, cwd, model, effort, mode, addDirs } = state;
+  const [preview, setPreview] = useState<string | null>();
+  const needsPreview = adapterId === 'agent-pi' && !snapshot?.systemPrompt;
+  useEffect(() => {
+    if (!needsPreview) return;
+    let live = true;
+    setPreview(undefined);
+    void ctx.rpc.invoke<string>('agent-pi:prompt.preview', { cwd, model, effort, mode, addDirs })
+      .then(text => { if (live) setPreview(text); }, () => { if (live) setPreview(null); });
+    return () => { live = false; };
+  }, [ctx, needsPreview, cwd, model, effort, mode, addDirs]);
+  return <>
+    {snapshot?.systemPrompt ? <PromptText title="Pi 요청 원문" text={snapshot.systemPrompt} />
+      : needsPreview ? preview ? <PromptText title="Pi 미리보기 · 현재 설정" text={preview} />
+        : <p className={subtle}>{preview === null ? 'Pi 미리보기를 불러오지 못했습니다.' : 'Pi 원문 생성 중…'}</p>
+      : snapshot?.append ? <PromptText title="앱 추가 지침" text={snapshot.append} />
+      : !snapshot?.directive && <p className={subtle}>{snapshot ? '앱 추가 지침 없음' : '로컬 요청 기록 없음'}</p>}
+    {snapshot?.directive && <PromptText title="이번 요청의 추가 지시" text={snapshot.directive} />}
+  </>;
+}
+
+function Reference({ ctx, cwd, file }: { ctx: Props['ctx']; cwd: string; file: ProjectReference }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState<string | null>();
+  useEffect(() => {
+    if (!open) return;
+    let live = true;
+    setText(undefined);
+    void ctx.rpc.invoke<string>(PROJECT_REFERENCE, { cwd, file: file.path }).then(
+      value => { if (live) setText(value); }, () => { if (live) setText(null); });
+    return () => { live = false; };
+  }, [ctx, cwd, file.path, open]);
+  return <>
+    <div className="flex items-center">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} title={file.path}
+        className={row + ' cursor-pointer hover:text-[var(--accent)]'}>
+        <ChevronRight size={12} className={open ? 'rotate-90 shrink-0' : 'shrink-0'} />
+        <span>{file.label.normalize('NFC')}</span>
+        {file.path.endsWith('/SKILL.md') && <span className={subtle + ' ml-auto'}>{file.path.split('/skills/')[0].split('/').at(-1)}</span>}
+      </button>
+      <button type="button" className={action} title={'Finder에서 보기 · ' + file.path}
+        onClick={() => void ctx.rpc.invoke('kernel:shell:show-in-finder', { targetPath: file.path })}>
+        <FileText size={13} />
+      </button>
+    </div>
+    {open && (text ? <PromptText title="파일 원문" text={text} /> : <p className={subtle}>
+      {text === null ? '파일 경로와 크기(512 KiB 이하)를 확인하세요.' : text === '' ? '빈 파일' : '읽는 중…'}
+    </p>)}
+  </>;
 }

@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PiAccounts } from '../electron/plugins/agent-pi/accounts';
+import { previewPiPrompt } from '../electron/plugins/agent-pi/process';
 import { PiBridge } from '../electron/plugins/agent-pi/bridge';
 import { listPiSessions, loadPiSession } from '../electron/plugins/agent-pi/history';
 import { discoverPi, workerEnv } from '../electron/plugins/agent-pi/runtime';
@@ -160,6 +161,14 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   const readTrace = () => fs.readFileSync(trace, 'utf8').trim().split('\n').map(s => JSON.parse(s));
   const requests = readTrace();
   assert.equal(requests.length, 6);
+  const live = events.filter(e => e.type === 'turn_context' && e.context.systemPrompt);
+  const last = live.at(-1);
+  assert.ok(last?.type === 'turn_context');
+  assert.equal(last.context.systemPrompt, requests.at(-1).prompt);
+  assert.equal(loaded.messages.at(-1)?.turnContext?.systemPrompt, requests.at(-1).prompt);
+  const preview = await previewPiPrompt(request, path.resolve('electron/plugins/agent-pi/worker.mjs'));
+  assert.match(preview, /running inside pi/);
+  assert.ok(preview.includes(root) && preview.includes('load_tools'));
   for (const [i, row] of requests.entries()) {
     assert.match(row.prompt, /running inside pi/);
     assert.ok(row.prompt.includes(root));

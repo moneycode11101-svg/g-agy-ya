@@ -1,4 +1,6 @@
-import { fork, type ChildProcess } from 'node:child_process';
+import { promisify } from 'node:util';
+import { PI_MODELS } from '../../../src/plugins/agent-pi/models';
+import { execFile, fork, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import type { AgentEvent } from '../../../src/shared/types';
 import type { ChatProfile } from '../../../src/shared/chatProfiles';
@@ -31,6 +33,19 @@ export const launchPi: Launch = (directory, login, credential) => {
   child.send({ type: 'init', sdk: runtime.sdk, login, credential, media: runtime.ffmpeg ? runtime.media : undefined });
   return child;
 };
+
+export async function previewPiPrompt(input: { cwd: string; model: string; addDirs?: string[]; mode: string; effort: string },
+  worker = path.join(__dirname, 'pi-worker.mjs')) {
+  const runtime = discoverPi();
+  if (!runtime.node || !runtime.sdk) throw Error('Pi SDK 미설치');
+  const model = PI_MODELS.find(item => item.value === input.model) ??
+    (!input.model || input.model === 'default' ? PI_MODELS[0] : { value: input.model, label: input.model });
+  const { cwd, addDirs, mode, effort } = input;
+  const { stdout } = await promisify(execFile)(runtime.node,
+    [worker, '--preview-prompt', runtime.sdk, JSON.stringify({ cwd, addDirs, mode, effort, model })],
+    { env: workerEnv(runtime.searchPath, path.dirname(worker)), timeout: 8000 });
+  return stdout;
+}
 
 export interface LoginResult {
   ok: boolean;

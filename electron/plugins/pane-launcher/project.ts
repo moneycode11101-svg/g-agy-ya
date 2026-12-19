@@ -46,7 +46,7 @@ export async function listProjectFiles({ cwd, parts = [], offset = 0 }: {
   return { entries: items.slice(offset, offset + pageSize), more: items.length > offset + pageSize };
 }
 
-async function manifestText(file: string) {
+async function readText(file: string) {
   const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
@@ -113,7 +113,7 @@ export async function projectContext(cwd: string, home = os.homedir()): Promise<
       if (!target) continue;
       result.manifests.push(file);
       if (file !== 'package.json' && file !== 'requirements.txt') continue;
-      try { parsePackages(file, await manifestText(target), result); }
+      try { parsePackages(file, await readText(target), result); }
       catch { result.notes.push(file + '을 읽을 수 없습니다. 파일 형식과 크기를 확인하세요.'); }
     }
   }
@@ -121,4 +121,11 @@ export async function projectContext(cwd: string, home = os.homedir()): Promise<
     '.codex/AGENTS.override.md', '.codex/AGENTS.md', '.claude/CLAUDE.md', '.gemini/GEMINI.md', 'AGENTS.md'],
     ['.pi/agent/skills', '.agents/skills', '.codex/skills', '.claude/skills']);
   return result;
+}
+
+// Fetch only a discovered instruction or SKILL.md when its row is expanded.
+export async function projectReference(cwd: string, file: string, home = os.homedir()) {
+  const { instructions, skills } = await projectContext(cwd, home);
+  if (![...instructions, ...skills].some(ref => ref.path === file)) throw Error('참조 파일을 찾을 수 없습니다.');
+  return readText(file);
 }

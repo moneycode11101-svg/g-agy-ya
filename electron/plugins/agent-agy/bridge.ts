@@ -1912,7 +1912,7 @@ export class AgyPluginBridge {
       return { ok: true, turnId };
     }
 
-    this.emit(turnContextEvent(req.tabSessionId, 'agent-agy', sessionMeta ? req.systemPromptAppend : undefined, acpMcpServers));
+    this.emit(turnContextEvent(req.tabSessionId, 'agent-agy', sessionMeta ? req.systemPromptAppend : undefined, acpMcpServers, req.turnDirective));
     const contentBlocks = this.buildPromptBlocks(trimmed, req.images);
     const autoCfg = resolveAutoCompactConfig(cfg);
     const effectiveModel = activeBinding.model || desiredModel || cfg.defaultModel || '';

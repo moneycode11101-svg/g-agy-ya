@@ -118,6 +118,8 @@ export interface AgentSendPromptRequest {
   mcpServers?: readonly McpServerInjection[];
   /** Optional system prompt extension appended via official provider mechanism. */
   systemPromptAppend?: string;
+  /** Local directive appended to this turn by the host. */
+  turnDirective?: string;
   /** Present when dispatched by `agent-orchestrator` on behalf of a parent session. */
   delegatedFrom?: AgentDelegationMetadata;
 }
@@ -320,4 +322,9 @@ export function applyOrchestratorTurnDirective(
   if (!trimmedPrompt || trimmedPrompt.startsWith('/')) return prompt;
   if (prompt.includes('<SYSTEM_MESSAGE>\n[agy-desk Multi-Model Orchestrator')) return prompt;
   return `${prompt}\n\n<SYSTEM_MESSAGE>\n${cleanDirective}\n</SYSTEM_MESSAGE>`;
+}
+
+export function localTurnPrompt(input: string, directive?: string) {
+  const prompt = applyOrchestratorTurnDirective(input, directive);
+  return { prompt, turnDirective: prompt.slice(input.length).trim() };
 }

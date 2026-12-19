@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { PiPrompt } from './prompt';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ChatProfile } from '../../../src/shared/chatProfiles';
@@ -44,6 +45,8 @@ type Entry = ReturnType<typeof entries>[number];
 async function transcript(entry: Entry, preview: boolean) {
   const { id, profile, file, modified } = entry;
   const messages: ChatMessage[] = [];
+  let prompt = new PiPrompt();
+  let lastPrompt = '';
   const summary: SessionSummary = {
     adapterId: 'agent-pi', conversationId: 'pi1:' + profile.id + ':' + id,
     source: 'app', title: '[' + profile.label + '] ', projectId: '', projectLabel: '',
@@ -65,11 +68,17 @@ async function transcript(entry: Entry, preview: boolean) {
       }
       if (!preview) usage.record(row);
       if (row.type === 'model_change') summary.model = row.modelId;
+      if (!preview && row.type === 'compaction' && row.systemMessage) {
+        prompt = new PiPrompt();
+        prompt.apply(row.systemMessage);
+      }
       if (row.type !== 'message') continue;
+      if (!preview && row.message.role === 'system') prompt.apply(row.message);
       const { role, content, timestamp } = row.message;
       if (role !== 'user' && role !== 'assistant') continue;
       const text = typeof content === 'string' ? content :
         content.filter((part: { type: string }) => part.type === 'text').map((part: { text: string }) => part.text).join('\n');
+      if (!preview && role === 'assistant' && text) lastPrompt = prompt.render();
       if (text || role === 'user') messages.push({ id: row.id, role, text, createdAt: timestamp || Date.parse(row.timestamp) });
       if (preview && role === 'user') break;
     }
@@ -79,6 +88,8 @@ async function transcript(entry: Entry, preview: boolean) {
   }
   if (!summary.cwd) throw new Error('Pi 대화 파일이 비어 있습니다.');
   summary.title += messages.find(message => message.role === 'user')?.text.slice(0, 80) || 'Pi';
+  const last = messages.at(-1);
+  if (last?.role === 'assistant' && lastPrompt) last.turnContext = { systemPrompt: lastPrompt, append: '', servers: [] };
   return { messages, summary, metrics: usage.metrics ?? null };
 }
 

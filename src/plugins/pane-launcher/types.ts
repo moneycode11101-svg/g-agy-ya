@@ -1,3 +1,4 @@
+export const PROJECT_REFERENCE = 'pane-launcher:reference';
 export const PROJECT_FILES = 'pane-launcher:files';
 export const PROJECT_CONTEXT = 'pane-launcher:context';
 

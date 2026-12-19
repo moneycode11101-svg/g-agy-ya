@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { listProjectFiles, projectContext } from '../electron/plugins/pane-launcher/project';
+import { listProjectFiles, projectContext, projectReference } from '../electron/plugins/pane-launcher/project';
 import { quickPanes } from '../src/plugins/pane-launcher/types';
 import { sidebarSessions } from '../src/plugins/sidebar-workspace/sidebarModel';
 import type { ChatTabState } from '../src/plugins/pane-chat/chatStore';
@@ -37,6 +37,10 @@ test('project explorer keeps folder boundaries and sends metadata only', async t
   assert.deepEqual(ctx.skills.map(d => d.label), ['script']);
   assert.deepEqual(ctx.dependencies.map(dep => dep.version), ['^1.2.3', '', '1.0', '==2.1.0']);
   assert.ok(!JSON.stringify(ctx).includes('PRIVATE_VALUE'));
+  for (const ref of [...ctx.instructions, ...ctx.skills]) {
+    assert.equal(await projectReference(cwd, ref.path, home), 'PRIVATE_VALUE');
+  }
+  await assert.rejects(projectReference(cwd, path.join(cwd, 'auth.json'), home));
 });
 
 test('sidebar focuses open tabs, dedupes history by engine, keeps drafts and separate scoped ids', () => {

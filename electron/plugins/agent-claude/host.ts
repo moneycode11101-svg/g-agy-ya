@@ -2,7 +2,7 @@ import os from 'node:os';
 import type { DeskHostContext, HostPluginModule } from '../../../src/kernel/shared/types';
 import {
   AGENT_BUS,
-  applyOrchestratorTurnDirective,
+  localTurnPrompt,
   type AgentAdapterHostService,
   type AgentSendPromptRequest,
 } from '../../../src/shared/agentProtocol';
@@ -100,13 +100,9 @@ export const agentClaudeHostPlugin: HostPluginModule<ClaudePluginConfig> = {
             const combinedAppend = [req.systemPromptAppend, injection.systemPromptAppend]
               .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
               .join('\n\n');
-            const nextPrompt =
-              !isSlash && injection.turnDirective
-                ? applyOrchestratorTurnDirective(req.prompt, injection.turnDirective)
-                : req.prompt;
             enriched = {
               ...req,
-              prompt: nextPrompt,
+              ...localTurnPrompt(req.prompt, isSlash ? undefined : injection.turnDirective),
               mcpServers: [injection.mcpServer],
               ...(combinedAppend ? { systemPromptAppend: combinedAppend } : {}),
             };
@@ -115,7 +111,7 @@ export const agentClaudeHostPlugin: HostPluginModule<ClaudePluginConfig> = {
             if (pendingDirective) {
               enriched = {
                 ...req,
-                prompt: applyOrchestratorTurnDirective(req.prompt, pendingDirective),
+                ...localTurnPrompt(req.prompt, pendingDirective),
               };
             }
           }

@@ -5,6 +5,7 @@ import type { HostPluginModule } from '../../../src/kernel/shared/types';
 import { AGENT_BUS, type AgentSendPromptRequest } from '../../../src/shared/agentProtocol';
 import { PI_ADAPTER, type PiStatus } from '../../../src/plugins/agent-pi/manifest';
 import { PiAccounts } from './accounts';
+import { previewPiPrompt } from './process';
 import { PiBridge } from './bridge';
 import { listPiSessions, loadPiSession } from './history';
 import { discoverPi } from './runtime';
@@ -21,6 +22,7 @@ export const agentPiHostPlugin: HostPluginModule = {
       const { version, media, ffmpeg } = discoverPi();
       return { version, media: !!media, ffmpeg, keychain: accounts.keychain };
     });
+    ctx.rpc.handle('agent-pi:prompt.preview', (input: Parameters<typeof previewPiPrompt>[0]) => previewPiPrompt(input));
     ctx.rpc.handle('agent-pi:profiles.list', () => accounts.list());
     ctx.rpc.handle<{ name: string; profileId?: string }>('agent-pi:profiles.add', async input => {
       const result = await bridge.startLogin(input.name.trim(), input.profileId);

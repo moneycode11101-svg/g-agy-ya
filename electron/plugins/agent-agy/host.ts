@@ -2,7 +2,7 @@ import os from 'node:os';
 import type { DeskHostContext, HostPluginModule } from '../../../src/kernel/shared/types';
 import {
   AGENT_BUS,
-  applyOrchestratorTurnDirective,
+  localTurnPrompt,
   type AgentAdapterHostService,
   type AgentSendPromptRequest,
   type AgentSendPromptResult,
@@ -154,13 +154,9 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
               const mergedPromptAppend = [req.systemPromptAppend, injection.systemPromptAppend]
                 .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
                 .join('\n\n');
-              const nextPrompt =
-                !isSlashOrSteer && injection.turnDirective
-                  ? applyOrchestratorTurnDirective(req.prompt, injection.turnDirective)
-                  : req.prompt;
               return bridge.sendPrompt({
                 ...req,
-                prompt: nextPrompt,
+                ...localTurnPrompt(req.prompt, isSlashOrSteer ? undefined : injection.turnDirective),
                 mcpServers: [injection.mcpServer],
                 ...(mergedPromptAppend ? { systemPromptAppend: mergedPromptAppend } : {}),
               });
@@ -170,7 +166,7 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
               if (pendingDirective) {
                 return bridge.sendPrompt({
                   ...req,
-                  prompt: applyOrchestratorTurnDirective(req.prompt, pendingDirective),
+                  ...localTurnPrompt(req.prompt, pendingDirective),
                 });
               }
             }
