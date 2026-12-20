@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { ChatMode } from '../../../src/shared/types';
 import {
   DEFAULT_WORKFLOW_BODY,
   ROUTE_SLOT_META,
@@ -9,6 +10,8 @@ import {
   type RouteSlotId,
   type WorkflowRuleItem,
 } from '../../../src/plugins/workflow-hub/workflowTypes';
+
+const VALID_WORKFLOW_MODES: ReadonlySet<string> = new Set(['turbo', 'auto', 'accept-edits', 'plan', 'strict']);
 
 export const SAFE_WORKFLOW_ID_RE = /^[a-z0-9][a-z0-9_-]*$/i;
 
@@ -58,6 +61,31 @@ export function slugifyWorkflowId(rawId: string | undefined, name: string): stri
   return `wf-${Date.now().toString(36)}`;
 }
 
+function parseAddDirs(raw: string): string[] {
+  if (raw.startsWith('[')) {
+    try {
+      const dirs: unknown = JSON.parse(raw);
+      if (Array.isArray(dirs) && dirs.every(dir => typeof dir === 'string')) {
+        return dirs.map(dir => dir.trim()).filter(Boolean);
+      }
+    } catch {
+      // Never reinterpret a malformed array as a legacy comma-separated list.
+    }
+    return [];
+  }
+
+  const dirs: string[] = [];
+  const token = /\s*((?:"(?:[^"\\]|\\.)*"|'[^']*')\s*|[^\s,'"][^,'"]*)(,|$)/y;
+  while (token.lastIndex < raw.length) {
+    const match = token.exec(raw);
+    if (!match) return [];
+    const dir = unquoteYaml(match[1]);
+    if (!dir || (match[2] && token.lastIndex === raw.length)) return [];
+    dirs.push(dir);
+  }
+  return dirs;
+}
+
 export function parseWorkflowMarkdown(
   raw: string,
   fallbackId: string,
@@ -76,18 +104,23 @@ export function parseWorkflowMarkdown(
       if (!trimmed || trimmed.startsWith('#')) continue;
       const kv = trimmed.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
       if (!kv) continue;
-      fm.set(kv[1].toLowerCase(), unquoteYaml(kv[2]));
+      const key = kv[1].toLowerCase();
+      fm.set(key, key === 'adddirs' || key === 'add_dirs' ? kv[2] : unquoteYaml(kv[2]));
     }
   }
 
   const name = fm.get('name')?.trim() || (id === 'default' ? 'Default' : id);
   const description = fm.get('description')?.trim() || '';
   const cwd = fm.get('cwd')?.trim() || undefined;
+  const rawAddDirs = fm.get('adddirs')?.trim() || fm.get('add_dirs')?.trim() || '';
+  const addDirs = parseAddDirs(rawAddDirs);
+  const rawMode = fm.get('mode')?.trim().toLowerCase() || '';
+  const mode: ChatMode | undefined = VALID_WORKFLOW_MODES.has(rawMode) ? (rawMode as ChatMode) : undefined;
 
   const routes: Partial<Record<RouteSlotId, RouteSlotConfig>> = {};
   const agents = new Map<string, RouteSlotConfig>();
   for (const [key, value] of fm) {
-    if (['name', 'description', 'cwd'].includes(key)) continue;
+    if (['name', 'description', 'cwd', 'adddirs', 'add_dirs', 'mode'].includes(key)) continue;
     const disabled = /^(?:off|disabled)(?:\s*:|$)/i;
     const models = value.replace(disabled, '').split(',').flatMap((part, index) => {
       const slash = part.indexOf('/');
@@ -109,13 +142,15 @@ export function parseWorkflowMarkdown(
     ...(Object.keys(routes).length ? { routes } : {}),
     ...(agents.size ? { agents: Object.fromEntries(agents) } : {}),
     ...(cwd ? { cwd } : {}),
+    ...(addDirs?.length ? { addDirs } : {}),
+    ...(mode ? { mode } : {}),
     body: body.replace(/^\r?\n/, ''),
     isDefault: id === 'default',
     ...(sourcePath ? { sourcePath } : {}),
   };
 }
 
-type WorkflowFileInput = Pick<WorkflowRuleItem, 'routes' | 'agents'> & {
+type WorkflowFileInput = Pick<WorkflowRuleItem, 'routes' | 'agents' | 'addDirs' | 'mode'> & {
   name: string;
   description?: string;
   cwd?: string;
@@ -129,6 +164,13 @@ export function serializeWorkflowMarkdown(rule: WorkflowFileInput): string {
   }
   if (rule.cwd?.trim()) {
     lines.push(`cwd: ${quoteYaml(rule.cwd)}`);
+  }
+  const cleanAddDirs = (rule.addDirs ?? []).map((d) => d.trim()).filter(Boolean);
+  if (cleanAddDirs.length > 0) {
+    lines.push(`addDirs: ${JSON.stringify(cleanAddDirs)}`);
+  }
+  if (rule.mode && VALID_WORKFLOW_MODES.has(rule.mode)) {
+    lines.push(`mode: ${rule.mode}`);
   }
   for (const group of [rule.routes, rule.agents]) {
     if (!group) continue;
@@ -223,6 +265,8 @@ export function saveWorkflowFile(
     routes: input.routes,
     agents: input.agents,
     cwd: input.cwd?.trim() || undefined,
+    addDirs: input.addDirs,
+    mode: input.mode,
     body,
   });
 

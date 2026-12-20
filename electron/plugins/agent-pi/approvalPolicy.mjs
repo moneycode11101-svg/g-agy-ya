@@ -61,7 +61,7 @@ export function hasReinterpretableExecutionArg(command) {
   }
 }
 
-const dangerous = /\b(?:rm|sudo|dd|mkfs|shred|chmod|chown|curl|wget|eval|nc|kill|shutdown|reboot|halt)\b|\/etc\/(?:passwd|shadow|sudoers)\b|\/dev\//i;
+const dangerous = /\b(?:rm|sudo|dd|mkfs|shred|chmod|chown|curl|wget|eval|nc|kill|shutdown|reboot|halt)\b|\/etc\/(?:passwd|shadow|sudoers)\b|\/dev\/(?!null(?:\s|[;&|)]|$))/i;
 
 // Only accept complete literal tokens. In particular, never split a quoted path
 // on spaces or treat an option's attached filename as an ordinary flag.

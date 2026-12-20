@@ -1,3 +1,6 @@
+import { realpathSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { resolveDelegatedChatMode } from './security';
 import type { AgentAdapterId, AgentSendPromptResult } from '../../../src/shared/agentProtocol';
 import type { AgentEvent, ChatMode } from '../../../src/shared/types';
 import type {
@@ -16,6 +19,9 @@ interface Tab {
   adapterId: AgentAdapterId;
   cwd: string;
   mode: ChatMode;
+  model?: string;
+  effort?: string;
+  profileId?: string;
   parentSessionId?: string;
   worktreeParentSessionId?: string;
   externalSessionId?: string | null;
@@ -45,6 +51,21 @@ interface Ticket {
 
 const empty = () => ({ offers: [], notes: [], links: [], receipts: [], holds: [], peerCandidates: [] });
 const linkedParent = (a: Tab, b: Tab) => a.parentSessionId === b.tabSessionId || b.parentSessionId === a.tabSessionId;
+
+function canLinkChild(from: Tab | undefined, child: Tab): boolean {
+  if (!from || child.parentSessionId !== from.tabSessionId ||
+      !resolveDelegatedChatMode(from.mode, child.mode, child.adapterId).ok) return false;
+  if (child.cwd === from.cwd) return true;
+  if (!path.isAbsolute(from.cwd) || !path.isAbsolute(child.cwd)) return false;
+  try {
+    const cwd = realpathSync.native(child.cwd);
+    const relative = path.relative(realpathSync.native(from.cwd), cwd);
+    return !!relative && !path.isAbsolute(relative) && relative !== '..' &&
+      !relative.startsWith('..' + path.sep) && statSync(cwd).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 export class SessionUx {
   readonly directory = new SessionDirectory();
@@ -208,18 +229,43 @@ export class SessionUx {
     const links = [];
     const peerCandidates = [];
     for (const tab of this.tabs.values()) {
-      if (id === tab.tabSessionId || !tab.visible) continue;
-      const linked = this.directory.canAccess(id, tab.tabSessionId);
+      if (id === tab.tabSessionId) continue;
+      const linked = tab.visible ? this.directory.canAccess(id, tab.tabSessionId) : canLinkChild(from, tab);
       const { tabSessionId, title, adapterId } = tab;
-      if (linked) links.push({ tabSessionId, title, adapterId, cwd: tab.cwd, mode: tab.mode, externalSessionId: tab.externalSessionId });
-      if (from.visible && !linkedParent(from, tab) && from.cwd === tab.cwd && from.mode === tab.mode) {
+      if (linked) {
+        links.push({
+          tabSessionId,
+          title,
+          adapterId,
+          cwd: tab.cwd,
+          mode: tab.mode,
+          externalSessionId: tab.externalSessionId,
+          ...(tab.model ? { model: tab.model } : {}),
+          ...(tab.effort ? { effort: tab.effort } : {}),
+          ...(tab.profileId ? { profileId: tab.profileId } : {}),
+          ...(!tab.visible ? { hidden: true } : {}),
+        });
+      }
+      if (from.visible && tab.visible && !linkedParent(from, tab) && from.cwd === tab.cwd && from.mode === tab.mode) {
         peerCandidates.push({ tabSessionId, title, adapterId, linked });
       }
     }
     for (const tab of this.archivedChildren.values()) {
-      if (tab.parentSessionId !== id || !tab.externalSessionId || tab.mode !== from.mode) continue;
+      if (!tab.externalSessionId || !canLinkChild(from, tab)) continue;
+      if (tab.visible && tab.mode !== from.mode) continue;
       const { tabSessionId, title, adapterId, cwd, mode, externalSessionId } = tab;
-      links.push({ tabSessionId, title, adapterId, cwd, mode, externalSessionId });
+      links.push({
+        tabSessionId,
+        title,
+        adapterId,
+        cwd,
+        mode,
+        externalSessionId,
+        ...(tab.model ? { model: tab.model } : {}),
+        ...(tab.effort ? { effort: tab.effort } : {}),
+        ...(tab.profileId ? { profileId: tab.profileId } : {}),
+        ...(!tab.visible ? { hidden: true } : {}),
+      });
     }
     return { offers: this.side.offers(id), notes: this.side.notes(id), links, peerCandidates,
       receipts: peers.peerReceipts, holds: peers.peerHolds };
@@ -294,8 +340,16 @@ export class SessionUx {
     for (const [key, child] of this.archivedChildren) {
       if (key === id || child.parentSessionId === id) this.archivedChildren.delete(key);
     }
-    if (archive && tab?.visible && tab.externalSessionId && tab.parentSessionId &&
-        this.directory.canAccess(tab.parentSessionId, id)) {
+    for (const child of this.tabs.values()) {
+      if (!child.visible && child.parentSessionId === id) {
+        delete child.parentSessionId;
+        delete child.worktreeParentSessionId;
+        this.sync(child);
+      }
+    }
+    if (archive && tab?.externalSessionId && tab.parentSessionId &&
+        canLinkChild(this.tabs.get(tab.parentSessionId), tab) &&
+        (!tab.visible || this.directory.canAccess(tab.parentSessionId, id))) {
       this.archivedChildren.set(id, { ...tab, isRunning: false });
       if (this.archivedChildren.size > 100) this.archivedChildren.delete(this.archivedChildren.keys().next().value!);
     }

@@ -323,6 +323,8 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
         name: String(payload?.name ?? ''),
         description: payload?.description,
         cwd: payload?.cwd,
+        addDirs: payload?.addDirs,
+        mode: payload?.mode,
         routes: payload?.routes,
         agents: payload?.agents,
         body: String(payload?.body ?? ''),

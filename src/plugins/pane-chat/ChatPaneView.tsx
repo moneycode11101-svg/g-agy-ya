@@ -753,12 +753,19 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     const nextCfg = (usePluginConfigStore.getState().configsByPlugin[nextAdapterId] || {}) as {
       defaultModel?: string;
       defaultEffort?: string;
+      defaultMode?: ChatMode;
+      localPermission?: ChatMode;
     };
     const resolved = supportsProfiles(nextAdapterId) ? { model: 'default', effort: 'default' } : resolveConcreteModelSelection({
       models: nextModels,
       preferredModel: nextCfg.defaultModel,
       preferredEffort: nextCfg.defaultEffort,
     });
+    const nextDefaultMode = nextCfg.defaultMode ?? nextCfg.localPermission;
+    const syncedMode =
+      nextAdapterId === 'agent-pi'
+        ? (nextDefaultMode ?? ('auto' as const))
+        : nextDefaultMode;
     updateState({
       adapterId: nextAdapterId,
       ...(isReadonlyOrchestratorModel(state.model) && state.agentProfile === READONLY_ORCHESTRATOR_AGENT_PROFILE
@@ -766,7 +773,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
         : {}),
       profileId: cfg.defaultProfiles?.[nextAdapterId],
       piHarness: nextAdapterId === 'agent-pi' ? 'efficiency' : undefined,
-      ...(nextAdapterId === 'agent-pi' && { mode: 'auto' as const }),
+      ...(syncedMode ? { mode: syncedMode } : {}),
       model: resolved.model,
       effort: resolved.effort,
       externalSessionId: null,

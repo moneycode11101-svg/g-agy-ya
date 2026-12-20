@@ -163,6 +163,8 @@ export const WorkflowSidebarPanel: React.FC = () => {
         name: rule.name,
         description: rule.description,
         cwd: rule.cwd,
+        addDirs: rule.addDirs,
+        mode: rule.mode,
         body: rule.body,
         routes: rule.routes,
         agents: rule.agents,
@@ -201,6 +203,8 @@ export const WorkflowSidebarPanel: React.FC = () => {
       const existing = workflows.find((wf) => wf.id === rule.id);
       await saveRuleFile({
         ...rule,
+        addDirs: rule.addDirs ?? existing?.addDirs,
+        mode: rule.mode ?? existing?.mode,
         routes: rule.routes ?? existing?.routes,
         agents: rule.agents ?? existing?.agents,
       });

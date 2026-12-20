@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { readCodexAuthMeta } from '../agent-codex/quota';
 import { sessionProfile, type ChatProfile } from '../../../src/shared/chatProfiles';
 import crypto from 'node:crypto';
@@ -1852,6 +1853,17 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       explicitEffort: input.effort,
     });
 
+    const activeWorkflowId = this.sessionWorkflows.get(caller.tabSessionId);
+    const activeWorkflow = activeWorkflowId ? readWorkflowFile(activeWorkflowId) : null;
+    const workflowAddDirs = (activeWorkflow?.addDirs ?? []).filter((dir) => {
+      try {
+        return path.isAbsolute(dir) && fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory();
+      } catch {
+        return false;
+      }
+    });
+    const mergedAddDirs = Array.from(new Set([...(input.addDirs ?? []), ...workflowAddDirs]));
+
     const task: MutableTaskState = {
       sideSession: internalRouting?.sideSession === true,
       taskId,
@@ -1867,7 +1879,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       moonshotBoost: callerOrch.moonshotBoost,
       childSessionId,
       cwd,
-      addDirs: input.addDirs ? [...input.addDirs] : undefined,
+      addDirs: mergedAddDirs.length > 0 ? mergedAddDirs : undefined,
       depth: caller.depth + 1,
       maxDepth,
       pinDirect: Boolean(input.pinDirect),
@@ -2178,6 +2190,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     });
     this.ux.register({
       tabSessionId, adapterId, mode, cwd, parentSessionId, title, status: task.status,
+      model, effort, profileId: task.profileId ?? undefined,
       isRunning: true, visible: task.sideSession,
       worktreeParentSessionId: task.sideSession && parent?.cwd !== cwd ? parentSessionId : undefined,
     });
@@ -2538,6 +2551,22 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       if (ctx) this.sessionContext.set(task.childSessionId, {
         ...ctx, profileId: task.profileId ?? undefined, agentProfile: task.agentProfile,
       });
+      if (task.profileId) {
+        this.ux.register({
+          tabSessionId: task.childSessionId,
+          adapterId: task.adapterId,
+          mode: task.mode,
+          cwd: task.cwd,
+          model: task.model,
+          effort: task.effort,
+          profileId: task.profileId,
+          parentSessionId: task.parentSessionId,
+          title: task.title,
+          status: task.status,
+          isRunning: true,
+          visible: task.sideSession,
+        });
+      }
       const sendRes = await adapter.sendPrompt({
         profileId: task.profileId ?? undefined,
         agentProfile: task.agentProfile,

@@ -1,4 +1,5 @@
 import type { AgentAdapterId } from '../../shared/agentProtocol';
+import type { ChatMode } from '../../shared/types';
 import { READONLY_ORCHESTRATOR_MODELS } from '../agent-agy/readonlyOrchestrator';
 import { PI_MODELS } from '../agent-pi/models';
 import type { OrchestratorRole } from '../agent-orchestrator/types';
@@ -17,6 +18,8 @@ export interface WorkflowRuleItem {
   readonly name: string;
   readonly description: string;
   readonly cwd?: string;
+  readonly addDirs?: readonly string[];
+  readonly mode?: ChatMode;
   readonly routes?: Readonly<Partial<Record<RouteSlotId, RouteSlotConfig>>>;
   readonly agents?: Readonly<Record<string, RouteSlotConfig>>;
   readonly body: string;

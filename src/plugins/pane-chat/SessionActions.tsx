@@ -10,8 +10,18 @@ import {
   type OrchestratorTaskRecord,
 } from '../agent-orchestrator/types';
 import { EMPTY_UX, type SessionBridge, type SessionUx } from './sessionUx';
+import { useChatSessionStore } from './chatStore';
 import { SideSessionOfferCard } from './SideSessionOfferCard';
 import { PeerMessageBanner } from './PeerMessageBanner';
+
+function labelPermissionOption(opt: { optionId: string; name: string; kind?: string }): string {
+  const k = (opt.kind || opt.optionId || '').toLowerCase();
+  if (k.includes('allow_session') || k === 'session') return '세션 허용';
+  if (k.includes('allow_always') || opt.name.toLowerCase().includes('always')) return '항상 허용';
+  if (k.includes('allow_once') || k === 'once' || k === 'allow' || opt.name.toLowerCase() === 'allow') return '허용';
+  if (k.includes('reject') || k.includes('deny')) return '거부';
+  return opt.name;
+}
 
 const ROLE_LABELS: Record<string, string> = {
   planner: '기획',
@@ -47,6 +57,8 @@ export function SessionActions({ ctx, sessionId, adapter, available, jump }: {
   const [error, setError] = useState('');
   const [nowTick, setNowTick] = useState(() => Date.now());
   const generation = useRef(0);
+  const permissionPrompts = useChatSessionStore((s) => s.permissionPrompts);
+  const respondPermission = useChatSessionStore((s) => s.respondPermission);
   const inventory = useLayoutStore(s => Object.values(s.groups).flatMap(group =>
     group.tabs.filter(t => t.paneType === 'chat').map(t => [t.state?.sessionId, t.state?.mode, t.state?.cwd].join(':'))
   ).sort().join('|'));
@@ -121,7 +133,7 @@ export function SessionActions({ ctx, sessionId, adapter, available, jump }: {
     .filter(t => isLiveStatus(t.status))
     .sort((a, b) => (a.status === 'awaiting_user' ? -1 : b.status === 'awaiting_user' ? 1 : b.createdAtMs - a.createdAtMs));
   const recentSettledNotes = ux.notes.slice().reverse();
-  const extraLinks = ux.links.filter(l => !liveTasks.some(t => t.childSessionId === l.tabSessionId));
+  const extraLinks = ux.links.filter(l => !l.hidden && !liveTasks.some(t => t.childSessionId === l.tabSessionId));
 
   if (
     !error &&
@@ -154,38 +166,72 @@ export function SessionActions({ ctx, sessionId, adapter, available, jump }: {
                 ? `실행 중 · ${fmtElapsedSec(task.startedAtMs, task.createdAtMs, nowTick)}`
                 : '대기 중';
             const dotColor = awaiting ? 'var(--warn)' : running ? 'var(--accent)' : 'var(--muted)';
+            const perm = awaiting ? permissionPrompts[task.childSessionId] : undefined;
             return (
               <div
                 key={task.taskId}
-                className="flex items-center gap-2 px-3 py-1.5 text-[11.5px] min-w-0"
+                className="px-3 py-1.5 text-[11.5px] min-w-0"
                 style={awaiting ? { background: 'color-mix(in srgb, var(--warn) 8%, var(--card))' } : undefined}
               >
-                <span
-                  className={`size-1.5 rounded-full shrink-0 ${running || awaiting ? 'motion-safe:animate-pulse' : ''}`}
-                  style={{ background: dotColor }}
-                />
-                <ProviderIcon adapterId={task.adapterId} size={12.5} tone="brand" className="shrink-0" />
-                <span className="font-medium text-[var(--fg)] truncate min-w-0">{titleText}</span>
-                <span className="text-[var(--border-strong)] shrink-0">·</span>
-                <span
-                  className={`shrink-0 num ${awaiting ? 'font-semibold px-1.5 py-px rounded-md text-[10.5px]' : 'text-[var(--muted)]'}`}
-                  style={
-                    awaiting
-                      ? { background: 'color-mix(in srgb, var(--warn) 16%, transparent)', color: 'var(--warn)' }
-                      : undefined
-                  }
-                >
-                  {statusText}
-                </span>
-                <button
-                  type="button"
-                  onMouseDown={e => e.preventDefault()}
-                  onClick={() => jump(task.childSessionId)}
-                  className="ml-auto inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--surface)] cursor-pointer shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40"
-                >
-                  <span>열기</span>
-                  <ArrowUpRight size={11} />
-                </button>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={`size-1.5 rounded-full shrink-0 ${running || awaiting ? 'motion-safe:animate-pulse' : ''}`}
+                    style={{ background: dotColor }}
+                  />
+                  <ProviderIcon adapterId={task.adapterId} size={12.5} tone="brand" className="shrink-0" />
+                  <span className="font-medium text-[var(--fg)] truncate min-w-0">{titleText}</span>
+                  <span className="text-[var(--border-strong)] shrink-0">·</span>
+                  <span
+                    className={`shrink-0 num ${awaiting ? 'font-semibold px-1.5 py-px rounded-md text-[10.5px]' : 'text-[var(--muted)]'}`}
+                    style={
+                      awaiting
+                        ? { background: 'color-mix(in srgb, var(--warn) 16%, transparent)', color: 'var(--warn)' }
+                        : undefined
+                    }
+                  >
+                    {statusText}
+                  </span>
+                  <button
+                    type="button"
+                    onMouseDown={e => e.preventDefault()}
+                    onClick={() => jump(task.childSessionId)}
+                    className="ml-auto inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--surface)] cursor-pointer shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40"
+                  >
+                    <span>열기</span>
+                    <ArrowUpRight size={11} />
+                  </button>
+                </div>
+                {perm && (
+                  <div className="mt-1.5 pt-1.5 border-t border-[var(--border)] flex items-center gap-2 flex-wrap">
+                    <span className="text-[11px] text-[var(--fg-soft)] font-mono truncate max-w-[360px]" title={perm.argsSummary || perm.title}>
+                      {perm.toolName}{perm.argsSummary ? `: ${perm.argsSummary}` : ''}
+                    </span>
+                    <div className="ml-auto flex items-center gap-1 shrink-0">
+                      {perm.options.map((opt, idx) => {
+                        const isReject = (opt.kind || opt.optionId).toLowerCase().includes('reject') || (opt.kind || opt.optionId).toLowerCase().includes('deny');
+                        const isPrimary = idx === 0 && !isReject;
+                        return (
+                          <button
+                            key={opt.optionId}
+                            type="button"
+                            onMouseDown={e => e.preventDefault()}
+                            onClick={() => void respondPermission(task.childSessionId, perm.requestId, opt.optionId, task.adapterId)}
+                            className="px-2 py-0.5 rounded-md text-[10.5px] font-medium cursor-pointer transition-opacity hover:opacity-90"
+                            style={
+                              isPrimary
+                                ? { background: 'var(--accent)', color: '#fff' }
+                                : isReject
+                                  ? { background: 'color-mix(in srgb, var(--danger) 12%, var(--surface))', color: 'var(--danger)' }
+                                  : { background: 'var(--surface)', color: 'var(--fg-soft)' }
+                            }
+                          >
+                            {labelPermissionOption(opt)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })}

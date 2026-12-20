@@ -13,22 +13,33 @@ export function workflowTabPatch(
   const patch: Partial<ChatTabState> = { workflowId: wf.id === 'default' ? undefined : wf.id };
   if (!emptyChat) return patch;
   if (wf.cwd) patch.cwd = wf.cwd;
+  patch.addDirs = wf.addDirs?.length ? [...wf.addDirs] : undefined;
   const lead = wf.routes?.lead?.models[0];
-  if (!lead) return patch;
-  const adapterCfg = usePluginConfigStore.getState().configsByPlugin[lead.adapterId];
-  const rawMode = adapterCfg?.defaultMode ?? adapterCfg?.localPermission;
-  const nextMode =
+  const configs = usePluginConfigStore.getState().configsByPlugin;
+  const restoreDefault = !lead && wf.id === 'default' && state.model.startsWith('agy-readonly-orchestrator-');
+  const defaultAdapter = configs['pane-chat']?.defaultAdapter;
+  const adapterId = lead?.adapterId ?? (restoreDefault && typeof defaultAdapter === 'string' && defaultAdapter
+    ? defaultAdapter : state.adapterId);
+  const adapterCfg = configs[adapterId];
+  const rawMode = wf.mode ?? adapterCfg?.defaultMode ?? adapterCfg?.localPermission;
+  patch.mode =
     rawMode === 'turbo' ||
     rawMode === 'auto' ||
     rawMode === 'accept-edits' ||
     rawMode === 'plan' ||
     rawMode === 'strict'
       ? rawMode
-      : undefined;
+      : 'auto';
+  if (restoreDefault) {
+    const model = adapterCfg?.defaultModel;
+    const defaultModel = typeof model === 'string' && model && !model.startsWith('agy-readonly-orchestrator-')
+      ? model : 'default';
+    return { ...patch, adapterId, ...resolveModelSwitch(state, defaultModel).patch, agentProfile: undefined };
+  }
+  if (!lead) return patch;
   return {
     ...patch,
     adapterId: lead.adapterId,
-    ...(nextMode ? { mode: nextMode } : {}),
     ...resolveModelSwitch(state, lead.model).patch,
   };
 }

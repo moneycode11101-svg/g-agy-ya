@@ -100,11 +100,13 @@ function getDefaultCwd(ctx: DeskClientContext<PaneChatConfig>): string {
 function getAdapterDefaults(adapterId: string): {
   defaultModel?: string;
   defaultEffort?: string;
+  defaultMode?: ChatMode;
   localPermission?: ChatMode;
 } {
   return (usePluginConfigStore.getState().configsByPlugin[adapterId] || {}) as {
     defaultModel?: string;
     defaultEffort?: string;
+    defaultMode?: ChatMode;
     localPermission?: ChatMode;
   };
 }
@@ -135,7 +137,7 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
   const adapterId = typeof raw.adapterId === 'string' && raw.adapterId ? raw.adapterId :
     (!restoring && config.defaultAdapter) || BUILTIN_PLUGIN_IDS.AGENT_AGY;
   const adapterCfg = getAdapterDefaults(adapterId);
-  const modeRaw = (raw.mode as ChatMode | undefined) || adapterCfg.localPermission || 'auto';
+  const modeRaw = (raw.mode as ChatMode | undefined) || adapterCfg.defaultMode || adapterCfg.localPermission || 'auto';
   const validModes: readonly ChatMode[] = ['turbo', 'auto', 'accept-edits', 'plan', 'strict'];
   const mode: ChatMode = validModes.includes(modeRaw) ? modeRaw : 'auto';
   const externalSessionId =
@@ -204,6 +206,8 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
 
   return {
     sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : uid('sess'),
+    ...(raw.delegatedObserver === true || (typeof raw.sessionId === 'string' && raw.sessionId.startsWith('orch-child-'))
+      ? { delegatedObserver: true } : {}),
     adapterId,
     ...(supportsProfiles(adapterId) && { profileId }),
     externalSessionId,
@@ -454,6 +458,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         return null;
       },
       beforeClose: async (tab) => {
+        if (tab.state?.delegatedObserver === true) return true;
         const sid = tab.state?.sessionId;
         if (!sid) return true;
         const isBusy = Boolean(useChatSessionStore.getState().runningSessions[sid]);
@@ -465,13 +470,15 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
       onTabDispose: async (tab) => {
         const sid = tab.state?.sessionId;
         if (!sid) return;
-        chatDrafts.delete(sid);
         const adapterId = tab.state?.adapterId || 'agent-agy';
         try {
           await ctx.rpc.invoke(agentRpc(adapterId, 'sessions.unwatch'), { tabSessionId: sid });
         } catch {
           // A failed watcher cleanup must not prevent process termination.
         }
+        // The orchestrator owns the worker and any pending approvals.
+        if (tab.state?.delegatedObserver === true) return;
+        chatDrafts.delete(sid);
         try {
           await ctx.rpc.invoke(agentRpc(adapterId, 'sessions.close'), { tabSessionId: sid }).catch(async () => {
             await ctx.rpc.invoke(agentRpc(adapterId, 'prompt.cancel'), { tabSessionId: sid });

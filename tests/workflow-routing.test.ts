@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { AgentAdapterHostService } from '../src/shared/agentProtocol';
 import { saveWorkflowFile } from '../electron/plugins/agent-orchestrator/workflowFiles';
 import assert from 'node:assert/strict';
-import { it } from 'node:test';
+import { it, type TestContext } from 'node:test';
 import { QuotaCooldownStore } from '../electron/plugins/agent-orchestrator/cooldownStore';
 import { QuotaRouter } from '../electron/plugins/agent-orchestrator/quotaRouter';
 import {
@@ -86,7 +86,7 @@ it('shows AGY call_mcp_tool examples in both lead prompts', () => {
   }
 });
 
-it('isolates default and named workflow routing and injected agent metadata', async (t) => {
+function useWorkflowRoot(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-routing-'));
   const previous = process.env.AGY_GEMINI_DIR;
   process.env.AGY_GEMINI_DIR = root;
@@ -95,6 +95,11 @@ it('isolates default and named workflow routing and injected agent metadata', as
     else process.env.AGY_GEMINI_DIR = previous;
     fs.rmSync(root, { recursive: true, force: true });
   });
+  return root;
+}
+
+it('isolates default and named workflow routing and injected agent metadata', async (t) => {
+  const root = useWorkflowRoot(t);
   for (const [index, id] of ['default', 'd4-baal'].entries()) {
     assert.ok(saveWorkflowFile({
       id, name: id, body: 'Instructions',
@@ -137,4 +142,115 @@ it('isolates default and named workflow routing and injected agent metadata', as
   }
   assert.deepEqual(decisions, ['agent-pi', 'agent-claude', 'agent-claude', 'agent-pi']);
   assert.deepEqual(service.getEffectiveConfigForSession('unbound').workflowHub?.agents, [globalAgent]);
+});
+
+it('keeps hidden Pi worker links private to their parent before and after archival', (t) => {
+  const service = new OrchestratorCoreService({
+    getConfig: () => DEFAULT_ORCHESTRATOR_CONFIG,
+    adapters: { getAdapters: () => [], getAdapter: () => undefined },
+    stdioBridgePath: 'unused',
+  });
+  t.after(() => service.dispose());
+  const { ux } = service;
+  const tab = { cwd: os.tmpdir(), mode: 'auto' as const, adapterId: 'agent-pi' as const };
+  ux.register({ ...tab, tabSessionId: 'parent' });
+  ux.register({ ...tab, tabSessionId: 'stranger' });
+  ux.register({
+    ...tab, tabSessionId: 'child', parentSessionId: 'parent', visible: false,
+    model: 'gpt-6.3-astra', effort: 'high', profileId: 'prof-1', externalSessionId: 'external-1',
+  });
+
+  function assertPrivateLink() {
+    const parent = ux.snapshot('parent');
+    const child = parent.links.find(link => link.tabSessionId === 'child');
+    assert.ok(child);
+    assert.equal(child.adapterId, 'agent-pi');
+    assert.equal(child.hidden, true);
+    assert.equal(child.model, 'gpt-6.3-astra');
+    assert.equal(child.effort, 'high');
+    assert.equal(child.profileId, 'prof-1');
+    assert.equal(child.externalSessionId, 'external-1');
+    assert.ok(!parent.peerCandidates.some(peer => peer.tabSessionId === 'child'));
+    assert.ok(!ux.snapshot('stranger').links.some(link => link.tabSessionId === 'child'));
+  }
+  assertPrivateLink();
+  ux.close('child', true);
+  assertPrivateLink();
+});
+
+it('merges only existing workflow directories into the delegated worker prompt', { timeout: 5000 }, async (t) => {
+  const root = useWorkflowRoot(t);
+  const reference = path.join(root, 'reference');
+  const explicit = path.join(root, 'explicit');
+  fs.mkdirSync(reference);
+  fs.mkdirSync(explicit);
+  assert.ok(saveWorkflowFile({
+    id: 'with-dirs', name: 'With dirs', body: 'Instructions',
+    addDirs: [reference, path.join(root, 'missing')],
+    agents: { worker: { enabled: true, models: [models[0]] } },
+  }).ok);
+
+  let captureDirs!: (dirs: readonly string[] | undefined) => void;
+  const sent = new Promise<readonly string[] | undefined>(resolve => { captureDirs = resolve; });
+  const adapter = {
+    id: 'agent-pi',
+    listModels: async () => [{ value: models[0].model, label: models[0].model }],
+    sendPrompt: async ({ addDirs }: Parameters<AgentAdapterHostService['sendPrompt']>[0]) => {
+      captureDirs(addDirs);
+      return { ok: true };
+    },
+    closeSession: async () => {},
+  } as unknown as AgentAdapterHostService;
+  const service = new OrchestratorCoreService({
+    getConfig: () => ({ ...DEFAULT_ORCHESTRATOR_CONFIG, workflowHub: { agents: [worker] } }),
+    adapters: { getAdapters: () => [adapter], getAdapter: id => id === adapter.id ? adapter : undefined },
+    stdioBridgePath: 'unused',
+  });
+  t.after(() => service.dispose());
+  t.mock.getter(service['mcpServer'], 'isListening', () => true);
+  t.mock.getter(service['mcpServer'], 'endpointUrl', () => 'http://127.0.0.1:1234/mcp');
+  service.setSessionWorkflow('parent', 'with-dirs');
+  await service.delegateFromHost(
+    { tabSessionId: 'parent', cwd: root, mode: 'auto', adapterId: 'agent-agy' },
+    { role: 'coder', prompt: 'Read references', waitMode: 'async', addDirs: [explicit] },
+  );
+  assert.deepEqual(await sent, [explicit, reference]);
+});
+
+it('bounds hidden links by parent mode, directory and session lifetime', (t) => {
+  const service = new OrchestratorCoreService({
+    getConfig: () => DEFAULT_ORCHESTRATOR_CONFIG,
+    adapters: { getAdapters: () => [], getAdapter: () => undefined },
+    stdioBridgePath: 'unused',
+  });
+  t.after(() => service.dispose());
+  const { ux } = service;
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-parent-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const parent = { cwd, mode: 'auto' as const, adapterId: 'agent-pi' as const, tabSessionId: 'parent' };
+  const child = { ...parent, parentSessionId: 'parent', visible: false, externalSessionId: 'external' };
+  const links = () => ux.snapshot('parent').links.map(link => link.tabSessionId);
+  ux.register(parent);
+  ux.register({ ...child, tabSessionId: 'outside', cwd: path.dirname(cwd) });
+  ux.register({ ...child, tabSessionId: 'higher', mode: 'turbo' });
+  assert.deepEqual(links(), []);
+  ux.close('outside');
+  ux.close('higher');
+  assert.deepEqual(links(), []);
+  const sub = path.join(cwd, 'sub');
+  fs.mkdirSync(sub);
+  ux.register({ ...child, tabSessionId: 'live', cwd: sub });
+  ux.register({ ...child, tabSessionId: 'saved' });
+  ux.close('saved');
+  assert.deepEqual(links(), ['live', 'saved']);
+  ux.register({ ...parent, mode: 'strict' });
+  assert.deepEqual(links(), []);
+  ux.register(parent);
+  assert.deepEqual(links(), []);
+  ux.register({ ...child, tabSessionId: 'next' });
+  assert.deepEqual(links(), ['next']);
+  ux.close('parent');
+  ux.register(parent);
+  ux.close('next');
+  assert.deepEqual(links(), []);
 });

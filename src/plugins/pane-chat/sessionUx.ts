@@ -31,6 +31,8 @@ export type SessionLink = {
   externalSessionId?: string | null;
   model?: string;
   effort?: string;
+  profileId?: string;
+  hidden?: boolean;
 };
 export type SideStarted = Omit<SessionLink, 'tabSessionId'> & {
   parentSessionId: string;

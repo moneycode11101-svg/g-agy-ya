@@ -8,7 +8,7 @@ function chatTab(id: string) {
 }
 
 function openSessionTab(groupId: string, link: SessionLink): boolean {
-  const { tabSessionId, title, adapterId, cwd, externalSessionId, mode, model, effort } = link;
+  const { tabSessionId, title, adapterId, cwd, externalSessionId, mode, model, effort, profileId } = link;
   const layout = useLayoutStore.getState();
   const existing = chatTab(tabSessionId);
   if (existing) {
@@ -17,10 +17,12 @@ function openSessionTab(groupId: string, link: SessionLink): boolean {
     return true;
   }
   if (!layout.groups[groupId] || !tabLinkId('#tab_' + tabSessionId) || !cwd ||
-      !['agent-agy', 'agent-claude', 'agent-codex'].includes(adapterId)) return false;
+      !['agent-agy', 'agent-claude', 'agent-codex', 'agent-pi'].includes(adapterId)) return false;
   return Boolean(layout.splitGroup(groupId, 'h', 'chat', {
     sessionId: tabSessionId, title, adapterId, cwd, externalSessionId, mode: mode ?? 'strict',
-    model, effort, source: externalSessionId ? 'cli' : 'app', inheritCwd: false,
+    model, effort, ...(profileId ? { profileId } : {}),
+    ...(link.hidden === true || tabSessionId.startsWith('orch-child-') ? { delegatedObserver: true } : {}),
+    source: externalSessionId ? 'cli' : 'app', inheritCwd: false,
   }));
 }
 

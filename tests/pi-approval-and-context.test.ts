@@ -34,6 +34,13 @@ test('critical bash overrides turbo and exec grants', () => {
   assert.equal(bash('npm test', 'auto', 'bash\0write').action, 'ask');
   assert.equal(bash('npm test', 'auto', 'bash\0exec').action, 'allow');
   assert.equal(bash('npm test', 'turbo').action, 'allow');
+  assert.equal(bash('rg foo src 2>/dev/null', 'turbo').action, 'allow');
+  assert.equal(bash('command -v ffmpeg >/dev/null 2>&1', 'turbo').action, 'allow');
+  for (const device of ['/dev/null/../disk0', '/dev/null/foo', '/dev/null2']) {
+    const result = bash('echo test >' + device, 'turbo');
+    assert.equal(result.action, 'ask', device);
+    assert.equal(result.override, true, device);
+  }
   assert.match(applyPatchShellInput(' apply_patch <<EOF'), /use the edit tool/);
   for (const cmd of ['env A=b sudo -u user timeout 2 nice -n 4 nohup command sh -c hi',
     'node --import=foo', 'python3 -c hi', 'find . -exec sh', 'git rebase -x foo', 'tar --to-command=foo',

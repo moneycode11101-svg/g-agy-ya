@@ -101,6 +101,7 @@ export interface QueuedPromptItem {
 }
 
 export interface ChatTabState extends Record<string, unknown> {
+  delegatedObserver?: boolean;
   contextOpen?: boolean;
   profileId?: string;
   sessionId: string;
@@ -251,7 +252,12 @@ export interface ChatSessionStoreState {
   startCliLogin: (tabSessionId: string, methodId?: string) => Promise<{ ok: boolean; error?: string }>;
   cancelCliLogin: (tabSessionId: string) => Promise<void>;
   dismissAuthPrompt: (tabSessionId: string) => void;
-  respondPermission: (tabSessionId: string, requestId: string, optionId: string | null) => Promise<void>;
+  respondPermission: (
+    tabSessionId: string,
+    requestId: string,
+    optionId: string | null,
+    adapterIdOverride?: string
+  ) => Promise<void>;
   respondQuestion: (
     tabSessionId: string,
     requestId: string,
@@ -1213,10 +1219,10 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     });
   },
 
-  respondPermission: async (tabSessionId, requestId, optionId) => {
+  respondPermission: async (tabSessionId, requestId, optionId, adapterIdOverride) => {
     const cbs = get().callbacks;
     if (!cbs) return;
-    const adapterId = resolveAdapterForSession(cbs, tabSessionId);
+    const adapterId = adapterIdOverride || resolveAdapterForSession(cbs, tabSessionId);
     set((prev) => {
       const next = { ...prev.permissionPrompts };
       if (next[tabSessionId]?.requestId === requestId) {

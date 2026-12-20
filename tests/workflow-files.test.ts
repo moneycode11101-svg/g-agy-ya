@@ -98,3 +98,42 @@ Instructions`, 'preset');
   assert.deepEqual(loaded?.routes, { lead: rule.routes?.lead, web_search: rule.routes?.web_search });
   assert.match(serializeWorkflowMarkdown(rule), /custom-agent: off: agent-claude\/opus/);
 });
+
+it('round-trips mode and addDirs frontmatter without treating them as agent slots', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-wf-dirs-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const rule = parseWorkflowMarkdown(`---
+name: D4 Loop
+cwd: /tmp/work
+addDirs: /tmp/ref-a, /tmp/ref-b
+mode: turbo
+lead: agent-agy/agy-readonly-orchestrator-neon-high
+worker: agent-pi/gpt-6.3-astra
+---
+Run loop`, 'd4-loop');
+  assert.ok(rule);
+  assert.equal(rule.mode, 'turbo');
+  assert.deepEqual(rule.addDirs, ['/tmp/ref-a', '/tmp/ref-b']);
+  assert.equal(rule.agents?.mode, undefined);
+  assert.equal(rule.agents?.adddirs, undefined);
+  assert.ok(saveWorkflowFile(rule, tmp).ok);
+  const loaded = readWorkflowFile('d4-loop', tmp);
+  assert.equal(loaded?.mode, 'turbo');
+  assert.deepEqual(loaded?.addDirs, ['/tmp/ref-a', '/tmp/ref-b']);
+});
+
+it('preserves quoted commas in legacy addDirs and saves a JSON array', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-wf-commas-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const parse = (dirs: string) => parseWorkflowMarkdown(`---\nname: Commas\naddDirs: ${dirs}\n---\nRun`, 'commas');
+  const dirs = ['/tmp/project,archive', '/tmp/ref b'];
+  const rule = parse('"/tmp/project,archive", "/tmp/ref b"');
+  assert.ok(rule);
+  assert.deepEqual(rule.addDirs, dirs);
+  assert.ok(saveWorkflowFile(rule, tmp).ok);
+  assert.ok(fs.readFileSync(path.join(tmp, 'commas.md'), 'utf8').includes('addDirs: ' + JSON.stringify(dirs)));
+  assert.deepEqual(readWorkflowFile('commas', tmp)?.addDirs, dirs);
+  for (const invalid of ['/tmp/a, "/tmp/b', '"/tmp/a"oops, /tmp/b', '["/tmp/a", 1]', '["/tmp/a",']) {
+    assert.equal(parse(invalid)?.addDirs, undefined, invalid);
+  }
+});
