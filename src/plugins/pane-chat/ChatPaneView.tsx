@@ -9,11 +9,13 @@ import { PI_MODELS } from '../agent-pi/manifest';
 import { FALLBACK_CODEX_MODELS } from '../agent-codex/types';
 import { ChatIdentity } from './ChatIdentity';
 import { PiUsageDialog } from './PiUsageDialog';
+import { ProviderIcon } from '../../components/ProviderIcon';
 import {
   AlertTriangle,
   ArrowRight,
   ArrowUp,
   AtSign,
+  Check,
   ChevronDown,
   ChevronUp,
   Columns2,
@@ -304,6 +306,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const [adminPolicy, setAdminPolicy] = useState<AdminPolicySnapshot | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [usageSession, setUsageSession] = useState<string>();
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [dragOverlayKind, setDragOverlayKind] = useState<'file' | 'link' | 'conversation' | null>(null);
@@ -323,7 +326,9 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const referencePick = useRef<symbol | null>(null);
   React.useLayoutEffect(() => () => { referencePick.current = null; },
     [sessionId, adapterId, profileId, externalSessionId, state.cwd, isRunning]);
+  const modelBtnRef = useRef<HTMLButtonElement | null>(null);
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
+  const scrollFadeTimerRef = useRef<number | null>(null);
   const dragDepthRef = useRef(0);
   const isComposingRef = useRef(false);
   const compositionDataRef = useRef('');
@@ -470,8 +475,9 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   }, [input]);
 
   useEffect(() => {
-    if (!plusMenuOpen) return;
+    if (!modeMenuOpen && !plusMenuOpen) return;
     const onClick = () => {
+      setModeMenuOpen(false);
       setPlusMenuOpen(false);
     };
     const escape = (e: KeyboardEvent) => {
@@ -483,7 +489,13 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       window.removeEventListener('click', onClick);
       window.removeEventListener('keydown', escape);
     };
-  }, [plusMenuOpen]);
+  }, [modeMenuOpen, plusMenuOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollFadeTimerRef.current !== null) window.clearTimeout(scrollFadeTimerRef.current);
+    };
+  }, []);
 
   const lastSyncAt = useRef(0);
   const lastTrigger = useRef(0);
@@ -1476,11 +1488,17 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
         ref={scrollRef}
         onScroll={({ currentTarget: el }) => {
           nearBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+          el.classList.add('is-scrolling');
+          if (scrollFadeTimerRef.current !== null) window.clearTimeout(scrollFadeTimerRef.current);
+          scrollFadeTimerRef.current = window.setTimeout(() => {
+            el.classList.remove('is-scrolling');
+            scrollFadeTimerRef.current = null;
+          }, 700);
         }}
         onClick={handleMarkdownClick}
         className="chat-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden scroll-thin"
       >
-        <div className={`${colMaxWidthClass} mx-auto w-full px-7 sm:px-10 py-6 space-y-6 min-w-0`}>
+        <div className={`${colMaxWidthClass} mx-auto w-full px-7 sm:px-10 pt-8 pb-6 space-y-6 min-w-0`}>
           {!adapterAvailable && (
             <div
               className="rounded-2xl border px-4 py-3 flex items-center justify-between gap-3 text-xs"
@@ -1589,7 +1607,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       </div>
 
       {/* 하단 플로팅 영역: 배너 + 동적 위젯 슬롯(chat:above-composer) + 대기 중인 메시지 카드 + 컴포저 */}
-      <div className="shrink-0 w-full">
+      <div className="shrink-0 w-full chat-composer-gutter">
         <div className={`${colMaxWidthClass} mx-auto w-full px-7 sm:px-10 pt-2 pb-5 space-y-2`}>
           {pendingSwitch && (
             <div
@@ -2106,18 +2124,26 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
             }} />}
 
           <div
-            className="rounded-[24px] border border-[var(--border-strong)] transition-colors focus-within:border-[color-mix(in_srgb,var(--fg)_24%,var(--border-strong))]"
+            className="rounded-[20px] border border-[var(--border-strong)] transition-colors focus-within:border-[color-mix(in_srgb,var(--fg)_22%,var(--border-strong))]"
             style={{
               background: 'var(--card)',
               borderColor: dragOverlayKind ? 'var(--accent)' : undefined,
               boxShadow: dragOverlayKind
-                ? '0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent)'
-                : undefined,
+                ? '0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent), var(--shadow-composer)'
+                : 'var(--shadow-composer)',
             }}
           >
+            <SlotOutlet
+              slotId="pane.widget"
+              targetPaneType="chat"
+              anchor={PANE_WIDGET_ANCHORS.CHAT_COMPOSER_STATUS}
+              groupId={groupId}
+              tab={tab}
+              compactError
+            />
             <form
               onSubmit={(e) => void handleSubmit(e)}
-              className="relative"
+              className="relative px-3.5 @[440px]:px-4 pt-2.5 pb-2"
             >
             {/* `@` 워크스페이스 파일·폴더 멘션 자동완성 팝오버 */}
             {mentionMenuOpen && (
@@ -2224,7 +2250,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
               </div>
             )}
 
-            <div className="px-3 pt-2 empty:hidden">
+            <div className="empty:hidden pb-1.5">
               <ComposerAttachmentStrip
                 attachedFiles={attachedImages}
                 addDirs={undefined}
@@ -2239,355 +2265,420 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                 onOpenLink={(url) => void openExternalSafe(url)}
               />
             </div>
-            <div className="flex min-h-[44px] items-end gap-2 px-3 py-2 rounded-[24px]">
-              <div className="relative shrink-0">
-                <button
-                  ref={plusBtnRef}
-                  aria-expanded={plusMenuOpen}
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setModelMenuOpen(false);
-                    setPlusMenuOpen((v) => !v);
-                  }}
-                  className="grid size-7 place-items-center rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors shrink-0"
-                  style={{ color: 'var(--muted)' }}
-                  title={`컨텍스트 및 세션 설정${state.addDirs?.length ? ' · 참조 폴더 ' + state.addDirs.length : ''}${readonlyModel ? ' · 읽기전용' : ''}`}
-                  aria-label="컨텍스트 추가"
-                >
-                  <Plus size={18} />
-                  {(readonlyModel || !!state.addDirs?.length) && (
-                    <span className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-[var(--accent)]" />
-                  )}
-                </button>
 
-                {plusMenuOpen && (
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="absolute bottom-full left-0 mb-2 w-72 max-w-[calc(100cqw-2.5rem)] max-h-[55vh] overflow-y-auto scroll-thin rounded-2xl border p-1.5 z-50 space-y-0.5"
-                    style={{
-                      maxHeight: starting ? '36vh' : undefined,
-                      background: 'var(--card)',
-                      borderColor: 'var(--border)',
-                      boxShadow: 'var(--shadow-popover)',
-                    }}
-                  >
-                    <div className="px-2.5 py-1 text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
-                      컨텍스트 추가
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handlePickFiles()}
-                      className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
-                      style={{ color: 'var(--fg)' }}
-                    >
-                      <Paperclip size={15} style={{ color: 'var(--muted)' }} />
-                      <span>파일 첨부</span>
-                    </button>
-                    {pi && !externalSessionId && !isRunning && !messages.length && (
-                      <button type="button" onClick={() => void handlePickReference()}
-                        title="TXT, MD, CSV, TSV · 첫 메시지에 직접 넣기 · 최대 32 KiB"
-                        className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
-                        style={{ color: 'var(--fg)' }}>
-                        <FileText size={15} style={{ color: 'var(--muted)' }} />
-                        <span>참고자료 본문 넣기</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      title={workspaceChipTitle}
-                      onClick={() => void handlePickCwd()}
-                      className="w-full text-left px-2.5 py-1.5 rounded-xl text-[12.5px] cursor-pointer hover:bg-[var(--surface)] flex items-center justify-between gap-2"
-                      style={{ color: 'var(--fg)' }}
-                    >
-                      <span className="inline-flex items-center gap-2.5">
-                        <FolderOpen size={14} style={{ color: 'var(--muted)' }} />
-                        <span>작업 폴더 변경</span>
-                      </span>
-                      <span className="text-[11px] font-mono truncate max-w-[90px]" style={{ color: 'var(--accent)' }}>
-                        {isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleAddExtraDir()}
-                      className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
-                      style={{ color: 'var(--fg)' }}
-                    >
-                      <Folder size={15} style={{ color: 'var(--muted)' }} />
-                      <span>참조 폴더 추가</span>
-                    </button>
-                    {state.addDirs?.map(dir => (
-                      <div key={dir} className="flex items-center gap-2 pl-9 pr-2 text-xs text-[var(--muted)]">
-                        <span className="flex-1 truncate text-left" title={dir}>{dir}</span>
-                        <button type="button" aria-label={`참조 폴더 삭제: ${dir}`} onClick={() => handleRemoveAddDir(dir)}
-                          className="size-6 rounded-full hover:bg-[var(--surface)] cursor-pointer">×</button>
-                      </div>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={triggerMentionFromMenu}
-                      className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
-                      style={{ color: 'var(--fg)' }}
-                    >
-                      <AtSign size={15} style={{ color: 'var(--muted)' }} />
-                      <span>멘션</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={triggerSlashFromMenu}
-                      className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
-                      style={{ color: 'var(--fg)' }}
-                    >
-                      <SquareSlash size={15} style={{ color: 'var(--muted)' }} />
-                      <span>작업</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={triggerBrowserFromMenu}
-                      className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
-                      style={{ color: 'var(--fg)' }}
-                    >
-                      <Globe size={15} style={{ color: 'var(--muted)' }} />
-                      <span>브라우저</span>
-                    </button>
-                    <div onClick={() => setPlusMenuOpen(false)}>
-                      <SlotOutlet slotId="pane.widget" targetPaneType="chat" anchor={PANE_WIDGET_ANCHORS.CHAT_COMPOSER_TOOLS}
-                        groupId={groupId} tab={tab} compactError />
-                    </div>
-                    <div className="border-t my-1" style={{ borderColor: 'var(--border)' }} />
-                    <div className="px-2.5 py-1 text-[11px] font-semibold text-[var(--muted)]">세션 설정</div>
-                    <div className="relative flex items-center gap-1 min-w-0">
-                      <button
-                        aria-label={`모델 선택 · ${currentModelLabel}${currentEffortSuffix}${harnessSuffix}`}
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setPlusMenuOpen(false);
-                          if (!modelMenuOpen && pi && profileId) accounts.refresh(false);
-                          setModelMenuOpen((prev) => {
-                            const next = !prev;
-                            if (next) {
-                              if (!profileCatalog) void refreshModels(false, adapterId);
-                              if (currentAdapter?.capabilities.quota) void refreshAccountQuota(false, adapterId);
-                              if (!profileCatalog) void refreshRuntimeInfo(adapterId);
-                            }
-                            return next;
-                          });
-                        }}
-                        className="inline-flex items-center h-7 gap-1 px-2 rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors text-[12.5px] font-medium max-w-full min-w-0"
-                        style={{ color: 'var(--fg-soft)' }}
-                      >
-                        <span className="truncate min-w-0">
-                          {currentModelLabel}
-                          {currentEffortSuffix}
-                          {harnessSuffix}
-                        </span>
-                        <ChevronDown size={12.5} className="shrink-0" style={{ color: 'var(--muted)' }} />
-                      </button>
+            <textarea
+              ref={textareaRef}
+              aria-label="메시지"
+              rows={1}
+              spellCheck={false}
+              value={input}
+              onCompositionStart={(e) => {
+                isComposingRef.current = true;
+                compositionDataRef.current = e.data || '';
+              }}
+              onCompositionUpdate={(e) => {
+                compositionDataRef.current = e.data || '';
+              }}
+              onCompositionEnd={(e) => {
+                isComposingRef.current = false;
+                compositionDataRef.current = '';
+                const committedVal = e.currentTarget.value;
+                if (compositionFlushResolverRef.current) {
+                  const resolver = compositionFlushResolverRef.current;
+                  compositionFlushResolverRef.current = null;
+                  resolver(committedVal);
+                  return;
+                }
+                if (Date.now() < postSubmitGuardUntilRef.current) {
+                  setInput('');
+                  if (textareaRef.current) textareaRef.current.value = '';
+                  return;
+                }
+                setInput(committedVal);
+              }}
+              onChange={(e) => {
+                if (Date.now() < postSubmitGuardUntilRef.current) {
+                  setInput('');
+                  if (textareaRef.current) textareaRef.current.value = '';
+                  return;
+                }
+                setInput(e.target.value);
+              }}
+              onPaste={handlePaste}
+              onKeyDown={(e) => {
+                // Ctrl+C cancels an active turn when nothing is selected (matches vanilla Antigravity)
+                if (
+                  isRunning &&
+                  e.ctrlKey &&
+                  !e.metaKey &&
+                  !e.altKey &&
+                  e.key.toLowerCase() === 'c' &&
+                  !window.getSelection()?.toString()
+                ) {
+                  e.preventDefault();
+                  void cancelTurn(sessionId);
+                  return;
+                }
 
-                      {readonlyModel && (
-                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface)] px-1.5 py-0.5 text-[10px] text-[var(--fg-soft)]">
-                          <Lock size={11} />읽기전용
-                        </span>
-                      )}
-                    </div>
-                    {/* The folder action is already in the context section. */}
-                    <div className="px-1 [&_.identity-folder]:hidden [&_.identity-divider]:hidden">
-                      {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
-                        accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
-                        path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
-                        switchAdapter={handleSwitchAdapter} selectProfile={id => {
-                          if (!locked && id !== profileId) updateState({
-                            profileId: id, model: 'default', effort: 'default', ...(pi && { piHarness: 'efficiency' as const }),
-                          });
-                        }}
-                        manage={manageProfiles} pickFolder={() => void handlePickCwd()} />}
-                    </div>
-                    <label className="flex items-center gap-2 px-2.5 py-1.5 text-xs">
-                      <Shield size={14} /> 실행 권한
-                      <select className="ml-auto min-w-0 max-w-[60%] bg-transparent cursor-pointer" aria-label="실행 권한"
-                        title={`실행 모드: ${currentModeLabel}`} value={mode}
-                        onChange={e => updateState({ mode: e.target.value as ChatMode })}>
-                        {modes.map(m => <option key={m.value} value={m.value}>{m.label} · {m.desc}</option>)}
-                      </select>
-                    </label>
-                  </div>
-                )}
-                <ModelPickerPopover
-                  open={modelMenuOpen}
-                  anchorRef={plusBtnRef}
-                  onClose={() => setModelMenuOpen(false)}
-                  adapterId={adapterId}
-                  planTier={profiled ? accounts.current?.planTier ?? null : runtimeInfoByAdapter[adapterId]?.planTier ?? null}
-                  availableModelsCount={availableModels.filter((m) => m.value !== 'default').length}
-                  modelFamilies={modelFamilies}
-                  currentModel={state.model}
-                  currentEffort={state.effort}
-                  piHarness={state.piHarness}
-                  running={isRunning}
-                  onSelectPiHarness={pi ? piHarness => {
-                    updateState({ piHarness });
-                    saveSessionOrchestrationPref(externalSessionId, { piHarness });
-                  } : undefined}
-                  refreshingModels={refreshingModels || accounts.loadingModels}
-                  modelNotice={pi ? !profileId ? '계정 선택 전 · 기본 목록' : accounts.modelNotice : undefined}
-                  onRefreshModels={() => void handleRefreshModels()}
-                  onSelectModel={requestSwitchModel}
-                  quotaBuckets={hudQuotaView.buckets}
-                  quotaTitle={hudQuotaView.title}
-                  quotaUpdatedAt={hudQuotaView.updatedAt}
-                  loadingQuota={loadingQuota}
-                  onRefreshQuota={() => void refreshAccountQuota(true, adapterId)}
-                  onUpgradePlan={(url) => {
-                    setModelMenuOpen(false);
-                    void openExternalSafe(url);
-                  }}
-                  onOpenUsage={() => {
-                    setModelMenuOpen(false);
-                    if (pi) return setUsageSession(sessionId);
-                    if (ctx.panes.getType('token-band')) {
-                      void ctx.commands.execute('hud-token-bar:open-global', { splitIfMissing: true });
-                    } else {
-                      void ctx.commands.execute('settings:open', `${adapterId}-settings`);
-                    }
-                  }}
-                />
-              </div>
-              <textarea
-                ref={textareaRef}
-                aria-label="메시지"
-                rows={1}
-                spellCheck={false}
-                value={input}
-                onCompositionStart={(e) => {
-                  isComposingRef.current = true;
-                  compositionDataRef.current = e.data || '';
-                }}
-                onCompositionUpdate={(e) => {
-                  compositionDataRef.current = e.data || '';
-                }}
-                onCompositionEnd={(e) => {
-                  isComposingRef.current = false;
-                  compositionDataRef.current = '';
-                  const committedVal = e.currentTarget.value;
-                  if (compositionFlushResolverRef.current) {
-                    const resolver = compositionFlushResolverRef.current;
-                    compositionFlushResolverRef.current = null;
-                    resolver(committedVal);
-                    return;
-                  }
-                  if (Date.now() < postSubmitGuardUntilRef.current) {
-                    setInput('');
-                    if (textareaRef.current) textareaRef.current.value = '';
-                    return;
-                  }
-                  setInput(committedVal);
-                }}
-                onChange={(e) => {
-                  if (Date.now() < postSubmitGuardUntilRef.current) {
-                    setInput('');
-                    if (textareaRef.current) textareaRef.current.value = '';
-                    return;
-                  }
-                  setInput(e.target.value);
-                }}
-                onPaste={handlePaste}
-                onKeyDown={(e) => {
-                  // Ctrl+C cancels an active turn when nothing is selected (matches vanilla Antigravity)
-                  if (
-                    isRunning &&
-                    e.ctrlKey &&
-                    !e.metaKey &&
-                    !e.altKey &&
-                    e.key.toLowerCase() === 'c' &&
-                    !window.getSelection()?.toString()
-                  ) {
+                const composing =
+                  e.nativeEvent.isComposing || e.keyCode === 229 || isComposingRef.current;
+                const isEnterKey = e.key === 'Enter' || e.code === 'Enter';
+                const currentVal = e.currentTarget.value;
+                // Korean 2-beolsik has no candidate popup: allow single-Enter submission while Hangul composes
+                const isHangulComposing =
+                  composing &&
+                  /[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3]/.test(
+                    compositionDataRef.current || currentVal.slice(-1)
+                  );
+
+                if (mentionMenuOpen && !composing) {
+                  const visibleCount = Math.min(mentionItems.length, 12);
+                  if (e.key === 'ArrowDown') {
                     e.preventDefault();
-                    void cancelTurn(sessionId);
+                    setMentionIndex((i) => (i + 1) % visibleCount);
                     return;
                   }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setMentionIndex((i) => (i - 1 + visibleCount) % visibleCount);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setMentionDismissed(true);
+                    return;
+                  }
+                  if (e.key === 'Tab' || (isEnterKey && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
+                    const target = mentionItems[Math.min(mentionIndex, visibleCount - 1)];
+                    if (target) {
+                      e.preventDefault();
+                      selectMentionItem(target);
+                      return;
+                    }
+                  }
+                }
+                if (slashMenuOpen && !composing) {
+                  const visibleCount = Math.min(filteredSlashItems.length, 12);
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setSlashIndex((i) => (i + 1) % visibleCount);
+                    return;
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setSlashIndex((i) => (i - 1 + visibleCount) % visibleCount);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setSlashDismissed(true);
+                    return;
+                  }
+                  if (e.key === 'Tab' || (isEnterKey && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
+                    const target = filteredSlashItems[Math.min(slashIndex, visibleCount - 1)];
+                    if (target && currentVal.trim().toLowerCase() !== target.command.toLowerCase()) {
+                      e.preventDefault();
+                      selectSlashItem(target);
+                      return;
+                    }
+                  }
+                }
+                if (isEnterKey && (!composing || isHangulComposing)) {
+                  const wantCmd = cfg.sendKey === 'cmd-enter';
+                  const isAltImmediate = isRunning && e.altKey && !e.shiftKey && !e.metaKey && !e.ctrlKey;
+                  const forceQueue = isRunning && (e.metaKey || e.ctrlKey) && !e.altKey && e.shiftKey === wantCmd;
+                  const isNormalSend =
+                    (wantCmd && (e.metaKey || e.ctrlKey)) || (!wantCmd && !e.shiftKey && !e.altKey);
+                  if (forceQueue || isAltImmediate || isNormalSend) {
+                    e.preventDefault();
+                    void handleSubmit(undefined, forceQueue ? 'queue' : isAltImmediate ? 'immediate' : undefined);
+                  }
+                }
+              }}
+              placeholder={
+                cfg.sendKey === 'cmd-enter'
+                  ? '메시지 입력 · ⌘ Enter로 전송'
+                  : '메시지 입력 · @ 파일 · / 명령'
+              }
+              className="w-full bg-transparent outline-none resize-none text-[14px] leading-relaxed"
+              style={{ color: 'var(--fg)', minHeight: 24 }}
+            />
 
-                  const composing =
-                    e.nativeEvent.isComposing || e.keyCode === 229 || isComposingRef.current;
-                  const isEnterKey = e.key === 'Enter' || e.code === 'Enter';
-                  const currentVal = e.currentTarget.value;
-                  // Korean 2-beolsik has no candidate popup: allow single-Enter submission while Hangul composes
-                  const isHangulComposing =
-                    composing &&
-                    /[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3]/.test(
-                      compositionDataRef.current || currentVal.slice(-1)
-                    );
+            {/* 반중력 스타일 컴포저 2줄 하단 컨트롤 바 */}
+            <div className="mt-2 flex items-center justify-between gap-2 text-[12.5px] min-w-0">
+              <div className="flex items-center gap-1 min-w-0 flex-1 relative">
+                <div className="relative shrink-0">
+                  <button
+                    ref={plusBtnRef}
+                    aria-expanded={plusMenuOpen}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setModelMenuOpen(false);
+                      setModeMenuOpen(false);
+                      setPlusMenuOpen((v) => !v);
+                    }}
+                    className="grid size-7 place-items-center rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors shrink-0"
+                    style={{ color: 'var(--muted)' }}
+                    title={`컨텍스트 추가${state.addDirs?.length ? ' · 참조 폴더 ' + state.addDirs.length : ''}`}
+                    aria-label="컨텍스트 추가"
+                  >
+                    <Plus size={16} />
+                  </button>
 
-                  if (mentionMenuOpen && !composing) {
-                    const visibleCount = Math.min(mentionItems.length, 12);
-                    if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      setMentionIndex((i) => (i + 1) % visibleCount);
-                      return;
-                    }
-                    if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      setMentionIndex((i) => (i - 1 + visibleCount) % visibleCount);
-                      return;
-                    }
-                    if (e.key === 'Escape') {
-                      e.preventDefault();
-                      setMentionDismissed(true);
-                      return;
-                    }
-                    if (e.key === 'Tab' || (isEnterKey && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
-                      const target = mentionItems[Math.min(mentionIndex, visibleCount - 1)];
-                      if (target) {
-                        e.preventDefault();
-                        selectMentionItem(target);
-                        return;
+                  {plusMenuOpen && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute bottom-full left-0 mb-2 w-72 max-w-[calc(100cqw-2.5rem)] max-h-[55vh] overflow-y-auto scroll-thin rounded-2xl border p-1.5 z-50 space-y-0.5"
+                      style={{
+                        maxHeight: starting ? '36vh' : undefined,
+                        background: 'var(--card)',
+                        borderColor: 'var(--border)',
+                        boxShadow: 'var(--shadow-popover)',
+                      }}
+                    >
+                      <div className="px-2.5 py-1 text-[11px] font-semibold" style={{ color: 'var(--muted)' }}>
+                        컨텍스트 추가
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handlePickFiles()}
+                        className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
+                        style={{ color: 'var(--fg)' }}
+                      >
+                        <Paperclip size={15} style={{ color: 'var(--muted)' }} />
+                        <span>파일 첨부</span>
+                      </button>
+                      {pi && !externalSessionId && !isRunning && !messages.length && (
+                        <button type="button" onClick={() => void handlePickReference()}
+                          title="TXT, MD, CSV, TSV · 첫 메시지에 직접 넣기 · 최대 32 KiB"
+                          className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
+                          style={{ color: 'var(--fg)' }}>
+                          <FileText size={15} style={{ color: 'var(--muted)' }} />
+                          <span>참고자료 본문 넣기</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        title={workspaceChipTitle}
+                        onClick={() => void handlePickCwd()}
+                        className="w-full text-left px-2.5 py-1.5 rounded-xl text-[12.5px] cursor-pointer hover:bg-[var(--surface)] flex items-center justify-between gap-2"
+                        style={{ color: 'var(--fg)' }}
+                      >
+                        <span className="inline-flex items-center gap-2.5">
+                          <FolderOpen size={14} style={{ color: 'var(--muted)' }} />
+                          <span>작업 폴더 변경</span>
+                        </span>
+                        <span className="text-[11px] font-mono truncate max-w-[90px]" style={{ color: 'var(--accent)' }}>
+                          {isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleAddExtraDir()}
+                        className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
+                        style={{ color: 'var(--fg)' }}
+                      >
+                        <Folder size={15} style={{ color: 'var(--muted)' }} />
+                        <span>참조 폴더 추가</span>
+                      </button>
+                      {state.addDirs?.map(dir => (
+                        <div key={dir} className="flex items-center gap-2 pl-9 pr-2 text-xs text-[var(--muted)]">
+                          <span className="flex-1 truncate text-left" title={dir}>{dir}</span>
+                          <button type="button" aria-label={`참조 폴더 삭제: ${dir}`} onClick={() => handleRemoveAddDir(dir)}
+                            className="size-6 rounded-full hover:bg-[var(--surface)] cursor-pointer">×</button>
+                        </div>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={triggerMentionFromMenu}
+                        className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
+                        style={{ color: 'var(--fg)' }}
+                      >
+                        <AtSign size={15} style={{ color: 'var(--muted)' }} />
+                        <span>멘션</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={triggerSlashFromMenu}
+                        className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
+                        style={{ color: 'var(--fg)' }}
+                      >
+                        <SquareSlash size={15} style={{ color: 'var(--muted)' }} />
+                        <span>작업</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={triggerBrowserFromMenu}
+                        className="w-full text-left px-2.5 py-1.5 rounded-xl text-[13px] cursor-pointer hover:bg-[var(--surface)] flex items-center gap-2.5"
+                        style={{ color: 'var(--fg)' }}
+                      >
+                        <Globe size={15} style={{ color: 'var(--muted)' }} />
+                        <span>브라우저</span>
+                      </button>
+                      <div onClick={() => setPlusMenuOpen(false)}>
+                        <SlotOutlet slotId="pane.widget" targetPaneType="chat" anchor={PANE_WIDGET_ANCHORS.CHAT_COMPOSER_TOOLS}
+                          groupId={groupId} tab={tab} compactError />
+                      </div>
+                      <div className="border-t my-1" style={{ borderColor: 'var(--border)' }} />
+                      <div className="px-2.5 py-1 text-[11px] font-semibold text-[var(--muted)]">엔진 · 계정</div>
+                      <div className="px-1 [&_.identity-folder]:hidden [&_.identity-divider]:hidden">
+                        {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
+                          accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
+                          path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
+                          switchAdapter={handleSwitchAdapter} selectProfile={id => {
+                            if (!locked && id !== profileId) updateState({
+                              profileId: id, model: 'default', effort: 'default', ...(pi && { piHarness: 'efficiency' as const }),
+                            });
+                          }}
+                          manage={manageProfiles} pickFolder={() => void handlePickCwd()} />}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="relative flex items-center gap-1 min-w-0">
+                  <button
+                    ref={modelBtnRef}
+                    aria-label={`모델 선택 · ${currentModelLabel}${currentEffortSuffix}${harnessSuffix}`}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setModeMenuOpen(false);
+                      setPlusMenuOpen(false);
+                      if (!modelMenuOpen && pi && profileId) accounts.refresh(false);
+                      setModelMenuOpen((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          if (!profileCatalog) void refreshModels(false, adapterId);
+                          if (currentAdapter?.capabilities.quota) void refreshAccountQuota(false, adapterId);
+                          if (!profileCatalog) void refreshRuntimeInfo(adapterId);
+                        }
+                        return next;
+                      });
+                    }}
+                    className="inline-flex items-center h-7 gap-1.5 px-2 rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors text-[12.5px] font-medium max-w-full min-w-0"
+                    style={{ color: 'var(--fg-soft)' }}
+                  >
+                    <ProviderIcon adapterId={adapterId} size={13} tone="brand" className="shrink-0" />
+                    <span className="truncate min-w-0">
+                      {currentModelLabel}
+                      {currentEffortSuffix}
+                      {harnessSuffix}
+                    </span>
+                    <ChevronDown size={12.5} className="shrink-0" style={{ color: 'var(--muted)' }} />
+                  </button>
+
+                  {readonlyModel && (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px]"
+                      style={{
+                        background: 'color-mix(in srgb, var(--fg) 4%, transparent)',
+                        color: 'var(--muted)',
+                      }}
+                    >
+                      <Lock size={10} />읽기전용
+                    </span>
+                  )}
+                  <ModelPickerPopover
+                    open={modelMenuOpen}
+                    anchorRef={modelBtnRef}
+                    onClose={() => setModelMenuOpen(false)}
+                    adapterId={adapterId}
+                    planTier={profiled ? accounts.current?.planTier ?? null : runtimeInfoByAdapter[adapterId]?.planTier ?? null}
+                    availableModelsCount={availableModels.filter((m) => m.value !== 'default').length}
+                    modelFamilies={modelFamilies}
+                    currentModel={state.model}
+                    currentEffort={state.effort}
+                    piHarness={state.piHarness}
+                    running={isRunning}
+                    onSelectPiHarness={pi ? piHarness => {
+                      updateState({ piHarness });
+                      saveSessionOrchestrationPref(externalSessionId, { piHarness });
+                    } : undefined}
+                    refreshingModels={refreshingModels || accounts.loadingModels}
+                    modelNotice={pi ? !profileId ? '계정 선택 전 · 기본 목록' : accounts.modelNotice : undefined}
+                    onRefreshModels={() => void handleRefreshModels()}
+                    onSelectModel={requestSwitchModel}
+                    quotaBuckets={hudQuotaView.buckets}
+                    quotaTitle={hudQuotaView.title}
+                    quotaUpdatedAt={hudQuotaView.updatedAt}
+                    loadingQuota={loadingQuota}
+                    onRefreshQuota={() => void refreshAccountQuota(true, adapterId)}
+                    onUpgradePlan={(url) => {
+                      setModelMenuOpen(false);
+                      void openExternalSafe(url);
+                    }}
+                    onOpenUsage={() => {
+                      setModelMenuOpen(false);
+                      if (pi) return setUsageSession(sessionId);
+                      if (ctx.panes.getType('token-band')) {
+                        void ctx.commands.execute('hud-token-bar:open-global', { splitIfMissing: true });
+                      } else {
+                        void ctx.commands.execute('settings:open', `${adapterId}-settings`);
                       }
-                    }
-                  }
-                  if (slashMenuOpen && !composing) {
-                    const visibleCount = Math.min(filteredSlashItems.length, 12);
-                    if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      setSlashIndex((i) => (i + 1) % visibleCount);
-                      return;
-                    }
-                    if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      setSlashIndex((i) => (i - 1 + visibleCount) % visibleCount);
-                      return;
-                    }
-                    if (e.key === 'Escape') {
-                      e.preventDefault();
-                      setSlashDismissed(true);
-                      return;
-                    }
-                    if (e.key === 'Tab' || (isEnterKey && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
-                      const target = filteredSlashItems[Math.min(slashIndex, visibleCount - 1)];
-                      if (target && currentVal.trim().toLowerCase() !== target.command.toLowerCase()) {
-                        e.preventDefault();
-                        selectSlashItem(target);
-                        return;
-                      }
-                    }
-                  }
-                  if (isEnterKey && (!composing || isHangulComposing)) {
-                    const wantCmd = cfg.sendKey === 'cmd-enter';
-                    const isAltImmediate = isRunning && e.altKey && !e.shiftKey && !e.metaKey && !e.ctrlKey;
-                    const forceQueue = isRunning && (e.metaKey || e.ctrlKey) && !e.altKey && e.shiftKey === wantCmd;
-                    const isNormalSend =
-                      (wantCmd && (e.metaKey || e.ctrlKey)) || (!wantCmd && !e.shiftKey && !e.altKey);
-                    if (forceQueue || isAltImmediate || isNormalSend) {
-                      e.preventDefault();
-                      void handleSubmit(undefined, forceQueue ? 'queue' : isAltImmediate ? 'immediate' : undefined);
-                    }
-                  }
-                }}
-                placeholder="메시지 입력..."
-                className="min-w-0 flex-1 bg-transparent outline-none resize-none text-[14px] leading-6 self-center"
-                style={{ color: 'var(--fg)', minHeight: 24 }}
-              />
+                    }}
+                  />
+                </div>
+              </div>
+
               <div className="flex items-center gap-1 shrink-0">
+                <div className="relative">
+                  <button
+                    type="button"
+                    aria-expanded={modeMenuOpen}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setModelMenuOpen(false);
+                      setPlusMenuOpen(false);
+                      setModeMenuOpen((v) => !v);
+                    }}
+                    className="inline-flex items-center h-7 gap-1 px-2 rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors text-[12px] font-medium"
+                    style={{ color: 'var(--muted)' }}
+                    title={`실행 모드: ${currentModeLabel}`}
+                  >
+                    <Shield size={12.5} />
+                    <span className="hidden @[440px]:inline">{currentModeLabel}</span>
+                    <ChevronDown size={12} />
+                  </button>
+
+                  {modeMenuOpen && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute bottom-full right-0 mb-2 w-48 max-h-[40vh] overflow-y-auto scroll-thin rounded-xl border p-1.5 z-50 space-y-0.5"
+                      style={{
+                        background: 'var(--card)',
+                        borderColor: 'var(--border)',
+                        boxShadow: 'var(--shadow-popover)',
+                      }}
+                    >
+                      {modes.map((m) => (
+                        <button
+                          key={m.value}
+                          type="button"
+                          onClick={() => {
+                            updateState({ mode: m.value });
+                            setModeMenuOpen(false);
+                          }}
+                          className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs cursor-pointer hover:bg-[var(--surface)] flex items-center justify-between gap-2"
+                          style={{
+                            background: mode === m.value ? 'var(--surface-active)' : undefined,
+                            fontWeight: mode === m.value ? 600 : 400,
+                          }}
+                        >
+                          <div>
+                            <div>{m.label}</div>
+                            <div className="text-[10.5px] font-normal" style={{ color: 'var(--muted)' }}>
+                              {m.desc}
+                            </div>
+                          </div>
+                          {mode === m.value && <Check size={12} className="shrink-0" />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 {isRunning &&
                 !preservePromptText(input) &&
                 attachedImages.length === 0 &&

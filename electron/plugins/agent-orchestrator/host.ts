@@ -347,10 +347,15 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
     });
 
     ctx.rpc.handle<
-      { workflowId?: string; limit?: number } | undefined,
+      { workflowId?: string; limit?: number; parentSessionId?: string } | undefined,
       ReturnType<typeof listWorkflowRunLogs>
     >(ORCHESTRATOR_RPC.WORKFLOW_RUNS_LIST, (payload) =>
-      listWorkflowRunLogs(payload?.workflowId, payload?.limit ?? 40)
+      listWorkflowRunLogs(
+        payload?.workflowId,
+        payload?.limit ?? 40,
+        undefined,
+        payload?.parentSessionId
+      )
     );
 
     ctx.rpc.handle<

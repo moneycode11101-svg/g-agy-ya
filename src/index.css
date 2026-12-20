@@ -15,7 +15,8 @@
   --bg: #ffffff;
   --rail: #fafafa;
   --md-pre-border: rgba(0, 0, 0, 0.035);
-  --md-inline-bg: rgba(15, 23, 42, 0.045);
+  --md-inline-bg: rgba(15, 23, 42, 0.04);
+  --chat-scrollbar-w: 5px;
   --rail-active: rgba(15, 23, 42, 0.08);
   --sidebar: #fafafa;
   --pill-bg: rgba(15, 23, 42, 0.055);
@@ -195,22 +196,48 @@ summary:focus:not(:focus-visible) {
   letter-spacing: -0.02em;
 }
 
+.scroll-thin {
+  --scroll-thumb: transparent;
+  --scroll-thumb-hover: color-mix(in srgb, var(--fg) 22%, transparent);
+}
+
+.scroll-thin:is(:hover, .is-scrolling) {
+  --scroll-thumb: color-mix(in srgb, var(--fg) 14%, transparent);
+}
+
 .scroll-thin::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: var(--chat-scrollbar-w, 5px);
+  height: var(--chat-scrollbar-w, 5px);
+  background: transparent;
 }
 
 .scroll-thin::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--fg) 12%, transparent);
+  background: var(--scroll-thumb);
   border-radius: 999px;
+  transition: background 180ms ease;
 }
 
 .scroll-thin::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--fg) 22%, transparent);
+  background: var(--scroll-thumb-hover);
 }
 
 .scroll-thin::-webkit-scrollbar-track {
   background: transparent;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .scroll-thin {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+}
+
+.chat-scroll {
+  scrollbar-gutter: stable;
+}
+
+.chat-composer-gutter {
+  padding-right: var(--chat-scrollbar-w, 5px);
 }
 
 .desk-rail-btn {
@@ -670,12 +697,12 @@ summary:focus:not(:focus-visible) {
 
 /* Editorial Antigravity-grade markdown prose */
 .md-prose {
-  color: var(--fg);
+  color: color-mix(in srgb, var(--fg) 92%, var(--fg-soft));
   font-size: var(--chat-font-size, 14px);
-  line-height: 1.7;
+  line-height: 1.72;
 }
 .md-prose p {
-  margin: 0.5em 0;
+  margin: 0.55em 0;
 }
 .md-prose p:first-child {
   margin-top: 0;
@@ -684,22 +711,23 @@ summary:focus:not(:focus-visible) {
   margin-bottom: 0;
 }
 .md-prose pre {
-  margin: 0.7em 0;
-  padding: 0.9em 1.1em;
+  margin: 0.78em 0;
+  padding: 0.95em 1.15em;
   border-radius: 10px;
   background: var(--sidebar);
   border: 1px solid var(--md-pre-border);
   overflow-x: auto;
   font-size: 12.5px;
-  line-height: 1.55;
+  line-height: 1.58;
 }
 .md-prose code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.88em;
 }
 .md-prose :not(pre) > code {
-  padding: 0.1em 0.36em;
-  border-radius: 4px;
+  padding: 0.12em 0.38em;
+  border-radius: 5px;
+  border: none;
   font-size: 0.85em;
   background: var(--md-inline-bg);
   color: var(--fg-soft);
@@ -721,7 +749,7 @@ summary:focus:not(:focus-visible) {
 .md-prose h1,
 .md-prose h2,
 .md-prose h3 {
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.015em;
   margin: 1em 0 0.4em;
 }
@@ -730,9 +758,10 @@ summary:focus:not(:focus-visible) {
 .md-prose h3 { font-size: 1.03em; }
 .md-prose strong {
   font-weight: 600;
+  color: var(--fg);
 }
 .md-prose a {
-  color: var(--accent);
+  color: color-mix(in srgb, var(--accent) 82%, var(--fg-soft));
   text-decoration: none;
 }
 .md-prose a:hover {

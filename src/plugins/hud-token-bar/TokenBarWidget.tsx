@@ -275,16 +275,16 @@ function TokenBand({
   const total = pi ? pi.input + pi.cacheWrite + pi.output + pi.cacheRead : undefined;
   const speed = useLastTurnSpeed(sessionId, metrics);
 
-  const cell1 = 'flex flex-col justify-between gap-0.5 min-w-0 pl-3 @[440px]:pl-3.5 pr-2.5 @[440px]:pr-3 pb-2 @[580px]:pb-0';
-  const cell2 = 'flex flex-col justify-between gap-0.5 min-w-0 pl-2.5 @[440px]:pl-3 pr-3 @[440px]:pr-3.5 @[580px]:pr-3 pb-2 @[580px]:pb-0 border-l border-[var(--border)]';
-  const cell3 = 'flex flex-col justify-between gap-0.5 min-w-0 pl-3 @[440px]:pl-3.5 @[580px]:pl-3 pr-2.5 @[440px]:pr-3 pt-2 @[580px]:pt-0 border-t @[580px]:border-t-0 @[580px]:border-l border-[var(--border)]';
-  const cell4 = 'flex flex-col justify-between gap-0.5 min-w-0 pl-2.5 @[440px]:pl-3 pr-3 @[440px]:pr-3.5 pt-2 @[580px]:pt-0 border-t @[580px]:border-t-0 border-l border-[var(--border)]';
+  const cell1 = 'flex flex-col justify-between gap-0.5 min-w-0 pl-3.5 @[440px]:pl-4 pr-2.5 @[440px]:pr-3 pb-1.5 @[580px]:pb-0';
+  const cell2 = 'flex flex-col justify-between gap-0.5 min-w-0 pl-2.5 @[440px]:pl-3 pr-3 @[440px]:pr-3.5 @[580px]:pr-3 pb-1.5 @[580px]:pb-0 border-l border-[color-mix(in_srgb,var(--fg)_4.5%,transparent)]';
+  const cell3 = 'flex flex-col justify-between gap-0.5 min-w-0 pl-3.5 @[440px]:pl-4 @[580px]:pl-3 pr-2.5 @[440px]:pr-3 pt-1.5 @[580px]:pt-0 border-t @[580px]:border-t-0 @[580px]:border-l border-[color-mix(in_srgb,var(--fg)_4.5%,transparent)]';
+  const cell4 = 'flex flex-col justify-between gap-0.5 min-w-0 pl-2.5 @[440px]:pl-3 pr-3.5 @[440px]:pr-4 pt-1.5 @[580px]:pt-0 border-t @[580px]:border-t-0 border-l border-[color-mix(in_srgb,var(--fg)_4.5%,transparent)]';
   const heading = 'flex items-center justify-between gap-1 text-[10.5px] leading-[14px] font-medium text-[var(--muted)] min-w-0';
-  const value = 'text-[13.5px] font-semibold leading-[18px] tracking-[-0.015em] text-[var(--fg)]';
+  const value = 'text-[13px] font-semibold leading-[17px] tracking-[-0.015em] text-[var(--fg)]';
   const sub = 'text-[10.5px] leading-[14px] text-[var(--muted)] truncate';
 
   return (
-    <span className="grid grid-cols-2 @[580px]:grid-cols-[1.22fr_1.02fr_0.88fr_1.24fr] py-2 w-full">
+    <span className="grid grid-cols-2 @[580px]:grid-cols-[1.22fr_1.02fr_0.88fr_1.24fr] py-1.5 w-full">
       <span className={cell1}>
         <span className={heading}>
           <span className="truncate text-[var(--fg-soft)]">
@@ -624,17 +624,17 @@ export function TokenBarWidget({ tab, ctx }: TokenBarWidgetProps) {
           toggleOpen();
         }
       }}
-      className={`@container w-full min-w-0 select-none rounded-t-[17px] border-b border-[var(--border)] text-left text-[11px] text-[var(--muted)] num cursor-pointer transition-colors hover:bg-[color-mix(in_srgb,var(--fg)_3.5%,transparent)] ${FOCUS_RING}`}
+      className={`@container w-full min-w-0 select-none rounded-t-[20px] border-b border-[color-mix(in_srgb,var(--fg)_5%,transparent)] text-left text-[11px] text-[var(--muted)] num cursor-pointer transition-colors hover:bg-[color-mix(in_srgb,var(--fg)_2.5%,transparent)] ${FOCUS_RING}`}
       style={{
         background: drawer.open
-          ? 'color-mix(in srgb, var(--fg) 4%, color-mix(in srgb, var(--surface) 58%, var(--card)))'
-          : 'color-mix(in srgb, var(--surface) 58%, var(--card))',
+          ? 'color-mix(in srgb, var(--fg) 3%, transparent)'
+          : 'color-mix(in srgb, var(--fg) 1.2%, transparent)',
       }}
     >
       {compact ? (
-        <div className="flex items-center gap-2 pl-3 @[440px]:pl-3.5 pr-1.5 h-[34px] text-[11.5px] whitespace-nowrap">
+        <div className="flex items-center gap-2 pl-3.5 @[440px]:pl-4 pr-2 h-[32px] text-[11.5px] whitespace-nowrap">
           <div className="flex items-center gap-2 min-w-0 overflow-hidden">
-            <ProviderIcon adapterId={adapterId} size={13} tone="brand" className="shrink-0" />
+            <ProviderIcon adapterId={adapterId} size={12.5} tone="mono" className="shrink-0 opacity-65" />
             {invocations === 0 ? (
               <span className="inline-flex items-center gap-1.5 truncate">
                 <span className="font-medium text-[var(--fg-soft)]">새 대화</span>

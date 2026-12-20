@@ -4,7 +4,7 @@ import {
   ExternalLink, FileText, Folder, FolderOpen, Maximize2, Network, PanelRight,
   Search, Sparkles, Terminal, Users, Wrench, X, Loader2, type LucideIcon,
 } from 'lucide-react';
-import { ContextDetailModal, panelModelLabel, type ContextCategory } from './ContextDetailModal';
+import { ContextDetailModal, panelModelLabel, type ContextCategory, type WorkflowRunLogItem } from './ContextDetailModal';
 import { getDeskKernelBridge, useLayoutStore, usePluginConfigStore, type RuntimeAssetsProjection, type RuntimeContextAsset } from '../../kernel/client';
 import {
   ORCHESTRATOR_BUS,
@@ -69,14 +69,18 @@ function formatCompactCount(n: number): string {
   return String(n);
 }
 
-function formatDuration(startedAt?: number, endedAt?: number | null): string | null {
-  if (!startedAt || !endedAt || endedAt < startedAt) return null;
-  const ms = endedAt - startedAt;
+function formatDurationMs(ms?: number | null): string | null {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return null;
   if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
   if (ms < 60_000) return `${(ms / 1000).toFixed(1).replace(/\.0$/, '')}s`;
   const m = Math.floor(ms / 60_000);
   const s = Math.round((ms % 60_000) / 1000);
   return `${m}m ${s}s`;
+}
+
+function formatDuration(startedAt?: number, endedAt?: number | null): string | null {
+  if (!startedAt || !endedAt || endedAt < startedAt) return null;
+  return formatDurationMs(endedAt - startedAt);
 }
 
 function shortenHome(dir: string): string {
@@ -116,11 +120,13 @@ const row = 'flex items-center gap-2 h-8 px-2 rounded-md cursor-pointer text-lef
 const summary = 'ml-auto text-[11px] font-mono tabular-nums text-[var(--muted)]';
 
 function formatModelLabel(model: string) {
-  return model === 'gpt-6.1-terra' ? 'GPT-6.1 Terra' : panelModelLabel(model);
+  return model === 'gpt-6.1-terra'
+    ? 'GPT-6.1 Terra'
+    : panelModelLabel(model).replace(/^GPT /, 'GPT-');
 }
 
-function roleDisplay(t: OrchestratorTaskRecord) {
-  const agentId = 'agentId' in t ? (t as { agentId?: string }).agentId : undefined;
+function roleDisplay(t: Pick<OrchestratorTaskRecord, 'role'> & { agentId?: string }) {
+  const agentId = t.agentId;
   if (!agentId) return t.role === 'reviewer' ? 'Reviewer' : 'Worker';
   return DEFAULT_WORKFLOW_AGENTS.find(agent => agent.id === agentId)?.name ?? agentId;
 }
@@ -301,8 +307,10 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
   const adapterLabel = ADAPTER_LABELS[adapterId] || adapterId.replace('agent-', '');
   const [pinnedTurnIdx, setPinnedTurnIdx] = useState<number | null>(null);
   const [infoOpen, setInfoOpen] = useState(true);
-  const [detailTab, setDetailTab] = useState<'context' | 'runs' | null>(null);
+  const [detailTab, setDetailTab] = useState<'context' | 'runs' | 'trace' | null>(null);
   const [workerTasks, setWorkerTasks] = useState<OrchestratorTaskRecord[]>([]);
+  const [persistedRuns, setPersistedRuns] = useState<WorkflowRunLogItem[]>([]);
+  const scrollFadeTimerRef = useRef<number | null>(null);
 
   const activeDelegationMode: OrchestrationMode =
     state.orchestrationMode === 'solo' || state.orchestrationMode === 'performance'
@@ -360,6 +368,7 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
 
   useEffect(() => {
     setWorkerTasks([]);
+    setPersistedRuns([]);
     const bridge = getDeskKernelBridge();
     if (!bridge || !state.sessionId) return;
     let alive = true;
@@ -373,6 +382,15 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
           if (alive && Array.isArray(list)) setWorkerTasks(list);
         })
         .catch(() => {});
+      void bridge.rpc
+        .invoke<WorkflowRunLogItem[]>(ORCHESTRATOR_RPC.WORKFLOW_RUNS_LIST, {
+          parentSessionId: state.sessionId,
+          limit: 12,
+        })
+        .then((list) => {
+          if (alive && Array.isArray(list)) setPersistedRuns(list);
+        })
+        .catch(() => {});
     };
     refresh();
     const off1 = bridge.bus.subscribe(ORCHESTRATOR_BUS.TASK_UPDATED, refresh);
@@ -383,6 +401,12 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
       off2();
     };
   }, [state.sessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollFadeTimerRef.current !== null) window.clearTimeout(scrollFadeTimerRef.current);
+    };
+  }, []);
   const effectiveIdx = pinnedTurnIdx !== null && pinnedTurnIdx < assistantTurns.length
     ? pinnedTurnIdx
     : assistantTurns.length - 1;
@@ -394,11 +418,33 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
     : 0;
   const cacheHitPct = metrics?.lastCacheHitPct ? Math.round(metrics.lastCacheHitPct) : 0;
 
-  const needsApproval = workerTasks.some(t => t.status === 'awaiting_user');
-  const busy = running || workerTasks.some(t => t.status === 'running' || t.status === 'queued');
-  const lastTask = workerTasks[0];
-  const duration = lastTask ? formatDuration(lastTask.startedAtMs ?? lastTask.createdAtMs, lastTask.endedAtMs)
-    : formatDuration(latest?.createdAt, latest?.endedAt);
+  const mergedWorkerRows = useMemo(() => {
+    const liveIds = new Set(workerTasks.map((t) => t.taskId));
+    const liveRows = workerTasks.map((t) => ({
+      taskId: t.taskId,
+      role: t.role,
+      agentId: (t as { agentId?: string }).agentId,
+      model: t.model,
+      status: t.status,
+      duration: formatDuration(t.startedAtMs ?? t.createdAtMs, t.endedAtMs),
+    }));
+    const pastRows = persistedRuns
+      .filter((r) => !liveIds.has(r.taskId))
+      .map((r) => ({
+        taskId: r.taskId,
+        role: r.role as OrchestratorTaskRecord['role'],
+        agentId: undefined as string | undefined,
+        model: r.model,
+        status: (r.status || 'completed') as OrchestratorTaskRecord['status'],
+        duration: formatDurationMs(r.durationMs),
+      }));
+    return [...liveRows, ...pastRows].slice(0, 12);
+  }, [workerTasks, persistedRuns]);
+
+  const needsApproval = mergedWorkerRows.some(t => t.status === 'awaiting_user');
+  const busy = running || mergedWorkerRows.some(t => t.status === 'running' || t.status === 'queued');
+  const lastTask = mergedWorkerRows[0];
+  const duration = lastTask?.duration ?? formatDuration(latest?.createdAt, latest?.endedAt);
   const workflowStatus = needsApproval ? <span className="text-[var(--warn,#d97706)]">승인 필요</span>
     : busy ? <span className="text-[var(--accent)]">● 실행 중</span>
     : lastTask?.status === 'stalled' ? '지연'
@@ -472,7 +518,17 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
         </button>
         <button type="button" aria-label="패널 닫기" className={iconBtn} onClick={close}><PanelRight size={15} /></button>
       </header>
-      <div className="overflow-y-auto scroll-thin min-h-0 flex-1 space-y-5 pt-1">
+      <div
+        className="overflow-y-auto scroll-thin min-h-0 flex-1 space-y-5 pt-1"
+        onScroll={({ currentTarget: el }) => {
+          el.classList.add('is-scrolling');
+          if (scrollFadeTimerRef.current !== null) window.clearTimeout(scrollFadeTimerRef.current);
+          scrollFadeTimerRef.current = window.setTimeout(() => {
+            el.classList.remove('is-scrolling');
+            scrollFadeTimerRef.current = null;
+          }, 700);
+        }}
+      >
         {infoOpen && (
           <div className="px-2 text-[12px]">
             <button type="button" className={row + ' w-full'} title={cwd} onClick={pickDirectory}>
@@ -511,52 +567,26 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
           <button type="button" className={miniBtn} onClick={() => setDetailTab('context')}>세부 항목 보기</button>
         </Disclosure>
         <Disclosure title="워크플로우" hint={workflowStatus}>
-          <div className="flex items-center gap-2">
-            Lead <span className="truncate">{formatModelLabel(state.model)}</span>
-            <button type="button" className={miniBtn + ' ml-auto shrink-0'} onClick={() => setDetailTab('runs')}>판 이력 →</button>
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="shrink-0">Lead</span>
+            <span className="truncate">{formatModelLabel(state.model)}</span>
+            <span className={summary + ' shrink-0'}>
+              {fmtKo(metrics?.currentContext ?? 0)} · 캐시 {cacheHitPct}%
+            </span>
           </div>
-          {workerTasks.map(t => (
-            <div key={t.taskId} className="flex items-center gap-2">
-              <span className="shrink-0">{roleDisplay(t)}</span> <span className="truncate">{formatModelLabel(t.model)}</span>
+          {mergedWorkerRows.map(t => (
+            <div key={t.taskId} className="flex items-center gap-2 min-w-0">
+              <span className="shrink-0">{roleDisplay(t)}</span>
+              <span className="truncate">{formatModelLabel(t.model)}</span>
               <span className={summary + ' shrink-0'}>
-                {formatDuration(t.startedAtMs ?? t.createdAtMs, t.endedAtMs)}{' '}
-                {{ stalled: '지연', running: '실행 중', queued: '대기', awaiting_user: '승인 필요', completed: '완료', failed: '실패', cancelled: '취소' }[t.status]}
+                {t.duration ? `${t.duration} ` : ''}
+                {{ stalled: '지연', running: '실행 중', queued: '대기', awaiting_user: '승인 필요', completed: '완료', failed: '실패', cancelled: '취소' }[t.status] ?? t.status}
               </span>
             </div>
           ))}
-        </Disclosure>
-        <Disclosure title="실행 궤적" hint={assistantTurns.length ? `턴 ${assistantTurns.length}` : '대기'}>
-          {selectedTurn && (
-            <>
-              <div className="flex items-center justify-center gap-1">
-                  <button
-                    type="button"
-                    disabled={effectiveIdx <= 0}
-                    aria-label="이전 턴"
-                    onClick={() => setPinnedTurnIdx(Math.max(0, effectiveIdx - 1))}
-                    className="grid size-5 place-items-center rounded text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] disabled:opacity-30 disabled:pointer-events-none cursor-pointer transition-colors"
-                  >
-                    <ChevronLeft size={12.5} />
-                  </button>
-                  <span className="text-[10.5px] font-medium tabular-nums text-[var(--fg-soft)] px-1 min-w-[48px] text-center">
-                    턴 {effectiveIdx + 1} / {assistantTurns.length}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={effectiveIdx >= assistantTurns.length - 1}
-                    aria-label="다음 턴"
-                    onClick={() => {
-                      const next = effectiveIdx + 1;
-                      setPinnedTurnIdx(next >= assistantTurns.length - 1 ? null : next);
-                    }}
-                    className="grid size-5 place-items-center rounded text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] disabled:opacity-30 disabled:pointer-events-none cursor-pointer transition-colors"
-                  >
-                    <ChevronRight size={12.5} />
-                  </button>
-              </div>
-              <TurnTimeline turn={selectedTurn} isLive={running && effectiveIdx === assistantTurns.length - 1} />
-            </>
-          )}
+          <div className="pt-1 flex items-center justify-end">
+            <button type="button" className={miniBtn} onClick={() => setDetailTab('runs')}>판 이력 →</button>
+          </div>
         </Disclosure>
       </div>
 
@@ -597,6 +627,39 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
           workflowId={state.workflowId}
           initialTab={detailTab}
           onClose={() => setDetailTab(null)}
+          traceView={selectedTurn ? (
+            <div className="space-y-3">
+              <div className="flex items-center justify-center gap-1">
+                <button
+                  type="button"
+                  disabled={effectiveIdx <= 0}
+                  aria-label="이전 턴"
+                  onClick={() => setPinnedTurnIdx(Math.max(0, effectiveIdx - 1))}
+                  className="grid size-6 place-items-center rounded text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] disabled:opacity-30 disabled:pointer-events-none cursor-pointer transition-colors"
+                >
+                  <ChevronLeft size={13} />
+                </button>
+                <span className="text-[11px] font-medium tabular-nums text-[var(--fg-soft)] px-1.5 min-w-[56px] text-center">
+                  턴 {effectiveIdx + 1} / {assistantTurns.length}
+                </span>
+                <button
+                  type="button"
+                  disabled={effectiveIdx >= assistantTurns.length - 1}
+                  aria-label="다음 턴"
+                  onClick={() => {
+                    const next = effectiveIdx + 1;
+                    setPinnedTurnIdx(next >= assistantTurns.length - 1 ? null : next);
+                  }}
+                  className="grid size-6 place-items-center rounded text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] disabled:opacity-30 disabled:pointer-events-none cursor-pointer transition-colors"
+                >
+                  <ChevronRight size={13} />
+                </button>
+              </div>
+              <TurnTimeline turn={selectedTurn} isLive={running && effectiveIdx === assistantTurns.length - 1} />
+            </div>
+          ) : (
+            <p className="py-6 text-center text-[12px] text-[var(--muted)]">아직 표시할 실행 궤적이 없습니다.</p>
+          )}
           promptView={
             <PromptTab
               ctx={ctx}

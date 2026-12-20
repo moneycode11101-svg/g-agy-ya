@@ -227,6 +227,7 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
     moonshotBoost,
     ...(moonshotBoostPinned ? { moonshotBoostPinned: true } : {}),
     ...(adapterId === 'agent-agy' && rawAgentProfile ? { agentProfile: rawAgentProfile } : {}),
+    workflowId: typeof raw.workflowId === 'string' && raw.workflowId ? raw.workflowId : undefined,
     source: raw.source === 'cli' || raw.source === 'app' || raw.source === 'new' ? raw.source : 'new',
     initialPrompt,
     ...(!restoring && !config.setupComplete && !config.setupDismissed && !Object.keys(raw).length && { welcome: true }),
@@ -372,8 +373,8 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         <ProviderIcon
           adapterId={tab.state?.adapterId || BUILTIN_PLUGIN_IDS.AGENT_AGY}
           size={size}
-          tone="brand"
-          className={running ? 'motion-safe:animate-pulse' : undefined}
+          tone="mono"
+          className={running ? 'opacity-65 motion-safe:animate-pulse' : 'opacity-65'}
         />
       );
     };
@@ -430,6 +431,7 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
             moonshotBoost: s.moonshotBoost,
             moonshotBoostPinned: s.moonshotBoostPinned,
             agentProfile: s.agentProfile,
+            workflowId: s.workflowId,
             adapterId: s.adapterId,
             profileId: s.profileId,
           },

@@ -52,7 +52,8 @@ export interface ContextDetailModalProps {
   workflowId?: string;
   promptView?: React.ReactNode;
   filesView?: React.ReactNode;
-  initialTab?: 'context' | 'runs';
+  traceView?: React.ReactNode;
+  initialTab?: 'context' | 'runs' | 'trace';
   onClose: () => void;
 }
 
@@ -70,10 +71,11 @@ export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
   workflowId,
   promptView,
   filesView,
+  traceView,
   initialTab = 'context',
   onClose,
 }) => {
-  const [activeTab, setActiveTab] = useState<'context' | 'runs' | 'prompt' | 'files'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'context' | 'runs' | 'trace' | 'prompt' | 'files'>(initialTab);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [runs, setRuns] = useState<WorkflowRunLogItem[]>([]);
   const [runsLoading, setRunsLoading] = useState(false);
@@ -175,15 +177,15 @@ export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
         {/* Header with Context | Runs Tab Switcher */}
         <div className="px-5 pt-4 pb-3 flex items-center justify-between gap-3 shrink-0">
           <div className="flex flex-wrap items-center gap-3">
-            {(['context', 'runs', 'prompt', 'files'] as const).map(tab => {
-              if ((tab === 'prompt' && !promptView) || (tab === 'files' && !filesView)) return null;
+            {(['context', 'runs', 'trace', 'prompt', 'files'] as const).map(tab => {
+              if ((tab === 'trace' && !traceView) || (tab === 'prompt' && !promptView) || (tab === 'files' && !filesView)) return null;
               return (
                 <button key={tab} type="button" aria-pressed={activeTab === tab}
                   id={activeTab === tab ? 'context-detail-title' : undefined}
                   onClick={() => setActiveTab(tab)}
                   className="text-[14px] whitespace-nowrap cursor-pointer transition-colors"
                   style={{ fontWeight: activeTab === tab ? 600 : 500, color: activeTab === tab ? 'var(--fg)' : 'var(--muted)' }}>
-                  {{ context: '컨텍스트', runs: '판(Run) 이력', prompt: '프롬프트', files: '파일' }[tab]}
+                  {{ context: '컨텍스트', runs: '판(Run) 이력', trace: '실행 궤적', prompt: '프롬프트', files: '파일' }[tab]}
                 </button>
               );
             })}
@@ -231,9 +233,9 @@ export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
         </div>
 
         {/* Tab 1: Context Waffle Grid */}
-        {activeTab === 'prompt' || activeTab === 'files' ? (
-          <div className="min-h-0 overflow-y-auto scroll-thin">
-            {activeTab === 'prompt' ? promptView : filesView}
+        {activeTab === 'trace' || activeTab === 'prompt' || activeTab === 'files' ? (
+          <div className={`min-h-0 overflow-y-auto scroll-thin${activeTab === 'trace' ? ' p-4' : ''}`}>
+            {activeTab === 'trace' ? traceView : activeTab === 'prompt' ? promptView : filesView}
           </div>
         ) : activeTab === 'context' ? (
           <div

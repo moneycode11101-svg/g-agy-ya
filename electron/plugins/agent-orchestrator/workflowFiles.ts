@@ -338,7 +338,8 @@ export function appendWorkflowRunLog(
 export function listWorkflowRunLogs(
   workflowId?: string,
   limit = 40,
-  dir = resolveGeminiWorkflowsDir()
+  dir = resolveGeminiWorkflowsDir(),
+  parentSessionId?: string
 ): WorkflowRunLogEntry[] {
   const runsDir = path.join(dir, '.runs');
   if (!fs.existsSync(runsDir)) return [];
@@ -358,12 +359,16 @@ export function listWorkflowRunLogs(
   }
 
   const out: WorkflowRunLogEntry[] = [];
+  const filterParent = parentSessionId?.trim() || '';
   for (const file of files) {
     try {
       const lines = fs.readFileSync(file, 'utf-8').split(/\r?\n/).filter(Boolean);
-      for (const line of lines.slice(-limit)) {
+      const slice = filterParent ? lines : lines.slice(-limit);
+      for (const line of slice) {
         const parsed = JSON.parse(line) as WorkflowRunLogEntry;
-        if (parsed && typeof parsed.taskId === 'string') out.push(parsed);
+        if (!parsed || typeof parsed.taskId !== 'string') continue;
+        if (filterParent && parsed.parentSessionId !== filterParent) continue;
+        out.push(parsed);
       }
     } catch {
       // skip malformed log
