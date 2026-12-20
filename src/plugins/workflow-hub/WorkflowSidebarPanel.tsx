@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Bot, ChevronRight, Globe, Layers, Plus } from 'lucide-react';
+import { Bot, ChevronRight, Globe, Layers, Pencil, Plus } from 'lucide-react';
 import {
   getDeskKernelBridge,
+  useLayoutStore,
   usePluginConfigStore,
 } from '../../kernel/client';
 import {
@@ -20,12 +21,20 @@ import {
   ROUTE_SLOT_META,
   formatModelEntryLabel,
   resolveWorkflowHubState,
+  resolveEffectiveWorkflowPreset,
   type RouteSlotConfig,
   type RouteSlotId,
   type WorkflowAgentItem,
   type WorkflowHubConfig,
   type WorkflowRuleItem,
 } from './workflowTypes';
+import { useChatSessionStore, type ChatTabState } from '../pane-chat/chatStore';
+import { workflowTabPatch } from './WorkflowPickerChip';
+
+function focusedChat(layout: ReturnType<typeof useLayoutStore.getState>) {
+  const group = layout.groups[layout.focusedGroupId];
+  return group?.tabs.find((tab) => tab.id === group.activeTabId && tab.paneType === 'chat');
+}
 
 type ActiveModal =
   | { kind: 'workflow-create' }
@@ -84,12 +93,20 @@ export const WorkflowSidebarPanel: React.FC = () => {
   const [modal, setModal] = useState<ActiveModal>(null);
   const [fileWorkflows, setFileWorkflows] = useState<WorkflowRuleItem[] | null>(null);
 
-  const hubState = useMemo(
+  const fallback = useMemo(
     () => resolveWorkflowHubState(orchCfg?.workflowHub),
     [orchCfg?.workflowHub]
   );
 
-  const workflows = fileWorkflows ?? hubState.workflows;
+  const workflows = fileWorkflows ?? fallback.workflows;
+  const [localId, setLocalId] = useState('default');
+  const chat = useLayoutStore(focusedChat);
+  const selectedWorkflowId = chat ? (chat.state as ChatTabState).workflowId || 'default' : localId;
+  const selectedWf = workflows.find((wf) => wf.id === selectedWorkflowId);
+  const hubState = useMemo(
+    () => resolveEffectiveWorkflowPreset(selectedWf, orchCfg?.workflowHub),
+    [selectedWf, orchCfg?.workflowHub]
+  );
 
   const loadWorkflowFiles = useCallback(async () => {
     const bridge = getDeskKernelBridge();
@@ -118,33 +135,75 @@ export const WorkflowSidebarPanel: React.FC = () => {
     []
   );
 
+  const selectWorkflow = (wf: WorkflowRuleItem) => {
+    setLocalId(wf.id);
+    const layout = useLayoutStore.getState();
+    const tab = focusedChat(layout);
+    if (tab) {
+      const state = tab.state as ChatTabState;
+      const messages = useChatSessionStore.getState().messagesBySession[state.sessionId];
+      const empty = !state.externalSessionId && !state.agyConversationId && !messages?.length;
+      layout.updateTabState(layout.focusedGroupId, tab.id, workflowTabPatch(state, wf, empty));
+      void getDeskKernelBridge()?.rpc.invoke(ORCHESTRATOR_RPC.SESSION_WORKFLOW_SET, {
+        tabSessionId: state.sessionId,
+        workflowId: wf.id,
+      }).catch(console.error);
+    }
+    const preset = resolveEffectiveWorkflowPreset(wf, orchCfg?.workflowHub);
+    void persistOrchPatch({ workflowHub: { ...orchCfg?.workflowHub, ...preset } }).catch(console.error);
+  };
+
+  const saveRuleFile = useCallback(async (rule: WorkflowRuleItem) => {
+    const bridge = getDeskKernelBridge();
+    if (!bridge) return;
+    const result = await bridge.rpc.invoke<{ ok: boolean; error?: string }>(
+      ORCHESTRATOR_RPC.WORKFLOWS_SAVE,
+      {
+        id: rule.id || undefined,
+        name: rule.name,
+        description: rule.description,
+        cwd: rule.cwd,
+        body: rule.body,
+        routes: rule.routes,
+        agents: rule.agents,
+      }
+    );
+    if (!result.ok) throw new Error(result.error || '워크플로우 저장 실패');
+    await loadWorkflowFiles();
+  }, [loadWorkflowFiles]);
+
   const saveWorkflowHub = useCallback(
     async (
-      nextHub: WorkflowHubConfig,
+      nextHub: Required<Pick<WorkflowHubConfig, 'routes' | 'agents'>>,
       extraPatch?: Partial<OrchestratorPluginConfig>
     ) => {
+      if (selectedWf) {
+        const agents = Object.fromEntries(
+          nextHub.agents.map(({ id, enabled, models }) => [id, { enabled, models }])
+        );
+        await saveRuleFile({
+          ...selectedWf,
+          routes: nextHub.routes,
+          agents,
+        });
+      }
       await persistOrchPatch({
         ...extraPatch,
-        workflowHub: nextHub,
+        workflowHub: { ...orchCfg?.workflowHub, ...nextHub },
       });
     },
-    [persistOrchPatch]
+    [selectedWf, saveRuleFile, orchCfg?.workflowHub, persistOrchPatch]
   );
 
   // Handlers: Workflows (작업 규칙 — ~/.gemini/config/workflows/*.md 실파일)
   const handleSaveWorkflow = useCallback(
     async (rule: WorkflowRuleItem) => {
-      const bridge = getDeskKernelBridge();
-      if (bridge) {
-        await bridge.rpc.invoke(ORCHESTRATOR_RPC.WORKFLOWS_SAVE, {
-          id: rule.id || undefined,
-          name: rule.name,
-          description: rule.description,
-          cwd: rule.cwd,
-          body: rule.body,
-        });
-        await loadWorkflowFiles();
-      }
+      const existing = workflows.find((wf) => wf.id === rule.id);
+      await saveRuleFile({
+        ...rule,
+        routes: rule.routes ?? existing?.routes,
+        agents: rule.agents ?? existing?.agents,
+      });
 
       if (rule.isDefault || rule.id === 'default') {
         const mode = normalizeMode(orchCfg?.orchestrationMode);
@@ -156,7 +215,7 @@ export const WorkflowSidebarPanel: React.FC = () => {
         });
       }
     },
-    [loadWorkflowFiles, orchCfg?.delegationPrompts, orchCfg?.orchestrationMode, persistOrchPatch]
+    [workflows, saveRuleFile, orchCfg?.delegationPrompts, orchCfg?.orchestrationMode, persistOrchPatch]
   );
 
   const handleDeleteWorkflow = useCallback(
@@ -187,7 +246,6 @@ export const WorkflowSidebarPanel: React.FC = () => {
 
       await saveWorkflowHub(
         {
-          workflows: hubState.workflows,
           routes: nextRoutes,
           agents: hubState.agents,
         },
@@ -218,7 +276,6 @@ export const WorkflowSidebarPanel: React.FC = () => {
 
       await saveWorkflowHub(
         {
-          workflows: hubState.workflows,
           routes: hubState.routes,
           agents: nextAgents,
         },
@@ -232,7 +289,6 @@ export const WorkflowSidebarPanel: React.FC = () => {
     async (agentId: string) => {
       const nextAgents = hubState.agents.filter((a) => a.id !== agentId);
       await saveWorkflowHub({
-        workflows: hubState.workflows,
         routes: hubState.routes,
         agents: nextAgents,
       });
@@ -296,31 +352,41 @@ export const WorkflowSidebarPanel: React.FC = () => {
           </div>
           <div className="space-y-0.5">
             {workflows.map((wf) => (
-              <button
-                key={wf.id}
-                type="button"
-                aria-label={`워크플로우 ${wf.name} 편집`}
-                onClick={() => setModal({ kind: 'workflow-edit', ruleId: wf.id })}
-                className={rowBaseClass}
-                style={{ color: 'var(--fg)' }}
-              >
-                <span
-                  className="w-6 h-6 rounded-md flex items-center justify-center shrink-0"
-                  style={{ color: 'var(--muted)' }}
+              <div key={wf.id} className="relative">
+                <button
+                  type="button"
+                  aria-pressed={wf.id === selectedWorkflowId}
+                  onClick={() => selectWorkflow(wf)}
+                  className={`${rowBaseClass} pr-9`}
+                  style={{
+                    color: 'var(--fg)',
+                    background: wf.id === selectedWorkflowId ? 'var(--surface-active)' : undefined,
+                  }}
                 >
-                  <Layers size={14} />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[12.5px] font-medium truncate">
-                    {wf.name}
+                  <span
+                    className="w-6 h-6 rounded-md flex items-center justify-center shrink-0"
+                    style={{ color: 'var(--muted)' }}
+                  >
+                    <Layers size={14} />
                   </span>
-                </span>
-                <ChevronRight
-                  size={13}
-                  className="shrink-0 opacity-0 group-hover:opacity-60 transition-opacity"
-                  style={{ color: 'var(--muted)' }}
-                />
-              </button>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[12.5px] font-medium truncate">
+                      {wf.name}
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`워크플로우 ${wf.name} 편집`}
+                  className="absolute right-1 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-[var(--muted)] hover:text-[var(--fg)]"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setModal({ kind: 'workflow-edit', ruleId: wf.id });
+                  }}
+                >
+                  <Pencil size={13} />
+                </button>
+              </div>
             ))}
           </div>
         </section>

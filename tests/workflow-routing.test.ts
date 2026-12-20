@@ -1,9 +1,15 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { AgentAdapterHostService } from '../src/shared/agentProtocol';
+import { saveWorkflowFile } from '../electron/plugins/agent-orchestrator/workflowFiles';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { QuotaCooldownStore } from '../electron/plugins/agent-orchestrator/cooldownStore';
 import { QuotaRouter } from '../electron/plugins/agent-orchestrator/quotaRouter';
 import {
   DEFAULT_ORCHESTRATOR_CONFIG,
+  OrchestratorCoreService,
   buildOrchestratorSystemPromptAppend,
   buildOrchestratorTurnDirective,
 } from '../electron/plugins/agent-orchestrator/service';
@@ -78,4 +84,57 @@ it('shows AGY call_mcp_tool examples in both lead prompts', () => {
       assert.ok(prompt.includes(`call_mcp_tool(ServerName="agy-desk-orchestrator", ToolName="${tool}", Arguments={`));
     }
   }
+});
+
+it('isolates default and named workflow routing and injected agent metadata', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-routing-'));
+  const previous = process.env.AGY_GEMINI_DIR;
+  process.env.AGY_GEMINI_DIR = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGY_GEMINI_DIR;
+    else process.env.AGY_GEMINI_DIR = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  for (const [index, id] of ['default', 'd4-baal'].entries()) {
+    assert.ok(saveWorkflowFile({
+      id, name: id, body: 'Instructions',
+      agents: {
+        worker: { enabled: true, models: [models[index]] },
+        reviewer: { enabled: true, models: [models[1 - index]] },
+        helper: { enabled: index === 1, models },
+      },
+    }).ok);
+  }
+  const globalAgent = { ...worker, name: 'Builder', personaMd: 'Build carefully', linkedRole: 'coder' as const };
+  const decisions: (string | undefined)[] = [];
+  const service = new OrchestratorCoreService({
+    getConfig: () => ({ ...DEFAULT_ORCHESTRATOR_CONFIG, workflowHub: { agents: [globalAgent] } }),
+    adapters: {
+      getAdapters: () => models.map(({ adapterId, model }) => ({
+        id: adapterId, listModels: async () => [{ value: model, label: model }],
+      })) as unknown as AgentAdapterHostService[],
+      getAdapter: () => undefined,
+    },
+    stdioBridgePath: 'unused',
+    onRouteDecided: d => decisions.push(d.selected?.adapterId),
+  });
+  t.after(() => service.dispose());
+  // Exercise prompt construction without binding a network socket.
+  const transport = service['mcpServer'];
+  t.mock.getter(transport, 'isListening', () => true);
+  t.mock.getter(transport, 'endpointUrl', () => 'http://127.0.0.1:1234/mcp');
+  service.setSessionWorkflow('A', 'default');
+  service.setSessionWorkflow('B', 'd4-baal');
+  for (const tabSessionId of ['A', 'B']) {
+    const caller = { tabSessionId, cwd: root, mode: 'auto' as const, adapterId: 'agent-agy' };
+    const prompt = service.prepareSessionInjection(caller)?.systemPromptAppend ?? '';
+    assert.match(prompt, /Builder \(role=coder\)/);
+    assert.equal(prompt.includes('- helper '), tabSessionId === 'B');
+    assert.equal(service.getEffectiveConfigForSession(tabSessionId).workflowHub?.agents?.[0].personaMd, 'Build carefully');
+    for (const role of ['coder', 'reviewer'] as const) {
+      await service.delegateFromHost(caller, { role, prompt: 'Test routing' });
+    }
+  }
+  assert.deepEqual(decisions, ['agent-pi', 'agent-claude', 'agent-claude', 'agent-pi']);
+  assert.deepEqual(service.getEffectiveConfigForSession('unbound').workflowHub?.agents, [globalAgent]);
 });

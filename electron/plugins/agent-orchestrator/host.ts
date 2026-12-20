@@ -315,7 +315,7 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
     ctx.rpc.handle(ORCHESTRATOR_RPC.WORKFLOWS_LIST, () => listWorkflowFiles());
 
     ctx.rpc.handle<
-      { id?: string; name?: string; description?: string; cwd?: string; body?: string } | undefined,
+      Partial<Parameters<typeof saveWorkflowFile>[0]> | undefined,
       ReturnType<typeof saveWorkflowFile>
     >(ORCHESTRATOR_RPC.WORKFLOWS_SAVE, (payload) => {
       const result = saveWorkflowFile({
@@ -323,6 +323,8 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
         name: String(payload?.name ?? ''),
         description: payload?.description,
         cwd: payload?.cwd,
+        routes: payload?.routes,
+        agents: payload?.agents,
         body: String(payload?.body ?? ''),
       });
       if (result.ok) {

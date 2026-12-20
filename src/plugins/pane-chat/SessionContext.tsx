@@ -13,6 +13,7 @@ import {
 } from '../agent-orchestrator/types';
 import {
   formatModelEntryLabel,
+  resolveEffectiveWorkflowPreset,
   type WorkflowHubConfig,
   type WorkflowRuleItem,
 } from '../workflow-hub/workflowTypes';
@@ -563,8 +564,9 @@ function OverviewTab({
   const workflowHub = usePluginConfigStore(
     (s) => s.configsByPlugin['agent-orchestrator']?.workflowHub
   ) as WorkflowHubConfig | undefined;
-  const activeAgents = workflowHub?.agents?.filter((agent) => agent.enabled === true) ?? [];
   const [workflows, setWorkflows] = useState<WorkflowRuleItem[]>([]);
+  const activeWorkflow = workflows.find((w) => w.id === (state.workflowId || 'default'));
+  const activeAgents = resolveEffectiveWorkflowPreset(activeWorkflow, workflowHub).agents.filter((a) => a.enabled);
 
   useEffect(() => {
     const bridge = getDeskKernelBridge();
@@ -635,7 +637,7 @@ function OverviewTab({
   const activeChips = allChips.filter(c => c.count > 0);
 
   const workflowPrimary = delegationLabel || piHarnessLabel || (agyProfile ? agyProfile : null);
-  const activeWorkflowLabel = workflows.find((w) => w.id === state.workflowId)?.name
+  const activeWorkflowLabel = activeWorkflow?.name
     || state.workflowId || 'Default';
 
   return (

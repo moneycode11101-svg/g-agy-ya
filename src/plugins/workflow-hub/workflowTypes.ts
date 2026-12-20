@@ -17,6 +17,8 @@ export interface WorkflowRuleItem {
   readonly name: string;
   readonly description: string;
   readonly cwd?: string;
+  readonly routes?: Readonly<Partial<Record<RouteSlotId, RouteSlotConfig>>>;
+  readonly agents?: Readonly<Record<string, RouteSlotConfig>>;
   readonly body: string;
   readonly isDefault?: boolean;
   readonly sourcePath?: string;
@@ -319,4 +321,30 @@ export function resolveWorkflowHubState(hub?: WorkflowHubConfig): {
       : DEFAULT_WORKFLOW_AGENTS.map((a) => ({ ...a, models: [...a.models] }));
 
   return { workflows, routes, agents };
+}
+
+export function resolveEffectiveWorkflowPreset(
+  rule: WorkflowRuleItem | undefined,
+  fallbackHub?: WorkflowHubConfig
+): { routes: Record<RouteSlotId, RouteSlotConfig>; agents: WorkflowAgentItem[] } {
+  if (!rule?.routes && !rule?.agents) {
+    const { routes, agents } = resolveWorkflowHubState(fallbackHub);
+    return { routes, agents };
+  }
+
+  const { routes } = resolveWorkflowHubState({ routes: rule.routes });
+  const metadata = new Map(DEFAULT_WORKFLOW_AGENTS.map((agent) => [agent.id, agent]));
+  for (const agent of fallbackHub?.agents ?? []) metadata.set(agent.id, agent);
+  for (const id of Object.keys(rule.agents ?? {})) {
+    if (!metadata.has(id)) {
+      metadata.set(id, {
+        id, name: id, whenToUse: '', personaMd: '', agentMd: '', enabled: false, models: [],
+      });
+    }
+  }
+  const agents = Array.from(metadata.values(), (agent) => {
+    const slot = rule.agents?.[agent.id];
+    return { ...agent, enabled: slot?.enabled ?? false, models: slot?.models ?? [] };
+  });
+  return { routes, agents };
 }

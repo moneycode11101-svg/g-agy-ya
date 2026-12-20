@@ -70,3 +70,31 @@ describe('Workflow real-file CRUD (~/.gemini/config/workflows/*.md)', () => {
     assert.equal(parsed?.body.trim(), 'Line 1\nLine 2');
   });
 });
+
+it('round-trips workflow model chains, empty slots and disabled presets', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-preset-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const rule = parseWorkflowMarkdown(`---
+name: Preset
+lead: agent-agy/neon
+web_search:
+explore: disabled
+maintainer: off
+worker: agent-pi/gpt-6.3-astra, agent-codex/org/model
+custom-agent: off: agent-claude/opus
+---
+Instructions`, 'preset');
+  assert.ok(rule);
+  assert.equal(rule.routes?.lead?.models[0].model, 'neon');
+  assert.deepEqual(rule.routes?.web_search, { enabled: true, models: [] });
+  assert.equal(rule.routes?.explore?.enabled, false);
+  assert.equal(rule.routes?.maintainer?.enabled, false);
+  assert.deepEqual(rule.agents?.worker.models.map(m => m.model), ['gpt-6.3-astra', 'org/model']);
+  assert.ok(rule.agents?.worker.models[0].label);
+  assert.equal(rule.agents?.['custom-agent'].enabled, false);
+  assert.ok(saveWorkflowFile(rule, tmp).ok);
+  const loaded = readWorkflowFile('preset', tmp);
+  assert.deepEqual(loaded?.agents, rule.agents);
+  assert.deepEqual(loaded?.routes, { lead: rule.routes?.lead, web_search: rule.routes?.web_search });
+  assert.match(serializeWorkflowMarkdown(rule), /custom-agent: off: agent-claude\/opus/);
+});

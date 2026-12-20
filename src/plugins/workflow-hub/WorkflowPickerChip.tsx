@@ -2,19 +2,44 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, Folder, Layers } from 'lucide-react';
 import { getDeskKernelBridge } from '../../kernel/client';
 import { ORCHESTRATOR_BUS, ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
-import type { WorkflowRuleItem } from './workflowTypes';
+import { resolveModelSwitch, type ChatTabState } from '../pane-chat/chatStore';
+import { formatModelEntryLabel, type WorkflowRuleItem } from './workflowTypes';
+
+export function workflowTabPatch(
+  state: ChatTabState,
+  wf: WorkflowRuleItem,
+  emptyChat: boolean
+): Partial<ChatTabState> {
+  const patch: Partial<ChatTabState> = { workflowId: wf.id === 'default' ? undefined : wf.id };
+  if (!emptyChat) return patch;
+  if (wf.cwd) patch.cwd = wf.cwd;
+  const lead = wf.routes?.lead?.models[0];
+  if (!lead) return patch;
+  return { ...patch, adapterId: lead.adapterId, ...resolveModelSwitch(state, lead.model).patch };
+}
+
+function presetSummary(wf: WorkflowRuleItem) {
+  const lead = formatModelEntryLabel(wf.routes?.lead?.models[0]);
+  const parts = lead ? [`Lead: ${lead}`] : [];
+  for (const [id, agent] of Object.entries(wf.agents ?? {})) {
+    if (agent.enabled && agent.models[0]) {
+      parts.push(`${id === 'worker' ? 'Worker' : id}: ${formatModelEntryLabel(agent.models[0])}`);
+    }
+  }
+  return parts.join(' · ');
+}
 
 export interface WorkflowPickerChipProps {
   sessionId: string;
   workflowId?: string;
-  canApplyCwd: boolean;
-  onSelectWorkflow: (wf: WorkflowRuleItem, applyCwd: boolean) => void;
+  emptyChat: boolean;
+  onSelectWorkflow: (wf: WorkflowRuleItem, emptyChat: boolean) => void;
 }
 
 export const WorkflowPickerChip: React.FC<WorkflowPickerChipProps> = ({
   sessionId,
   workflowId,
-  canApplyCwd,
+  emptyChat,
   onSelectWorkflow,
 }) => {
   const [open, setOpen] = useState(false);
@@ -90,7 +115,7 @@ export const WorkflowPickerChip: React.FC<WorkflowPickerChipProps> = ({
         })
         .catch(() => {});
     }
-    onSelectWorkflow(wf, Boolean(canApplyCwd && wf.cwd));
+    onSelectWorkflow(wf, emptyChat);
   };
 
   return (
@@ -142,6 +167,7 @@ export const WorkflowPickerChip: React.FC<WorkflowPickerChipProps> = ({
           ) : (
             workflows.map((wf) => {
               const selected = wf.id === activeId;
+              const summary = presetSummary(wf);
               return (
                 <button
                   key={wf.id}
@@ -162,6 +188,11 @@ export const WorkflowPickerChip: React.FC<WorkflowPickerChipProps> = ({
                     <span className="block text-[12.5px] font-medium truncate">
                       {wf.name}
                     </span>
+                    {summary && (
+                      <span title={summary} className="block truncate text-[11px] text-[var(--muted)]">
+                        {summary}
+                      </span>
+                    )}
                     {wf.description && (
                       <span
                         className="block text-[11px] truncate mt-0.5"

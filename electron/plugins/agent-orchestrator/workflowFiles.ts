@@ -3,6 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   DEFAULT_WORKFLOW_BODY,
+  ROUTE_SLOT_META,
+  formatModelEntryLabel,
+  type RouteSlotConfig,
+  type RouteSlotId,
   type WorkflowRuleItem,
 } from '../../../src/plugins/workflow-hub/workflowTypes';
 
@@ -80,10 +84,30 @@ export function parseWorkflowMarkdown(
   const description = fm.get('description')?.trim() || '';
   const cwd = fm.get('cwd')?.trim() || undefined;
 
+  const routes: Partial<Record<RouteSlotId, RouteSlotConfig>> = {};
+  const agents = new Map<string, RouteSlotConfig>();
+  for (const [key, value] of fm) {
+    if (['name', 'description', 'cwd'].includes(key)) continue;
+    const disabled = /^(?:off|disabled)(?:\s*:|$)/i;
+    const models = value.replace(disabled, '').split(',').flatMap((part, index) => {
+      const slash = part.indexOf('/');
+      const adapterId = part.slice(0, slash).trim();
+      const model = part.slice(slash + 1).trim();
+      if (slash < 1 || !adapterId || !model) return [];
+      const entry = { id: `m_${key}_${index + 1}`, adapterId, model };
+      return [{ ...entry, label: formatModelEntryLabel(entry) }];
+    });
+    const slot = { enabled: !disabled.test(value), models };
+    if (Object.hasOwn(ROUTE_SLOT_META, key)) routes[key as RouteSlotId] = slot;
+    else agents.set(key, slot);
+  }
+
   return {
     id,
     name,
     description,
+    ...(Object.keys(routes).length ? { routes } : {}),
+    ...(agents.size ? { agents: Object.fromEntries(agents) } : {}),
     ...(cwd ? { cwd } : {}),
     body: body.replace(/^\r?\n/, ''),
     isDefault: id === 'default',
@@ -91,18 +115,28 @@ export function parseWorkflowMarkdown(
   };
 }
 
-export function serializeWorkflowMarkdown(rule: {
+type WorkflowFileInput = Pick<WorkflowRuleItem, 'routes' | 'agents'> & {
   name: string;
   description?: string;
   cwd?: string;
   body: string;
-}): string {
+};
+
+export function serializeWorkflowMarkdown(rule: WorkflowFileInput): string {
   const lines = ['---', `name: ${quoteYaml(rule.name)}`];
   if (rule.description?.trim()) {
     lines.push(`description: ${quoteYaml(rule.description)}`);
   }
   if (rule.cwd?.trim()) {
     lines.push(`cwd: ${quoteYaml(rule.cwd)}`);
+  }
+  for (const group of [rule.routes, rule.agents]) {
+    if (!group) continue;
+    for (const [key, slot] of Object.entries(group)) {
+      if (!slot || (!slot.enabled && !slot.models.length) || !/^[A-Za-z0-9_-]+$/.test(key)) continue;
+      const chain = slot.models.map(({ adapterId, model }) => `${adapterId}/${model}`).join(', ');
+      lines.push(`${key}: ${slot.enabled ? '' : 'off: '}${chain}`.replace(/[\r\n]/g, ' ').trimEnd());
+    }
   }
   lines.push('---', '');
   return `${lines.join('\n')}${rule.body.trimEnd()}\n`;
@@ -172,13 +206,7 @@ export function readWorkflowFile(
 }
 
 export function saveWorkflowFile(
-  input: {
-    id?: string;
-    name: string;
-    description?: string;
-    cwd?: string;
-    body: string;
-  },
+  input: WorkflowFileInput & { id?: string },
   dir = resolveGeminiWorkflowsDir()
 ): { ok: boolean; rule?: WorkflowRuleItem; error?: string } {
   const name = input.name?.trim();
@@ -192,6 +220,8 @@ export function saveWorkflowFile(
   const content = serializeWorkflowMarkdown({
     name,
     description: input.description ?? '',
+    routes: input.routes,
+    agents: input.agents,
     cwd: input.cwd?.trim() || undefined,
     body,
   });

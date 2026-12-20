@@ -81,7 +81,7 @@ import { SessionActions } from './SessionActions';
 import { followTabLink, watchReviews } from './SessionTabs';
 import { btwQuestion, tabLinkId, type QuickAsk } from './sessionUx';
 import { ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
-import { WorkflowPickerChip } from '../workflow-hub/WorkflowPickerChip';
+import { WorkflowPickerChip, workflowTabPatch } from '../workflow-hub/WorkflowPickerChip';
 import {
   useChatSessionStore,
   withRuntimeMetrics,
@@ -2529,13 +2529,8 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   <WorkflowPickerChip
                     sessionId={sessionId}
                     workflowId={state.workflowId}
-                    canApplyCwd={!externalSessionId && messages.length === 0}
-                    onSelectWorkflow={(wf, applyCwd) => {
-                      updateState({
-                        workflowId: wf.id === 'default' ? undefined : wf.id,
-                        ...(applyCwd && wf.cwd ? { cwd: wf.cwd } : {}),
-                      });
-                    }}
+                    emptyChat={!externalSessionId && messages.length === 0}
+                    onSelectWorkflow={(wf, emptyChat) => updateState(workflowTabPatch(state, wf, emptyChat))}
                   />
                 </div>
               </div>

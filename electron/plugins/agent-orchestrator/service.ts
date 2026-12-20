@@ -43,6 +43,7 @@ import {
 import { resolveEffectiveRecipe } from '../../../src/plugins/agent-orchestrator/benchmarks';
 import { DEFAULT_DELEGATION_PROMPTS } from '../../../src/plugins/agent-orchestrator/defaults';
 import { QuotaCooldownStore } from './cooldownStore';
+import { DEFAULT_WORKFLOW_AGENTS } from '../../../src/plugins/workflow-hub/workflowTypes';
 import { appendWorkflowRunLog, readWorkflowFile } from './workflowFiles';
 import {
   AgentAwaits,
@@ -570,13 +571,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       onChange: () => this.emitStateSnapshot(),
     });
 
-    this.router = new QuotaRouter({
-      getConfig: () => this.getEffectiveConfig(),
-      cooldowns: this.cooldowns,
-      getAdapters: () => this.getRouterAdapterAvailabilities(),
-      getQuotaSnapshots: () => this.quotaSnapshots,
-      now: this.now,
-    });
+    this.router = this.createRouter(() => this.getEffectiveConfig());
 
     this.slotBroker = new ProviderSlotBroker({
       'agent-agy': initialCfg.agyMaxConcurrency,
@@ -793,6 +788,40 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     this.recipientDoneSeq.clear();
     this.lastAutoRecipeByMode.clear();
     await this.mcpServer.stop();
+  }
+
+  private createRouter(getConfig: () => Readonly<OrchestratorPluginConfig>): QuotaRouter {
+    return new QuotaRouter({
+      getConfig: () => {
+        const cfg = getConfig();
+        const hub = cfg.workflowHub;
+        // QuotaRouter reads web_search.models without checking enabled.
+        if (hub?.routes?.web_search?.enabled !== false) return cfg;
+        const routes = { ...hub.routes, web_search: { enabled: false, models: [] } };
+        return { ...cfg, workflowHub: { ...hub, routes } };
+      },
+      cooldowns: this.cooldowns,
+      getAdapters: () => this.getRouterAdapterAvailabilities(),
+      getQuotaSnapshots: () => this.quotaSnapshots,
+      now: this.now,
+    });
+  }
+
+  getEffectiveConfigForSession(parentSessionId?: string): Readonly<OrchestratorPluginConfig> {
+    const cfg = this.getEffectiveConfig();
+    const workflowId = parentSessionId && this.sessionWorkflows.get(parentSessionId);
+    const workflow = workflowId ? readWorkflowFile(workflowId) : null;
+    if (!workflow?.routes && !workflow?.agents) return cfg;
+
+    const hub = cfg.workflowHub;
+    const routes = { ...hub?.routes, ...workflow.routes };
+    const agents = new Map((hub?.agents ?? DEFAULT_WORKFLOW_AGENTS).map(a => [a.id, a]));
+    for (const [id, slot] of Object.entries(workflow.agents ?? {})) {
+      const base = agents.get(id) ?? DEFAULT_WORKFLOW_AGENTS.find(a => a.id === id)
+        ?? { id, name: id, whenToUse: '', personaMd: '', agentMd: '' };
+      agents.set(id, { ...base, enabled: slot.enabled, models: slot.models });
+    }
+    return { ...cfg, workflowHub: { ...hub, routes, agents: [...agents.values()] } };
   }
 
   getEffectiveConfig(): Readonly<OrchestratorPluginConfig> {
@@ -1152,7 +1181,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     const sid = (tabSessionId || '').trim();
     const cleaned = (workflowId || '').trim().toLowerCase();
     if (!sid) return cleaned || 'default';
-    if (!cleaned || cleaned === 'default') {
+    if (!cleaned) {
       this.sessionWorkflows.delete(sid);
       return 'default';
     }
@@ -1213,7 +1242,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     /** Opt in to committing directive state only after transport acceptance. */
     deferTurnDelivery?: (confirm: () => void, soloDirective?: string) => void;
   }): SessionInjectionResult | null {
-    const cfg = this.getEffectiveConfig();
+    const cfg = this.getEffectiveConfigForSession(params.delegatedFrom?.parentSessionId ?? params.tabSessionId);
     const depth = params.delegatedFrom?.depth ?? 0;
 
     if (params.orchestrationMode !== undefined || typeof params.moonshotBoost === 'boolean') {
@@ -1652,7 +1681,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       ...(prevCtx?.orchestrationMode ? { orchestrationMode: prevCtx.orchestrationMode } : {}),
       ...(typeof prevCtx?.moonshotBoost === 'boolean' ? { moonshotBoost: prevCtx.moonshotBoost } : {}),
     });
-    const cfg = this.getEffectiveConfig();
+    const cfg = this.getEffectiveConfigForSession(caller.tabSessionId);
     const syntheticScope: McpCallerScope = {
       token: 'host-direct',
       tabSessionId: caller.tabSessionId,
@@ -1673,7 +1702,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     input: DelegateTaskInput,
     internalRouting?: { readonly preferredAdapter?: AgentAdapterId; readonly sideSession?: boolean }
   ): Promise<DelegateTaskResult> {
-    const cfg = this.getEffectiveConfig();
+    const cfg = this.getEffectiveConfigForSession(caller.tabSessionId);
     if (!cfg.enabled) {
       return {
         ok: false,
@@ -1741,7 +1770,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       scopeMoonshot: caller.moonshotBoost,
     });
     const effectiveOrchMode = callerOrch.orchestrationMode;
-    const routeDecision = this.router.resolve({
+    const routeDecision = this.createRouter(() => cfg).resolve({
       role,
       targetAdapter: input.targetAdapter,
       preferredAdapter: internalRouting?.preferredAdapter,
@@ -2481,7 +2510,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       });
     }
 
-    const agents = this.getEffectiveConfig().workflowHub?.agents;
+    const agents = this.getEffectiveConfigForSession(task.parentSessionId).workflowHub?.agents;
     const agent = agents?.find((a) => a.enabled && a.name.trim() && task.title.startsWith(a.name.trim()))
       ?? agents?.find((a) => a.enabled && a.linkedRole === task.role);
     const persona = agent?.personaMd?.trim();
@@ -2713,8 +2742,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     const verdict = evaluateRouteFallback(exposureSnapshot, errorClass);
 
     if (verdict === 'hop' && !task.pinDirect && task.fallbackAttempts < 1) {
-      const cfg = this.getEffectiveConfig();
-      const nextRoute = this.router.resolve({
+      const cfg = this.getEffectiveConfigForSession(task.parentSessionId);
+      const nextRoute = this.createRouter(() => cfg).resolve({
         role: task.role,
         callerAdapterId: task.parentAdapterId,
         reservePolicy: cfg.usageReservePolicy,
