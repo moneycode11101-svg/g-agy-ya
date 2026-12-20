@@ -1,6 +1,41 @@
 # 제제이야 (g-agy-ya) 변경 이력
 
-[최신 변경 비교: v0.1.6...v0.3.0][0.3.0] · [0.1.6] · [0.1.5] · [0.1.4] · [0.1.3] · [0.1.2] · [0.1.1]
+[최신 변경 비교: v0.3.0...v0.4.0][0.4.0] · [0.3.0] · [0.1.6] · [0.1.5] · [0.1.4] · [0.1.3] · [0.1.2] · [0.1.1]
+
+## [0.4.0] - 2026-12-21
+
+**71개 커밋**에 걸친 대규모 아키텍처·UX 개편 릴리스입니다. 파일 기반 **Workflow Hub**, **읽기 전용 Neon 오케스트레이터**, **Pi 엔진 실전 하네스**, **세션 X-Ray & 컨텍스트 와플 모달**, **익스텐션 허브**, 그리고 **2-Layer 조용한 UI 개편**을 한 번에 담았습니다.
+
+### Workflow Hub · 파일 기반 멀티에이전트 라우팅 (`⌘⇧L`)
+
+- **실파일 `WORKFLOW.md` CRUD:** `~/.gemini/config/workflows/*.md`에서 YAML 프론트매터(`cwd`, `addDirs`, `mode`, 슬롯별 모델 체인)와 본문을 읽고 편집하며, 컴포저와 사이드바에서 워크플로우를 즉시 전환합니다.
+- **내장 역할 8종 + 커스텀 에이전트 ID:** `Worker`, `Heavy Worker`, `Reviewer`, `Advisor`, `Security`, `Front Worker`, `Computer Use`, `Media` 내장 워커와 임의의 커스텀 에이전트 ID 라우팅을 지원합니다.
+- **모델 폴백 체인 & Quota Router 연동:** 워크플로우별 Lead · Web Search · Explore · Maintainer 및 워커별 모델 프리셋과 폴백 체인을 `quotaRouter`에 연결해 쿨다운·한도 도달 시 자동 전환합니다.
+- **읽기 전용 Neon 오케스트레이터:** 직접 파일 수정과 셸 실행을 차단하는 `오케스트레이터 네온 · 읽기전용` (Medium/High/XHigh) 모델과 강화된 코디네이터 가드, AGY 에이전트 프로필·프롬프트 편집기를 추가했습니다.
+- **진입점 전파 및 실행 감사 로그:** 프로젝트 스크립트·워크플로우 진입점과 `addDirs`를 워커 프롬프트로 전파하고, 위임 실행 기록을 `.runs` JSONL 로그에 남겨 세션 X-Ray에서 실시간 확인합니다.
+
+### Pi 엔진 실전 하네스 & 다중 계정 격리
+
+- **격리된 Pi 구독 로그인:** 운영체제 키체인으로 인증을 암호화하고 계정별 대화 기록을 분리합니다. `gpt-6.3-astra` 등 구독 카탈로그와 `ultra` / `persistent` 추론 모드를 지원합니다.
+- **Codex 다중 계정 격리:** 프로필별 `CODEX_HOME`(`~/.codex-workers/<이름>`)을 분리해 여러 계정을 동시에 운용하고 탭별로 계정을 고정합니다.
+- **9종 작업 전문 모드:** `design`, `stem`, `neural`, `twin`, `harness`, `coding`, `media`, `writing`, `marketing` 작업별 압축 지침과 검증 체크리스트를 선택적으로 주입합니다.
+- **캐시 효율 · 도구 로딩 · 로그 최적화:** 턴·워커 재시작 간 도구 선언과 프롬프트 캐시 프리픽스를 보존하고, 필수 도구만 우선 로드한 뒤 편집·스킬·미디어를 온디맨드로 불러옵니다.
+- **대형 출력·빌드·잡 내구성:** 대형 결과를 페이지 단위로 나누고, 대용량 에러 로그 접기(`ld: warning/note` 오탐 제외), 격리된 빌드 캐시, 이벤트 기반 백그라운드 잡, 무응답 스트림 1회 자동 복구, 인라인 승인 바, 로컬 `video_read`/`audio_read` 미디어 첨부를 지원합니다.
+
+### 2-Layer 조용한 UI · 세션 X-Ray · 익스텐션 허브
+
+- **ActivityRail & 익스텐션 허브 (`⌘⇧P`):** 좌측 `대화` · `워크플로우` · `익스텐션` 활동 막대를 도입하고, 기존 Plugin Studio를 내장 기능·로컬 플러그인·MCP 커넥터를 통합 관리하는 **익스텐션 허브**로 개편했습니다.
+- **세션 X-Ray & 컨텍스트 와플 모달:** 우측 플랫 패널에 실시간 컨텍스트 구성, 기록된 시스템 프롬프트·도구 섹션, 위임 드롭다운, 워크플로우 워커 실행 현황을 통합했습니다.
+- **Antigravity 2단 컴포저 & 호흡감 있는 테마:** 컴포저와 조용한 1줄 Token Band를 하나의 프레임으로 통합하고, 자동 숨김 스크롤바, 보더리스 패널, 단색 아이콘, 라이트 모드 텍스트 대비 향상을 적용했습니다.
+- **프로젝트별 세션 그룹핑 & 업데이트 UX:** 열린 채팅을 프로젝트 단위로 묶어 관리하고, 1클릭 업데이트 배지와 재시작 확인 흐름을 정돈했습니다.
+
+### 테스트와 품질
+
+자동화 테스트를 **328개(v0.3.0) → 485개(63개 스위트, v0.4.0)**로 확대했습니다.
+
+- `tests/workflow-files.test.ts`, `tests/workflow-routing.test.ts`: `WORKFLOW.md` 파싱/저장, 폴백 체인, 커스텀 에이전트 라우팅, `addDirs`·진입점 전파
+- `tests/pi-approval-and-context.test.ts`, `tests/pi-mcp-proxy.test.ts`, `tests/pi-orchestrator-e2e.test.ts`, `tests/pi-specialists.test.ts`, `tests/pi-stream-recovery.test.ts`, `tests/pi-result-pages.test.ts`: Pi 승인·MCP 프록시·전문 모드·스트림 복구·결과 페이징·에러 로그 파싱
+- `tests/readonly-orchestrator-ui.test.ts`, `tests/pi-harness-ui.test.ts`: 읽기 전용 Neon 오케스트레이터 가드 및 UI 정합성
 
 ## [0.3.0] - 2026-12-14
 
@@ -91,6 +126,7 @@
 - **개선:** AGY 모델 27종과 5개 모드, 슬래시 자동완성, 파일 멘션·첨부, 대기 메시지 편집·즉시 전송을 지원합니다. 한글 입력과 취소 직후 전송 충돌을 수정했습니다.
 - **추가:** 로컬·원격 마크다운 이미지를 채팅 안에서 보고 확대할 수 있습니다. 앱에서 업데이트 알림을 받고 한 번에 빌드·재시작할 수 있습니다.
 
+[0.4.0]: https://github.com/moneycode11101-svg/g-agy-ya/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/moneycode11101-svg/g-agy-ya/compare/v0.1.6...v0.3.0
 [0.1.6]: https://github.com/moneycode11101-svg/g-agy-ya/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/moneycode11101-svg/g-agy-ya/compare/v0.1.4...v0.1.5

@@ -1,10 +1,10 @@
 {
   "name": "g-agy-ya",
   "productName": "제제이야",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "license": "MIT",
-  "description": "제제이야 (g-agy-ya) — Zero-telemetry Electron infinite-split multi-agent desktop workspace for Antigravity (agy), Claude Code, and OpenAI Codex CLI with embedded webviews, PTY terminal, live token HUD, and hot-reloadable Plugin Studio.",
+  "description": "제제이야 (g-agy-ya) — Zero-telemetry Electron multi-agent desktop workspace for Antigravity (agy), Claude Code, OpenAI Codex, and Pi with file-backed Workflow Hub, Session X-Ray, infinite split panes, PTY terminal, embedded webviews, and hot-reloadable Extensions Hub.",
   "repository": {
     "type": "git",
     "url": "https://github.com/moneycode11101-svg/g-agy-ya.git"

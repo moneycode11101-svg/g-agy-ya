@@ -1,24 +1,50 @@
 <div align="center">
-  <img src="assets/icon.png" alt="g-agy-ya" width="96" />
+  <img src="assets/icon.png" alt="제제이야 (g-agy-ya)" width="92" />
   <h1>제제이야 · g-agy-ya</h1>
-  <p><strong>여러 AI 에이전트를 한 팀으로.</strong></p>
-  <p>Antigravity · Claude Code · Codex를 한 창에서 협업시키고,<br />
-  Pi로 구독 모델을 직접 쓰고 사용 한도까지 관리하는 오픈소스 데스크톱 워크스페이스.</p>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.3.0-6554c0?style=flat-square" alt="v0.3.0" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/telemetry-none-16a34a?style=flat-square" alt="No telemetry" />
-  <p><a href="README.en.md">English</a> · <a href="#quick-start">빠른 시작</a> · <a href="CHANGELOG.md">변경 이력</a> · <a href="https://github.com/moneycode11101-svg/g-agy-ya/issues">Issues</a></p>
+  <p><strong>Antigravity · Claude Code · Codex · Pi — 네 에이전트를 한 팀으로 묶는 오픈소스 데스크톱 워크스페이스</strong></p>
+  <p>
+    파일 기반 워크플로우 라우팅, 다중 계정 격리, 세션 X-Ray, 무한 분할 워크스페이스까지.<br />
+    텔레메트리 없이 내 Mac에서 로컬로 실행합니다.
+  </p>
+  <p>
+    <a href="https://github.com/moneycode11101-svg/g-agy-ya/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/version-v0.4.0-6554c0?style=flat-square" alt="v0.4.0" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square" alt="MIT License" /></a>
+    <img src="https://img.shields.io/badge/telemetry-none-16a34a?style=flat-square" alt="Zero telemetry" />
+    <img src="https://img.shields.io/badge/tests-485%20passing-0f766e?style=flat-square" alt="485 tests passing" />
+  </p>
+  <p>
+    <a href="README.en.md">English</a> ·
+    <a href="#quick-start">빠른 시작</a> ·
+    <a href="#workflow-hub">Workflow Hub</a> ·
+    <a href="#pi-and-accounts">4대 엔진 &amp; Pi</a> ·
+    <a href="#session-xray">세션 X-Ray</a> ·
+    <a href="CHANGELOG.md">변경 이력</a>
+  </p>
 </div>
 
-<img src="docs/demos/split-workspace.gif" alt="에이전트 채팅, 브라우저, 터미널을 자유롭게 분할하는 제제이야" width="100%" />
+<br />
 
-**멀티모델 병렬 위임 · 쿼타 최적화 · 세션 복구 · 플러그인 기반 무한 분할**
+<img src="docs/demos/split-workspace.gif" alt="에이전트 채팅, 브라우저, 터미널을 무한 분할로 배치한 제제이야 워크스페이스" width="100%" />
+
+<br />
+
+## 한눈에 보기
+
+| 영역 | 무엇이 다른가 |
+| --- | --- |
+| **Workflow Hub (`⌘⇧L`)** | `~/.gemini/config/workflows/*.md` 실파일로 팀 규칙·작업 폴더·모델 폴백 체인을 정의하고 채팅마다 즉시 전환 |
+| **4대 엔진 + 다중 계정** | **Antigravity · Claude Code · Codex · Pi**를 한 창에서 병렬 실행. Codex `CODEX_HOME` 격리 & Pi 키체인 암호화 |
+| **읽기 전용 리드 & 협업** | 직접 수정·셸을 차단하는 **오케스트레이터 네온(읽기전용)**과 8종 내장 워커 + 커스텀 에이전트 ID 라우팅 |
+| **세션 X-Ray & 복구** | 우측 플랫 X-Ray 패널에서 시스템 프롬프트·컨텍스트 와플·워커 `.runs` 로그를 실시간 추적, 자동 압축·한도 재개 |
+| **조용한 무한 분할 & 익스텐션** | ActivityRail + 2단 컴포저 + 내장 브라우저·PTY 터미널·Git Diff·아티팩트 + **익스텐션 허브 (`⌘⇧P`)** |
+
+---
 
 <a id="quick-start"></a>
 
 ## 빠른 시작
 
-사용할 엔진 하나와 Node.js 22 이상을 준비하세요. Pi는 Node.js 22.19 이상이 필요합니다. 내장 터미널에는 `python3`가 필요합니다.
+Node.js **22 이상**(Pi 사용 시 **22.19 이상**)과 내장 터미널용 `python3`, 그리고 사용할 에이전트 CLI를 하나 이상 준비하세요.
 
 ```bash
 git clone https://github.com/moneycode11101-svg/g-agy-ya.git
@@ -26,115 +52,127 @@ cd g-agy-ya
 npm install && npm start
 ```
 
-| 에이전트 | 설치 |
+| 엔진 | 설치 / 인증 방식 |
 | --- | --- |
-| Antigravity | `agy` |
-| Claude Code | `npm install -g @anthropic-ai/claude-code` |
-| OpenAI Codex | `npm install -g @openai/codex` |
-| Pi SDK (1.10.0) | `npm install -g @earendil-works/pi-coding-agent` |
+| **Antigravity** | `agy` (공식 로그인 사용) |
+| **Claude Code** | `npm install -g @anthropic-ai/claude-code` |
+| **OpenAI Codex** | `npm install -g @openai/codex` (프로필별 `CODEX_HOME` 자동 격리) |
+| **Pi SDK (1.10.0)** | `npm install -g @earendil-works/pi-coding-agent` (앱 내 ChatGPT 구독 직접 연결) |
 
-공식 CLI는 각 서비스의 로그인을 사용합니다. Pi는 계정 관리에서 직접 연결한 ChatGPT 구독을 사용합니다.
+<details>
+<summary><strong>계정 격리 · 전송 대기열 · Pi 로컬 미디어 설정 안내</strong></summary>
 
-### 첫 설정과 계정 전환
+#### 다중 계정과 탭 격리
+- 사이드바 하단 **계정 관리**에서 엔진·프로필·작업 폴더·전송 방식을 설정합니다. 프로필 이름은 영문/숫자로 시작해 `-`, `_` 포함 최대 32자까지 지정할 수 있습니다.
+- **Codex**는 관리 계정마다 `~/.codex-workers/<이름>`을 별도 `CODEX_HOME`으로 격리합니다. 기존 기본 경로 세션도 그대로 열립니다.
+- **Pi**는 앱 안에서 ChatGPT 구독으로 직접 로그인하며, 인증 정보는 OS 키체인으로 암호화하고 대화 기록은 계정별 디렉터리에 분리 저장합니다. (다른 로그인이 `1455` 포트를 점유 중이면 먼저 완료하세요.)
+- 새 탭마다 입력창 위에서 계정을 고를 수 있으며, 첫 메시지를 보내면 해당 탭에 계정이 고정됩니다. 같은 저장소를 병렬 편집할 때는 Git 워크트리 사용을 권장합니다.
 
-첫 화면 또는 사이드바 하단 **계정 관리**에서 엔진, 계정, 작업 폴더와 전송 방식을 고르세요. 프로필 이름은 영문이나 숫자로 시작하고 `-`, `_`를 포함해 32자까지 쓸 수 있습니다. **추가 및 로그인**을 누르고 브라우저에서 계정을 직접 확인하세요. 취소한 로그인은 같은 이름으로 다시 시도할 수 있습니다.
+#### 대기열과 전송 키
+- **대기열** 모드에서는 응답이 끝날 때마다 메시지를 하나씩 순차 전송합니다.
+- 응답 생성 중에도 `⌘Enter`(기본 전송 키가 `⌘Enter`이면 `⌘⇧Enter`)로 즉시 대기열에 넣을 수 있습니다. 초안과 대기열은 현재 앱 세션 동안 유지됩니다.
 
-- **Codex**는 `~/.codex-workers/<이름>`마다 별도 `CODEX_HOME`을 씁니다. 기존에 프로필 없이 저장한 대화는 원래 기본 경로에서 엽니다.
-- **Pi**는 ChatGPT 구독으로 따로 로그인합니다. 앱은 계정별 인증을 운영체제 키체인으로 암호화하고, 대화 기록은 별도 폴더에 저장합니다. 기록에는 질문과 이미지가 남을 수 있습니다. 기존 CLI의 인증 파일을 복사할 필요가 없습니다. 키체인을 쓸 수 없으면 잠금을 풀고 다시 시도하세요. 다른 로그인이 1455 포트를 사용 중이면 먼저 마쳐 주세요.
-- **여러 계정**을 동시에 쓸 때는 새 탭마다 입력창 위에서 계정을 고르세요. 첫 전송 후 해당 탭에 계정이 고정됩니다. 같은 파일을 병렬로 편집할 때는 별도 작업 트리를 사용하세요.
-- **대기열**을 선택하면 답변이 끝날 때마다 한 메시지씩 보냅니다. 응답 중에는 `⌘Enter`로 항상 대기열에 넣을 수 있습니다. 기본 전송 키가 `⌘Enter`이면 `⌘⇧Enter`를 씁니다. 초안과 대기열은 앱을 종료하면 사라집니다.
+#### Pi 로컬 영상·음성 분석 (`mm-pi-media`)
+- 선택 확장 `mm-pi-media`를 `pi install /path/to/mm/pi-media`로 설치하고 `ffmpeg` / `ffprobe`를 준비하면 **계정 관리 → 보안과 도구**에서 상태를 확인할 수 있습니다.
+- 작업 폴더 안의 영상을 첨부하면 `video_read`가 프레임을 추출하고 `audio_read`가 원음을 전달해 립싱크·타임라인 분석을 수행합니다. 긴 영상은 시간 구간을 지정해 요청하세요.
 
-### Pi에서 긴 대화와 영상 다루기
+</details>
 
-입력창의 사용량 표시를 누르면 현재 문맥과 Pi의 자동 압축 기준을 확인할 수 있습니다. `/compact`로 직접 요약할 수도 있습니다. 요약에는 구독 사용량이 들 수 있으며 압축 직후의 문맥은 다음 응답까지 추정치입니다. Pi는 직접 대화를 지원합니다. 셸 명령은 매번 승인을 요청합니다. 승인한 명령에는 운영체제 사용자 권한이 적용됩니다.
+---
 
-Pi는 파일 읽기, 폴더 목록, 파일 찾기와 현재 모드에서 허용하는 셸 또는 텍스트 검색 도구를 처음부터 준비합니다. 편집, 스킬, 미디어 등은 필요할 때 추가합니다. 같은 대화를 다시 열면 현재 모델과 권한에 맞는 도구만 복원합니다. ‘이번만 허용’으로 받은 승인은 다음 작업에 재사용하지 않습니다.
+<a id="workflow-hub"></a>
 
-선택 사항인 로컬 `mm-pi-media` 확장은 `pi install /path/to/mm/pi-media`로 설치하고 FFmpeg와 ffprobe를 준비하세요. **계정 관리 → 보안과 도구**에서 설치를 확인할 수 있습니다. 작업 폴더 안의 영상을 첨부하고 GPT-6.3 Astra에 “처음 6초를 4fps로 보고 같은 구간을 들어서 입과 소리가 맞는지 알려 줘”처럼 요청하세요. `video_read`는 표본 프레임을 추출하고 `audio_read`는 원음을 보냅니다. 긴 영상은 구간을 지정하세요.
+## 1. Workflow Hub — 파일 기반 멀티에이전트 팀 (`⌘⇧L`)
 
-## 핵심 기능
+<img src="docs/demos/multi-model.gif" alt="멀티모델 선택과 에이전트 간 협업 위임" width="100%" />
 
-### 1. 에이전트가 에이전트를 부린다
+프롬프트와 모델 조합을 매번 수동으로 맞추지 않고, **`WORKFLOW.md` 파일 하나**로 팀 전체의 작업 방식과 라우팅을 선언합니다.
 
-<img src="docs/demos/multi-model.gif" alt="세 프로바이더의 모델과 추론 강도를 선택하고 나란히 사용" width="100%" />
+- **실파일 CRUD & 즉시 전환** — `~/.gemini/config/workflows/*.md`에 YAML 프론트매터(`cwd`, `addDirs`, `mode`, 슬롯별 모델 체인)와 실행 규칙 본문을 저장하고, 좌측 워크플로우 패널이나 채팅 컴포저에서 한 번에 전환합니다.
+- **역할별 라우팅 + 모델 폴백 체인** — `Lead`, `Web Search`, `Explore`, `Maintainer` 슬롯과 8종 내장 워커(**Worker · Heavy Worker · Reviewer · Advisor · Security · Front Worker · Computer Use · Media**) 및 사용자 정의 커스텀 에이전트 ID마다 우선순위 모델 체인을 지정합니다. 체인은 `quotaRouter`와 연결되어 쿨다운·한도 도달 시 다음 모델로 자동 폴백합니다.
+- **읽기 전용 Neon 오케스트레이터** — `오케스트레이터 네온 · 읽기전용` (Medium / High / XHigh)은 직접 파일 수정과 셸 실행을 차단하는 코디네이터 가드를 적용해, 리드가 계획·검증·위임에만 집중하도록 분리합니다.
+- **협업 모드 & 벤치마크 (`⌘⇧O`)** — **단독 / 효율 / 성능** 모드와 대안 가설 병렬 탐색(**Moonshot**), 14개 조합 내장 벤치마크·파레토 맵·실시간 워커 제어, 프로젝트 스크립트·진입점 자동 전파를 제공합니다.
 
-로컬 MCP 기반 L3 오케스트레이터로 에이전트 간 협업을 제어합니다.
+---
 
-| 모드 | 동작 |
-| --- | --- |
-| 단독 | 선택한 에이전트가 직접 처리 |
-| 효율 | 필요한 작업만 위임 |
-| 성능 | 결과의 품질을 우선해 협업 |
+<a id="pi-and-accounts"></a>
 
-**Moonshot**을 켜면 별도의 워커가 대안 가설을 병렬로 탐색합니다. **Quota Optimizer**는 계정별 잔여 한도를 고려해 위임하고, 오케스트레이션 화면(`⌘⇧O`)에서는 14개 조합의 내장 벤치마크·파레토 맵·실행 중인 워커를 확인할 수 있습니다. 사이드바의 오케 계층으로 리드와 워커의 관계, 막힌 작업까지 추적하세요.
+## 2. 4대 엔진 통합과 Pi 실전 하네스
 
-### 2. 토큰부터 세션 복구까지
+단순 CLI 래퍼가 아니라, 긴 실전 코딩·리서치·멀티모달 작업에서 토큰과 실패 비용을 줄이도록 하네스 레벨까지 통합했습니다.
 
-<img src="docs/demos/token-band.gif" alt="실시간 토큰 밴드와 통합 사용 한도 보드" width="100%" />
+- **9종 작업 전문 모드 (Pi Specialties)** — `design`, `stem`, `neural`, `twin`, `harness`, `coding`, `media`, `writing`, `marketing` 작업별 검증 절차만 선택적으로 주입해 불필요한 지시문 낭비를 줄입니다.
+- **프롬프트 캐시 & 온디맨드 도구 로딩** — 턴과 워커 재시작 사이 도구 선언과 요청 프리픽스를 유지해 캐시 적중률을 보호합니다. 시작 시 필수 읽기·탐색 도구만 올리고 편집·스킬·미디어 도구는 필요할 때 로드합니다.
+- **대형 출력·빌드·스트림 내구성** — 대용량 결과 페이징, 긴 에러 로그 자동 접기(링커 경고·노트 필터링 포함), 격리된 빌드 캐시, 이벤트 기반 백그라운드 잡, 무응답 스트림 자동 복구, 인라인 권한 승인 바를 기본 지원합니다.
 
-- **Token Band** — 컨텍스트 사용량, 캐시 적중률, 생성 속도(`tok/s`), 턴·도구별 토큰 증분과 압축 상태를 실시간으로 표시합니다.
-- **통합 한도 보드** (`⌘⇧U`) — 세 프로바이더의 5시간·주간 한도를 비교하고 잔여량 20% 이하를 경고합니다.
-- **Context Recovery** — 세 프로바이더의 자동·유휴 압축과 컨텍스트 초과 시 복구를 지원합니다. 압축 성공 후 같은 세션에서 작업을 이어가며, 재개 실패를 빈 대화로 숨기지 않습니다.
-- **Limit Auto-Resume** — 한도 거절과 초기화 시각이 확인되면 자동 재개를 예약합니다. 앱과 CLI 간 최신 대화 기록도 동기화합니다.
+---
 
-### 3. 코드 작성부터 결과 검토까지 한 창에서
+<a id="session-xray"></a>
 
-| 기능 | 활용 |
-| --- | --- |
-| 무한 분할 · 탭 도킹 | 채팅을 옆으로, 브라우저를 아래로. 작업에 맞춰 배치 |
-| 브라우저 · PTY 터미널 | 개발 서버 실행, 결과 미리보기, 웹 요소·콘솔 출력을 리뷰에 첨부 |
-| Git Diff · 워크트리 | 변경 코드 확인 및 줄 단위 코멘트 |
-| 세션 협업 | `start_session`, 피어 메시징, 대화 멘션, 별도 `/btw` 질문 |
-| 아티팩트 · Generative UI | 코드·Markdown 미리보기, 이미지 확대, 채팅 안에서 인터랙티브 HTML 실행 |
+## 3. 세션 X-Ray · Token Band · 맥락 복구
 
-### 4. 앱 자체가 플러그인 플랫폼
+<img src="docs/demos/token-band.gif" alt="실시간 Token Band와 통합 사용 한도 보드" width="100%" />
 
-<img src="docs/demos/plugin-philosophy.gif" alt="UI X-Ray로 화면의 플러그인을 확인하고 Plugin Studio에서 전환" width="100%" />
+- **세션 X-Ray (우측 플랫 패널)** — 현재 대화의 기록된 시스템 프롬프트·섹션·도구 목록, **컨텍스트 와플 모달**, 위임 드롭다운, 그리고 워크플로우 워커 실행 이력(`.runs` JSONL)을 한눈에 검사합니다.
+- **조용한 Token Band & 통합 한도 보드 (`⌘⇧U`)** — 2단 컴포저 위의 1줄 Token Band를 눌러 컨텍스트 점유율·캐시 적중률·생성 속도(`tok/s`)·압축 상태를 확인합니다. 한도 보드에서 프로바이더·계정별 5시간/주간 잔여량을 비교하고 20% 이하 경고와 한도 초기화 후 자동 재개를 활용하세요.
+- **맥락 보존 & 앱-CLI 양방향 동기화** — 자동/유휴 압축과 컨텍스트 초과 복구를 지원하며, 재개 실패를 빈 세션으로 숨기지 않습니다. CLI와 앱 간 최신 대화 기록과 사용량을 동기화하고, Antigravity 작업 로그 폭증과 불필요한 SSD 쓰기도 감시·완화합니다.
 
-**UI X-Ray** (`⌘⇧X`)로 화면의 각 부분을 어떤 플러그인이 담당하는지 확인하고, **Plugin Studio** (`⌘⇧P`)에서 재시작 없이 켜고 끕니다. [샘플 플러그인](examples/sample-focus-timer)으로 직접 확장할 수도 있습니다.
+---
 
-기본 제공 플러그인: [Korean Pack](bundled-plugins/korean-pack) · [Token Band](bundled-plugins/token-band) · [Generative UI](bundled-plugins/generative-ui)
+## 4. 조용한 무한 분할 워크스페이스 & 익스텐션 허브 (`⌘⇧P`)
 
-## v0.3.0 · 2026-12-14
+<img src="docs/demos/plugin-philosophy.gif" alt="UI X-Ray와 플러그인 기반 확장 구조" width="100%" />
 
-세션 맥락 보존 · 최신 기록 동기화 · 오케스트레이션 계층 · 고정 탭 보호 · Antigravity 로그 폭증 감시 및 디스크 쓰기 완화. 자동화 테스트 **136 → 328개**.
+- **ActivityRail + 2-Layer UI** — 좌측 활동 막대(`대화` · `워크플로우` · `익스텐션`), 프로젝트별 세션 그룹핑, 오케 계층 트리, 보더리스 패널과 자동 숨김 스크롤바로 시선 분산을 줄였습니다.
+- **한 창에서 작성부터 리뷰까지** — 채팅·내장 브라우저(요소/콘솔 첨부)·PTY 터미널·Git Diff(워크트리 & 줄별 코멘트)·아티팩트 뷰어·인라인 Generative UI·세션 간 피어 메시징과 `/btw` 빠른 질문을 무한 분할과 탭 도킹으로 배치합니다.
+- **익스텐션 허브 (`⌘⇧P`) & UI X-Ray** — 내장 기능, 로컬 핫리로드 플러그인, 어댑터별 MCP 커넥터를 한곳에서 관리합니다. [샘플 플러그인](examples/sample-focus-timer)으로 직접 확장할 수 있으며, [Korean Pack](bundled-plugins/korean-pack) · [Token Band](bundled-plugins/token-band) · [Generative UI](bundled-plugins/generative-ui)를 기본 제공합니다.
 
-[전체 변경 이력 →](CHANGELOG.md)
+---
+
+## v0.4.0 · 2026-12-21
+
+**71개 커밋**이 반영된 통합 릴리스: `WORKFLOW.md` 기반 Workflow Hub · 읽기 전용 Neon 오케스트레이터 · Pi 구독 격리 & 9종 전문 하네스 · 세션 X-Ray & 컨텍스트 와플 모달 · ActivityRail & 익스텐션 허브 · 2-Layer 조용한 UI 개편. 자동화 테스트 **328 → 485개 (63 suites)**.
+
+[전체 변경 이력 보기 →](CHANGELOG.md)
 
 <details>
 <summary><strong>macOS 단축키</strong></summary>
 
 | 단축키 | 동작 |
 | --- | --- |
-| `⌘N` / `⌘W` | 새 채팅 / 현재 탭 닫기 |
-| `⌘D` / `⌘⇧D` | 오른쪽 / 아래로 분할 |
-| `⌘T` / `⌘⇧T` / `⌘⇧G` | 브라우저 / 터미널 / Git Diff |
-| `⌘⇧U` / `⌘⇧O` | 한도 보드 / 오케스트레이터 |
-| `⌘⇧P` / `⌘⇧X` | Plugin Studio / UI X-Ray |
-| `⌘⇧W` | 현재 분할 창의 비고정 탭 모두 닫기 |
-| `⌘K` / `⌘B` / `⌘,` / `⌘⇧N` | 커맨드 팔레트 / 사이드바 / 설정 / 새 프로젝트 |
+| `⌘N` / `⌘W` / `⌘⇧W` | 새 채팅 / 현재 탭 닫기 / 현재 분할 창의 비고정 탭 모두 닫기 |
+| `⌘D` / `⌘⇧D` | 오른쪽으로 분할 / 아래로 분할 |
+| `⌘T` / `⌘⇧T` / `⌘⇧G` | 내장 브라우저 / PTY 터미널 / Git Diff |
+| `⌘⇧L` / `⌘⇧O` | Workflow Hub / 멀티모델 협업 대시보드 |
+| `⌘⇧U` / `⌘⇧P` | 통합 한도 보드 / 익스텐션 허브 |
+| `⌘K` / `⌘B` / `⌘,` / `⌘⇧N` | 커맨드 팔레트 / 좌측 사이드바 / 설정 / 새 프로젝트 |
 
 </details>
 
 <details>
-<summary><strong>개발 및 업데이트</strong></summary>
+<summary><strong>개발 · 테스트 · 업데이트</strong></summary>
 
-Electron · React · TypeScript · Vite 기반입니다.
+Electron · React 19 · TypeScript · Vite · Zustand 기반입니다.
 
 ```bash
-npm run dev              # 개발 모드
-npm test                 # 자동화 테스트
+npm run dev              # 개발 모드 실행
+npm run build            # Electron + 웹 프로덕션 빌드
+npm test                 # 485개 자동화 테스트 실행
 npm run install:plugins  # 번들 플러그인 재설치
 ```
 
-Git으로 설치했다면 `app-updater`를 통해 인앱 업데이트를 사용할 수 있습니다. 자동 확인을 끄려면 Plugin Studio에서 해당 플러그인을 비활성화하세요.
+Git으로 클론한 환경에서는 상단 업데이트 배지(`app-updater`)로 최신 릴리스를 내려받고 빌드·재시작까지 한 번에 진행할 수 있습니다. 터미널에서 직접 업데이트하려면:
+
+```bash
+git pull --ff-only && npm install && npm start
+```
 
 </details>
 
 ## 프라이버시 & 라이선스
 
-앱 자체의 사용 추적이나 자체 서버를 통한 대화 중계는 없습니다. 모델에 전송하는 프롬프트와 첨부는 해당 서비스에서 처리되며, 업데이트 확인은 GitHub에 접속합니다.
+앱 자체의 사용량 추적이나 자체 서버를 통한 대화 중계는 전혀 없습니다. 프롬프트와 첨부는 사용자가 연결한 모델 제공자(Google · Anthropic · OpenAI)로만 전달되며, 업데이트 확인 시에만 GitHub Releases API에 접속합니다.
 
-독립적인 오픈소스 프로젝트이며 Google, Anthropic, OpenAI의 공식 앱이 아닙니다. [MIT License](LICENSE)
+독립 오픈소스 프로젝트이며 Google, Anthropic, OpenAI의 공식 앱이 아닙니다. [MIT License](LICENSE)
 
-프로젝트가 유용하다면 GitHub에 Star를 남겨주세요. 버그와 기능 제안은 [Issues](https://github.com/moneycode11101-svg/g-agy-ya/issues)에서 환영합니다.
+유용하게 쓰고 계신다면 GitHub **Star**로 응원해 주세요. 버그 제보와 기능 제안은 [Issues](https://github.com/moneycode11101-svg/g-agy-ya/issues)에서 언제든 환영합니다.
