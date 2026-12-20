@@ -4,6 +4,7 @@ export function toolGroups(mode, media, audio, modeTools = [], official = false)
   if (['auto', 'turbo', 'accept-edits'].includes(mode)) {
     groups.edit = ['edit', 'write'];
     groups.shell = ['bash'];
+    groups.jobs = ['run_job', 'wait_jobs'];
   }
   if (media) groups.media = audio ? ['video_read', 'audio_read'] : ['video_read'];
   if (media && audio && official) groups.media.unshift('video_view', 'get_metadata');
@@ -20,9 +21,9 @@ export function routerDefinition(groups, legacy = false) {
   return {
     name: 'load_tools', label: '도구 열기',
     promptSnippet: 'Add missing tools to this conversation.',
-    description: legacy
+    description: (groups.jobs ? 'jobs runs independent commands in parallel and waits for completion without polling. ' : '') + (legacy
       ? 'Enable missing tool groups once. Use active tools directly. files adds text search, skills includes instructions, context folds or restores tool results. Each action still follows workspace permissions.'
-      : 'Enable missing groups once. Use active tools directly. skills includes instructions, context folds or restores tool results. Workspace permissions still apply.',
+      : 'Enable missing groups once. Use active tools directly. skills includes instructions, context folds or restores tool results. Workspace permissions still apply.'),
     parameters: { type: 'object', properties: { groups: { type: 'array', minItems: 1, maxItems: keys.length,
       items: { type: 'string', enum: keys } } }, required: ['groups'], additionalProperties: false },
   };
@@ -120,14 +121,14 @@ export function projectToolLoads(messages) {
     if (update.role !== 'system' || !update.toolsAdded?.length || update.toolsRemoved?.length ||
         update.content?.length || Object.keys(update.sections ?? {}).some(key => key !== 'tools' && key !== 'rules')) continue;
     const result = messages[i - 1];
-    if (result.role !== 'toolResult' || result.isError) continue;
+    if (result.role !== 'toolResult' || (result.isError && !(result.toolName === 'bash' && result.details?.deskResult === 'error'))) continue;
     if (result.toolName === 'load_tools') {
       const names = result.details?.enabledTools;
       if (!Array.isArray(names) || !update.toolsAdded.every(tool => names.includes(tool.name))) continue;
     } else {
       // A preview can itself enable the local page reader. Only anchor the
       // exact declaration activated by this call, never another tool.
-      if (result.details?.deskContextAdded !== true || !['match', 'page'].includes(result.details.deskResult) ||
+      if (result.details?.deskContextAdded !== true || !['match', 'page', 'error'].includes(result.details.deskResult) ||
           update.toolsAdded.length !== 1 || update.toolsAdded[0].name !== 'manage_context') continue;
     }
     const call = messages[i - 2];

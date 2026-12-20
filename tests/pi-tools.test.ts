@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { workerEnv } from '../electron/plugins/agent-pi/runtime';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -8,7 +10,7 @@ import { PiUsage } from '../electron/plugins/agent-pi/usage';
 import { referenceDraft } from '../electron/plugins/agent-pi/reference';
 import { deskPreamble, hasDeskPreamble } from '../electron/plugins/agent-pi/prompt';
 import { initialTools, projectToolLoads, routerDefinition, sessionTools, toolGroups } from '../electron/plugins/agent-pi/router.mjs';
-import { contextTool, projectRepeatedResults, resourceTools } from '../electron/plugins/agent-pi/runtimeTools.mjs';
+import { jobTools, contextTool, projectRepeatedResults, resourceTools } from '../electron/plugins/agent-pi/runtimeTools.mjs';
 import { toolPolicy } from '../electron/plugins/agent-pi/worker.mjs';
 
 function workspace(t: TestContext) {
@@ -329,4 +331,121 @@ test('Pi live and restored totals count tool timings once, separating uploads an
   meter.record(custom('fold', { action: 'restore', ids: ['fedcba9876543210'] }));
   assert.equal(meter.metrics?.piStats?.folded, 0);
   assert.equal(m.piStats?.folded, 1);
+});
+
+test('Pi worker canonicalizes temporary paths and respects explicit module caches', t => {
+  const { root, cwd } = workspace(t);
+  const alias = path.join(root, 'alias');
+  fs.symlinkSync(cwd, alias);
+  const saved = { ...process.env };
+  t.after(() => {
+    for (const key of ['TMPDIR', 'CLANG_MODULE_CACHE_PATH']) {
+      if (saved[key] == null) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+  process.env.TMPDIR = alias;
+  delete process.env.CLANG_MODULE_CACHE_PATH;
+  const env = workerEnv('/bin', cwd);
+  assert.equal(env.TMPDIR, cwd);
+  assert.equal(env.CLANG_MODULE_CACHE_PATH, path.join(cwd, 'agy-pi-clang-cache'));
+  process.env.CLANG_MODULE_CACHE_PATH = cwd;
+  assert.equal(workerEnv('/bin', cwd).CLANG_MODULE_CACHE_PATH, cwd);
+});
+
+test('Pi deferred jobs wait for any/all exits, preserve failed logs and terminate on disposal', { timeout: 15000 }, async t => {
+  const { cwd } = workspace(t);
+  const groups = toolGroups('auto', false, false);
+  assert.deepEqual(groups.jobs, ['run_job', 'wait_jobs']);
+  assert.ok(!('jobs' in toolGroups('plan', false, false)));
+  for (const command of ['ls', 'npm test', 'apply_patch <<EOF\nEOF', 'rm -rf /']) {
+    for (const mode of ['plan', 'auto', 'turbo']) {
+      assert.equal(toolPolicy([cwd], mode, 'run_job', { command, label: 'ls' }),
+        toolPolicy([cwd], mode, 'bash', { command }));
+    }
+  }
+  const jobs = jobTools(cwd);
+  const [run, wait] = jobs.tools;
+  const dirs: string[] = [];
+  t.after(async () => {
+    await jobs.dispose();
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const start = async (command: string) => {
+    const job = JSON.parse((await run.execute('run', { command })).content[0].text);
+    assert.equal(job.status, 'running');
+    dirs.push(path.dirname(job.logPath));
+    return job;
+  };
+  const join = async (ids: string[], mode: string) =>
+    JSON.parse((await wait.execute('wait', { ids, mode })).content[0].text);
+  execFileSync('/usr/bin/mkfifo', ['gate'], { cwd });
+  const blocked = await start('cat gate');
+  const log = 'before\n'.repeat(300) + 'error: undefined symbol\n' + 'after\n'.repeat(12000) + 'final failure\n';
+  fs.writeFileSync(path.join(cwd, 'log'), log);
+  const failed = await start('cat log >&2; exit 7');
+  const ids = [blocked.jobId, failed.jobId];
+  const first = await join(ids, 'any');
+  assert.equal(first.length, 1);
+  assert.equal(first[0].exitCode, 7);
+  assert.ok(first[0].summary.length < 3400);
+  assert.match(first[0].summary, /error: undefined symbol[\s\S]*final failure/);
+  assert.equal(fs.readFileSync(failed.logPath, 'utf8'), log);
+  const timeout = await wait.execute('wait', { ids: [blocked.jobId], timeoutSec: 0.01 });
+  assert.equal(JSON.parse(timeout.content[0].text)[0].status, 'running');
+  const all = join(ids, 'all');
+  await fs.promises.writeFile(path.join(cwd, 'gate'), 'done');
+  const results = await all;
+  assert.equal(results.length, 2);
+  assert.equal(results[0].summary, 'done');
+  assert.equal(results[0].exitCode, 0);
+  const pending = await start('cat gate');
+  await jobs.dispose();
+  assert.throws(() => process.kill(pending.pid, 0), { code: 'ESRCH' });
+});
+
+test('dispose kills a TERM-ignoring descendant even after its shell exits', { timeout: 10000 }, async t => {
+  const { cwd } = workspace(t);
+  const jobs = jobTools(cwd);
+  const [run, wait] = jobs.tools;
+  const pidFile = path.join(cwd, 'ready');
+  let pid = 0;
+  try {
+    const command = `/bin/bash -c 'trap "" TERM; echo $$ > ready; exec sleep 60' >/dev/null 2>&1 & exit 0`;
+    const job = JSON.parse((await run.execute('run', { command })).content[0].text);
+    await wait.execute('wait', { ids: [job.jobId] });
+    for (let i = 0; i < 200 && !pid; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      if (fs.existsSync(pidFile)) pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    }
+    assert.ok(pid > 1);
+    process.kill(pid, 0);
+  } finally { await jobs.dispose(); }
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+});
+
+test('run_job caps disk usage and dispose removes the completed log directory', async t => {
+  const jobs = jobTools(workspace(t).cwd);
+  const [run, wait] = jobs.tools;
+  const job = JSON.parse((await run.execute('run', { command: 'head -c 9437184 /dev/zero' })).content[0].text);
+  try {
+    const [result] = JSON.parse((await wait.execute('wait', { ids: [job.jobId] })).content[0].text);
+    assert.equal(result.status, 'succeeded');
+    assert.equal(result.logTruncated, true);
+    assert.ok(fs.statSync(job.logPath).size <= 8 * 1024 * 1024);
+    assert.match(result.summary, /Log truncated/);
+  } finally { await jobs.dispose(); }
+  assert.equal(fs.existsSync(path.dirname(job.logPath)), false);
+});
+
+test('run_job uses non-login bash with the supplied worker environment', async t => {
+  const jobs = jobTools(workspace(t).cwd, { DESK_JOB_TEST: 'filtered value' });
+  const [run, wait] = jobs.tools;
+  try {
+    const command = '[[ "$BASH" == /bin/bash && "$-" != *l* ]] && ! shopt -q login_shell && printf %s "$DESK_JOB_TEST"';
+    const job = JSON.parse((await run.execute('run', { command })).content[0].text);
+    const [result] = JSON.parse((await wait.execute('wait', { ids: [job.jobId] })).content[0].text);
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.summary, 'filtered value');
+  } finally { await jobs.dispose(); }
 });

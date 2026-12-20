@@ -45,6 +45,7 @@ import { resolveEffectiveRecipe } from '../../../src/plugins/agent-orchestrator/
 import { DEFAULT_DELEGATION_PROMPTS } from '../../../src/plugins/agent-orchestrator/defaults';
 import { QuotaCooldownStore } from './cooldownStore';
 import { DEFAULT_WORKFLOW_AGENTS } from '../../../src/plugins/workflow-hub/workflowTypes';
+import { canonicalizeExistingDir, discoverProjectEntrypoints } from './projectScripts';
 import { appendWorkflowRunLog, readWorkflowFile } from './workflowFiles';
 import {
   AgentAwaits,
@@ -192,6 +193,8 @@ interface MutableTaskState {
   readonly moonshotBoost: boolean;
   readonly childSessionId: string;
   readonly cwd: string;
+  readonly uxCwd: string;
+  activeWaits: number;
   readonly addDirs?: readonly string[];
   readonly depth: number;
   readonly maxDepth: number;
@@ -643,6 +646,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
                 ? `[위임 완료: ${entry.taskId} (${entry.title})]\n${entry.output ?? ''}`
                 : `[위임 ${entry.status}: ${entry.taskId} (${entry.title})]\n${entry.error ?? entry.output ?? ''}`;
             this.inbox.enqueue(entry.parentSessionId, {
+              messageId: `completion-${entry.taskId}`,
               kind: 'agent-notification',
               event: entry.status === 'completed' ? 'finished' : 'errored',
               from: entry.childSessionId,
@@ -1844,7 +1848,9 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     const taskId = `task-${crypto.randomUUID().slice(0, 12)}`;
     const childSessionId = `orch-child-${taskId}`;
     const waitMode: 'wait' | 'async' = input.waitMode === 'async' ? 'async' : 'wait';
-    const cwd = input.cwd?.trim() || caller.cwd;
+    const cwd = canonicalizeExistingDir(input.cwd?.trim() || caller.cwd);
+    // SessionUx requires identical spelling for same-directory links and scope checks.
+    const uxCwd = cwd === canonicalizeExistingDir(caller.cwd) ? caller.cwd : cwd;
     const title = input.title?.trim() || safeTruncateUtf16(prompt.split(/\r?\n/)[0] || 'Delegated task', 60);
     const createdAtMs = this.now();
 
@@ -1870,7 +1876,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         return false;
       }
     });
-    const mergedAddDirs = Array.from(new Set([...(input.addDirs ?? []), ...workflowAddDirs]));
+    const mergedAddDirs = Array.from(new Set([...(input.addDirs ?? []), ...workflowAddDirs].map(canonicalizeExistingDir)));
 
     const task: MutableTaskState = {
       sideSession: internalRouting?.sideSession === true,
@@ -1888,6 +1894,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       moonshotBoost: callerOrch.moonshotBoost,
       childSessionId,
       cwd,
+      uxCwd,
+      activeWaits: 0,
       addDirs: mergedAddDirs.length > 0 ? mergedAddDirs : undefined,
       depth: caller.depth + 1,
       maxDepth,
@@ -1932,6 +1940,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
 
     this.tasks.set(taskId, task);
     this.ux.register({ tabSessionId: caller.tabSessionId, adapterId: caller.adapterId, mode: caller.mode, cwd: caller.cwd });
+    if (activeWorkflowId) this.sessionWorkflows.set(childSessionId, activeWorkflowId);
     this.registerChild(task);
     this.taskByChildSession.set(childSessionId, taskId);
     if (input.clientRequestId) {
@@ -2091,6 +2100,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     let timedOut = false;
 
     if (pending.length > 0) {
+      // Finalization runs before the promise continuations that consume these results.
+      for (const task of pending) task.activeWaits++;
       const waitRace =
         mode === 'any'
           ? Promise.race(pending.map((t) => t.completionPromise)).then(() => 'settled' as const)
@@ -2105,12 +2116,13 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         }),
       ]);
       if (timer) clearTimeout(timer);
+      for (const task of pending) task.activeWaits--;
       timedOut = outcome === 'timeout';
     }
 
     for (const t of resolvedTasks) {
       if (isTerminalStatus(t.status)) {
-        this.consumedWaitTasks.add(t.taskId);
+        this.markCompletionConsumed(t);
       }
     }
 
@@ -2198,10 +2210,10 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       orchestrationMode: task.orchestrationMode, moonshotBoost: task.moonshotBoost,
     });
     this.ux.register({
-      tabSessionId, adapterId, mode, cwd, parentSessionId, title, status: task.status,
+      tabSessionId, adapterId, mode, cwd: task.uxCwd, parentSessionId, title, status: task.status,
       model, effort, profileId: task.profileId ?? undefined,
       isRunning: true, visible: task.sideSession,
-      worktreeParentSessionId: task.sideSession && parent?.cwd !== cwd ? parentSessionId : undefined,
+      worktreeParentSessionId: task.sideSession && parent?.cwd !== task.uxCwd ? parentSessionId : undefined,
     });
   }
 
@@ -2501,7 +2513,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         const childScope = this.mcpServer.issueScope({
           tabSessionId: task.childSessionId,
           adapterId: task.adapterId,
-          cwd: task.cwd,
+          cwd: task.uxCwd,
           mode: task.mode,
           orchestrationMode: task.orchestrationMode,
           moonshotBoost: task.moonshotBoost,
@@ -2539,11 +2551,17 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       ?? agents?.find((a) => a.enabled && a.linkedRole === task.role);
     const persona = agent?.personaMd?.trim();
     const instructions = agent?.agentMd?.trim();
-    if (persona || instructions) {
+    const parentWorkflowId = this.sessionWorkflows.get(task.parentSessionId);
+    const wf = parentWorkflowId && parentWorkflowId !== 'default' ? readWorkflowFile(parentWorkflowId) : null;
+    const body = wf && safeTruncateUtf16(wf.body.trim(), 3500, '');
+    const entrypoints = discoverProjectEntrypoints(task.cwd);
+    if (persona || instructions || body || entrypoints) {
       systemPromptAppend = [
         systemPromptAppend,
         persona && `[Agent Persona]\n${persona}`,
         instructions && `[Agent Instructions]\n${instructions}`,
+        wf && body && `[Active Workflow Reference: ${wf.name}]\n${body}`,
+        entrypoints,
       ].filter(Boolean).join('\n\n');
     }
 
@@ -2567,7 +2585,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
           tabSessionId: task.childSessionId,
           adapterId: task.adapterId,
           mode: task.mode,
-          cwd: task.cwd,
+          cwd: task.uxCwd,
           model: task.model,
           effort: task.effort,
           profileId: task.profileId,
@@ -2990,7 +3008,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     this.emitTaskUpdated(task);
     task.resolveCompletion();
 
-    if (!task.sideSession && params.notifyAsyncParent && task.waitMode === 'async' && !this.consumedWaitTasks.has(task.taskId)) {
+    if (!task.sideSession && params.notifyAsyncParent && task.waitMode === 'async' &&
+        task.activeWaits === 0 && !this.consumedWaitTasks.has(task.taskId)) {
       this.yieldQueue.enqueue<YieldTaskCompletionEntry>('task_completion', {
         taskId: task.taskId,
         parentSessionId: task.parentSessionId,
@@ -3001,6 +3020,12 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         error: task.error,
       });
     }
+  }
+
+  private markCompletionConsumed(task: MutableTaskState) {
+    this.consumedWaitTasks.add(task.taskId);
+    // The yield queue may have already moved this completion to the debounced inbox.
+    this.inbox.cancelMessage(task.parentSessionId, `completion-${task.taskId}`);
   }
 
   private async buildDelegateResultForTask(
@@ -3143,7 +3168,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     }
 
     // Completed within wait window -> mark consumed so YieldQueue drops duplicate async push.
-    this.consumedWaitTasks.add(task.taskId);
+    this.markCompletionConsumed(task);
     task.releaseWaitAwait?.();
     task.releaseWaitAwait = null;
 
@@ -3723,6 +3748,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       if (this.tasks.size <= MAX_TASK_HISTORY) break;
       if (isTerminalStatus(task.status)) {
         this.tasks.delete(id);
+        this.sessionWorkflows.delete(task.childSessionId);
         this.taskByChildSession.delete(task.childSessionId);
         if (task.clientRequestId) {
           this.taskByClientRequestId.delete(`${task.parentSessionId}::${task.clientRequestId}`);

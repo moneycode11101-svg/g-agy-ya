@@ -56,8 +56,11 @@ export function workerEnv(searchPath: string, agentDir: string) {
     PI_CODING_AGENT_DIR: agentDir,
     PI_SKIP_VERSION_CHECK: '1',
   };
-  for (const key of ['LANG', 'LC_ALL', 'TMPDIR', 'USER', 'SHELL', 'TZ', 'LOGNAME']) {
+  for (const key of ['LANG', 'LC_ALL', 'USER', 'SHELL', 'TZ', 'LOGNAME']) {
     if (process.env[key]) env[key] = process.env[key];
   }
+  const tmp = process.env.TMPDIR || os.tmpdir();
+  try { env.TMPDIR = fs.realpathSync(tmp); } catch { env.TMPDIR = tmp; }
+  env.CLANG_MODULE_CACHE_PATH = process.env.CLANG_MODULE_CACHE_PATH || path.join(env.TMPDIR, 'agy-pi-clang-cache');
   return env;
 }

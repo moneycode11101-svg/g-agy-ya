@@ -1,3 +1,5 @@
+import { isAbsolute } from 'node:path';
+
 // Keep the SDK transcript as the only copy on disk. Tag new results at execution
 // time so installing this version never shortens an earlier request on replay.
 const minChars = 12 * 1024;
@@ -87,4 +89,75 @@ export function pageResult(text, offset = 0, query = '') {
     start, total: text.length, next: end < text.length ? end : null,
     ...(query ? { match } : {}), text: text.slice(start, end),
   };
+}
+
+export function errorResultPolicy(event) {
+  const { toolName, isError, structuredContent, parentToolCallId, details, content } = event;
+  if (toolName === 'bash' && (isError || (structuredContent?.exit_code != null && structuredContent.exit_code !== 0)) &&
+      !parentToolCallId && (!details?.fullOutputPath ||
+        (typeof details.fullOutputPath === 'string' && isAbsolute(details.fullOutputPath))) &&
+      content?.length === 1 && content[0]?.type === 'text' &&
+      typeof content[0].text === 'string' && content[0].text.length > pageSize) return 'error';
+}
+
+// Match the token itself so even a very long diagnostic line cannot hide it.
+const diagnostic = /:\d+:\d+:\s*error:|\berror:|\bfatal error:|\bfatalError\b|\bld:|Undefined symbols|\bsignal \d+\b|\bFAIL\b|\bAssertionError\b|\bTypeError\b|Traceback \(most recent call last\)|\bException:/i;
+
+function errorExcerpt(text, match) {
+  let newline = match;
+  for (let i = 0; i < 3 && newline > 0; i++) newline = text.lastIndexOf('\n', newline - 1);
+  const start = boundary(text, Math.max(match ? newline + 1 : 0, match - 800));
+  let end = match;
+  for (let i = 0; i < 15; i++) {
+    end = text.indexOf('\n', end);
+    if (end < 0) { end = text.length; break; }
+    end++;
+  }
+  end = boundary(text, Math.min(end, start + 1600));
+  return { text: text.slice(start, end), end };
+}
+
+// A rolling window keeps job memory bounded even for multi-megabyte builds.
+export function logSummary() {
+  let head = '', tail = '', cause, total = 0;
+  return {
+    append(chunk) {
+      total += chunk.length;
+      if (head.length < pageSize) head += chunk.slice(0, pageSize - head.length);
+      const window = tail + chunk;
+      if (!cause) {
+        const match = window.search(diagnostic);
+        if (match >= 0 && window.length - match >= 1600) {
+          cause = errorExcerpt(window, match);
+          cause.end += total - window.length;
+        }
+      }
+      tail = window.slice(boundary(window, window.length - pageSize));
+    },
+    render(id, partial = false) {
+      if (total <= pageSize) return head;
+      const end = boundary(tail, tail.length - 1000);
+      if (!cause) {
+        const match = tail.search(diagnostic);
+        if (match < 0) {
+          const size = boundary(head, 800);
+          cause = { text: head.slice(0, size), end: size };
+        } else {
+          cause = errorExcerpt(tail, match);
+          cause.end += total - tail.length;
+        }
+      }
+      const gap = total - tail.length + end - cause.end;
+      const body = cause.text + (gap > 0 ? '\n[… omitted …]\n' + tail.slice(end) : tail.slice(end - gap));
+      const note = partial ? 'captured excerpt preserved; earlier output was truncated by shell' : 'full log preserved';
+      return id ? '[Error summary of ' + total + ' chars (' + note + '). Use manage_context action="page", ids=["' +
+        id + '"], query="..." for ' + (partial ? 'captured excerpt' : 'full log') + '.]\n' + body : body;
+    },
+  };
+}
+
+export function previewErrorResult(text, id, { partial = false } = {}) {
+  const summary = logSummary();
+  summary.append(text);
+  return summary.render(id, partial);
 }

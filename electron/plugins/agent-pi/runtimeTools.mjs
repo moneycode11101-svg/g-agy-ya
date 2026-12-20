@@ -1,9 +1,10 @@
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { completeText, pageResult, previewResult, resultPolicy, selectedLines } from './resultPages.mjs';
+import { completeText, logSummary, errorResultPolicy, previewErrorResult, pageResult, previewResult, resultPolicy, selectedLines } from './resultPages.mjs';
 
 const json = (data, details = {}) => ({ content: [{ type: 'text', text: JSON.stringify(data) }], details });
 const params = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -194,6 +195,32 @@ export function resourceTools(cwd, approve) {
   }];
 }
 
+// Only SDK metadata can name a log, never the path printed in shell output.
+function readErrorLog(file) {
+  if (typeof file !== 'string' || !file) return;
+  let fd;
+  try {
+    const tmpDir = fs.realpathSync(os.tmpdir());
+    const dir = fs.realpathSync(path.dirname(file));
+    const base = path.basename(file);
+    if (dir !== tmpDir || !/^pi-(?:bash|output|shell)-[a-zA-Z0-9._-]+\.log$/.test(base)) return;
+    fd = fs.openSync(path.join(tmpDir, base), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || !stat.size || stat.size > 2 * 1024 * 1024) return;
+    const bytes = Buffer.alloc(stat.size);
+    for (let pos = 0; pos < bytes.length;) {
+      const n = fs.readSync(fd, bytes, pos, bytes.length - pos, pos);
+      if (!n) return;
+      pos += n;
+    }
+    if (fs.fstatSync(fd).size === bytes.length) return bytes.toString('utf8');
+  } catch {
+    // SDK temporary files may already have been removed.
+  } finally {
+    if (fd != null) fs.closeSync(fd);
+  }
+}
+
 // Only change the provider's view. The original assistant calls, approvals and results stay on disk.
 export function contextTool(previous, record) {
   const folded = new Set();
@@ -220,10 +247,20 @@ export function contextTool(previous, record) {
         eligible.set(id, { id, name: message.toolName, chars, media, folded: folded.has(id) });
         if (!folded.has(id)) {
           const kind = message.details?.deskResult;
-          if (kind !== 'page' && kind !== 'match') return message;
-          const text = message.content[0]?.text;
+          if (!['page', 'match', 'error'].includes(kind)) return message;
+          let text = message.content[0]?.text;
           let view;
-          if (kind === 'match') {
+          if (kind === 'error') {
+            if (errorResultPolicy(message) !== 'error') return message;
+            const details = message.details;
+            const full = readErrorLog(details.fullOutputPath);
+            const partial = full == null && Boolean(details.fullOutputPath || details.fullOutputError ||
+              details.truncation || details.linesTruncated || details.deskPartial || message.structuredContent?.truncated ||
+              /\[Showing last |\bFull output:/i.test(text));
+            text = full ?? text;
+            eligible.get(id).chars = text.length;
+            view = previewErrorResult(text, id, { partial });
+          } else if (kind === 'match') {
             if (message.toolName !== 'bash' || !completeText(message)) return message;
             const lines = selectedLines(text, message.details.deskMatch);
             if (!lines) return message;
@@ -269,6 +306,206 @@ export function contextTool(previous, record) {
         }
         return json({ action, changed: changed.length });
       },
+    },
+  };
+}
+
+const logLimit = 8 * 1024 * 1024;
+const truncationNotice = Buffer.from('\n[Log truncated at 8 MiB]\n');
+
+function groupAlive(pgid) {
+  if (!pgid) return false;
+  try { process.kill(-pgid, 0); return true; }
+  catch (error) { return error.code !== 'ESRCH'; }
+}
+
+function signalGroup(pgid, signal) {
+  try { process.kill(-pgid, signal); } catch {}
+}
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+export function jobTools(cwd, env = process.env) {
+  const jobs = new Map();
+  const completed = [];
+  const escalations = new Map();
+  const timeout = { type: 'number', exclusiveMinimum: 0, maximum: 86400 };
+  let disposed = false;
+
+  function remove(job) {
+    fs.rmSync(path.dirname(job.logPath), { recursive: true, force: true });
+    jobs.delete(job.jobId);
+  }
+  const run = {
+    name: 'run_job', label: 'Background command',
+    description: 'Start an independent shell command (up to four concurrent). Use wait_jobs instead of polling.',
+    parameters: params({ command: { type: 'string', minLength: 1 }, label: { type: 'string' }, timeoutSec: { ...timeout, maximum: 1800, default: 600 } }, ['command']),
+    async execute(_, { command, label, timeoutSec }) {
+      if (disposed || [...jobs.values()].filter(j => j.status === 'running').length >= 4) throw Error('No available job slot.');
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pi-job-'));
+      const jobId = path.basename(dir);
+      const logPath = path.join(dir, 'output.log');
+      let fd, child;
+      try {
+        fd = fs.openSync(logPath, 'wx+', 0o600);
+        const shell = process.platform === 'win32' ? 'bash' : fs.existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
+        child = spawn(shell, ['-c', command], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (error) {
+        if (fd != null) fs.closeSync(fd);
+        fs.rmSync(dir, { recursive: true, force: true });
+        throw error;
+      }
+      const started = Date.now();
+      const pgid = child.pid;
+      let stopped, failure, written = 0, fdClosed = false;
+      const closeFd = () => {
+        if (fdClosed) return;
+        fdClosed = true;
+        try { fs.closeSync(fd); } catch {}
+      };
+      const job = {
+        jobId, pgid, label, logPath, started, status: 'running', exitCode: null, summary: '', logTruncated: false,
+        closeFd,
+        destroyStreams: () => { child.stdout?.destroy(); child.stderr?.destroy(); },
+      };
+      jobs.set(jobId, job);
+      job.stop = reason => {
+        if (job.status === 'running') stopped ??= reason;
+        clearTimeout(timer);
+        if (!groupAlive(job.pgid) || escalations.has(pgid)) return;
+        signalGroup(pgid, 'SIGTERM');
+        escalations.set(pgid, setTimeout(() => {
+          escalations.delete(pgid);
+          if (groupAlive(pgid)) signalGroup(pgid, 'SIGKILL');
+          job.pgid = undefined;
+        }, 1000).unref());
+      };
+      const seconds = Number.isFinite(timeoutSec) && timeoutSec > 0 ? Math.min(timeoutSec, 1800) : 600;
+      const timer = setTimeout(() => job.stop('timed_out'), seconds * 1000);
+      const write = chunk => {
+        for (let offset = 0; offset < chunk.length;) {
+          const count = fs.writeSync(fd, chunk, offset, chunk.length - offset);
+          offset += count;
+          written += count;
+        }
+      };
+      const capture = chunk => {
+        if (job.logTruncated || failure) return;
+        try {
+          const remaining = logLimit - written;
+          if (chunk.length <= remaining) return write(chunk);
+          write(chunk.subarray(0, remaining));
+          job.logTruncated = true;
+          fs.writeSync(fd, truncationNotice, 0, truncationNotice.length, logLimit - truncationNotice.length);
+        } catch (error) { failure = error; }
+      };
+      for (const pipe of [child.stdout, child.stderr]) {
+        pipe.on('data', capture);
+        pipe.on('error', error => { failure ??= error; });
+      }
+      job.done = new Promise(resolve => {
+        child.once('error', error => {
+          failure = error;
+          if (!pgid) remove(job);
+        });
+        // close, unlike exit, waits for both output pipes to drain.
+        child.once('close', code => {
+          // A background descendant may have redirected both pipes and outlived bash.
+          if (groupAlive(pgid)) {
+            timer.unref();
+          } else {
+            job.pgid = undefined;
+            clearTimeout(timer);
+            clearTimeout(escalations.get(pgid));
+            escalations.delete(pgid);
+          }
+          job.elapsedMs = Date.now() - started;
+          job.exitCode = code;
+          try {
+            const output = logSummary();
+            const buffer = Buffer.alloc(65536);
+            const decoder = new TextDecoder();
+            for (let pos = 0; pos < written;) {
+              const n = fs.readSync(fd, buffer, 0, buffer.length, pos);
+              if (!n) break;
+              output.append(decoder.decode(buffer.subarray(0, n), { stream: true }));
+              pos += n;
+            }
+            output.append(decoder.decode());
+            job.summary = failure?.message ?? output.render();
+          } catch (err) {
+            failure = err;
+            job.summary = err.message;
+          } finally {
+            closeFd();
+            job.status = stopped ?? (!failure && code === 0 ? 'succeeded' : 'failed');
+            if (pgid && !disposed) {
+              completed.push(job);
+              if (completed.length > 32) {
+                const oldest = completed.shift();
+                oldest.stop('cancelled');
+                remove(oldest);
+              }
+            }
+            resolve();
+          }
+        });
+      });
+      if (!pgid) {
+        await job.done;
+        throw failure ?? Error('Failed to spawn job.');
+      }
+      return json({ jobId, pid: child.pid, status: job.status, logPath });
+    },
+  };
+  const wait = {
+    name: 'wait_jobs', label: 'Wait for jobs',
+    description: 'Wait for all or any listed jobs. A wait timeout returns current states without stopping jobs. Captured output is at logPath (8 MiB limit; last 32 completed jobs).',
+    parameters: params({ ids: { type: 'array', minItems: 1, items: { type: 'string' } },
+      mode: { type: 'string', enum: ['all', 'any'] }, timeoutSec: timeout }, ['ids']),
+    async execute(_, { ids, mode = 'all', timeoutSec }, signal) {
+      const selected = ids.map(id => jobs.get(id));
+      if (!selected.length || selected.some(j => !j)) throw Error('Unknown job ID.');
+      const pending = selected.map(j => j.done);
+      const ready = mode === 'any' ? Promise.race(pending) : Promise.all(pending);
+      let timer, abort, timedOut = false;
+      try {
+        await Promise.race([ready, new Promise((resolve, reject) => {
+          if (timeoutSec) timer = setTimeout(() => { timedOut = true; resolve(); }, timeoutSec * 1000);
+          abort = () => reject(Error('Wait cancelled.'));
+          if (signal?.aborted) abort();
+          else signal?.addEventListener('abort', abort, { once: true });
+        })]);
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      }
+      return json(selected.filter(j => timedOut || j.status !== 'running').map(({ done, stop, started, pgid, closeFd: _c, destroyStreams: _d, ...result }) =>
+        ({ ...result, elapsedMs: result.elapsedMs ?? Date.now() - started })));
+    },
+  };
+  return {
+    tools: [run, wait],
+    async dispose() {
+      disposed = true;
+      const all = [...jobs.values()];
+      for (const job of all) job.stop('cancelled');
+      // Include any evicted jobs still in their TERM grace period.
+      const groups = [...escalations.keys()];
+      const alive = () => groups.some(groupAlive);
+      if (alive()) await delay(100);
+      for (const pgid of groups) {
+        clearTimeout(escalations.get(pgid));
+        escalations.delete(pgid);
+        if (groupAlive(pgid)) signalGroup(pgid, 'SIGKILL');
+      }
+      await Promise.race([Promise.all(all.map(job => job.done)), delay(1500)]);
+      for (const job of all) job.destroyStreams?.();
+      await Promise.race([Promise.all(all.map(job => job.done)), delay(200)]);
+      for (const job of all) job.closeFd?.();
+      for (let i = 0; i < 50 && alive(); i++) await delay(10);
+      for (const job of all) remove(job);
+      completed.length = 0;
     },
   };
 }

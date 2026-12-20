@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AgentAdapterHostService } from '../src/shared/agentProtocol';
+import { canonicalizeExistingDir, discoverProjectEntrypoints } from '../electron/plugins/agent-orchestrator/projectScripts';
 import { saveWorkflowFile } from '../electron/plugins/agent-orchestrator/workflowFiles';
 import assert from 'node:assert/strict';
 import { it, type TestContext } from 'node:test';
@@ -178,6 +179,42 @@ it('keeps hidden Pi worker links private to their parent before and after archiv
   assertPrivateLink();
 });
 
+it('discovers bounded project commands without exposing manifest values', (t) => {
+  const root = useWorkflowRoot(t);
+  assert.equal(discoverProjectEntrypoints(root), null);
+  fs.mkdirSync(path.join(root, 'scripts'));
+  for (const name of ['scripts/test.sh', 'scripts/build-app.sh', 'Package.swift']) {
+    fs.writeFileSync(path.join(root, name), '');
+  }
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+    scripts: { test: 'secret', build: 'secret', typecheck: 'secret', deploy: 'secret' },
+  }));
+  fs.writeFileSync(path.join(root, 'Makefile'), 'test:\nrebuild:\n');
+  const result = discoverProjectEntrypoints(root);
+  assert.ok(result && result.length <= 360 && result.split('\n').length <= 4);
+  assert.match(result, /^\[Project Entrypoints\]/);
+  for (const command of ['./scripts/test.sh', './scripts/build-app.sh', 'npm test', 'npm run build',
+    'npm run typecheck', 'make test', 'SwiftPM', 'prefer ./scripts/test.sh']) {
+    assert.ok(result.includes(command), command);
+  }
+  assert.doesNotMatch(result, /secret|deploy|make build|scripts\/build\.sh/);
+});
+
+it('resolves directory aliases but preserves missing, file and relative paths', (t) => {
+  const root = useWorkflowRoot(t);
+  const alias = path.join(root, 'alias');
+  const dir = path.join(root, 'dir');
+  fs.mkdirSync(dir);
+  fs.symlinkSync(dir, alias, 'junction');
+  assert.equal(canonicalizeExistingDir(alias), fs.realpathSync(dir));
+  const file = path.join(alias, 'file');
+  assert.equal(canonicalizeExistingDir(file), file);
+  fs.writeFileSync(file, '');
+  assert.equal(canonicalizeExistingDir(file), file);
+  assert.equal(canonicalizeExistingDir('.'), '.');
+  assert.equal(discoverProjectEntrypoints(file), null);
+});
+
 it('merges only existing workflow directories into the delegated worker prompt', { timeout: 5000 }, async (t) => {
   const root = useWorkflowRoot(t);
   const reference = path.join(root, 'reference');
@@ -185,18 +222,20 @@ it('merges only existing workflow directories into the delegated worker prompt',
   fs.mkdirSync(reference);
   fs.mkdirSync(explicit);
   assert.ok(saveWorkflowFile({
-    id: 'with-dirs', name: 'With dirs', body: 'Instructions',
+    id: 'with-dirs', name: 'With dirs', body: './scripts/test.sh via /Applications/D4/launcher',
     addDirs: [reference, path.join(root, 'missing')],
     agents: { worker: { enabled: true, models: [models[0]] } },
   }).ok);
 
-  let captureDirs!: (dirs: readonly string[] | undefined) => void;
-  const sent = new Promise<readonly string[] | undefined>(resolve => { captureDirs = resolve; });
+  fs.writeFileSync(path.join(root, 'Package.swift'), '');
+  type Request = Parameters<AgentAdapterHostService['sendPrompt']>[0];
+  let capture!: (request: Request) => void;
+  const sent = new Promise<Request>(resolve => { capture = resolve; });
   const adapter = {
     id: 'agent-pi',
     listModels: async () => [{ value: models[0].model, label: models[0].model }],
-    sendPrompt: async ({ addDirs }: Parameters<AgentAdapterHostService['sendPrompt']>[0]) => {
-      captureDirs(addDirs);
+    sendPrompt: async (request: Request) => {
+      capture(request);
       return { ok: true };
     },
     closeSession: async () => {},
@@ -214,7 +253,20 @@ it('merges only existing workflow directories into the delegated worker prompt',
     { tabSessionId: 'parent', cwd: root, mode: 'auto', adapterId: 'agent-agy' },
     { role: 'coder', prompt: 'Read references', waitMode: 'async', addDirs: [explicit] },
   );
-  assert.deepEqual(await sent, [explicit, reference]);
+  const request = await sent;
+  assert.equal(request.cwd, fs.realpathSync(root));
+  assert.ok(service.ux.snapshot('parent').links.some(link => link.tabSessionId === request.tabSessionId));
+  assert.deepEqual(request.addDirs, [fs.realpathSync(explicit), fs.realpathSync(reference)]);
+  assert.ok(request.systemPromptAppend?.includes('[Active Workflow Reference: With dirs]\n./scripts/test.sh via /Applications/D4/launcher'));
+  assert.ok(request.systemPromptAppend?.includes('[Project Entrypoints]'));
+  const scope = service['mcpServer'].issueScope({
+    tabSessionId: 'parent', cwd: root, mode: 'auto', adapterId: 'agent-agy',
+    depth: 0, maxDepth: 3, parentTaskId: null, allowedTools: ['*'],
+  });
+  const waiting = service.waitTasks(scope, { taskIds: [request.delegatedFrom!.taskId] });
+  service.onAgentEvent({ type: 'done', adapterId: 'agent-pi', tabSessionId: request.tabSessionId, exitCode: 0 });
+  assert.equal((await waiting).allSettled, true);
+  assert.equal(service['inbox'].getPendingCount('parent'), 0);
 });
 
 it('bounds hidden links by parent mode, directory and session lifetime', (t) => {

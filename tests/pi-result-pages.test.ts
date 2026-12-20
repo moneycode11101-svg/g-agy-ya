@@ -1,7 +1,10 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { contextTool, projectRepeatedResults } from '../electron/plugins/agent-pi/runtimeTools.mjs';
-import { pageResult, resultPolicy, selectedLines, withLineSelection } from '../electron/plugins/agent-pi/resultPages.mjs';
+import { errorResultPolicy, previewErrorResult, pageResult, resultPolicy, selectedLines, withLineSelection } from '../electron/plugins/agent-pi/resultPages.mjs';
 
 const long = 'a'.repeat(1023) + '💫' + 'b'.repeat(3070) + '🚀' + 'c'.repeat(3000) +
   '티켓=Y47\r\n' + 'd'.repeat(6000) + '\r\n' + 'e'.repeat(1030);
@@ -167,5 +170,83 @@ test('sparse updates are reversible, bounded and never modify a previous request
     [...rows, 'extra'], rows.map((x, i) => i < 7 ? x + '2' : x)]) {
     const keep = [...batch('a', source), ...batch('b', next.join('\n'))];
     assert.equal(projectRepeatedResults(keep), keep);
+  }
+});
+
+test('failed bash preserves the first diagnostic, final summary and every original log page', async () => {
+  const lines = Array.from({ length: 1600 }, (_, n) => 'compile 💫 unit ' + (n + 1));
+  lines[199] = 'link:12:4: error: undefined symbol';
+  lines.push('final linker failure, exit code 1');
+  const text = lines.join('\r\n');
+  const message = result(text, { toolName: 'bash', isError: true, details: { deskResult: 'error' } });
+  assert.equal(resultPolicy(message), undefined);
+  assert.equal(errorResultPolicy(message), 'error');
+  assert.equal(errorResultPolicy({ ...message, isError: false, structuredContent: { exit_code: 1 } }), 'error');
+  for (const extra of [{ toolName: 'read' }, { parentToolCallId: 'parent' }, { details: { fullOutputPath: 'file' } },
+    { content: [{ type: 'text', text: text.slice(0, 4096) }] }]) {
+    assert.equal(errorResultPolicy({ ...message, ...extra }), undefined);
+  }
+  const memory = contextTool([], () => {});
+  const preview = memory.project([message])[0].content[0].text;
+  const id = preview.match(/ids=\["([^"]+)"\]/)![1];
+  assert.equal(preview, previewErrorResult(text, id));
+  assert.ok(preview.length < 3400 && preview.includes(lines.slice(197, 214).join('\r\n')));
+  assert.ok(preview.endsWith(lines.at(-1)!));
+  assert.equal(message.content[0].text, text);
+  const page = async (args: object) => JSON.parse((await memory.tool.execute('p', { action: 'page', ids: [id], ...args })).content[0].text);
+  assert.equal((await page({ query: lines[999] })).text, lines[999] + '\r\n');
+  let full = '', offset = 0;
+  do {
+    const part = await page({ offset });
+    full += part.text;
+    offset = part.next;
+  } while (offset != null);
+  assert.equal(full, text);
+  const overlap = previewErrorResult('x\n'.repeat(3000) + 'TypeError: once\nend', id);
+  assert.equal(overlap.split('TypeError').length, 2);
+});
+
+test('SDK truncated failures page the original log and mark timeout excerpts honestly', async t => {
+  const fullOutputPath = path.join(os.tmpdir(), `pi-bash-test-${process.pid}-${Date.now()}.log`);
+  const untrustedPath = path.join(os.tmpdir(), `not-pi-secret-${process.pid}-${Date.now()}.txt`);
+  t.after(() => {
+    fs.rmSync(fullOutputPath, { force: true });
+    fs.rmSync(untrustedPath, { force: true });
+  });
+  const lines = Array.from({ length: 1576 }, (_, i) => 'compiling long source unit ' + i);
+  lines[19] = 'error: undefined symbol';
+  lines.push('final linker failure');
+  const full = lines.join('\n');
+  fs.writeFileSync(fullOutputPath, full);
+  fs.writeFileSync(untrustedPath, 'SECRET_SHOULD_NOT_BE_READ\n'.repeat(200));
+  const excerpt = lines.slice(-200).join('\n');
+  const message = result(excerpt, { toolName: 'bash', isError: true,
+    details: { deskResult: 'error', truncation: { truncated: true }, fullOutputPath } });
+  assert.equal(errorResultPolicy(message), 'error');
+  const memory = contextTool([], () => {});
+  const preview = memory.project([message])[0].content[0].text;
+  assert.match(preview, /error: undefined symbol[\s\S]*final linker failure$/);
+  const id = preview.match(/ids=\["([^"]+)"\]/)![1];
+  let restored = '', offset = 0;
+  do {
+    const page = JSON.parse((await memory.tool.execute('page', { action: 'page', ids: [id], offset })).content[0].text);
+    restored += page.text;
+    offset = page.next;
+  } while (offset != null);
+  assert.equal(restored, full);
+  // Untrusted non-SDK path in persisted metadata must never be read.
+  const untrustedMsg = result(excerpt, { toolName: 'bash', isError: true,
+    details: { deskResult: 'error', truncation: { truncated: true }, fullOutputPath: untrustedPath } });
+  const untrustedPreview = memory.project([untrustedMsg])[0].content[0].text;
+  assert.doesNotMatch(untrustedPreview, /SECRET_SHOULD_NOT_BE_READ/);
+  assert.match(untrustedPreview, /captured excerpt preserved/);
+  for (const structured of [true, false]) {
+    const timeout = result(excerpt + (structured ? '' : '\n[Showing last 200 lines]') + '\nCommand timed out', {
+      toolName: 'bash', isError: true, details: { deskResult: 'error' },
+      structuredContent: structured ? { truncated: true } : undefined,
+    });
+    const partial = memory.project([timeout])[0].content[0].text;
+    assert.match(partial, /captured excerpt preserved/);
+    assert.doesNotMatch(partial, /full log preserved/);
   }
 });

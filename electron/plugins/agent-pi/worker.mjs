@@ -10,8 +10,8 @@ import { createServer } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { contextTool, mediaTools, officialEntry, projectRepeatedResults, resourceTools } from './runtimeTools.mjs';
-import { resultPolicy, withLineSelection } from './resultPages.mjs';
+import { contextTool, jobTools, mediaTools, officialEntry, projectRepeatedResults, resourceTools } from './runtimeTools.mjs';
+import { errorResultPolicy, resultPolicy, withLineSelection } from './resultPages.mjs';
 import { deferredPrompt, initialTools, projectToolLoads, routerDefinition, sessionTools, toolGroups } from './router.mjs';
 import { PiUsage } from './usage.ts';
 import { isSubscriptionModel, loadSubscriptionModels, provider } from './catalog.mjs';
@@ -71,6 +71,15 @@ function reserved(file, recursive = false) {
   return false;
 }
 
+function canonicalDir(dir) {
+  try { if (fs.statSync(dir).isDirectory()) return fs.realpathSync(dir); } catch {}
+  return dir;
+}
+
+function canonicalOptions(options) {
+  return { ...options, cwd: canonicalDir(options.cwd), addDirs: (options.addDirs ?? []).map(canonicalDir) };
+}
+
 function contained(roots, file, recursive) {
   if (typeof file !== 'string' || file.startsWith('~') || file.startsWith('@')) return false;
   let check = path.resolve(roots[0], file);
@@ -87,8 +96,13 @@ function summary(input) {
   return String(input?.command || input?.path || JSON.stringify(input) || '').slice(0, 1000);
 }
 
+function policyCall(toolName, input) {
+  return toolName === 'run_job' ? { toolName: 'bash', input: { command: input.command } } : { toolName, input };
+}
+
 export function toolPolicy(roots, mode, name, input) {
-  return evaluatePiToolPolicy({ roots, mode, name, input, containedFn: contained }).action;
+  const call = policyCall(name, input);
+  return evaluatePiToolPolicy({ roots, mode, name: call.toolName, input: call.input, containedFn: contained }).action;
 }
 
 export function trimDuplicateMedia(payload) {
@@ -165,7 +179,7 @@ export function prepareInput(message, options, mediaEntry) {
 }
 
 export async function openChat(sdk, modelRuntime, options, approve, emit) {
-  const { cwd, agentDir, id, dir, file, mediaEntry, modelId, mode, addDirs } = options;
+  const { cwd, agentDir, id, dir, file, mediaEntry, modelId, mode, addDirs } = canonicalOptions(options);
   const model = modelRuntime.getModel(provider, modelId);
   if (!isSubscriptionModel(model) || model.id !== modelId) throw Error('model');
   const plan = reasoningPlan(model, options);
@@ -176,7 +190,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   const clock = plan.budget && createClock(plan.budget);
   const usage = new PiUsage(options.conversationId);
   const sessionManager = file ? sdk.SessionManager.open(file, dir) : sdk.SessionManager.create(cwd, dir, { id });
-  if (sessionManager.getSessionId() !== id || sessionManager.getCwd() !== cwd) throw Error('workspace');
+  if (sessionManager.getSessionId() !== id || canonicalDir(sessionManager.getCwd()) !== cwd) throw Error('workspace');
   const review = plan.reviewers && createReview(modelRuntime, model, plan, result => {
     const customType = 'desk.pi.review';
     const data = { usage: result };
@@ -218,6 +232,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   const deferred = deferredPrompt(groups, legacy);
   const tools = [router.name, ...Object.values(groups).flat()];
   const memory = contextTool(history, data => log('fold', data));
+  const jobs = groups.jobs && jobTools(cwd);
   const resources = resourceTools(cwd, approve);
   let mcpRuntime, mcpInit, registerMcpTools;
   let mcpDegraded = false;
@@ -281,7 +296,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         enable(names);
         return { content: [{ type: 'text', text: 'Available: ' + names.join(', ') }], details: { enabledTools: names } };
       } });
-      for (const tool of [...modeTools, ...resources, memory.tool, ...(mediaRuntime?.tools ?? [])]) pi.registerTool(tool);
+      for (const tool of [...modeTools, ...(jobs?.tools ?? []), ...resources, memory.tool, ...(mediaRuntime?.tools ?? [])]) pi.registerTool(tool);
       for (const tool of mcpTools) pi.registerTool(tool);
       registerMcpTools = updated => {
         const added = [];
@@ -359,23 +374,29 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
           checkRecorded = true;
           return { details: { ...event.details, deskCheck: harness } };
         }
-        const policy = resultPolicy(event);
+        const policy = resultPolicy(event) ?? errorResultPolicy(event);
         if (!policy) return;
         // Make retrieval available in the very next request. No tool call,
         // network fetch, extra model, or local file is needed to load it.
         const details = { ...event.details, deskResult: policy };
-        if ((policy === 'page' || policy === 'match') && !active.has(memory.tool.name)) {
+        if (['page', 'match', 'error'].includes(policy) && !active.has(memory.tool.name)) {
           enable([memory.tool.name]);
           details.deskContextAdded = true;
         }
+        // Structured output may not survive conversion to a toolResult message.
+        if (policy === 'error' && event.structuredContent?.truncated) details.deskPartial = true;
         if (policy === 'match') details.deskMatch = event.input.match;
         return { details };
       });
       pi.on('tool_call', async event => {
         if (!active.has(event.toolName)) return { block: true, reason: 'Load the tool first.' };
-        if (event.toolName === 'mcp' || mcpRuntime?.isInternalTool(event.toolName)) return;
+        if (event.toolName === 'wait_jobs' && jobs) return;
+        if (event.toolName === 'run_job' && !jobs) return { block: true, reason: 'Shell unavailable.' };
+        if (!['bash', 'run_job'].includes(event.toolName) &&
+            (event.toolName === 'mcp' || mcpRuntime?.isInternalTool(event.toolName))) return;
         if ([router.name, memory.tool.name, ...resources.map(tool => tool.name), ...modeTools.map(tool => tool.name)].includes(event.toolName)) return;
         try {
+          event = { ...event, ...policyCall(event.toolName, event.input) };
           const reason = event.toolName === 'bash' && applyPatchShellInput(event.input.command);
           if (reason) return { block: true, reason };
           const policy = evaluatePiToolPolicy({
@@ -390,7 +411,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   });
   let session;
   const dispose = async () => {
-    await Promise.allSettled([mcpRuntime?.dispose(), Promise.resolve().then(() => session?.dispose())]);
+    await Promise.allSettled([jobs?.dispose(), mcpRuntime?.dispose(), Promise.resolve().then(() => session?.dispose())]);
     mediaRuntime?.clear();
   };
   try {
@@ -538,7 +559,7 @@ function startWorker() {
     else send({ type: 'ready' });
   };
   const run = async message => {
-    const { tab, turn, prompt, images, ...options } = message;
+    const { tab, turn, prompt, images, ...options } = canonicalOptions(message);
     const emit = event => send({ type: 'event', tab, turn, event });
     const current = { pending: new Map(), cancelled: false, turn, emit, turnAbort: new AbortController() };
     turns.set(tab, current);
@@ -703,8 +724,12 @@ if (process.send && path.resolve(process.argv[1]) === import.meta.filename) star
 
 // Preview a fresh turn with the installed SDK, without opening a profile or sending a message.
 if (!process.send && process.argv[2] === '--preview-prompt' && path.resolve(process.argv[1]) === import.meta.filename) {
+  void previewPrompt();
+}
+
+async function previewPrompt() {
   const { buildSystemPrompt } = await import(pathToFileURL(path.join(path.dirname(process.argv[3]), 'core/system-prompt.js')).href);
-  const { cwd, addDirs, model, effort, mode, piHarness } = JSON.parse(process.argv[4]);
+  const { cwd, addDirs, model, effort, mode, piHarness } = canonicalOptions(JSON.parse(process.argv[4]));
   const procedure = specialistInstructions(piHarnessMode(piHarness));
   const plan = { budget: effort === 'persistent' && model.persistentBudget, reviewers: effort === 'ultra' };
   const groups = toolGroups(mode, false, false);
