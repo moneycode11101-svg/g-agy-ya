@@ -464,7 +464,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     const ta = textareaRef.current;
     if (!ta) return;
     ta.style.height = 'auto';
-    ta.style.height = `${Math.min(160, Math.max(24, ta.scrollHeight))}px`;
+    ta.style.height = `${Math.min(160, Math.max(32, ta.scrollHeight))}px`;
   }, [input]);
 
   useEffect(() => {
@@ -1249,7 +1249,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   };
 
   const colMaxWidthClass =
-    cfg.chatWidth === 'wide' ? 'max-w-none' : cfg.chatWidth === 'medium' ? 'max-w-[900px]' : 'max-w-[700px]';
+    cfg.chatWidth === 'wide' ? 'max-w-none' : cfg.chatWidth === 'medium' ? 'max-w-[960px]' : 'max-w-[840px]';
 
   const activeModelFamily = useMemo(() => {
     if (state.model && state.model !== 'default') {
@@ -1498,7 +1498,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
         onClick={handleMarkdownClick}
         className="chat-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden scroll-thin"
       >
-        <div className={`${colMaxWidthClass} mx-auto w-full px-7 sm:px-10 pt-8 pb-6 space-y-6 min-w-0`}>
+        <div className={`${colMaxWidthClass} mx-auto w-full px-6 pt-8 pb-6 space-y-6 min-w-0`}>
           {!adapterAvailable && (
             <div
               className="rounded-2xl border px-4 py-3 flex items-center justify-between gap-3 text-xs"
@@ -1608,7 +1608,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
 
       {/* 하단 플로팅 영역: 배너 + 동적 위젯 슬롯(chat:above-composer) + 대기 중인 메시지 카드 + 컴포저 */}
       <div className="shrink-0 w-full chat-composer-gutter">
-        <div className={`${colMaxWidthClass} mx-auto w-full px-7 sm:px-10 pt-2 pb-5 space-y-2`}>
+        <div className={`${colMaxWidthClass} mx-auto w-full px-6 pt-1.5 pb-3.5 space-y-2`}>
           {pendingSwitch && (
             <div
               className="rounded-xl border px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
@@ -2124,7 +2124,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
             }} />}
 
           <div
-            className="rounded-[20px] border border-[var(--border-strong)] transition-colors focus-within:border-[color-mix(in_srgb,var(--fg)_22%,var(--border-strong))]"
+            className="rounded-[18px] border border-[var(--border-strong)] transition-colors focus-within:border-[color-mix(in_srgb,var(--fg)_22%,var(--border-strong))]"
             style={{
               background: 'var(--card)',
               borderColor: dragOverlayKind ? 'var(--accent)' : undefined,
@@ -2143,7 +2143,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
             />
             <form
               onSubmit={(e) => void handleSubmit(e)}
-              className="relative px-3.5 @[440px]:px-4 pt-2.5 pb-2"
+              className="relative"
             >
             {/* `@` 워크스페이스 파일·폴더 멘션 자동완성 팝오버 */}
             {mentionMenuOpen && (
@@ -2250,7 +2250,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
               </div>
             )}
 
-            <div className="empty:hidden pb-1.5">
+            <div className="px-3.5 pt-2 empty:hidden">
               <ComposerAttachmentStrip
                 attachedFiles={attachedImages}
                 addDirs={undefined}
@@ -2400,12 +2400,12 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   ? '메시지 입력 · ⌘ Enter로 전송'
                   : '메시지 입력 · @ 파일 · / 명령'
               }
-              className="w-full bg-transparent outline-none resize-none text-[14px] leading-relaxed"
-              style={{ color: 'var(--fg)', minHeight: 24 }}
+              className="block w-full bg-transparent outline-none resize-none px-3.5 pt-2 pb-1 text-[13.5px] leading-[1.5]"
+              style={{ color: 'var(--fg)', minHeight: 32 }}
             />
 
             {/* 반중력 스타일 컴포저 2줄 하단 컨트롤 바 */}
-            <div className="mt-2 flex items-center justify-between gap-2 text-[12.5px] min-w-0">
+            <div className="px-2.5 pb-2 pt-0.5 flex items-center justify-between gap-2 text-[12.5px] min-w-0">
               <div className="flex items-center gap-1 min-w-0 flex-1 relative">
                 <div className="relative shrink-0">
                   <button

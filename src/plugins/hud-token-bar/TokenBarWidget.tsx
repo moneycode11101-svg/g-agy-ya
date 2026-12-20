@@ -624,7 +624,7 @@ export function TokenBarWidget({ tab, ctx }: TokenBarWidgetProps) {
           toggleOpen();
         }
       }}
-      className={`@container w-full min-w-0 select-none rounded-t-[20px] border-b border-[color-mix(in_srgb,var(--fg)_5%,transparent)] text-left text-[11px] text-[var(--muted)] num cursor-pointer transition-colors hover:bg-[color-mix(in_srgb,var(--fg)_2.5%,transparent)] ${FOCUS_RING}`}
+      className={`@container w-full min-w-0 select-none rounded-t-[18px] border-b border-[color-mix(in_srgb,var(--fg)_5%,transparent)] text-left text-[11.5px] font-sans tabular-nums text-[var(--muted)] cursor-pointer transition-colors hover:bg-[color-mix(in_srgb,var(--fg)_2.5%,transparent)] ${FOCUS_RING}`}
       style={{
         background: drawer.open
           ? 'color-mix(in srgb, var(--fg) 3%, transparent)'
@@ -632,7 +632,7 @@ export function TokenBarWidget({ tab, ctx }: TokenBarWidgetProps) {
       }}
     >
       {compact ? (
-        <div className="flex items-center gap-2 pl-3.5 @[440px]:pl-4 pr-2 h-[32px] text-[11.5px] whitespace-nowrap">
+        <div className="flex items-center gap-2 py-1.5 px-3.5 text-[11.5px] font-sans tabular-nums whitespace-nowrap">
           <div className="flex items-center gap-2 min-w-0 overflow-hidden">
             <ProviderIcon adapterId={adapterId} size={12.5} tone="mono" className="shrink-0 opacity-65" />
             {invocations === 0 ? (
@@ -986,7 +986,7 @@ function TokenDetails({
             <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--sidebar)] px-2.5 max-h-44 overflow-y-auto scroll-thin">
               {metrics.recentTurns.slice(0, 12).map((t) => (
                 <div key={t.invocation} className="flex items-center justify-between gap-2 py-1.5 text-[11.5px]">
-                  <span className="w-8 font-mono text-[11px] text-[var(--muted)] shrink-0">
+                  <span className="w-8 font-sans tabular-nums text-[11px] text-[var(--muted)] shrink-0">
                     #{t.invocation}
                   </span>
                   <span className="w-14 font-semibold num text-[var(--fg)] shrink-0">{fmtKo(t.contextAtCall)}</span>

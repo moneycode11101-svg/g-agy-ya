@@ -116,8 +116,8 @@ function useGenerationPrompt(ctx: Props['ctx'], id: string | null, running: bool
 }
 
 
-const row = 'flex items-center gap-2 h-8 px-2 rounded-md cursor-pointer text-left text-[var(--fg-soft)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--fg)]';
-const summary = 'ml-auto text-[11px] font-mono tabular-nums text-[var(--muted)]';
+const row = 'flex items-center gap-2.5 h-[30px] px-2 rounded-lg cursor-pointer text-left text-[13px] text-[var(--fg)] transition-colors hover:bg-[var(--surface-active)] min-w-0';
+const summary = 'ml-auto text-[12px] font-sans tabular-nums text-[var(--muted)] shrink-0';
 
 function formatModelLabel(model: string) {
   return model === 'gpt-6.1-terra'
@@ -134,13 +134,13 @@ function roleDisplay(t: Pick<OrchestratorTaskRecord, 'role'> & { agentId?: strin
 function Disclosure({ title, hint, children }: { title: string; hint: React.ReactNode; children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
-    <section className="px-2 pt-1">
-      <button type="button" className={row + ' w-full font-medium'} aria-expanded={open} onClick={() => setOpen(!open)}>
-        {title}
-        <ChevronRight size={12} className={open ? 'rotate-90' : ''} />
+    <section className="px-2 py-2.5">
+      <button type="button" className={row + ' w-full font-semibold text-[13px] text-[var(--fg)]'} aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span className="truncate">{title}</span>
+        <ChevronRight size={13} strokeWidth={1.75} className={`shrink-0 text-[var(--muted)] transition-transform duration-150 ${open ? 'rotate-90' : ''}`} />
         <span className={summary}>{hint}</span>
       </button>
-      {open && <div className="px-2 pt-1 pb-2 space-y-2 text-[11.5px]">{children}</div>}
+      {open && <div className="px-2 pt-1.5 pb-1 space-y-1.5 text-[12.5px] font-sans tabular-nums">{children}</div>}
     </section>
   );
 }
@@ -502,7 +502,7 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
   return (
     <aside
       aria-label="세션 정보"
-      className="w-[clamp(248px,21vw,296px)] shrink-0 h-full min-h-0 flex flex-col border-l border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] text-[12.5px]"
+      className="w-[clamp(260px,22vw,308px)] shrink-0 h-full min-h-0 flex flex-col border-l border-[var(--border)] bg-[var(--sidebar)] text-[var(--fg)] text-[13px] overflow-x-hidden"
       onKeyDown={e => {
         if (e.key === 'Escape') {
           e.stopPropagation();
@@ -512,14 +512,15 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
       }}
     >
       <header className="app-drag h-11 px-4 shrink-0 flex items-center justify-between">
-        <button type="button" className={row + ' -mx-2 app-no-drag font-semibold'} aria-expanded={infoOpen}
+        <button type="button" className={row + ' -ml-2 app-no-drag font-semibold text-[13px] text-[var(--fg)]'} aria-expanded={infoOpen}
           onClick={() => setInfoOpen(!infoOpen)}>
-          정보 <ChevronDown size={12} className={infoOpen ? '' : '-rotate-90'} />
+          <span>정보</span>
+          <ChevronDown size={13} strokeWidth={1.75} className={`shrink-0 text-[var(--muted)] transition-transform duration-150 ${infoOpen ? '' : '-rotate-90'}`} />
         </button>
-        <button type="button" aria-label="패널 닫기" className={iconBtn} onClick={close}><PanelRight size={15} /></button>
+        <button type="button" aria-label="패널 닫기" className={iconBtn + ' -mr-1.5'} onClick={close}><PanelRight size={15} /></button>
       </header>
       <div
-        className="overflow-y-auto scroll-thin min-h-0 flex-1 space-y-5 pt-1"
+        className="overflow-y-auto overflow-x-hidden scroll-thin min-h-0 flex-1"
         onScroll={({ currentTarget: el }) => {
           el.classList.add('is-scrolling');
           if (scrollFadeTimerRef.current !== null) window.clearTimeout(scrollFadeTimerRef.current);
@@ -530,55 +531,68 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
         }}
       >
         {infoOpen && (
-          <div className="px-2 text-[12px]">
+          <div className="px-2 pb-3 space-y-0.5 text-[13px]">
             <button type="button" className={row + ' w-full'} title={cwd} onClick={pickDirectory}>
-              <Folder size={14} className="shrink-0 text-[var(--muted)]" /><span className="truncate">{folderName}</span>
+              <Folder size={15} strokeWidth={1.65} className="shrink-0 text-[var(--muted)]" />
+              <span className="truncate">{folderName}</span>
             </button>
             <button type="button" className={row + ' w-full'} onClick={() => setMenu('model')}>
-              <ProviderIcon adapterId={adapterId} size={14} tone="mono" className="text-[var(--muted)]" title={adapterLabel} />
+              <ProviderIcon adapterId={adapterId} size={15} tone="mono" className="text-[var(--muted)] shrink-0" title={adapterLabel} />
               <span className="truncate">{formatModelLabel(state.model)}</span>
-              <span className={summary + ' shrink-0'}>{MODE_LABELS[state.mode]}</span>
+              <span className={summary}>{MODE_LABELS[state.mode]}</span>
             </button>
-            <div className="flex items-center">
+            <div className="flex items-center min-w-0">
               <button type="button" className={row + ' shrink-0'} onClick={() => setMenu('delegation')}>
-                <Users size={14} className="text-[var(--muted)]" />{DELEGATION_LABELS[activeDelegationMode]}
+                <Users size={15} strokeWidth={1.65} className="shrink-0 text-[var(--muted)]" />
+                <span>{DELEGATION_LABELS[activeDelegationMode]}</span>
               </button>
-              ·
+              <span className="text-[var(--muted)] select-none">·</span>
               <button type="button" className={row + ' min-w-0 flex-1'} onClick={() => setMenu('workflow')}>
                 <span className="truncate">{activeWorkflow?.name || state.workflowId || '기본'}</span>
               </button>
             </div>
-            <button type="button" className={row + ' w-full font-mono text-[11px] tabular-nums'} onClick={() => setDetailTab('context')}>
-              <Activity size={14} className="shrink-0" />
+            <button type="button" className={row + ' w-full font-sans tabular-nums'} onClick={() => setDetailTab('context')}>
+              <Activity size={15} strokeWidth={1.65} className="shrink-0 text-[var(--muted)]" />
               <span className="truncate">{fmtKo(metrics?.currentContext ?? 0)} 토큰 · {metrics?.tokPerSec?.toFixed(0) ?? '–'} tok/s · 캐시 {cacheHitPct}%</span>
             </button>
           </div>
         )}
-        <Disclosure title="컨텍스트" hint={`${fmtKo(metrics?.currentContext ?? 0)} / ${fmtKo(contextWindow)} · ${usedPct}%`}>
+        <div className="mx-4 border-t border-[var(--border)]" />
+        <Disclosure
+          title="컨텍스트"
+          hint={
+            <>
+              {fmtKo(metrics?.currentContext ?? 0)} / {fmtKo(contextWindow)} ·{' '}
+              <span className="text-[var(--fg)] font-medium">{usedPct}%</span>
+            </>
+          }
+        >
           <div className="flex h-1.5 overflow-hidden rounded-full bg-[var(--surface-active)]">
             {detailCategories.map(c => <span key={c.id} style={{ width: c.pct + '%', background: c.color }} />)}
           </div>
           {detailCategories.map(c => (
-            <div key={c.id} className="flex items-center gap-2">
-              <span className="size-2 rounded-full" style={{ background: c.color }} />
-              {c.name}<span className={summary}>≈ {fmtKo(c.estTokens)} · {c.pct.toFixed(1)}%</span>
+            <div key={c.id} className="flex items-center gap-2 min-w-0">
+              <span className="size-2 rounded-full shrink-0" style={{ background: c.color }} />
+              <span className="truncate text-[var(--fg-soft)]">{c.name}</span>
+              <span className={summary}>≈ {fmtKo(c.estTokens)} · {c.pct.toFixed(1)}%</span>
             </div>
           ))}
           <button type="button" className={miniBtn} onClick={() => setDetailTab('context')}>세부 항목 보기</button>
         </Disclosure>
+        <div className="mx-4 border-t border-[var(--border)]" />
         <Disclosure title="워크플로우" hint={workflowStatus}>
           <div className="flex items-center gap-2 min-w-0">
-            <span className="shrink-0">Lead</span>
-            <span className="truncate">{formatModelLabel(state.model)}</span>
-            <span className={summary + ' shrink-0'}>
+            <span className="shrink-0 text-[var(--fg-soft)]">Lead</span>
+            <span className="truncate text-[var(--fg)]">{formatModelLabel(state.model)}</span>
+            <span className={summary}>
               {fmtKo(metrics?.currentContext ?? 0)} · 캐시 {cacheHitPct}%
             </span>
           </div>
           {mergedWorkerRows.map(t => (
             <div key={t.taskId} className="flex items-center gap-2 min-w-0">
-              <span className="shrink-0">{roleDisplay(t)}</span>
-              <span className="truncate">{formatModelLabel(t.model)}</span>
-              <span className={summary + ' shrink-0'}>
+              <span className="shrink-0 text-[var(--fg-soft)]">{roleDisplay(t)}</span>
+              <span className="truncate text-[var(--fg)]">{formatModelLabel(t.model)}</span>
+              <span className={summary}>
                 {t.duration ? `${t.duration} ` : ''}
                 {{ stalled: '지연', running: '실행 중', queued: '대기', awaiting_user: '승인 필요', completed: '완료', failed: '실패', cancelled: '취소' }[t.status] ?? t.status}
               </span>
