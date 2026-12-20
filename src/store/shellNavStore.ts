@@ -34,7 +34,7 @@ export const useShellNavStore = create<ShellNavState>((set) => ({
   extensionsTab: 'extensions',
   selectedExtension: null,
   selectedWorkflow: { kind: 'rule', id: 'efficiency' },
-  setActiveRail: (activeRail) => set({ activeRail }),
+  setActiveRail: (activeRail) => set({ activeRail: activeRail === 'runs' ? 'workflow' : activeRail }),
   setExtensionsTab: (extensionsTab) => set({ extensionsTab }),
   selectExtension: (selectedExtension) => set({ selectedExtension }),
   selectWorkflow: (selectedWorkflow) => set({ selectedWorkflow }),

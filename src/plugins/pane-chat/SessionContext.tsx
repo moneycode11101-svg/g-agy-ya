@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity, AlertCircle, BookOpen, Boxes, Check, ChevronLeft, ChevronRight, Copy,
-  ExternalLink, FileText, Folder, FolderOpen, Maximize2, Network, PanelRight,
-  RefreshCw, Search, Sparkles, Terminal, Workflow, Wrench, X, Loader2, type LucideIcon,
+  Activity, AlertCircle, BookOpen, Boxes, Check, ChevronDown, ChevronLeft, ChevronRight, Copy,
+  ExternalLink, FileText, Folder, FolderOpen, Layers, ListTree, Maximize2, Network, PanelRight,
+  RefreshCw, Search, Sparkles, Terminal, Users, Workflow, Wrench, X, Loader2, type LucideIcon,
 } from 'lucide-react';
+import { ContextDetailModal, type ContextCategory } from './ContextDetailModal';
 import type { RuntimeAssetsProjection, RuntimeContextAsset } from '../../kernel/client';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import { agentRpc } from '../../shared/agentProtocol';
@@ -407,6 +408,51 @@ function InspectorBody({
             deps: depsCount,
             resources: resourcesCount,
           }}
+          detailCategories={(() => {
+            const totalCtx = metrics?.currentContext ?? 0;
+            const win = metrics?.contextWindow ?? 0;
+            const toolItems = activeTools.map((t) => ({ label: t }));
+            const mcpItems = mcpAssets.map((a) => ({ label: a.name, meta: a.scope }));
+            const toRefItems = (grp: { files: ProjectReference[]; extras: RuntimeContextAsset[] }) => [
+              ...grp.files.map((f) => ({ label: f.label, meta: f.path })),
+              ...grp.extras.map((e) => ({ label: e.name, meta: e.scope })),
+            ];
+            const ruleItems = [...toRefItems(globalRules), ...toRefItems(projectRules)];
+            const skillItems = [...toRefItems(projectSkills), ...toRefItems(globalSkills)];
+            const msgLen = (m: ChatMessage) =>
+              typeof m.text === 'string'
+                ? m.text.length
+                : (m.blocks ?? []).reduce((s, b) => s + ('text' in b && typeof b.text === 'string' ? b.text.length : 0), 0);
+            const msgItems = messages.slice(-12).map((m, idx) => ({
+              label: `${m.role === 'user' ? '사용자' : '어시스턴트'} #${idx + 1}`,
+              meta: `${msgLen(m).toLocaleString()}자`,
+            }));
+            const rawWeights = [
+              { id: 'tools', name: '시스템 도구', color: '#4ade80', items: toolItems, weight: Math.max(0, toolItems.length * 320) },
+              { id: 'rules', name: '지침 · 워크플로우', color: '#9ca3af', items: ruleItems, weight: Math.max(0, ruleItems.length * 600 + (state.workflowId ? 400 : 0)) },
+              { id: 'mcp', name: 'MCP 서버', color: '#c084fc', items: mcpItems, weight: Math.max(0, mcpItems.length * 380) },
+              { id: 'skills', name: '스킬', color: '#fbbf24', items: skillItems, weight: Math.max(0, skillItems.length * 140) },
+              { id: 'messages', name: '메시지', color: '#818cf8', items: msgItems, weight: Math.max(0, messages.reduce((acc, m) => acc + Math.ceil(msgLen(m) / 3), 0)) },
+            ];
+            const weightSum = rawWeights.reduce((acc, w) => acc + w.weight, 0);
+            return rawWeights.map((w): ContextCategory => {
+              const estTokens = totalCtx > 0 && weightSum > 0
+                ? Math.round((w.weight / weightSum) * totalCtx)
+                : w.weight;
+              const pct = win > 0 && estTokens > 0
+                ? Math.min(100, (estTokens / win) * 100)
+                : 0;
+              return {
+                id: w.id,
+                name: w.name,
+                count: w.items.length,
+                color: w.color,
+                estTokens,
+                pct,
+                items: w.items,
+              };
+            });
+          })()}
           reveal={reveal}
           onJump={onJump}
         />
@@ -473,6 +519,7 @@ function OverviewTab({
   assistantTurns,
   running,
   counts,
+  detailCategories,
   reveal,
   onJump,
 }: {
@@ -492,11 +539,15 @@ function OverviewTab({
   assistantTurns: ChatMessage[];
   running: boolean;
   counts: { tools: number; mcp: number; rules: number; skills: number; deps: number; resources: number };
+  detailCategories: readonly ContextCategory[];
   reveal: (path: string) => void;
   onJump: (tab: InspectorTab, section?: string) => void;
 }) {
   // Scrubbing state: null means follow the latest turn automatically.
   const [pinnedTurnIdx, setPinnedTurnIdx] = useState<number | null>(null);
+  const [infoOpen, setInfoOpen] = useState(true);
+  const [ctxOpen, setCtxOpen] = useState(true);
+  const [detailOpen, setDetailOpen] = useState(false);
   const effectiveIdx = pinnedTurnIdx !== null && pinnedTurnIdx < assistantTurns.length
     ? pinnedTurnIdx
     : assistantTurns.length - 1;
@@ -520,116 +571,167 @@ function OverviewTab({
   const activeChips = allChips.filter(c => c.count > 0);
 
   const workflowPrimary = delegationLabel || piHarnessLabel || (agyProfile ? agyProfile : null);
-  const workflowSecondary = delegationLabel && agyProfile ? agyProfile : null;
-  const showWorkflow = Boolean(workflowPrimary || state.adapterId === 'agent-agy' || state.adapterId === 'agent-pi');
+  const activeWorkflowLabel = state.workflowId && state.workflowId !== 'default' ? state.workflowId : 'Default';
 
   return (
     <div className="divide-y divide-[var(--border)]">
-      {/* Clean Key-Value Metadata List (Mixdog Info Style) */}
+      {/* Mixdog-faithful Flat Info Section */}
       <section className="px-4 py-3.5 space-y-2.5" aria-label="세션 정보">
-        {/* 프로젝트 */}
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-[11.5px] text-[var(--muted)] shrink-0 w-[68px]">프로젝트</span>
-          <button
-            type="button"
-            onClick={() => reveal(cwd)}
-            title={`${cwd}\n클릭하여 Finder에서 열기`}
-            className="ml-auto flex items-center gap-1.5 min-w-0 max-w-full cursor-pointer text-[12px] font-medium text-[var(--fg)] hover:text-[var(--accent)] transition-colors outline-none"
-          >
-            <Folder size={12.5} className="shrink-0 text-[var(--muted)]" />
-            <span className="truncate">{folderName}</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => setInfoOpen((v) => !v)}
+          className="flex items-center gap-1 text-[12px] font-semibold text-[var(--fg)] cursor-pointer"
+        >
+          <span>정보</span>
+          <ChevronDown
+            size={12}
+            className={`text-[var(--muted)] transition-transform ${infoOpen ? '' : '-rotate-90'}`}
+          />
+        </button>
 
-        {/* 엔진 · 모델 */}
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-[11.5px] text-[var(--muted)] shrink-0 w-[68px]">엔진 · 모델</span>
-          <div className="ml-auto flex items-center gap-1.5 min-w-0">
-            <ProviderIcon adapterId={adapterId} size={12.5} tone="brand" title={adapterLabel} />
-            <span className="truncate text-[12px] font-medium text-[var(--fg)]" title={rawModel || adapterLabel}>
-              {modelLabel}
-            </span>
-            <span className="shrink-0 rounded px-1.5 py-[1px] text-[10px] font-medium bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] text-[var(--fg-soft)]">
-              {effortLabel || modeLabel}
-            </span>
-          </div>
-        </div>
+        {infoOpen && (
+          <div className="space-y-2 text-[12px]">
+            {/* 프로젝트 */}
+            <button
+              type="button"
+              onClick={() => reveal(cwd)}
+              title={`${cwd}\n클릭하여 Finder에서 열기`}
+              className="w-full flex items-center gap-2.5 min-w-0 cursor-pointer text-[var(--fg-soft)] hover:text-[var(--fg)] transition-colors text-left"
+            >
+              <Folder size={13.5} className="shrink-0 text-[var(--muted)]" />
+              <span className="truncate">{folderName}</span>
+            </button>
 
-        {/* 워크플로우 */}
-        {showWorkflow && (
-          <div className="flex items-center gap-3 min-w-0">
-            <span className="text-[11.5px] text-[var(--muted)] shrink-0 w-[68px]">워크플로우</span>
+            {/* 엔진 · 모델 */}
+            <div className="flex items-center gap-2.5 min-w-0 text-[var(--fg-soft)]" title={rawModel || adapterLabel}>
+              <ProviderIcon adapterId={adapterId} size={13.5} tone="brand" title={adapterLabel} />
+              <span className="truncate text-[var(--fg)] font-medium">{modelLabel}</span>
+              <span className="shrink-0 text-[11px] text-[var(--muted)]">
+                {effortLabel || modeLabel}
+              </span>
+            </div>
+
+            {/* 위임 방식 + 워크플로우 */}
             <button
               type="button"
               onClick={() => useShellNavStore.getState().setActiveRail('workflow')}
               title="워크플로우 설정 열기"
-              className="ml-auto flex items-center gap-1.5 min-w-0 cursor-pointer text-[12px] font-medium text-[var(--fg)] hover:text-[var(--accent)] transition-colors outline-none"
+              className="w-full flex items-center gap-2.5 min-w-0 cursor-pointer text-[var(--fg-soft)] hover:text-[var(--fg)] transition-colors text-left"
             >
-              <Workflow size={12} className="shrink-0 text-[var(--muted)]" />
-              <span className="truncate">{workflowPrimary || '기본'}</span>
-              {workflowSecondary && (
-                <span
-                  className="shrink-0 rounded px-1.5 py-[1px] text-[10px] font-medium"
-                  style={{
-                    background: workflowSecondary.toLowerCase() === 'coordinator'
-                      ? 'color-mix(in srgb, var(--accent) 13%, transparent)'
-                      : 'color-mix(in srgb, var(--fg) 6%, transparent)',
-                    color: workflowSecondary.toLowerCase() === 'coordinator' ? 'var(--accent)' : 'var(--fg-soft)',
-                  }}
-                >
-                  {workflowSecondary}
-                </span>
-              )}
-              <ChevronRight size={11.5} className="shrink-0 text-[var(--muted)] opacity-70" />
+              <Users size={13.5} className="shrink-0 text-[var(--muted)]" />
+              <span className="truncate">{workflowPrimary || '효율'}</span>
+              <span className="text-[var(--muted)]">·</span>
+              <Layers size={12.5} className="shrink-0 text-[var(--muted)]" />
+              <span className="truncate text-[var(--fg)]">{activeWorkflowLabel}</span>
             </button>
-          </div>
-        )}
 
-        {/* 컨텍스트 사용량 (데이터 있을 때만 표시) */}
-        {metrics && metrics.currentContext > 0 && (
-          <div className="pt-0.5 space-y-1.5">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="text-[11.5px] text-[var(--muted)] shrink-0">컨텍스트</span>
-              <div className="ml-auto flex items-center gap-1.5 min-w-0 tabular-nums">
-                {metrics.lastCacheRead > 0 && cacheHitPct > 0 && (
-                  <span
-                    className="shrink-0 rounded px-1.5 py-[1px] text-[10px] font-medium"
-                    style={{
-                      background: 'color-mix(in srgb, var(--ok) 12%, transparent)',
-                      color: 'var(--ok)',
-                    }}
-                    title={`캐시 읽기 ${fmtKo(metrics.lastCacheRead)}`}
-                  >
-                    캐시 {cacheHitPct}%
-                  </span>
-                )}
-                <span className="text-[11.5px] font-medium text-[var(--fg)]">
-                  {metrics.contextEstimated ? '~' : ''}{fmtKo(metrics.currentContext)}
-                </span>
-                {contextWindow > 0 && (
-                  <span className="text-[11px] text-[var(--muted)]">/ {fmtKo(contextWindow)}</span>
-                )}
-              </div>
+            {/* 1줄 토큰·속도·캐시 요약 */}
+            <div className="flex items-center gap-2.5 min-w-0 text-[11.5px] text-[var(--muted)] font-mono tabular-nums">
+              <Activity size={13.5} className="shrink-0" />
+              <span className="truncate">
+                {metrics && metrics.currentContext > 0
+                  ? `${fmtKo(metrics.currentContext)} 토큰${metrics.tokPerSec ? ` · ${metrics.tokPerSec.toFixed(0)} tok/s` : ''} · 캐시 히트 ${cacheHitPct}%`
+                  : '0 토큰 · 캐시 히트 0%'}
+              </span>
             </div>
-            {contextWindow > 0 && (
-              <div
-                className="h-[3px] w-full rounded-full overflow-hidden"
-                style={{ background: 'color-mix(in srgb, var(--fg) 9%, transparent)' }}
-                role="progressbar"
-                aria-valuenow={usedPct}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-label="컨텍스트 사용률"
-              >
-                <div
-                  className="h-full rounded-full transition-all duration-300"
-                  style={{ width: `${usedPct}%`, background: barColor }}
-                />
-              </div>
-            )}
           </div>
         )}
       </section>
+
+      {/* Mixdog-faithful Flat Context Section */}
+      <section className="px-4 py-3.5 space-y-2.5" aria-label="컨텍스트 요약">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setCtxOpen((v) => !v)}
+            className="flex items-center gap-1 text-[12px] font-semibold text-[var(--fg)] cursor-pointer"
+          >
+            <span>컨텍스트</span>
+            <ChevronDown
+              size={12}
+              className={`text-[var(--muted)] transition-transform ${ctxOpen ? '' : '-rotate-90'}`}
+            />
+          </button>
+          <span className="text-[11px] font-mono tabular-nums text-[var(--muted)]">
+            {metrics && metrics.currentContext > 0 ? fmtKo(metrics.currentContext) : '0'}
+            {contextWindow > 0 ? ` / ${fmtKo(contextWindow)}` : ''}
+            {` · `}
+            <strong className="text-[var(--fg)]">{usedPct}%</strong>
+          </span>
+        </div>
+
+        {ctxOpen && (
+          <div className="space-y-3">
+            {/* 4px Segmented Context Bar */}
+            <div
+              className="h-[4px] w-full rounded-full overflow-hidden flex"
+              style={{ background: 'color-mix(in srgb, var(--fg) 9%, transparent)' }}
+              role="progressbar"
+              aria-valuenow={usedPct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label="컨텍스트 사용률"
+            >
+              {detailCategories.map((cat) =>
+                cat.pct > 0 ? (
+                  <div
+                    key={cat.id}
+                    style={{ width: `${Math.max(1, cat.pct)}%`, background: cat.color }}
+                    title={`${cat.name} ${cat.pct.toFixed(1)}%`}
+                  />
+                ) : null
+              )}
+              {usedPct > 0 && detailCategories.every((c) => c.pct === 0) && (
+                <div className="h-full" style={{ width: `${usedPct}%`, background: barColor }} />
+              )}
+            </div>
+
+            {/* Flat Category List (NO card boxes) */}
+            <div className="space-y-1.5 text-[11.5px] font-mono tabular-nums">
+              {detailCategories.map((cat) => (
+                <div key={cat.id} className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2 font-sans text-[var(--muted)] min-w-0">
+                    <span
+                      className="w-2 h-2 rounded-[2px] shrink-0"
+                      style={{ background: cat.color }}
+                    />
+                    <span className="truncate">{cat.name}</span>
+                  </span>
+                  <span className="shrink-0">
+                    <span className="text-[var(--fg)]">
+                      {cat.estTokens > 0 ? fmtKo(cat.estTokens) : `${cat.count}개`}
+                    </span>
+                    <span className="text-[var(--muted)] ml-2 inline-block w-9 text-right">
+                      {cat.pct.toFixed(1)}%
+                    </span>
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {/* Subtle Ghost Action Button: 세부 항목 보기 */}
+            <div className="flex items-center justify-end pt-0.5">
+              <button
+                type="button"
+                onClick={() => setDetailOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-active)] text-[11.5px] font-medium text-[var(--fg-soft)] hover:text-[var(--fg)] cursor-pointer transition-colors"
+              >
+                <ListTree size={12.5} />
+                세부 항목 보기
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {detailOpen && (
+        <ContextDetailModal
+          metrics={metrics}
+          categories={detailCategories}
+          turnsCount={assistantTurns.length}
+          onClose={() => setDetailOpen(false)}
+        />
+      )}
 
       {/* 실시간 실행 궤적 (Turn X-Ray Timeline) */}
       <section className="px-4 py-3.5 space-y-3" aria-label="실행 궤적">

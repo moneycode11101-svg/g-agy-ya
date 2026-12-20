@@ -26,7 +26,6 @@ interface RailItemDef {
 
 const PRIMARY_ITEMS: readonly RailItemDef[] = [
   { id: 'chats', label: '대화', icon: MessageSquare },
-  { id: 'runs', label: '협업', icon: Bot },
   { id: 'workflow', label: '워크플로우', icon: Layers },
   { id: 'extensions', label: '익스텐션', icon: Box },
 ];
@@ -189,9 +188,9 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({ isMac }) => {
           const dotColor =
             id === 'chats' && anyChatRunning
               ? 'var(--accent)'
-              : id === 'runs' && runsIndicator === 'attention'
+              : id === 'workflow' && runsIndicator === 'attention'
                 ? 'var(--sig-amber)'
-                : id === 'runs' && runsIndicator === 'running'
+                : id === 'workflow' && runsIndicator === 'running'
                   ? 'var(--accent)'
                   : null;
 
