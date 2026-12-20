@@ -5,12 +5,17 @@ import {
   RefreshCw, Search, Sparkles, Terminal, Users, Workflow, Wrench, X, Loader2, type LucideIcon,
 } from 'lucide-react';
 import { ContextDetailModal, type ContextCategory } from './ContextDetailModal';
-import { getDeskKernelBridge, type RuntimeAssetsProjection, type RuntimeContextAsset } from '../../kernel/client';
+import { getDeskKernelBridge, usePluginConfigStore, type RuntimeAssetsProjection, type RuntimeContextAsset } from '../../kernel/client';
 import {
   ORCHESTRATOR_BUS,
   ORCHESTRATOR_RPC,
   type OrchestratorTaskRecord,
 } from '../agent-orchestrator/types';
+import {
+  formatModelEntryLabel,
+  type WorkflowHubConfig,
+  type WorkflowRuleItem,
+} from '../workflow-hub/workflowTypes';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import { agentRpc } from '../../shared/agentProtocol';
 import { PI_HARNESS_MODES } from '../../shared/piHarness';
@@ -555,8 +560,35 @@ function OverviewTab({
   const [wfOpen, setWfOpen] = useState(true);
   const [detailTab, setDetailTab] = useState<'context' | 'runs' | null>(null);
   const [workerTasks, setWorkerTasks] = useState<OrchestratorTaskRecord[]>([]);
+  const workflowHub = usePluginConfigStore(
+    (s) => s.configsByPlugin['agent-orchestrator']?.workflowHub
+  ) as WorkflowHubConfig | undefined;
+  const activeAgents = workflowHub?.agents?.filter((agent) => agent.enabled === true) ?? [];
+  const [workflows, setWorkflows] = useState<WorkflowRuleItem[]>([]);
 
   useEffect(() => {
+    const bridge = getDeskKernelBridge();
+    if (!bridge) return;
+    let revision = 0;
+    const refresh = () => {
+      const request = ++revision;
+      void bridge.rpc.invoke<WorkflowRuleItem[]>(ORCHESTRATOR_RPC.WORKFLOWS_LIST)
+        .then((list) => {
+          if (request === revision && Array.isArray(list)) setWorkflows(list);
+        })
+        .catch(() => {});
+    };
+    const unsubscribe = bridge.bus.subscribe(ORCHESTRATOR_BUS.WORKFLOWS_UPDATED, refresh);
+    refresh();
+    return () => {
+      revision++;
+      unsubscribe();
+    };
+  }, []);
+
+
+  useEffect(() => {
+    setWorkerTasks([]);
     const bridge = getDeskKernelBridge();
     if (!bridge || !state.sessionId) return;
     let alive = true;
@@ -603,7 +635,8 @@ function OverviewTab({
   const activeChips = allChips.filter(c => c.count > 0);
 
   const workflowPrimary = delegationLabel || piHarnessLabel || (agyProfile ? agyProfile : null);
-  const activeWorkflowLabel = state.workflowId && state.workflowId !== 'default' ? state.workflowId : 'Default';
+  const activeWorkflowLabel = workflows.find((w) => w.id === state.workflowId)?.name
+    || state.workflowId || 'Default';
 
   return (
     <div className="divide-y divide-[var(--border)]">
@@ -824,12 +857,23 @@ function OverviewTab({
 
                   {/* Live delegated worker rows */}
                   {workerTasks.length === 0 ? (
-                    <div className="flex items-center justify-between gap-2 opacity-65">
-                      <span className="font-sans text-[var(--fg-soft)] truncate">
-                        Worker <span className="text-[var(--muted)]">GPT-6.3-Astra</span>
-                      </span>
-                      <span className="text-[var(--muted)]">대기</span>
-                    </div>
+                    activeAgents.length === 0 ? (
+                      <button
+                        type="button"
+                        className="w-full truncate text-left font-sans cursor-pointer text-[var(--muted)] hover:text-[var(--fg)]"
+                        onClick={() => useShellNavStore.getState().setActiveRail('workflow')}
+                      >
+                        활성 워커 없음 · 워크플로우에서 설정
+                      </button>
+                    ) : activeAgents.map((agent) => (
+                      <div key={agent.id} className="flex items-center justify-between gap-2 opacity-65">
+                        <span className="font-sans text-[var(--fg-soft)] truncate">
+                          {agent.name}{' '}
+                          <span className="text-[var(--muted)]">{formatModelEntryLabel(agent.models[0]) || '기본'}</span>
+                        </span>
+                        <span className="shrink-0 text-[var(--muted)]">대기</span>
+                      </div>
+                    ))
                   ) : (
                     workerTasks.slice(0, 6).map((t) => {
                       const isFallback =

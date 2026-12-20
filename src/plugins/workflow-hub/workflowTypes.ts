@@ -1,4 +1,6 @@
 import type { AgentAdapterId } from '../../shared/agentProtocol';
+import { READONLY_ORCHESTRATOR_MODELS } from '../agent-agy/readonlyOrchestrator';
+import { PI_MODELS } from '../agent-pi/models';
 import type { OrchestratorRole } from '../agent-orchestrator/types';
 
 export type RouteSlotId = 'lead' | 'web_search' | 'explore' | 'maintainer';
@@ -237,6 +239,7 @@ export const WORKFLOW_MODEL_GROUPS: readonly SelectableModelGroup[] = [
     groupLabel: '반중력 (AGY)',
     adapterId: 'agent-agy',
     options: [
+      ...[...READONLY_ORCHESTRATOR_MODELS].reverse(),
       { value: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon XHigh' },
       { value: 'gemini-4-neon-high', label: 'Gemini 4 Neon High' },
       { value: 'gemini-4-neon-medium', label: 'Gemini 4 Neon Medium' },
@@ -273,9 +276,7 @@ export const WORKFLOW_MODEL_GROUPS: readonly SelectableModelGroup[] = [
   {
     groupLabel: 'Pi',
     adapterId: 'agent-pi',
-    options: [
-      { value: 'pi-default', label: 'Pi 기본 모델' },
-    ],
+    options: PI_MODELS,
   },
 ];
 

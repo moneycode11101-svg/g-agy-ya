@@ -67,6 +67,15 @@ function adapterConfigKeyForRole(
   }
 }
 
+async function persistPluginPatch(pluginId: string, patch: Record<string, unknown>) {
+  const store = usePluginConfigStore.getState();
+  store.setPluginConfig(pluginId, { ...store.configsByPlugin[pluginId], ...patch });
+  const bridge = getDeskKernelBridge();
+  if (!bridge) return;
+  const saved = await bridge.rpc.invoke<Record<string, unknown>>('kernel:config:update', { pluginId, patch });
+  store.setPluginConfig(pluginId, saved);
+}
+
 export const WorkflowSidebarPanel: React.FC = () => {
   const orchCfg = usePluginConfigStore(
     (s) => s.configsByPlugin['agent-orchestrator']
@@ -105,20 +114,7 @@ export const WorkflowSidebarPanel: React.FC = () => {
   }, [loadWorkflowFiles]);
 
   const persistOrchPatch = useCallback(
-    async (patch: Partial<OrchestratorPluginConfig>) => {
-      const store = usePluginConfigStore.getState();
-      const cur = (store.configsByPlugin['agent-orchestrator'] || {}) as Record<string, unknown>;
-      const optimistic = { ...cur, ...patch };
-      store.setPluginConfig('agent-orchestrator', optimistic);
-      const bridge = getDeskKernelBridge();
-      if (bridge) {
-        const saved = await bridge.rpc.invoke<Record<string, unknown>>('kernel:config:update', {
-          pluginId: 'agent-orchestrator',
-          patch,
-        });
-        store.setPluginConfig('agent-orchestrator', saved);
-      }
-    },
+    (patch: Partial<OrchestratorPluginConfig>) => persistPluginPatch('agent-orchestrator', patch),
     []
   );
 
@@ -184,7 +180,7 @@ export const WorkflowSidebarPanel: React.FC = () => {
       const extraPatch: Partial<OrchestratorPluginConfig> = {};
       const linkedRole = ROUTE_SLOT_META[slotId].linkedRole;
       const adapterKey = adapterConfigKeyForRole(linkedRole);
-      const firstModel = nextSlot.models[0];
+      const firstModel = nextSlot.enabled ? nextSlot.models[0] : undefined;
       if (adapterKey && firstModel?.adapterId) {
         extraPatch[adapterKey] = firstModel.adapterId;
       }
@@ -197,6 +193,10 @@ export const WorkflowSidebarPanel: React.FC = () => {
         },
         extraPatch
       );
+      if (slotId === 'lead' && firstModel) {
+        await persistPluginPatch(firstModel.adapterId, { defaultModel: firstModel.model });
+        await persistPluginPatch('pane-chat', { defaultAdapter: firstModel.adapterId });
+      }
     },
     [hubState, saveWorkflowHub]
   );
@@ -211,7 +211,7 @@ export const WorkflowSidebarPanel: React.FC = () => {
 
       const extraPatch: Partial<OrchestratorPluginConfig> = {};
       const adapterKey = adapterConfigKeyForRole(agent.linkedRole);
-      const firstModel = agent.models[0];
+      const firstModel = agent.enabled ? agent.models[0] : undefined;
       if (adapterKey && firstModel?.adapterId) {
         extraPatch[adapterKey] = firstModel.adapterId;
       }

@@ -334,6 +334,26 @@ export function evaluateRouteFallback(
   return 'stay';
 }
 
+function resolveWorkflowHubRoleChain(
+  config: Readonly<OrchestratorPluginConfig>,
+  role: OrchestratorRole
+) {
+  const { routes, agents } = config.workflowHub ?? {};
+  if (role === 'researcher') return routes?.web_search?.models ?? [];
+  if (role === 'planner' || role === 'fast') {
+    const route = role === 'planner' ? routes?.explore : routes?.maintainer;
+    return route?.enabled === true ? route.models ?? [] : [];
+  }
+  if (role === 'coder' || role === 'reviewer') {
+    const builtinId = role === 'coder' ? 'worker' : 'reviewer';
+    return agents?.find((agent) =>
+      agent.enabled === true && (agent.linkedRole === role || agent.id === builtinId) &&
+      agent.models?.length > 0
+    )?.models ?? [];
+  }
+  return [];
+}
+
 interface CandidateRung {
   readonly adapterId: AgentAdapterId;
   readonly model: string;
@@ -851,6 +871,21 @@ export class QuotaRouter {
           strictModel: false,
         });
       }
+      return rungs;
+    }
+
+    // Stage 2c: Keep the configured workflow order ahead of automatic quota optimization.
+    const chain = resolveWorkflowHubRoleChain(config, role);
+    if (chain.length) {
+      [...chain, ...roleOrderedRungs].forEach(({ adapterId, model }, index) => {
+        pushUnique({
+          adapterId,
+          model,
+          effort: req.targetEffort,
+          baseProvenance: index === 0 ? 'user_role_override' : 'system_default',
+          strictModel: false,
+        });
+      });
       return rungs;
     }
 
