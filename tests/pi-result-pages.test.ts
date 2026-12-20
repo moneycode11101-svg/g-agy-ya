@@ -213,7 +213,7 @@ test('SDK truncated failures page the original log and mark timeout excerpts hon
     fs.rmSync(fullOutputPath, { force: true });
     fs.rmSync(untrustedPath, { force: true });
   });
-  const lines = Array.from({ length: 1576 }, (_, i) => 'compiling long source unit ' + i);
+  const lines = Array.from({ length: 1576 }, (_, i) => i < 19 ? 'ld: warning: linking object file unit ' + i : 'compiling long source unit ' + i);
   lines[19] = 'error: undefined symbol';
   lines.push('final linker failure');
   const full = lines.join('\n');

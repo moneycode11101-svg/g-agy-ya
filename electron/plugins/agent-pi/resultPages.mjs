@@ -100,8 +100,8 @@ export function errorResultPolicy(event) {
       typeof content[0].text === 'string' && content[0].text.length > pageSize) return 'error';
 }
 
-// Match the token itself so even a very long diagnostic line cannot hide it.
-const diagnostic = /:\d+:\d+:\s*error:|\berror:|\bfatal error:|\bfatalError\b|\bld:|Undefined symbols|\bsignal \d+\b|\bFAIL\b|\bAssertionError\b|\bTypeError\b|Traceback \(most recent call last\)|\bException:/i;
+// Match the token itself so even a very long diagnostic line cannot hide it, while ignoring linker warnings/notes.
+const diagnostic = /:\d+:\d+:\s*error:|\berror:|\bfatal error:|\bfatalError\b|\bld:(?!\s*(?:warning|note)\b)|Undefined symbols|\bsignal \d+\b|\bFAIL\b|\bAssertionError\b|\bTypeError\b|Traceback \(most recent call last\)|\bException:/i;
 
 function errorExcerpt(text, match) {
   let newline = match;
