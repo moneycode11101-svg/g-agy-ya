@@ -1,10 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { READONLY_ORCHESTRATOR_MODELS } from '../agent-agy/readonlyOrchestrator';
 import { X } from 'lucide-react';
 import { getDeskKernelBridge } from '../../kernel/client';
 import type { SessionMetrics } from '../../shared/types';
 import { fmtKo, shortModelLabel } from '../../utils/formatKo';
 import { ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
+
+export function panelModelLabel(model: string) {
+  const neon = READONLY_ORCHESTRATOR_MODELS.find(option => option.value === model);
+  return neon ? neon.label.replace('오케스트레이터 ', '') : shortModelLabel(model);
+}
 
 export interface ContextCategoryItem {
   readonly label: string;
@@ -44,6 +50,8 @@ export interface ContextDetailModalProps {
   categories: readonly ContextCategory[];
   turnsCount: number;
   workflowId?: string;
+  promptView?: React.ReactNode;
+  filesView?: React.ReactNode;
   initialTab?: 'context' | 'runs';
   onClose: () => void;
 }
@@ -60,10 +68,12 @@ export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
   categories,
   turnsCount,
   workflowId,
+  promptView,
+  filesView,
   initialTab = 'context',
   onClose,
 }) => {
-  const [activeTab, setActiveTab] = useState<'context' | 'runs'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'context' | 'runs' | 'prompt' | 'files'>(initialTab);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [runs, setRuns] = useState<WorkflowRunLogItem[]>([]);
   const [runsLoading, setRunsLoading] = useState(false);
@@ -164,34 +174,22 @@ export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
       >
         {/* Header with Context | Runs Tab Switcher */}
         <div className="px-5 pt-4 pb-3 flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              id="context-detail-title"
-              onClick={() => setActiveTab('context')}
-              className="text-[15px] cursor-pointer transition-colors"
-              style={{
-                fontWeight: activeTab === 'context' ? 600 : 500,
-                color: activeTab === 'context' ? 'var(--fg)' : 'var(--muted)',
-              }}
-            >
-              컨텍스트
-            </button>
-            <span style={{ color: 'var(--border)' }}>|</span>
-            <button
-              type="button"
-              onClick={() => setActiveTab('runs')}
-              className="text-[15px] cursor-pointer transition-colors"
-              style={{
-                fontWeight: activeTab === 'runs' ? 600 : 500,
-                color: activeTab === 'runs' ? 'var(--fg)' : 'var(--muted)',
-              }}
-            >
-              판(Run) 이력
-            </button>
+          <div className="flex flex-wrap items-center gap-3">
+            {(['context', 'runs', 'prompt', 'files'] as const).map(tab => {
+              if ((tab === 'prompt' && !promptView) || (tab === 'files' && !filesView)) return null;
+              return (
+                <button key={tab} type="button" aria-pressed={activeTab === tab}
+                  id={activeTab === tab ? 'context-detail-title' : undefined}
+                  onClick={() => setActiveTab(tab)}
+                  className="text-[14px] whitespace-nowrap cursor-pointer transition-colors"
+                  style={{ fontWeight: activeTab === tab ? 600 : 500, color: activeTab === tab ? 'var(--fg)' : 'var(--muted)' }}>
+                  {{ context: '컨텍스트', runs: '판(Run) 이력', prompt: '프롬프트', files: '파일' }[tab]}
+                </button>
+              );
+            })}
           </div>
           <div className="flex items-center gap-3 font-mono tabular-nums" style={{ color: 'var(--muted)' }}>
-            <span>
+            <span className="hidden sm:inline">
               컨텍스트 사용량{' '}
               <strong style={{ color: 'var(--fg)' }}>
                 {currentContext > 0 ? fmtKo(currentContext) : '0'}
@@ -233,7 +231,11 @@ export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
         </div>
 
         {/* Tab 1: Context Waffle Grid */}
-        {activeTab === 'context' ? (
+        {activeTab === 'prompt' || activeTab === 'files' ? (
+          <div className="min-h-0 overflow-y-auto scroll-thin">
+            {activeTab === 'prompt' ? promptView : filesView}
+          </div>
+        ) : activeTab === 'context' ? (
           <div
             className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12 border-t"
             style={{ borderColor: 'var(--border)' }}
@@ -407,7 +409,7 @@ export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
                             {run.title || run.role}
                           </span>
                           <span className="font-mono text-[11px] shrink-0" style={{ color: 'var(--muted)' }}>
-                            {shortModelLabel(run.model) || run.model}
+                            {panelModelLabel(run.model)}
                             {run.fallbackUsed ? ' ↳폴백' : ''}
                           </span>
                         </div>

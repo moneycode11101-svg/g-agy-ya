@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, AlertCircle, BookOpen, Boxes, Check, ChevronDown, ChevronLeft, ChevronRight, Copy,
-  ExternalLink, FileText, Folder, FolderOpen, Layers, ListTree, Maximize2, Network, PanelRight,
-  RefreshCw, Search, Sparkles, Terminal, Users, Workflow, Wrench, X, Loader2, type LucideIcon,
+  ExternalLink, FileText, Folder, FolderOpen, Maximize2, Network, PanelRight,
+  Search, Sparkles, Terminal, Users, Wrench, X, Loader2, type LucideIcon,
 } from 'lucide-react';
-import { ContextDetailModal, type ContextCategory } from './ContextDetailModal';
+import { ContextDetailModal, panelModelLabel, type ContextCategory } from './ContextDetailModal';
 import { getDeskKernelBridge, useLayoutStore, usePluginConfigStore, type RuntimeAssetsProjection, type RuntimeContextAsset } from '../../kernel/client';
 import {
   ORCHESTRATOR_BUS,
@@ -12,26 +12,26 @@ import {
   type OrchestrationMode,
   type OrchestratorTaskRecord,
 } from '../agent-orchestrator/types';
-import {
-  formatModelEntryLabel,
-  resolveEffectiveWorkflowPreset,
-  type WorkflowHubConfig,
-  type WorkflowRuleItem,
-} from '../workflow-hub/workflowTypes';
+import type { WorkflowRuleItem } from '../workflow-hub/workflowTypes';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import { agentRpc } from '../../shared/agentProtocol';
-import { PI_HARNESS_MODES } from '../../shared/piHarness';
 import type { ChatMessage, ToolCallItem } from '../../shared/types';
 import { useShellNavStore } from '../../store/shellNavStore';
-import { fmtKo, shortModelLabel } from '../../utils/formatKo';
+import { fmtKo } from '../../utils/formatKo';
 import { AGY_RPC, type AgyGenerationPrompt } from '../agent-agy/types';
 import { Dependencies, Directory } from '../pane-launcher/ProjectOverview';
 import { PROJECT_CONTEXT, PROJECT_REFERENCE, type ProjectContext, type ProjectReference } from '../pane-launcher/types';
 import { inspectorTarget } from '../runtime-context-inspector/target';
 import type { ChatPaneViewProps } from './ChatPaneView';
-import { useChatSessionStore, type ChatTabState } from './chatStore';
-
-type InspectorTab = 'overview' | 'prompt' | 'files';
+import { resolveModelSwitch, useChatSessionStore, type ChatTabState } from './chatStore';
+import { sessionProfile, supportsProfiles } from '../../shared/chatProfiles';
+import { useChatProfiles } from './useChatProfiles';
+import { resolveConcreteModelSelection } from './modelCatalog';
+import { READONLY_ORCHESTRATOR_MODELS, isReadonlyOrchestratorModel } from '../agent-agy/readonlyOrchestrator';
+import { PI_MODELS } from '../agent-pi/manifest';
+import { FALLBACK_CODEX_MODELS } from '../agent-codex/types';
+import type { AgentModelOption } from '../../shared/agentProtocol';
+import type { PaneChatConfig } from './manifest';
 
 const subtle = 'text-[11px] leading-[1.45] text-[var(--muted)]';
 const sectionLabel = 'text-[10.5px] font-semibold tracking-[0.02em] text-[var(--muted)]';
@@ -42,9 +42,9 @@ const miniBtn =
 
 const ADAPTER_LABELS: Record<string, string> = {
   'agent-agy': '반중력',
-  'agent-claude': 'Claude',
-  'agent-codex': 'Codex',
   'agent-pi': 'Pi',
+  'agent-codex': 'Codex',
+  'agent-claude': 'Claude',
 };
 
 const MODE_LABELS: Record<string, string> = {
@@ -53,14 +53,6 @@ const MODE_LABELS: Record<string, string> = {
   'accept-edits': '편집 허용',
   plan: '계획',
   strict: '엄격',
-};
-
-const EFFORT_LABELS: Record<string, string> = {
-  low: '낮음',
-  medium: '보통',
-  high: '높음',
-  xhigh: '최고',
-  max: '최대',
 };
 
 const DELEGATION_LABELS: Record<string, string> = {
@@ -77,7 +69,7 @@ function formatCompactCount(n: number): string {
   return String(n);
 }
 
-function formatDuration(startedAt?: number, endedAt?: number): string | null {
+function formatDuration(startedAt?: number, endedAt?: number | null): string | null {
   if (!startedAt || !endedAt || endedAt < startedAt) return null;
   const ms = endedAt - startedAt;
   if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
@@ -101,147 +93,7 @@ function extractThinkingText(msg: ChatMessage): string {
   return blocks.map(b => b.text.trim()).filter(Boolean).join('\n\n');
 }
 
-const TABS: { id: InspectorTab; label: string }[] = [
-  { id: 'overview', label: '개요' },
-  { id: 'prompt', label: '프롬프트' },
-  { id: 'files', label: '파일' },
-];
-
 type Props = { ctx: ChatPaneViewProps['ctx']; state: ChatTabState; messages: ChatMessage[]; close: () => void };
-
-export default function SessionContext({ close, ...props }: Props & { top?: boolean }) {
-  const [revision, refresh] = useState(0);
-  const [activeTab, setActiveTab] = useState<InspectorTab>('overview');
-  const [focusSection, setFocusSection] = useState<string | null>(null);
-
-  const running = useChatSessionStore(s => !!s.runningSessions[props.state.sessionId]);
-  const turnCount = useMemo(
-    () => props.messages.filter(m => m.role === 'assistant' && !m.steered).length,
-    [props.messages],
-  );
-
-  const jumpTo = (tab: InspectorTab, section?: string) => {
-    setActiveTab(tab);
-    if (section) setFocusSection(section);
-  };
-
-  return (
-    <aside
-      aria-label="X-Ray 세션 인스펙터"
-      className="w-[clamp(284px,24.5vw,368px)] shrink-0 h-full min-h-0 flex flex-col border-l border-[var(--border)] bg-[var(--sidebar)] text-[var(--fg)] text-[12.5px]"
-      onKeyDown={e => {
-        if (e.key === 'Escape') {
-          e.stopPropagation();
-          close();
-        }
-      }}
-    >
-      {/* Header */}
-      <header className="h-11 app-drag flex items-center gap-1.5 pl-4 pr-2 shrink-0 border-b border-[var(--border)] bg-[var(--sidebar)]">
-        <span className="relative flex size-2 shrink-0" aria-hidden="true">
-          {running && (
-            <span
-              className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-60"
-              style={{ background: 'var(--accent)' }}
-            />
-          )}
-          <span
-            className="relative inline-flex size-2 rounded-full transition-colors"
-            style={{
-              background: running
-                ? 'var(--accent)'
-                : turnCount > 0
-                  ? 'var(--ok)'
-                  : 'color-mix(in srgb, var(--muted) 45%, transparent)',
-            }}
-          />
-        </span>
-        <h3 className="text-[12.5px] font-semibold tracking-[-0.015em] text-[var(--fg)]">X-Ray</h3>
-        {running ? (
-          <span
-            className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-medium leading-[1.4]"
-            style={{
-              background: 'color-mix(in srgb, var(--accent) 13%, transparent)',
-              color: 'var(--accent)',
-            }}
-          >
-            실행 중
-          </span>
-        ) : turnCount > 0 ? (
-          <span className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-medium leading-[1.4] tabular-nums bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] text-[var(--muted)]">
-            턴 {turnCount}
-          </span>
-        ) : null}
-        <div className="ml-auto flex items-center gap-0.5">
-          <button
-            type="button"
-            className={iconBtn}
-            title="새로고침"
-            aria-label="X-Ray 새로고침"
-            onClick={() => refresh(v => v + 1)}
-          >
-            <RefreshCw size={13} />
-          </button>
-          <button
-            type="button"
-            className={iconBtn}
-            title="인스펙터 닫기"
-            aria-label="X-Ray 닫기"
-            onClick={close}
-          >
-            <PanelRight size={14} />
-          </button>
-        </div>
-      </header>
-
-      {/* 3-Tab Underline Bar */}
-      <nav
-        role="tablist"
-        aria-label="X-Ray 탭"
-        className="flex items-stretch gap-1 px-3 h-9 shrink-0 border-b border-[var(--border)] bg-[var(--sidebar)]"
-      >
-        {TABS.map(tab => {
-          const active = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => {
-                setActiveTab(tab.id);
-                setFocusSection(null);
-              }}
-              className={`app-no-drag relative px-2.5 flex items-center text-[12px] cursor-pointer transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]/40 ${
-                active
-                  ? 'font-semibold text-[var(--fg)]'
-                  : 'font-medium text-[var(--muted)] hover:text-[var(--fg-soft)]'
-              }`}
-            >
-              {tab.label}
-              {active && (
-                <span
-                  aria-hidden="true"
-                  className="absolute inset-x-1.5 bottom-0 h-[1.5px] rounded-full bg-[var(--fg)]"
-                />
-              )}
-            </button>
-          );
-        })}
-      </nav>
-
-      {/* Body */}
-      <InspectorBody
-        key={revision}
-        {...props}
-        activeTab={activeTab}
-        focusSection={focusSection}
-        onClearFocus={() => setFocusSection(null)}
-        onJump={jumpTo}
-      />
-    </aside>
-  );
-}
 
 function useGenerationPrompt(ctx: Props['ctx'], id: string | null, running: boolean, messageId?: string, calls?: number) {
   const [result, setResult] = useState<{ id: string; record: AgyGenerationPrompt | null | 'error' }>();
@@ -259,20 +111,104 @@ function useGenerationPrompt(ctx: Props['ctx'], id: string | null, running: bool
   return result?.id === id ? result.record : undefined;
 }
 
-function InspectorBody({
-  ctx,
-  state,
-  messages,
-  activeTab,
-  focusSection,
-  onClearFocus,
-  onJump,
-}: Omit<Props, 'close'> & {
-  activeTab: InspectorTab;
-  focusSection: string | null;
-  onClearFocus: () => void;
-  onJump: (tab: InspectorTab, section?: string) => void;
+
+const row = 'flex items-center gap-2 h-8 px-2 rounded-md cursor-pointer text-left text-[var(--fg-soft)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--fg)]';
+const summary = 'ml-auto text-[11px] font-mono tabular-nums text-[var(--muted)]';
+
+function Disclosure({ title, hint, children }: { title: string; hint: React.ReactNode; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section className="border-t border-[var(--border)] px-2 py-1">
+      <button type="button" className={row + ' w-full font-medium'} aria-expanded={open} onClick={() => setOpen(!open)}>
+        {title}
+        <ChevronRight size={12} className={open ? 'rotate-90' : ''} />
+        <span className={summary}>{hint}</span>
+      </button>
+      {open && <div className="px-2 pt-1 pb-2 space-y-2 text-[11.5px]">{children}</div>}
+    </section>
+  );
+}
+
+function ModelMenu({ ctx, state, locked, commit }: Pick<Props, 'ctx' | 'state'> & {
+  locked: boolean;
+  commit: (patch: Partial<ChatTabState>) => void;
 }) {
+  const { adapterId, externalSessionId } = state;
+  const adapters = useChatSessionStore(s => s.availableAdapters);
+  const catalogs = useChatSessionStore(s => s.availableModelsByAdapter);
+  const profileId = externalSessionId ? sessionProfile(adapterId, externalSessionId) : state.profileId;
+  const profiled = supportsProfiles(adapterId) && (!!profileId || !externalSessionId);
+  const accounts = useChatProfiles(ctx, profiled ? adapterId : undefined, profileId, state.cwd);
+  const catalog = profiled
+    ? accounts.models ?? (adapterId === 'agent-codex' ? FALLBACK_CODEX_MODELS : PI_MODELS)
+    : catalogs[adapterId] ?? [];
+  const models: readonly AgentModelOption[] = adapterId === 'agent-agy'
+    ? [...catalog.filter(m => !isReadonlyOrchestratorModel(m.value)), ...READONLY_ORCHESTRATOR_MODELS]
+    : catalog;
+
+  const chooseModel = (model: string) => {
+    const cfg = usePluginConfigStore.getState().configsByPlugin['pane-chat'] as PaneChatConfig | undefined;
+    const tokens = useChatSessionStore.getState().metricsBySession[state.sessionId]?.currentContext ?? 0;
+    if (cfg?.warnOnCacheReset !== false && model !== state.model && tokens > 5000 &&
+        !window.confirm(`${panelModelLabel(model)} 모델로 변경하면 프롬프트 캐시가 초기화될 수 있습니다. 변경할까요?`)) return;
+    const { patch, notice } = resolveModelSwitch(state, model, models.find(m => m.value === model)?.defaultEffort);
+    commit(patch);
+    if (notice) useChatSessionStore.getState().showInfoNotice(state.sessionId, notice);
+  };
+
+  const switchEngine = (next: string) => {
+    if (locked || next === adapterId) return;
+    const configs = usePluginConfigStore.getState().configsByPlugin;
+    const defaults = configs[next] as {
+      defaultModel?: string; defaultEffort?: string; defaultMode?: ChatTabState['mode']; localPermission?: ChatTabState['mode'];
+    } | undefined;
+    const selection = supportsProfiles(next) ? { model: 'default', effort: 'default' }
+      : resolveConcreteModelSelection({
+          models: catalogs[next] ?? [], preferredModel: defaults?.defaultModel, preferredEffort: defaults?.defaultEffort,
+        });
+    void ctx.rpc.invoke(agentRpc(adapterId, 'sessions.close'), { tabSessionId: state.sessionId }).catch(() => {});
+    commit({
+      ...resolveModelSwitch(state, selection.model, selection.effort).patch,
+      adapterId: next,
+      profileId: (configs['pane-chat'] as PaneChatConfig | undefined)?.defaultProfiles?.[next],
+      piHarness: next === 'agent-pi' ? 'efficiency' : undefined,
+      mode: defaults?.defaultMode ?? defaults?.localPermission ?? (next === 'agent-pi' ? 'auto' : state.mode),
+      externalSessionId: null, agyConversationId: null,
+    });
+    if (!supportsProfiles(next)) void useChatSessionStore.getState().refreshModels(false, next);
+  };
+
+  const selectStyle = 'block w-full mt-1 h-8 rounded-md px-2 bg-[var(--surface)] text-[var(--fg)] disabled:opacity-60';
+  return (
+    <div className="grid gap-3 p-2 text-[12px]">
+      <strong>모델 선택</strong>
+      <label>엔진
+        <select className={selectStyle} disabled={locked} value={adapterId} onChange={e => switchEngine(e.target.value)}>
+          {Object.entries(ADAPTER_LABELS).map(([id, label]) => (
+            <option key={id} value={id} disabled={!adapters.some(a => a.id === id)}>{label}</option>
+          ))}
+        </select>
+      </label>
+      <label>모델
+        <select className={selectStyle} value={state.model} onChange={e => chooseModel(e.target.value)}>
+          {!models.some(m => m.value === state.model) && <option value={state.model}>{panelModelLabel(state.model)}</option>}
+          {models.map(m => (
+            <option key={m.value} value={m.value} disabled={m.requiresUpgrade}>
+              {isReadonlyOrchestratorModel(m.value) ? m.label : panelModelLabel(m.value)}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>실행 권한
+        <select className={selectStyle} value={state.mode} onChange={e => commit({ mode: e.target.value as ChatTabState['mode'] })}>
+          {Object.entries(MODE_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+        </select>
+      </label>
+    </div>
+  );
+}
+
+export default function SessionContext({ ctx, state, messages, close }: Props & { top?: boolean }) {
   const { cwd, adapterId } = state;
   const pi = adapterId === 'agent-pi';
   const agy = adapterId === 'agent-agy';
@@ -348,218 +284,13 @@ function InspectorBody({
   const projectSkills = collectReferences('skill', 'project');
   const globalSkills = collectReferences('skill', 'global');
 
-  const totalRulesCount = globalRules.count + projectRules.count;
-  const totalSkillsCount = projectSkills.count + globalSkills.count;
-  const mcpCount = mcpAssets.length > 0
-    ? mcpAssets.length
-    : (snapshot && !snapshot.fromTranscript ? snapshot.servers.length : 0);
-  const depsCount = project?.dependencies.length ?? 0;
-  const resourcesCount = snapshot?.resources?.length ?? 0;
-
   const reveal = (targetPath: string) => void ctx.rpc.invoke('kernel:shell:show-in-finder', { targetPath });
-
-  // Focus-scroll helper when jumping from Overview chips
-  const scrollRef = useRef<HTMLDivElement>(null);
   const toolsRef = useRef<HTMLElement>(null);
   const mcpRef = useRef<HTMLElement>(null);
-
-  useEffect(() => {
-    if (activeTab !== 'prompt' || !focusSection) return;
-    const node = focusSection === 'tools' ? toolsRef.current : focusSection === 'mcp' ? mcpRef.current : null;
-    if (node) node.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    onClearFocus();
-  }, [activeTab, focusSection, onClearFocus]);
-
-  useEffect(() => {
-    if (scrollRef.current && !focusSection) scrollRef.current.scrollTop = 0;
-  }, [activeTab]);
-
-  // Display metadata
   const folderName = (state.projectLabel || cwd.split('/').filter(Boolean).at(-1) || cwd).normalize('NFC');
   const adapterLabel = ADAPTER_LABELS[adapterId] || adapterId.replace('agent-', '');
-  const modeLabel = pi && state.mode === 'auto' ? '승인 요청'
-    : pi && state.mode === 'strict' ? '읽기 전용'
-    : MODE_LABELS[state.mode] || state.mode;
-  const rawModel = state.model && state.model !== 'default' ? state.model : '';
-  const modelLabel = rawModel ? shortModelLabel(rawModel) : '기본 모델';
-  const effortLabel = state.effort && state.effort !== 'default'
-    ? (EFFORT_LABELS[state.effort] || state.effort)
-    : null;
-  const agyProfile = agy && state.agentProfile && state.agentProfile !== 'default' ? state.agentProfile : null;
-  const piHarnessLabel = pi && state.piHarness
-    ? PI_HARNESS_MODES.find(m => m.id === state.piHarness)?.label
-    : null;
-  const delegationLabel = !pi && state.orchestrationMode
-    ? DELEGATION_LABELS[state.orchestrationMode] || state.orchestrationMode
-    : null;
-
-  return (
-    <div ref={scrollRef} className="overflow-y-auto scroll-thin flex-1 min-h-0">
-      {activeTab === 'overview' && (
-        <OverviewTab
-          state={state}
-          cwd={cwd}
-          folderName={folderName}
-          adapterId={adapterId}
-          adapterLabel={adapterLabel}
-          modelLabel={modelLabel}
-          rawModel={rawModel}
-          modeLabel={modeLabel}
-          effortLabel={effortLabel}
-          delegationLabel={delegationLabel}
-          agyProfile={agyProfile}
-          piHarnessLabel={piHarnessLabel}
-          metrics={metrics}
-          assistantTurns={assistantTurns}
-          running={running}
-          counts={{
-            tools: activeTools.length,
-            mcp: mcpCount,
-            rules: totalRulesCount,
-            skills: totalSkillsCount,
-            deps: depsCount,
-            resources: resourcesCount,
-          }}
-          detailCategories={(() => {
-            const totalCtx = metrics?.currentContext ?? 0;
-            const win = metrics?.contextWindow ?? 0;
-            const toolItems = activeTools.map((t) => ({ label: t }));
-            const mcpItems = mcpAssets.map((a) => ({ label: a.name, meta: a.scope }));
-            const toRefItems = (grp: { files: ProjectReference[]; extras: RuntimeContextAsset[] }) => [
-              ...grp.files.map((f) => ({ label: f.label, meta: f.path })),
-              ...grp.extras.map((e) => ({ label: e.name, meta: e.scope })),
-            ];
-            const ruleItems = [...toRefItems(globalRules), ...toRefItems(projectRules)];
-            const skillItems = [...toRefItems(projectSkills), ...toRefItems(globalSkills)];
-            const msgLen = (m: ChatMessage) =>
-              typeof m.text === 'string'
-                ? m.text.length
-                : (m.blocks ?? []).reduce((s, b) => s + ('text' in b && typeof b.text === 'string' ? b.text.length : 0), 0);
-            const msgItems = messages.slice(-12).map((m, idx) => ({
-              label: `${m.role === 'user' ? '사용자' : '어시스턴트'} #${idx + 1}`,
-              meta: `${msgLen(m).toLocaleString()}자`,
-            }));
-            const rawWeights = [
-              { id: 'tools', name: '시스템 도구', color: '#4ade80', items: toolItems, weight: Math.max(0, toolItems.length * 320) },
-              { id: 'rules', name: '지침 · 워크플로우', color: '#9ca3af', items: ruleItems, weight: Math.max(0, ruleItems.length * 600 + (state.workflowId ? 400 : 0)) },
-              { id: 'mcp', name: 'MCP 서버', color: '#c084fc', items: mcpItems, weight: Math.max(0, mcpItems.length * 380) },
-              { id: 'skills', name: '스킬', color: '#fbbf24', items: skillItems, weight: Math.max(0, skillItems.length * 140) },
-              { id: 'messages', name: '메시지', color: '#818cf8', items: msgItems, weight: Math.max(0, messages.reduce((acc, m) => acc + Math.ceil(msgLen(m) / 3), 0)) },
-            ];
-            const weightSum = rawWeights.reduce((acc, w) => acc + w.weight, 0);
-            return rawWeights.map((w): ContextCategory => {
-              const estTokens = totalCtx > 0 && weightSum > 0
-                ? Math.round((w.weight / weightSum) * totalCtx)
-                : w.weight;
-              const pct = win > 0 && estTokens > 0
-                ? Math.min(100, (estTokens / win) * 100)
-                : 0;
-              return {
-                id: w.id,
-                name: w.name,
-                count: w.items.length,
-                color: w.color,
-                estTokens,
-                pct,
-                items: w.items,
-              };
-            });
-          })()}
-          reveal={reveal}
-          onJump={onJump}
-        />
-      )}
-
-      {activeTab === 'prompt' && (
-        <PromptTab
-          ctx={ctx}
-          state={state}
-          pi={pi}
-          agy={agy}
-          externalId={externalId}
-          generation={generation}
-          result={result}
-          latest={latest}
-          snapshot={snapshot}
-          ruleAssets={ruleAssets}
-          activeTools={activeTools}
-          inactiveTools={inactiveTools}
-          mcpAssets={mcpAssets}
-          runtime={runtime}
-          profileId={target?.profileId}
-          toolsRef={toolsRef}
-          mcpRef={mcpRef}
-        />
-      )}
-
-      {activeTab === 'files' && (
-        <FilesTab
-          ctx={ctx}
-          state={state}
-          project={project}
-          runtime={runtime}
-          target={target}
-          globalRules={globalRules}
-          projectRules={projectRules}
-          projectSkills={projectSkills}
-          globalSkills={globalSkills}
-          reveal={reveal}
-        />
-      )}
-    </div>
-  );
-}
-
-/* -------------------------------------------------------------------------- */
-/*                               Tab 1: 개요                                  */
-/* -------------------------------------------------------------------------- */
-
-function OverviewTab({
-  state,
-  cwd,
-  folderName,
-  adapterId,
-  adapterLabel,
-  modelLabel,
-  rawModel,
-  modeLabel,
-  effortLabel,
-  delegationLabel,
-  agyProfile,
-  piHarnessLabel,
-  metrics,
-  assistantTurns,
-  running,
-  counts,
-  detailCategories,
-  reveal,
-  onJump,
-}: {
-  state: ChatTabState;
-  cwd: string;
-  folderName: string;
-  adapterId: string;
-  adapterLabel: string;
-  modelLabel: string;
-  rawModel: string;
-  modeLabel: string;
-  effortLabel: string | null;
-  delegationLabel: string | null;
-  agyProfile: string | null;
-  piHarnessLabel: string | null | undefined;
-  metrics: ReturnType<typeof useChatSessionStore.getState>['metricsBySession'][string] | undefined;
-  assistantTurns: ChatMessage[];
-  running: boolean;
-  counts: { tools: number; mcp: number; rules: number; skills: number; deps: number; resources: number };
-  detailCategories: readonly ContextCategory[];
-  reveal: (path: string) => void;
-  onJump: (tab: InspectorTab, section?: string) => void;
-}) {
-  // Scrubbing state: null means follow the latest turn automatically.
   const [pinnedTurnIdx, setPinnedTurnIdx] = useState<number | null>(null);
   const [infoOpen, setInfoOpen] = useState(true);
-  const [wfOpen, setWfOpen] = useState(true);
-  const [delegationOpen, setDelegationOpen] = useState(false);
   const [detailTab, setDetailTab] = useState<'context' | 'runs' | null>(null);
   const [workerTasks, setWorkerTasks] = useState<OrchestratorTaskRecord[]>([]);
 
@@ -568,37 +299,33 @@ function OverviewTab({
       ? state.orchestrationMode
       : 'efficiency';
 
-  const handleChangeDelegationMode = (nextMode: OrchestrationMode) => {
-    setDelegationOpen(false);
+
+  const [menu, setMenu] = useState<'model' | 'delegation' | 'workflow' | null>(null);
+  const queued = useChatSessionStore(s => s.queuedPromptsBySession[state.sessionId]?.length);
+  const locked = !!externalId || running || !!queued || messages.length > 0;
+
+  const commit = (patch: Partial<ChatTabState>) => {
+    setMenu(null);
     const layout = useLayoutStore.getState();
-    for (const [gid, grp] of Object.entries(layout.groups)) {
-      const targetTab = grp.tabs.find(
-        (t) => t.paneType === 'chat' && t.state?.sessionId === state.sessionId
-      );
-      if (targetTab) {
-        layout.updateTabState(gid, targetTab.id, {
-          orchestrationMode: nextMode,
-          orchestrationModePinned: true,
-        });
-        break;
+    for (const [groupId, group] of Object.entries(layout.groups)) {
+      const tab = group.tabs.find(t => t.paneType === 'chat' && t.state?.sessionId === state.sessionId);
+      if (!tab) continue;
+      layout.updateTabState(groupId, tab.id, patch);
+      if (patch.orchestrationMode) {
+        void ctx.rpc.invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+          tabSessionId: state.sessionId, orchestrationMode: patch.orchestrationMode,
+        }).catch(() => {});
       }
-    }
-    const bridge = getDeskKernelBridge();
-    if (bridge && state.sessionId) {
-      void bridge.rpc
-        .invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
-          tabSessionId: state.sessionId,
-          orchestrationMode: nextMode,
-        })
-        .catch(() => {});
+      break;
     }
   };
-  const workflowHub = usePluginConfigStore(
-    (s) => s.configsByPlugin['agent-orchestrator']?.workflowHub
-  ) as WorkflowHubConfig | undefined;
+
+  const pickDirectory = async () => {
+    const cwd = await ctx.rpc.invoke<string | null>('pane-chat:pickDirectory').catch(() => null);
+    if (cwd) commit({ cwd, projectLabel: undefined });
+  };
   const [workflows, setWorkflows] = useState<WorkflowRuleItem[]>([]);
   const activeWorkflow = workflows.find((w) => w.id === (state.workflowId || 'default'));
-  const activeAgents = resolveEffectiveWorkflowPreset(activeWorkflow, workflowHub).agents.filter((a) => a.enabled);
 
   useEffect(() => {
     const bridge = getDeskKernelBridge();
@@ -655,320 +382,143 @@ function OverviewTab({
   const usedPct = metrics && metrics.currentContext > 0
     ? Math.min(100, Math.max(1, Math.round(metrics.usedPct || (contextWindow > 0 ? (metrics.currentContext / contextWindow) * 100 : 0))))
     : 0;
-  const barColor = usedPct >= 90 ? 'var(--danger)' : usedPct >= 75 ? 'var(--warn)' : 'var(--accent)';
   const cacheHitPct = metrics?.lastCacheHitPct ? Math.round(metrics.lastCacheHitPct) : 0;
 
-  const allChips: { key: string; label: string; count: number; tab: InspectorTab; section?: string }[] = [
-    { key: 'tools', label: '도구', count: counts.tools, tab: 'prompt', section: 'tools' },
-    { key: 'mcp', label: 'MCP', count: counts.mcp, tab: 'prompt', section: 'mcp' },
-    { key: 'resources', label: '읽은 리소스', count: counts.resources, tab: 'prompt' },
-    { key: 'rules', label: '지침', count: counts.rules, tab: 'files' },
-    { key: 'skills', label: '스킬', count: counts.skills, tab: 'files' },
-    { key: 'deps', label: '의존성', count: counts.deps, tab: 'files' },
-  ];
-  const activeChips = allChips.filter(c => c.count > 0);
+  const needsApproval = workerTasks.some(t => t.status === 'awaiting_user');
+  const busy = running || workerTasks.some(t => t.status === 'running' || t.status === 'queued');
+  const lastTask = workerTasks[0];
+  const duration = lastTask ? formatDuration(lastTask.startedAtMs ?? lastTask.createdAtMs, lastTask.endedAtMs)
+    : formatDuration(latest?.createdAt, latest?.endedAt);
+  const workflowStatus = needsApproval ? <span className="text-[var(--warn,#d97706)]">승인 필요</span>
+    : busy ? <span className="text-[var(--accent)]">● 실행 중</span>
+    : lastTask?.status === 'stalled' ? '지연'
+    : lastTask?.status === 'failed' ? '실패'
+    : lastTask?.status === 'cancelled' ? '취소'
+    : lastTask || duration ? [duration, '완료'].filter(Boolean).join(' · ')
+    : '대기';
 
-  const workflowPrimary = delegationLabel || piHarnessLabel || (agyProfile ? agyProfile : null);
-  const activeWorkflowLabel = activeWorkflow?.name
-    || state.workflowId || 'Default';
+  const detailCategories = useMemo(() => {
+    const totalCtx = metrics?.currentContext ?? 0;
+    const win = metrics?.contextWindow ?? 0;
+    const toolItems = activeTools.map((t) => ({ label: t }));
+    const mcpItems = mcpAssets.map((a) => ({ label: a.name, meta: a.scope }));
+    const toRefItems = (grp: { files: ProjectReference[]; extras: RuntimeContextAsset[] }) => [
+      ...grp.files.map((f) => ({ label: f.label, meta: f.path })),
+      ...grp.extras.map((e) => ({ label: e.name, meta: e.scope })),
+    ];
+    const ruleItems = [...toRefItems(globalRules), ...toRefItems(projectRules)];
+    const skillItems = [...toRefItems(projectSkills), ...toRefItems(globalSkills)];
+    const msgLen = (m: ChatMessage) =>
+      typeof m.text === 'string'
+        ? m.text.length
+        : (m.blocks ?? []).reduce((s, b) => s + ('text' in b && typeof b.text === 'string' ? b.text.length : 0), 0);
+    const msgItems = messages.slice(-12).map((m, idx) => ({
+      label: `${m.role === 'user' ? '사용자' : '어시스턴트'} #${idx + 1}`,
+      meta: `${msgLen(m).toLocaleString()}자`,
+    }));
+    const rawWeights = [
+      { id: 'tools', name: '시스템 도구', color: '#4ade80', items: toolItems, weight: Math.max(0, toolItems.length * 320) },
+      { id: 'rules', name: '지침 · 워크플로우', color: '#9ca3af', items: ruleItems, weight: Math.max(0, ruleItems.length * 600 + (state.workflowId ? 400 : 0)) },
+      { id: 'mcp', name: 'MCP 서버', color: '#c084fc', items: mcpItems, weight: Math.max(0, mcpItems.length * 380) },
+      { id: 'skills', name: '스킬', color: '#fbbf24', items: skillItems, weight: Math.max(0, skillItems.length * 140) },
+      { id: 'messages', name: '메시지', color: '#818cf8', items: msgItems, weight: Math.max(0, messages.reduce((acc, m) => acc + Math.ceil(msgLen(m) / 3), 0)) },
+    ];
+    const weightSum = rawWeights.reduce((acc, w) => acc + w.weight, 0);
+    return rawWeights.map((w): ContextCategory => {
+      const estTokens = totalCtx > 0 && weightSum > 0
+        ? Math.round((w.weight / weightSum) * totalCtx)
+        : w.weight;
+      const pct = win > 0 && estTokens > 0
+        ? Math.min(100, (estTokens / win) * 100)
+        : 0;
+      return {
+        id: w.id,
+        name: w.name,
+        count: w.items.length,
+        color: w.color,
+        estTokens,
+        pct,
+        items: w.items,
+      };
+    });
+  }, [metrics, activeTools, mcpAssets, globalRules, projectRules, projectSkills, globalSkills, messages, state.workflowId]);
 
   return (
-    <div className="divide-y divide-[var(--border)]">
-      {/* Mixdog-faithful Flat Info Section */}
-      <section className="px-4 py-3.5 space-y-2.5" aria-label="세션 정보">
-        <button
-          type="button"
-          onClick={() => setInfoOpen((v) => !v)}
-          className="flex items-center gap-1 text-[12px] font-semibold text-[var(--fg)] cursor-pointer"
-        >
-          <span>정보</span>
-          <ChevronDown
-            size={12}
-            className={`text-[var(--muted)] transition-transform ${infoOpen ? '' : '-rotate-90'}`}
-          />
+    <aside
+      aria-label="세션 정보"
+      className="w-[clamp(284px,24.5vw,368px)] shrink-0 h-full min-h-0 flex flex-col border-l border-[var(--border)] bg-[var(--sidebar)] text-[var(--fg)] text-[12.5px]"
+      onKeyDown={e => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          if (menu) setMenu(null);
+          else close();
+        }
+      }}
+    >
+      <header className="app-drag h-11 shrink-0 px-2 flex items-center justify-between">
+        <button type="button" className={row + ' app-no-drag font-semibold'} aria-expanded={infoOpen}
+          onClick={() => setInfoOpen(!infoOpen)}>
+          정보 <ChevronDown size={12} className={infoOpen ? '' : '-rotate-90'} />
         </button>
-
+        <button type="button" aria-label="패널 닫기" className={iconBtn} onClick={close}><PanelRight size={15} /></button>
+      </header>
+      <div className="overflow-y-auto scroll-thin min-h-0 flex-1">
         {infoOpen && (
-          <div className="space-y-2 text-[12px]">
-            {/* 프로젝트 */}
-            <button
-              type="button"
-              onClick={() => reveal(cwd)}
-              title={`${cwd}\n클릭하여 Finder에서 열기`}
-              className="w-full flex items-center gap-2.5 min-w-0 cursor-pointer text-[var(--fg-soft)] hover:text-[var(--fg)] transition-colors text-left"
-            >
-              <Folder size={13.5} className="shrink-0 text-[var(--muted)]" />
-              <span className="truncate">{folderName}</span>
+          <div className="px-2 pb-3 text-[12px]">
+            <button type="button" className={row + ' w-full'} title={cwd} onClick={pickDirectory}>
+              <Folder size={14} className="shrink-0 text-[var(--muted)]" /><span className="truncate">{folderName}</span>
             </button>
-
-            {/* 엔진 · 모델 */}
-            <div className="flex items-center gap-2.5 min-w-0 text-[var(--fg-soft)]" title={rawModel || adapterLabel}>
-              <ProviderIcon adapterId={adapterId} size={13.5} tone="brand" title={adapterLabel} />
-              <span className="truncate text-[var(--fg)] font-medium">{modelLabel}</span>
-              <span className="shrink-0 text-[11px] text-[var(--muted)]">
-                {effortLabel || modeLabel}
-              </span>
-            </div>
-
-            {/* 위임 방식 드롭다운 (Mixdog 스타일) + 현재 워크플로우 */}
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="relative shrink-0">
-                <button
-                  type="button"
-                  aria-label="위임 방식 선택"
-                  onClick={() => setDelegationOpen((v) => !v)}
-                  className="inline-flex items-center gap-1.5 py-0.5 pr-1 rounded hover:bg-[var(--surface-active)] cursor-pointer text-[var(--fg-soft)] hover:text-[var(--fg)] transition-colors"
-                >
-                  <Users size={13.5} className="shrink-0 text-[var(--muted)]" />
-                  <span>
-                    {activeDelegationMode === 'solo'
-                      ? '단독'
-                      : activeDelegationMode === 'performance'
-                        ? '성능'
-                        : '효율'}
-                  </span>
-                  <ChevronDown size={11} className="text-[var(--muted)]" />
-                </button>
-                {delegationOpen && (
-                  <div
-                    role="menu"
-                    className="absolute left-0 top-full mt-1 w-40 rounded-lg border p-1 shadow-lg z-40 space-y-0.5"
-                    style={{
-                      background: 'var(--card)',
-                      borderColor: 'var(--border)',
-                    }}
-                  >
-                    {(
-                      [
-                        ['solo', '단독', '위임 없음'],
-                        ['efficiency', '효율', '리드 → 워커 분담'],
-                        ['performance', '성능', '교차검증 포함'],
-                      ] as const
-                    ).map(([modeVal, title, desc]) => (
-                      <button
-                        key={modeVal}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={activeDelegationMode === modeVal}
-                        onClick={() => handleChangeDelegationMode(modeVal)}
-                        className="w-full text-left px-2 py-1.5 rounded cursor-pointer hover:bg-[var(--surface-active)] transition-colors"
-                        style={{
-                          background:
-                            activeDelegationMode === modeVal ? 'var(--surface-active)' : undefined,
-                        }}
-                      >
-                        <div className="text-[12px] font-medium text-[var(--fg)]">{title}</div>
-                        <div className="text-[10.5px] text-[var(--muted)]">{desc}</div>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <span className="text-[var(--muted)] shrink-0">·</span>
-
-              <button
-                type="button"
-                onClick={() => useShellNavStore.getState().setActiveRail('workflow')}
-                title="워크플로우 설정 열기"
-                className="flex-1 flex items-center gap-1.5 min-w-0 cursor-pointer text-[var(--fg)] hover:text-[var(--accent)] transition-colors text-left"
-              >
-                <Layers size={12.5} className="shrink-0 text-[var(--muted)]" />
-                <span className="truncate font-medium">{activeWorkflowLabel}</span>
+            <button type="button" className={row + ' w-full'} onClick={() => setMenu('model')}>
+              <ProviderIcon adapterId={adapterId} size={14} tone="brand" title={adapterLabel} />
+              <span className="truncate">{panelModelLabel(state.model)}</span>
+              <span className={summary + ' shrink-0'}>{MODE_LABELS[state.mode]}</span>
+            </button>
+            <div className="flex items-center">
+              <button type="button" className={row + ' shrink-0'} onClick={() => setMenu('delegation')}>
+                <Users size={14} className="text-[var(--muted)]" />{DELEGATION_LABELS[activeDelegationMode]}
+              </button>
+              ·
+              <button type="button" className={row + ' min-w-0 flex-1'} onClick={() => setMenu('workflow')}>
+                <span className="truncate">{activeWorkflow?.name || state.workflowId || '기본'}</span>
               </button>
             </div>
-
-            {/* 1줄 토큰·속도·캐시 요약 + 세부 항목(와플) 모달 버튼 */}
-            <div className="flex items-center gap-2 min-w-0 text-[11.5px] text-[var(--muted)] font-mono tabular-nums">
-              <Activity size={13.5} className="shrink-0" />
-              <span className="truncate flex-1">
-                {metrics && metrics.currentContext > 0
-                  ? `${fmtKo(metrics.currentContext)} 토큰${metrics.tokPerSec ? ` · ${metrics.tokPerSec.toFixed(0)} tok/s` : ''} · 캐시 ${cacheHitPct}%`
-                  : '0 토큰 · 캐시 0%'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setDetailTab('context')}
-                title="컨텍스트 세부 항목 보기"
-                aria-label="세부 항목 보기"
-                className="shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-active)] text-[var(--muted)] hover:text-[var(--fg)] cursor-pointer transition-colors"
-              >
-                <ListTree size={12} />
-              </button>
-            </div>
+            <button type="button" className={row + ' w-full font-mono text-[11px] tabular-nums'} onClick={() => setDetailTab('context')}>
+              <Activity size={14} className="shrink-0" />
+              <span className="truncate">{fmtKo(metrics?.currentContext ?? 0)} 토큰 · {metrics?.tokPerSec?.toFixed(0) ?? '–'} tok/s · 캐시 {cacheHitPct}%</span>
+            </button>
           </div>
         )}
-      </section>
-
-      {/* Mixdog-tone Workflow Execution Section (Lead + Live Delegated Workers + Run History) */}
-      <section className="px-4 py-3.5 space-y-2.5" aria-label="워크플로우 실행">
-        {(() => {
-          const fallbackCount = workerTasks.filter(
-            (t) => t.provenance === 'quota_fallback' || t.provenance === 'cooldown_fallback'
-          ).length;
-          const totalMs = workerTasks.reduce(
-            (sum, t) =>
-              sum + Math.max(0, (t.endedAtMs ?? Date.now()) - (t.startedAtMs ?? t.createdAtMs)),
-            0
-          );
-          const totalDurText =
-            totalMs > 0
-              ? totalMs >= 60_000
-                ? `${Math.floor(totalMs / 60_000)}m ${Math.round((totalMs % 60_000) / 1000)}s`
-                : `${(totalMs / 1000).toFixed(1)}s`
-              : null;
-          const roleDisplay = (role: string) => {
-            if (role === 'coder') return 'Worker';
-            if (role === 'reviewer') return 'Reviewer';
-            if (role === 'planner') return 'Explore';
-            if (role === 'researcher') return 'Web Search';
-            if (role === 'fast') return 'Maintainer';
-            return role;
-          };
-
-          return (
+        <Disclosure title="컨텍스트" hint={`${fmtKo(metrics?.currentContext ?? 0)} / ${fmtKo(contextWindow)} · ${usedPct}%`}>
+          <div className="flex h-1.5 overflow-hidden rounded-full bg-[var(--surface-active)]">
+            {detailCategories.map(c => <span key={c.id} style={{ width: c.pct + '%', background: c.color }} />)}
+          </div>
+          {detailCategories.map(c => (
+            <div key={c.id} className="flex items-center gap-2">
+              <span className="size-2 rounded-full" style={{ background: c.color }} />
+              {c.name}<span className={summary}>≈ {fmtKo(c.estTokens)} · {c.pct.toFixed(1)}%</span>
+            </div>
+          ))}
+          <button type="button" className={miniBtn} onClick={() => setDetailTab('context')}>세부 항목 보기</button>
+        </Disclosure>
+        <Disclosure title="워크플로우" hint={workflowStatus}>
+          <div className="flex items-center gap-2">
+            Lead <span className="truncate">{panelModelLabel(state.model)}</span>
+            <button type="button" className={miniBtn + ' ml-auto shrink-0'} onClick={() => setDetailTab('runs')}>판 이력 →</button>
+          </div>
+          {workerTasks.map(t => (
+            <div key={t.taskId} className="flex items-center gap-2">
+              Worker <span className="truncate">{panelModelLabel(t.model)}</span>
+              <span className={summary + ' shrink-0'}>
+                {formatDuration(t.startedAtMs ?? t.createdAtMs, t.endedAtMs)}{' '}
+                {{ stalled: '지연', running: '실행 중', queued: '대기', awaiting_user: '승인 필요', completed: '완료', failed: '실패', cancelled: '취소' }[t.status]}
+              </span>
+            </div>
+          ))}
+        </Disclosure>
+        <Disclosure title="실행 궤적" hint={assistantTurns.length ? `턴 ${assistantTurns.length}` : '대기'}>
+          {selectedTurn && (
             <>
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => setWfOpen((v) => !v)}
-                  className="flex items-center gap-1 text-[12px] font-semibold text-[var(--fg)] cursor-pointer"
-                >
-                  <span>워크플로우</span>
-                  <ChevronDown
-                    size={12}
-                    className={`text-[var(--muted)] transition-transform ${wfOpen ? '' : '-rotate-90'}`}
-                  />
-                </button>
-                <span className="text-[11px] font-mono tabular-nums text-[var(--muted)]">
-                  {totalDurText ? `${totalDurText} · ` : ''}폴백 {fallbackCount}
-                </span>
-              </div>
-
-              {wfOpen && (
-                <div className="space-y-1.5 text-[11.5px] font-mono tabular-nums">
-                  {/* Lead row */}
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-sans text-[var(--fg)] truncate">
-                      Lead{' '}
-                      <span className="text-[var(--muted)]">{modelLabel}</span>
-                    </span>
-                    <span className="shrink-0">
-                      <span className="text-[var(--fg)]">
-                        {metrics && metrics.currentContext > 0 ? fmtKo(metrics.currentContext) : '0'}
-                      </span>
-                      <span
-                        className="ml-2 inline-block w-9 text-right"
-                        style={{ color: cacheHitPct >= 50 ? 'var(--ok, #22c55e)' : 'var(--muted)' }}
-                      >
-                        {cacheHitPct}%
-                      </span>
-                    </span>
-                  </div>
-
-                  {/* Live delegated worker rows */}
-                  {workerTasks.length === 0 ? (
-                    activeAgents.length === 0 ? (
-                      <button
-                        type="button"
-                        className="w-full truncate text-left font-sans cursor-pointer text-[var(--muted)] hover:text-[var(--fg)]"
-                        onClick={() => useShellNavStore.getState().setActiveRail('workflow')}
-                      >
-                        활성 워커 없음 · 워크플로우에서 설정
-                      </button>
-                    ) : activeAgents.map((agent) => (
-                      <div key={agent.id} className="flex items-center justify-between gap-2 opacity-65">
-                        <span className="font-sans text-[var(--fg-soft)] truncate">
-                          {agent.name}{' '}
-                          <span className="text-[var(--muted)]">{formatModelEntryLabel(agent.models[0]) || '기본'}</span>
-                        </span>
-                        <span className="shrink-0 text-[var(--muted)]">대기</span>
-                      </div>
-                    ))
-                  ) : (
-                    workerTasks.slice(0, 6).map((t) => {
-                      const isFallback =
-                        t.provenance === 'quota_fallback' || t.provenance === 'cooldown_fallback';
-                      const isRun = t.status === 'running' || t.status === 'queued';
-                      const isAwaiting = t.status === 'awaiting_user';
-                      const isCancelled = t.status === 'cancelled';
-                      const durS = Math.max(
-                        0,
-                        ((t.endedAtMs ?? Date.now()) - (t.startedAtMs ?? t.createdAtMs)) / 1000
-                      );
-                      const statusColor = isRun
-                        ? 'var(--accent)'
-                        : isAwaiting
-                          ? 'var(--warn, #d97706)'
-                          : t.status === 'completed'
-                            ? 'var(--ok, #22c55e)'
-                            : isCancelled
-                              ? 'var(--muted)'
-                              : 'var(--danger, #ef4444)';
-                      const statusText = isRun
-                        ? '●'
-                        : isAwaiting
-                          ? '승인 필요'
-                          : t.status === 'completed'
-                            ? '완료'
-                            : isCancelled
-                              ? '중단'
-                              : '실패';
-                      return (
-                        <div key={t.taskId} className="flex items-center justify-between gap-2">
-                          <span className="font-sans text-[var(--fg)] truncate" title={t.title}>
-                            {roleDisplay(t.role)}{' '}
-                            <span style={{ color: isFallback ? 'var(--warn, #d97706)' : 'var(--muted)' }}>
-                              {shortModelLabel(t.model) || t.model}
-                              {isFallback ? ' ↳' : ''}
-                            </span>
-                          </span>
-                          <span className="shrink-0 flex items-center gap-2">
-                            <span className="text-[var(--muted)]">
-                              {isRun ? '실행 중' : `${durS.toFixed(1)}s`}
-                            </span>
-                            <span style={{ color: statusColor }}>
-                              {statusText}
-                            </span>
-                          </span>
-                        </div>
-                      );
-                    })
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => setDetailTab('runs')}
-                    className="mt-1 w-full py-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-active)] text-[11.5px] font-sans font-medium text-[var(--muted)] hover:text-[var(--fg)] cursor-pointer transition-colors"
-                  >
-                    판(Run) 이력 비교 보기 →
-                  </button>
-                </div>
-              )}
-            </>
-          );
-        })()}
-      </section>
-
-      {detailTab && (
-        <ContextDetailModal
-          metrics={metrics}
-          categories={detailCategories}
-          turnsCount={assistantTurns.length}
-          workflowId={state.workflowId}
-          initialTab={detailTab}
-          onClose={() => setDetailTab(null)}
-        />
-      )}
-
-      {/* 실시간 실행 궤적 (Turn X-Ray Timeline) */}
-      <section className="px-4 py-3.5 space-y-3" aria-label="실행 궤적">
-        <div className="flex items-center gap-2">
-          <h4 className={sectionLabel}>실행 궤적</h4>
-          {assistantTurns.length > 0 && (
-            <div className="ml-auto flex items-center gap-1">
-              {assistantTurns.length > 1 ? (
-                <>
+              <div className="flex items-center justify-center gap-1">
                   <button
                     type="button"
                     disabled={effectiveIdx <= 0}
@@ -993,26 +543,88 @@ function OverviewTab({
                   >
                     <ChevronRight size={12.5} />
                   </button>
-                </>
-              ) : (
-                <span className="text-[10.5px] tabular-nums text-[var(--muted)]">턴 1</span>
-              )}
-            </div>
+              </div>
+              <TurnTimeline turn={selectedTurn} isLive={running && effectiveIdx === assistantTurns.length - 1} />
+            </>
           )}
-        </div>
+        </Disclosure>
+      </div>
 
-        {selectedTurn ? (
-          <TurnTimeline turn={selectedTurn} isLive={running && effectiveIdx === assistantTurns.length - 1} />
-        ) : (
-          <div className="py-6 flex flex-col items-center justify-center text-center gap-2">
-            <Activity size={16} className="text-[var(--muted)] opacity-55" />
-            <p className="text-[11.5px] leading-[1.55] text-[var(--muted)] max-w-[230px]">
-              요청을 보내면 실행 궤적과 프롬프트 구성이 여기에 실시간으로 투영됩니다.
-            </p>
+      {menu && (
+        <div className="fixed inset-0 z-[1240] app-no-drag" onMouseDown={e => {
+          if (e.target === e.currentTarget) setMenu(null);
+        }}>
+          <div role="dialog" aria-label={{ model: '모델 선택', delegation: '위임 방식', workflow: '워크플로우' }[menu]}
+            className="absolute right-4 top-28 w-64 max-h-[65vh] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--card)] p-2 shadow-xl">
+            {menu === 'model' && <ModelMenu ctx={ctx} state={state} locked={locked} commit={commit} />}
+            {menu === 'delegation' && (['solo', 'efficiency', 'performance'] as const).map(mode => (
+              <button key={mode} type="button" className={row + ' w-full'}
+                onClick={() => commit({ orchestrationMode: mode, orchestrationModePinned: true })}>
+                {DELEGATION_LABELS[mode]} {mode === activeDelegationMode && <Check size={13} />}
+              </button>
+            ))}
+            {menu === 'workflow' && (
+              <>
+                {workflows.map(w => (
+                  <button key={w.id} type="button" className={row + ' w-full'} onClick={() => commit({ workflowId: w.id })}>
+                    <span className="truncate">{w.name}</span>{w === activeWorkflow && <Check size={13} />}
+                  </button>
+                ))}
+                <button type="button" className={row + ' w-full'} onClick={() => {
+                  setMenu(null);
+                  useShellNavStore.getState().setActiveRail('workflow');
+                }}>워크플로우 설정 열기</button>
+              </>
+            )}
           </div>
-        )}
-      </section>
-    </div>
+        </div>
+      )}
+      {detailTab && (
+        <ContextDetailModal
+          metrics={metrics}
+          categories={detailCategories}
+          turnsCount={assistantTurns.length}
+          workflowId={state.workflowId}
+          initialTab={detailTab}
+          onClose={() => setDetailTab(null)}
+          promptView={
+            <PromptTab
+              ctx={ctx}
+              state={state}
+              pi={pi}
+              agy={agy}
+              externalId={externalId}
+              generation={generation}
+              result={result}
+              latest={latest}
+              snapshot={snapshot}
+              ruleAssets={ruleAssets}
+              activeTools={activeTools}
+              inactiveTools={inactiveTools}
+              mcpAssets={mcpAssets}
+              runtime={runtime}
+              profileId={target?.profileId}
+              toolsRef={toolsRef}
+              mcpRef={mcpRef}
+            />
+          }
+          filesView={
+            <FilesTab
+              ctx={ctx}
+              state={state}
+              project={project}
+              runtime={runtime}
+              target={target}
+              globalRules={globalRules}
+              projectRules={projectRules}
+              projectSkills={projectSkills}
+              globalSkills={globalSkills}
+              reveal={reveal}
+            />
+          }
+        />
+      )}
+    </aside>
   );
 }
 
@@ -1038,7 +650,7 @@ function TurnTimeline({ turn, isLive }: { turn: ChatMessage; isLive: boolean }) 
         className="absolute left-[7px] top-2.5 bottom-2.5 w-px bg-[var(--border-strong)]"
       />
 
-      {thinking && <ThinkingStep text={thinking} defaultOpen={tools.length === 0} />}
+      {thinking && <ThinkingStep text={thinking} />}
 
       {tools.map((tool, i) => (
         <ToolStep key={`${tool.id}-${i}`} tool={tool} />
@@ -1054,8 +666,8 @@ function TurnTimeline({ turn, isLive }: { turn: ChatMessage; isLive: boolean }) 
   );
 }
 
-function ThinkingStep({ text, defaultOpen }: { text: string; defaultOpen: boolean }) {
-  const [open, setOpen] = useState(defaultOpen);
+function ThinkingStep({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
   return (
     <div className="relative">
       <span

@@ -4,6 +4,12 @@ import type { ChatActivityEntry, HierarchyNode } from './orchestrationHierarchy'
 
 import type { ChatTabState } from '../pane-chat/chatStore';
 
+export function isDelegatedWorkerSession(item: SessionSummary): boolean {
+  return item.conversationId.includes('orch-child-') ||
+    /^\[(?:pi|codex|claude|agy|mon|mui|pil)\d*\]\s*(?:목표:|읽기 전용|Read-only|Diagnose |작업:)/.test(item.title) ||
+    /^(?:목표:\s|Read-only check:|Diagnose )/.test(item.title);
+}
+
 interface OpenChat {
   groupId: string;
   tabId: string;
