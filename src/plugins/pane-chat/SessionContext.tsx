@@ -5,7 +5,12 @@ import {
   RefreshCw, Search, Sparkles, Terminal, Users, Workflow, Wrench, X, Loader2, type LucideIcon,
 } from 'lucide-react';
 import { ContextDetailModal, type ContextCategory } from './ContextDetailModal';
-import type { RuntimeAssetsProjection, RuntimeContextAsset } from '../../kernel/client';
+import { getDeskKernelBridge, type RuntimeAssetsProjection, type RuntimeContextAsset } from '../../kernel/client';
+import {
+  ORCHESTRATOR_BUS,
+  ORCHESTRATOR_RPC,
+  type OrchestratorTaskRecord,
+} from '../agent-orchestrator/types';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import { agentRpc } from '../../shared/agentProtocol';
 import { PI_HARNESS_MODES } from '../../shared/piHarness';
@@ -547,7 +552,34 @@ function OverviewTab({
   const [pinnedTurnIdx, setPinnedTurnIdx] = useState<number | null>(null);
   const [infoOpen, setInfoOpen] = useState(true);
   const [ctxOpen, setCtxOpen] = useState(true);
-  const [detailOpen, setDetailOpen] = useState(false);
+  const [wfOpen, setWfOpen] = useState(true);
+  const [detailTab, setDetailTab] = useState<'context' | 'runs' | null>(null);
+  const [workerTasks, setWorkerTasks] = useState<OrchestratorTaskRecord[]>([]);
+
+  useEffect(() => {
+    const bridge = getDeskKernelBridge();
+    if (!bridge || !state.sessionId) return;
+    let alive = true;
+    const refresh = () => {
+      void bridge.rpc
+        .invoke<OrchestratorTaskRecord[]>(ORCHESTRATOR_RPC.TASKS_LIST, {
+          parentSessionId: state.sessionId,
+          limit: 12,
+        })
+        .then((list) => {
+          if (alive && Array.isArray(list)) setWorkerTasks(list);
+        })
+        .catch(() => {});
+    };
+    refresh();
+    const off1 = bridge.bus.subscribe(ORCHESTRATOR_BUS.TASK_UPDATED, refresh);
+    const off2 = bridge.bus.subscribe(ORCHESTRATOR_BUS.STATE_UPDATED, refresh);
+    return () => {
+      alive = false;
+      off1();
+      off2();
+    };
+  }, [state.sessionId]);
   const effectiveIdx = pinnedTurnIdx !== null && pinnedTurnIdx < assistantTurns.length
     ? pinnedTurnIdx
     : assistantTurns.length - 1;
@@ -713,7 +745,7 @@ function OverviewTab({
             <div className="flex items-center justify-end pt-0.5">
               <button
                 type="button"
-                onClick={() => setDetailOpen(true)}
+                onClick={() => setDetailTab('context')}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-active)] text-[11.5px] font-medium text-[var(--fg-soft)] hover:text-[var(--fg)] cursor-pointer transition-colors"
               >
                 <ListTree size={12.5} />
@@ -724,12 +756,138 @@ function OverviewTab({
         )}
       </section>
 
-      {detailOpen && (
+      {/* Mixdog-tone Workflow Execution Section (Lead + Live Delegated Workers + Run History) */}
+      <section className="px-4 py-3.5 space-y-2.5" aria-label="워크플로우 실행">
+        {(() => {
+          const fallbackCount = workerTasks.filter(
+            (t) => t.provenance === 'quota_fallback' || t.provenance === 'cooldown_fallback'
+          ).length;
+          const totalMs = workerTasks.reduce(
+            (sum, t) =>
+              sum + Math.max(0, (t.endedAtMs ?? Date.now()) - (t.startedAtMs ?? t.createdAtMs)),
+            0
+          );
+          const totalDurText =
+            totalMs > 0
+              ? totalMs >= 60_000
+                ? `${Math.floor(totalMs / 60_000)}m ${Math.round((totalMs % 60_000) / 1000)}s`
+                : `${(totalMs / 1000).toFixed(1)}s`
+              : null;
+          const roleDisplay = (role: string) => {
+            if (role === 'coder') return 'Worker';
+            if (role === 'reviewer') return 'Reviewer';
+            if (role === 'planner') return 'Explore';
+            if (role === 'researcher') return 'Web Search';
+            if (role === 'fast') return 'Maintainer';
+            return role;
+          };
+
+          return (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWfOpen((v) => !v)}
+                  className="flex items-center gap-1 text-[12px] font-semibold text-[var(--fg)] cursor-pointer"
+                >
+                  <span>워크플로우</span>
+                  <ChevronDown
+                    size={12}
+                    className={`text-[var(--muted)] transition-transform ${wfOpen ? '' : '-rotate-90'}`}
+                  />
+                </button>
+                <span className="text-[11px] font-mono tabular-nums text-[var(--muted)]">
+                  {totalDurText ? `${totalDurText} · ` : ''}폴백 {fallbackCount}
+                </span>
+              </div>
+
+              {wfOpen && (
+                <div className="space-y-1.5 text-[11.5px] font-mono tabular-nums">
+                  {/* Lead row */}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-sans text-[var(--fg)] truncate">
+                      Lead{' '}
+                      <span className="text-[var(--muted)]">{modelLabel}</span>
+                    </span>
+                    <span className="shrink-0">
+                      <span className="text-[var(--fg)]">
+                        {metrics && metrics.currentContext > 0 ? fmtKo(metrics.currentContext) : '0'}
+                      </span>
+                      <span
+                        className="ml-2 inline-block w-9 text-right"
+                        style={{ color: cacheHitPct >= 50 ? 'var(--ok, #22c55e)' : 'var(--muted)' }}
+                      >
+                        {cacheHitPct}%
+                      </span>
+                    </span>
+                  </div>
+
+                  {/* Live delegated worker rows */}
+                  {workerTasks.length === 0 ? (
+                    <div className="flex items-center justify-between gap-2 opacity-65">
+                      <span className="font-sans text-[var(--fg-soft)] truncate">
+                        Worker <span className="text-[var(--muted)]">GPT-6.3-Astra</span>
+                      </span>
+                      <span className="text-[var(--muted)]">대기</span>
+                    </div>
+                  ) : (
+                    workerTasks.slice(0, 6).map((t) => {
+                      const isFallback =
+                        t.provenance === 'quota_fallback' || t.provenance === 'cooldown_fallback';
+                      const isRun = t.status === 'running' || t.status === 'queued';
+                      const durS = Math.max(
+                        0,
+                        ((t.endedAtMs ?? Date.now()) - (t.startedAtMs ?? t.createdAtMs)) / 1000
+                      );
+                      const statusColor = isRun
+                        ? 'var(--accent)'
+                        : t.status === 'completed'
+                          ? 'var(--ok, #22c55e)'
+                          : 'var(--danger, #ef4444)';
+                      return (
+                        <div key={t.taskId} className="flex items-center justify-between gap-2">
+                          <span className="font-sans text-[var(--fg)] truncate" title={t.title}>
+                            {roleDisplay(t.role)}{' '}
+                            <span style={{ color: isFallback ? 'var(--warn, #d97706)' : 'var(--muted)' }}>
+                              {shortModelLabel(t.model) || t.model}
+                              {isFallback ? ' ↳' : ''}
+                            </span>
+                          </span>
+                          <span className="shrink-0 flex items-center gap-2">
+                            <span className="text-[var(--muted)]">
+                              {isRun ? '실행 중' : `${durS.toFixed(1)}s`}
+                            </span>
+                            <span style={{ color: statusColor }}>
+                              {isRun ? '●' : t.status === 'completed' ? '완료' : '실패'}
+                            </span>
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setDetailTab('runs')}
+                    className="mt-1 w-full py-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-active)] text-[11.5px] font-sans font-medium text-[var(--muted)] hover:text-[var(--fg)] cursor-pointer transition-colors"
+                  >
+                    판(Run) 이력 비교 보기 →
+                  </button>
+                </div>
+              )}
+            </>
+          );
+        })()}
+      </section>
+
+      {detailTab && (
         <ContextDetailModal
           metrics={metrics}
           categories={detailCategories}
           turnsCount={assistantTurns.length}
-          onClose={() => setDetailOpen(false)}
+          workflowId={state.workflowId}
+          initialTab={detailTab}
+          onClose={() => setDetailTab(null)}
         />
       )}
 

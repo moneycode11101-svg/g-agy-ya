@@ -227,6 +227,78 @@ export function deleteWorkflowFile(
   }
 }
 
+export interface WorkflowRunLogEntry {
+  readonly ts: number;
+  readonly workflowId: string;
+  readonly taskId: string;
+  readonly parentSessionId: string;
+  readonly title: string;
+  readonly role: string;
+  readonly adapterId: string;
+  readonly model: string;
+  readonly provenance?: string;
+  readonly fallbackUsed: boolean;
+  readonly status: string;
+  readonly durationMs: number;
+  readonly toolCallCount: number;
+  readonly planOnlyContinuations: number;
+  readonly error?: string | null;
+}
+
+export function appendWorkflowRunLog(
+  entry: WorkflowRunLogEntry,
+  dir = resolveGeminiWorkflowsDir()
+): void {
+  const wfId = (entry.workflowId || 'default').trim().toLowerCase();
+  if (!SAFE_WORKFLOW_ID_RE.test(wfId)) return;
+  const runsDir = path.join(dir, '.runs');
+  try {
+    fs.mkdirSync(runsDir, { recursive: true });
+    const filePath = path.join(runsDir, `${wfId}.jsonl`);
+    fs.appendFileSync(filePath, `${JSON.stringify(entry)}\n`, 'utf-8');
+  } catch {
+    // non-fatal telemetry write
+  }
+}
+
+export function listWorkflowRunLogs(
+  workflowId?: string,
+  limit = 40,
+  dir = resolveGeminiWorkflowsDir()
+): WorkflowRunLogEntry[] {
+  const runsDir = path.join(dir, '.runs');
+  if (!fs.existsSync(runsDir)) return [];
+
+  const files: string[] = [];
+  if (workflowId && SAFE_WORKFLOW_ID_RE.test(workflowId.trim())) {
+    const target = path.join(runsDir, `${workflowId.trim().toLowerCase()}.jsonl`);
+    if (fs.existsSync(target)) files.push(target);
+  } else {
+    try {
+      for (const f of fs.readdirSync(runsDir)) {
+        if (f.endsWith('.jsonl')) files.push(path.join(runsDir, f));
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  const out: WorkflowRunLogEntry[] = [];
+  for (const file of files) {
+    try {
+      const lines = fs.readFileSync(file, 'utf-8').split(/\r?\n/).filter(Boolean);
+      for (const line of lines.slice(-limit)) {
+        const parsed = JSON.parse(line) as WorkflowRunLogEntry;
+        if (parsed && typeof parsed.taskId === 'string') out.push(parsed);
+      }
+    } catch {
+      // skip malformed log
+    }
+  }
+  out.sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
+  return out.slice(0, limit);
+}
+
 export function watchWorkflowsDir(
   onChange: () => void,
   dir = resolveGeminiWorkflowsDir()

@@ -43,7 +43,7 @@ import {
 import { resolveEffectiveRecipe } from '../../../src/plugins/agent-orchestrator/benchmarks';
 import { DEFAULT_DELEGATION_PROMPTS } from '../../../src/plugins/agent-orchestrator/defaults';
 import { QuotaCooldownStore } from './cooldownStore';
-import { readWorkflowFile } from './workflowFiles';
+import { appendWorkflowRunLog, readWorkflowFile } from './workflowFiles';
 import {
   AgentAwaits,
   AgentInbox,
@@ -1326,13 +1326,29 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     const activeWorkflowId = depth === 0 ? (this.sessionWorkflows.get(params.tabSessionId) ?? 'default') : 'default';
     const activeWorkflow =
       depth === 0 && activeWorkflowId !== 'default' ? readWorkflowFile(activeWorkflowId) : null;
-    const workflowBlock = activeWorkflow
-      ? [
-          `[Active Workflow: ${activeWorkflow.name}]`,
-          ...(activeWorkflow.description ? [`Description: ${activeWorkflow.description}`] : []),
-          activeWorkflow.body.trim(),
-        ].join('\n')
-      : '';
+    const enabledAgents = (cfg.workflowHub?.agents ?? []).filter((a) => a.enabled);
+    const workersSummary =
+      depth === 0 && enabledAgents.length > 0
+        ? [
+            '[Configured Workflow Agents — delegate via delegate_task / delegate_parallel]',
+            ...enabledAgents.map((a) => {
+              const m = a.models?.[0];
+              const mLabel = m ? `${m.adapterId}/${m.model}` : 'auto';
+              const roleTag = a.linkedRole ? `role=${a.linkedRole}` : 'role=coder';
+              return `- ${a.name} (${roleTag}, model=${mLabel}): ${a.whenToUse || 'delegated work'}`;
+            }),
+          ].join('\n')
+        : '';
+    const workflowBlock = [
+      ...(activeWorkflow
+        ? [
+            `[Active Workflow: ${activeWorkflow.name}]`,
+            ...(activeWorkflow.description ? [`Description: ${activeWorkflow.description}`] : []),
+            activeWorkflow.body.trim(),
+          ]
+        : []),
+      ...(workersSummary ? [workersSummary] : []),
+    ].join('\n');
 
     if (depth === 0) {
       const profileTag = params.agentProfile?.toLowerCase() === 'coordinator' ? 'coordinator' : 'std';
@@ -2808,6 +2824,25 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     task.error = params.error;
     task.errorClass = params.errorClass;
     task.terminalReason = params.terminalReason;
+
+    appendWorkflowRunLog({
+      ts: task.endedAtMs,
+      workflowId: this.sessionWorkflows.get(task.parentSessionId) ?? 'default',
+      taskId: task.taskId,
+      parentSessionId: task.parentSessionId,
+      title: task.title,
+      role: task.role,
+      adapterId: task.adapterId,
+      model: task.model,
+      provenance: task.provenance,
+      fallbackUsed:
+        task.provenance === 'quota_fallback' || task.provenance === 'cooldown_fallback',
+      status: task.status,
+      durationMs: Math.max(0, task.endedAtMs - (task.startedAtMs ?? task.createdAtMs)),
+      toolCallCount: task.toolCallCount,
+      planOnlyContinuations: task.planOnlyContinuations,
+      error: task.error,
+    });
 
     task.slotReacquireAbort?.abort();
     task.slotReacquireAbort = null;

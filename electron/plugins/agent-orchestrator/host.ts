@@ -31,6 +31,7 @@ import {
 import {
   deleteWorkflowFile,
   listWorkflowFiles,
+  listWorkflowRunLogs,
   saveWorkflowFile,
   watchWorkflowsDir,
 } from './workflowFiles';
@@ -340,6 +341,13 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
       }
       return result;
     });
+
+    ctx.rpc.handle<
+      { workflowId?: string; limit?: number } | undefined,
+      ReturnType<typeof listWorkflowRunLogs>
+    >(ORCHESTRATOR_RPC.WORKFLOW_RUNS_LIST, (payload) =>
+      listWorkflowRunLogs(payload?.workflowId, payload?.limit ?? 40)
+    );
 
     ctx.rpc.handle<
       { tabSessionId?: string; workflowId?: string | null } | undefined,

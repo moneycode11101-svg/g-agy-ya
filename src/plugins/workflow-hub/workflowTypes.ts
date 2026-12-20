@@ -130,10 +130,12 @@ export const DEFAULT_WORKFLOW_AGENTS: readonly WorkflowAgentItem[] = [
   {
     id: 'worker',
     name: 'Worker',
-    enabled: false,
+    enabled: true,
     whenToUse:
       'Default implementation agent: features, fixes, refactors, tests and investigations. Use when the required behaviour is clear, however large or many-filed the task.',
-    models: [],
+    models: [
+      { id: 'm_worker_1', adapterId: 'agent-codex', model: 'gpt-6.3-astra', label: 'GPT-6.3-Astra' },
+    ],
     personaMd: '',
     agentMd: [
       'Default implementation agent.',

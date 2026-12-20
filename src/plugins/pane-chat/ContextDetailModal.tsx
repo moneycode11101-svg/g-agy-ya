@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
+import { getDeskKernelBridge } from '../../kernel/client';
 import type { SessionMetrics } from '../../shared/types';
-import { fmtKo } from '../../utils/formatKo';
+import { fmtKo, shortModelLabel } from '../../utils/formatKo';
+import { ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
 
 export interface ContextCategoryItem {
   readonly label: string;
@@ -19,20 +21,52 @@ export interface ContextCategory {
   readonly items: readonly ContextCategoryItem[];
 }
 
+export interface WorkflowRunLogItem {
+  readonly ts: number;
+  readonly workflowId: string;
+  readonly taskId: string;
+  readonly parentSessionId: string;
+  readonly title: string;
+  readonly role: string;
+  readonly adapterId: string;
+  readonly model: string;
+  readonly provenance?: string;
+  readonly fallbackUsed: boolean;
+  readonly status: string;
+  readonly durationMs: number;
+  readonly toolCallCount: number;
+  readonly planOnlyContinuations: number;
+  readonly error?: string | null;
+}
+
 export interface ContextDetailModalProps {
   metrics?: SessionMetrics;
   categories: readonly ContextCategory[];
   turnsCount: number;
+  workflowId?: string;
+  initialTab?: 'context' | 'runs';
   onClose: () => void;
+}
+
+function fmtDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const s = ms / 1000;
+  return s >= 60 ? `${Math.floor(s / 60)}m ${Math.round(s % 60)}s` : `${s.toFixed(1)}s`;
 }
 
 export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
   metrics,
   categories,
   turnsCount,
+  workflowId,
+  initialTab = 'context',
   onClose,
 }) => {
+  const [activeTab, setActiveTab] = useState<'context' | 'runs'>(initialTab);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [runs, setRuns] = useState<WorkflowRunLogItem[]>([]);
+  const [runsLoading, setRunsLoading] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -45,6 +79,29 @@ export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [onClose]);
+
+  useEffect(() => {
+    if (activeTab !== 'runs') return;
+    const bridge = getDeskKernelBridge();
+    if (!bridge) return;
+    let alive = true;
+    setRunsLoading(true);
+    void bridge.rpc
+      .invoke<WorkflowRunLogItem[]>(ORCHESTRATOR_RPC.WORKFLOW_RUNS_LIST, {
+        workflowId: workflowId && workflowId !== 'default' ? workflowId : undefined,
+        limit: 40,
+      })
+      .then((list) => {
+        if (alive && Array.isArray(list)) setRuns(list);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setRunsLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, workflowId]);
 
   const currentContext = metrics?.currentContext ?? 0;
   const contextWindow = metrics?.contextWindow ?? 0;
@@ -69,7 +126,11 @@ export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
       }
     }
     while (cells.length < 128) {
-      cells.push({ catId: null, color: 'color-mix(in srgb, var(--fg) 10%, transparent)', name: '여유 공간' });
+      cells.push({
+        catId: null,
+        color: 'color-mix(in srgb, var(--fg) 10%, transparent)',
+        name: '여유 공간',
+      });
     }
     return cells;
   }, [categories]);
@@ -101,11 +162,34 @@ export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
         }}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        {/* Header */}
+        {/* Header with Context | Runs Tab Switcher */}
         <div className="px-5 pt-4 pb-3 flex items-center justify-between gap-3 shrink-0">
-          <h2 id="context-detail-title" className="text-[15px] font-semibold">
-            컨텍스트
-          </h2>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              id="context-detail-title"
+              onClick={() => setActiveTab('context')}
+              className="text-[15px] cursor-pointer transition-colors"
+              style={{
+                fontWeight: activeTab === 'context' ? 600 : 500,
+                color: activeTab === 'context' ? 'var(--fg)' : 'var(--muted)',
+              }}
+            >
+              컨텍스트
+            </button>
+            <span style={{ color: 'var(--border)' }}>|</span>
+            <button
+              type="button"
+              onClick={() => setActiveTab('runs')}
+              className="text-[15px] cursor-pointer transition-colors"
+              style={{
+                fontWeight: activeTab === 'runs' ? 600 : 500,
+                color: activeTab === 'runs' ? 'var(--fg)' : 'var(--muted)',
+              }}
+            >
+              판(Run) 이력
+            </button>
+          </div>
           <div className="flex items-center gap-3 font-mono tabular-nums" style={{ color: 'var(--muted)' }}>
             <span>
               컨텍스트 사용량{' '}
@@ -148,140 +232,206 @@ export const ContextDetailModal: React.FC<ContextDetailModalProps> = ({
           </div>
         </div>
 
-        {/* Body: Left Waffle + Categories / Right Master-Detail */}
-        <div
-          className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12 border-t"
-          style={{ borderColor: 'var(--border)' }}
-        >
+        {/* Tab 1: Context Waffle Grid */}
+        {activeTab === 'context' ? (
           <div
-            className="md:col-span-5 p-4 border-b md:border-b-0 md:border-r space-y-4 overflow-y-auto"
+            className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12 border-t"
             style={{ borderColor: 'var(--border)' }}
           >
-            {/* 16x8 Waffle Grid */}
             <div
-              className="grid gap-[3px]"
-              style={{ gridTemplateColumns: 'repeat(16, minmax(0, 1fr))' }}
-              aria-label="컨텍스트 분포 그리드"
+              className="md:col-span-5 p-4 border-b md:border-b-0 md:border-r space-y-4 overflow-y-auto"
+              style={{ borderColor: 'var(--border)' }}
             >
-              {waffleCells.map((cell, i) => {
-                const dimmed = selectedId && cell.catId && cell.catId !== selectedId;
-                return (
-                  <div
-                    key={i}
-                    title={cell.name}
-                    className="aspect-square rounded-[2px] transition-opacity"
-                    style={{
-                      background: cell.color,
-                      opacity: dimmed ? 0.25 : 1,
-                    }}
-                  />
-                );
-              })}
+              <div
+                className="grid gap-[3px]"
+                style={{ gridTemplateColumns: 'repeat(16, minmax(0, 1fr))' }}
+                aria-label="컨텍스트 분포 그리드"
+              >
+                {waffleCells.map((cell, i) => {
+                  const dimmed = selectedId && cell.catId && cell.catId !== selectedId;
+                  return (
+                    <div
+                      key={i}
+                      title={cell.name}
+                      className="aspect-square rounded-[2px] transition-opacity"
+                      style={{
+                        background: cell.color,
+                        opacity: dimmed ? 0.25 : 1,
+                      }}
+                    />
+                  );
+                })}
+              </div>
+
+              <div className="space-y-1 font-mono tabular-nums">
+                {categories.map((cat) => {
+                  const active = selectedId === cat.id;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setSelectedId(active ? null : cat.id)}
+                      className="w-full flex items-center justify-between px-2 py-1.5 rounded-md cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+                      style={{
+                        background: active ? 'var(--surface-active)' : undefined,
+                      }}
+                    >
+                      <span className="flex items-center gap-2 font-sans min-w-0">
+                        <span
+                          className="w-2 h-2 rounded-[2px] shrink-0"
+                          style={{ background: cat.color }}
+                        />
+                        <span className="truncate" style={{ color: 'var(--fg)' }}>
+                          {cat.name}
+                        </span>
+                        <span className="shrink-0" style={{ color: 'var(--muted)' }}>
+                          {cat.count}개
+                        </span>
+                      </span>
+                      <span className="shrink-0 ml-2">
+                        <span style={{ color: 'var(--muted)' }} className="mr-2">
+                          {cat.pct.toFixed(1)}%
+                        </span>
+                        <span style={{ color: 'var(--fg)' }}>
+                          {cat.estTokens > 0 ? `≈${fmtKo(cat.estTokens)}` : '—'}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
-            {/* Category Rows */}
-            <div className="space-y-1 font-mono tabular-nums">
-              {categories.map((cat) => {
-                const active = selectedId === cat.id;
-                return (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => setSelectedId(active ? null : cat.id)}
-                    className="w-full flex items-center justify-between px-2 py-1.5 rounded-md cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
-                    style={{
-                      background: active ? 'var(--surface-active)' : undefined,
-                    }}
+            <div className="md:col-span-7 p-4 overflow-y-auto">
+              {!selectedCategory ? (
+                <div
+                  className="h-full min-h-[220px] flex items-center justify-center text-[12px]"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  카테고리를 선택하면 여기에 항목이 표시됩니다.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div
+                    className="flex items-center justify-between pb-2 border-b"
+                    style={{ borderColor: 'var(--border)' }}
                   >
-                    <span className="flex items-center gap-2 font-sans min-w-0">
+                    <span className="font-semibold flex items-center gap-2">
                       <span
-                        className="w-2 h-2 rounded-[2px] shrink-0"
-                        style={{ background: cat.color }}
+                        className="w-2.5 h-2.5 rounded-[2px]"
+                        style={{ background: selectedCategory.color }}
                       />
-                      <span className="truncate" style={{ color: 'var(--fg)' }}>
-                        {cat.name}
-                      </span>
-                      <span className="shrink-0" style={{ color: 'var(--muted)' }}>
-                        {cat.count}개
-                      </span>
+                      {selectedCategory.name} ({selectedCategory.count}개)
                     </span>
-                    <span className="shrink-0 ml-2">
-                      <span style={{ color: 'var(--muted)' }} className="mr-2">
-                        {cat.pct.toFixed(1)}%
-                      </span>
-                      <span style={{ color: 'var(--fg)' }}>
-                        {cat.estTokens > 0 ? `≈${fmtKo(cat.estTokens)}` : '—'}
-                      </span>
+                    <span className="font-mono" style={{ color: 'var(--muted)' }}>
+                      {selectedCategory.estTokens > 0 ? `≈${fmtKo(selectedCategory.estTokens)}` : ''}
                     </span>
-                  </button>
-                );
-              })}
+                  </div>
+
+                  {selectedCategory.items.length === 0 ? (
+                    <div className="py-6 text-center" style={{ color: 'var(--muted)' }}>
+                      표시할 세부 항목이 없습니다.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {selectedCategory.items.map((item, idx) => (
+                        <div
+                          key={`${item.label}-${idx}`}
+                          className="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-md border"
+                          style={{
+                            borderColor: 'var(--border)',
+                            background: 'var(--surface)',
+                          }}
+                        >
+                          <span className="font-mono truncate" style={{ color: 'var(--fg)' }}>
+                            {item.label}
+                          </span>
+                          {item.meta && (
+                            <span
+                              className="font-mono shrink-0 text-[11px]"
+                              style={{ color: 'var(--muted)' }}
+                            >
+                              {item.meta}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
+        ) : (
+          /* Tab 2: Run History (.runs/*.jsonl) */
+          <div
+            className="flex-1 min-h-0 overflow-y-auto border-t p-4 space-y-2.5"
+            style={{ borderColor: 'var(--border)' }}
+          >
+            <div className="flex items-center justify-between text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              <span className="font-mono">
+                ~/.gemini/config/workflows/.runs/{workflowId && workflowId !== 'default' ? `${workflowId}.jsonl` : '*.jsonl'}
+              </span>
+              <span>최근 {runs.length}건</span>
+            </div>
 
-          {/* Right Item Inspector */}
-          <div className="md:col-span-7 p-4 overflow-y-auto">
-            {!selectedCategory ? (
-              <div
-                className="h-full min-h-[220px] flex items-center justify-center text-[12px]"
-                style={{ color: 'var(--muted)' }}
-              >
-                카테고리를 선택하면 여기에 항목이 표시됩니다.
+            {runsLoading ? (
+              <div className="py-10 text-center" style={{ color: 'var(--muted)' }}>
+                이력 불러오는 중...
+              </div>
+            ) : runs.length === 0 ? (
+              <div className="py-10 text-center" style={{ color: 'var(--muted)' }}>
+                아직 기록된 워커 실행 이력이 없습니다. 리드가 워커에 작업을 위임하면 자동으로 기록됩니다.
               </div>
             ) : (
-              <div className="space-y-3">
-                <div
-                  className="flex items-center justify-between pb-2 border-b"
-                  style={{ borderColor: 'var(--border)' }}
-                >
-                  <span className="font-semibold flex items-center gap-2">
-                    <span
-                      className="w-2.5 h-2.5 rounded-[2px]"
-                      style={{ background: selectedCategory.color }}
-                    />
-                    {selectedCategory.name} ({selectedCategory.count}개)
-                  </span>
-                  <span className="font-mono" style={{ color: 'var(--muted)' }}>
-                    {selectedCategory.estTokens > 0 ? `≈${fmtKo(selectedCategory.estTokens)}` : ''}
-                  </span>
-                </div>
-
-                {selectedCategory.items.length === 0 ? (
-                  <div className="py-6 text-center" style={{ color: 'var(--muted)' }}>
-                    표시할 세부 항목이 없습니다.
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {selectedCategory.items.map((item, idx) => (
-                      <div
-                        key={`${item.label}-${idx}`}
-                        className="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-md border"
-                        style={{
-                          borderColor: 'var(--border)',
-                          background: 'var(--surface)',
-                        }}
-                      >
-                        <span className="font-mono truncate" style={{ color: 'var(--fg)' }}>
-                          {item.label}
-                        </span>
-                        {item.meta && (
-                          <span
-                            className="font-mono shrink-0 text-[11px]"
-                            style={{ color: 'var(--muted)' }}
-                          >
-                            {item.meta}
+              <div
+                className="divide-y rounded-lg border overflow-hidden"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                {runs.map((run) => {
+                  const ok = run.status === 'completed';
+                  const statusColor = ok
+                    ? 'var(--ok, #22c55e)'
+                    : run.status === 'cancelled'
+                      ? 'var(--muted)'
+                      : 'var(--danger, #ef4444)';
+                  return (
+                    <div
+                      key={`${run.taskId}-${run.ts}`}
+                      className="px-3.5 py-2.5 flex items-center justify-between gap-3"
+                      style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-medium truncate" style={{ color: 'var(--fg)' }}>
+                            {run.title || run.role}
                           </span>
-                        )}
+                          <span className="font-mono text-[11px] shrink-0" style={{ color: 'var(--muted)' }}>
+                            {shortModelLabel(run.model) || run.model}
+                            {run.fallbackUsed ? ' ↳폴백' : ''}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
+                          {run.workflowId} · {fmtDuration(run.durationMs)} · 툴 {run.toolCallCount}회
+                          {run.planOnlyContinuations > 0 ? ` · 헛바퀴 ${run.planOnlyContinuations}` : ''}
+                          {run.error ? ` · ${run.error}` : ''}
+                        </div>
                       </div>
-                    ))}
-                  </div>
-                )}
+                      <span
+                        className="text-[11px] font-semibold shrink-0"
+                        style={{ color: statusColor }}
+                      >
+                        {ok ? '완료' : run.status}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
-        </div>
+        )}
 
-        {/* Footer 1-Line Summary Strip (Mixdog exact tone) */}
+        {/* Footer 1-Line Summary Strip */}
         <div
           className="px-5 py-2.5 border-t flex flex-wrap items-center gap-x-5 gap-y-1 font-mono tabular-nums shrink-0"
           style={{

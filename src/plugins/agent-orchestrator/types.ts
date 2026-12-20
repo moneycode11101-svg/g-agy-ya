@@ -33,6 +33,7 @@ export const ORCHESTRATOR_RPC = {
   WORKFLOWS_LIST: 'agent-orchestrator:workflows.list',
   WORKFLOWS_SAVE: 'agent-orchestrator:workflows.save',
   WORKFLOWS_DELETE: 'agent-orchestrator:workflows.delete',
+  WORKFLOW_RUNS_LIST: 'agent-orchestrator:workflows.runsList',
   SESSION_WORKFLOW_SET: 'agent-orchestrator:session.setWorkflow',
 } as const;
 
