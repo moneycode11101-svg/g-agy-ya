@@ -1,5 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { GitBranch, PanelLeft, PanelRight, RotateCcw, ShieldAlert } from 'lucide-react';
+import { ScanEye, PanelLeft, PanelRight, RotateCcw, ShieldAlert } from 'lucide-react';
+import { ActivityRail } from './components/ActivityRail';
+import { ExtensionsSidebarPanel } from './plugins/extensions-hub/ExtensionsSidebarPanel';
+import { WorkflowSidebarPanel } from './plugins/workflow-hub/WorkflowSidebarPanel';
+import { useShellNavStore } from './store/shellNavStore';
 import { GlobalContextMenu } from './components/ContextMenu';
 import { SplitTree } from './components/SplitTree';
 import {
@@ -67,7 +71,7 @@ export const App: React.FC = () => {
   const toggleRightSidebar = useLayoutStore((s) => s.toggleRightSidebar);
   const setRightSidebarOpen = useLayoutStore((s) => s.setRightSidebarOpen);
   const resetLayout = useLayoutStore((s) => s.resetLayout);
-  const sidebarEntries = useSlotRegistry((s) => s.bySlot['sidebar.section']);
+  const activeRail = useShellNavStore((s) => s.activeRail);
   const paneTypesMap = useSlotRegistry((s) => s.paneTypes);
   const [lastPanelTarget, setLastPanelTarget] = useState<{ groupId: string; tabId: string } | null>(null);
   const [ssdAlert, setSsdAlert] = useState<SsdAlert | null>(null);
@@ -162,9 +166,6 @@ export const App: React.FC = () => {
   const isSafeMode = Boolean(bridge?.env.safeMode);
 
   const splitCount = Object.keys(groups).length;
-  const hasSidebarSections = (sidebarEntries?.length || 0) > 0;
-  const showSidebar = sidebarOpen && hasSidebarSections;
-
   const focusedGroup = groups[focusedGroupId] || Object.values(groups)[0];
   const focusedTab = focusedGroup?.tabs.find((t) => t.id === focusedGroup.activeTabId) || focusedGroup?.tabs[0];
   const focusedSidePanel = focusedTab ? paneTypesMap[focusedTab.paneType]?.SidePanel : undefined;
@@ -198,7 +199,7 @@ export const App: React.FC = () => {
     g.tabs.some((t) => Boolean(paneTypesMap[t.paneType]?.SidePanel))
   );
 
-  const sidebarToggleBtn = hasSidebarSections && (
+  const sidebarToggleBtn = (
     <button
       type="button"
       onClick={toggleSidebar}
@@ -214,19 +215,17 @@ export const App: React.FC = () => {
       type="button"
       onClick={toggleRightSidebar}
       aria-expanded={false}
-      aria-label="세션 맥락 열기"
-      title="세션 맥락 열기"
+      aria-label="X-Ray 열기"
+      title="X-Ray 열기"
       className="grid size-7 place-items-center rounded-lg text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
     >
       <PanelRight size={15} />
     </button>
   );
   const windowButtons = (
-    <div className="flex items-center h-full shrink-0" style={{ paddingLeft: isMac ? 78 : 6 }}>
-      <div className="flex items-center gap-0.5 app-no-drag">
-        {sidebarToggleBtn}
-        <SlotOutlet slotId="titlebar.actions" zone="left" compactError />
-      </div>
+    <div className="flex items-center gap-0.5 shrink-0 app-no-drag">
+      {sidebarToggleBtn}
+      <SlotOutlet slotId="titlebar.actions" zone="left" compactError />
     </div>
   );
   const windowActions = (
@@ -243,14 +242,14 @@ export const App: React.FC = () => {
   return (
     <div
       className="h-screen w-screen flex flex-col overflow-hidden"
-      style={{ background: 'var(--bg)', color: 'var(--fg)' }}
+      style={{ background: 'var(--rail)', color: 'var(--fg)' }}
     >
+      {isMac && <div aria-hidden="true" className="h-[38px] shrink-0 app-drag" />}
       {/* Safe Mode 복구 배너 (외부 로컬 플러그인 로드 중단 시 커널이 자동 제공) */}
       {isSafeMode && !safeModeDismissed && (
         <div
           className="h-8 shrink-0 px-3 border-b flex items-center justify-between gap-2 text-[12px]"
           style={{
-            paddingLeft: isMac ? '84px' : undefined,
             background: 'color-mix(in srgb, var(--warn) 14%, var(--card))',
             borderColor: 'color-mix(in srgb, var(--warn) 40%, var(--border))',
             color: 'var(--fg)',
@@ -292,7 +291,6 @@ export const App: React.FC = () => {
           role="alert"
           className="h-8 shrink-0 px-3 border-b flex items-center gap-2 text-[12px] whitespace-nowrap"
           style={{
-            paddingLeft: isMac && (!isSafeMode || safeModeDismissed) ? '78px' : undefined,
             background: `color-mix(in srgb, ${alertColor} 14%, var(--card))`,
             borderColor: `color-mix(in srgb, ${alertColor} 40%, var(--border))`,
           }}
@@ -314,90 +312,80 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* 바디: 빈 사이드바 슬롯 컨테이너 + Data-Agnostic 분할 트리 */}
       <div className="flex-1 min-h-0 flex">
-        {showSidebar && (
-          <aside
-            className="w-[260px] shrink-0 border-r flex flex-col select-none min-h-0"
-            style={{ background: 'var(--sidebar)', borderColor: 'var(--border)' }}
-            data-desk-slot="sidebar.section"
-          >
-            <header
-              className="h-11 app-drag shrink-0 flex items-center justify-between pr-2.5 border-b"
-              style={{ paddingLeft: isMac ? 78 : 14, borderColor: 'var(--border)' }}
-            >
-              <span className="text-[13px] font-semibold tracking-[-0.015em] text-[var(--fg)]">제제이야</span>
-              <div className="flex items-center gap-0.5 app-no-drag">
-                <SlotOutlet slotId="titlebar.actions" zone="left" compactError />
-                {sidebarToggleBtn}
-              </div>
-            </header>
-            <div className="empty:hidden px-2.5 pt-2 pb-1 shrink-0 flex flex-col gap-0.5">
-              <SlotOutlet slotId="sidebar.section" zone="top" />
-            </div>
-            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-              <SlotOutlet slotId="sidebar.section" zone="body" />
-            </div>
-            <div className="h-11 px-2.5 border-t shrink-0 flex items-center justify-between" style={{ borderColor: 'var(--border)' }}>
-              <SlotOutlet slotId="sidebar.section" zone="footer" />
-            </div>
-          </aside>
-        )}
-
-        <main className="flex-1 min-w-0 min-h-0 flex">
-          {bootPhase === 'hydrated' ? (
-            <SplitTree node={layout} top start={!showSidebar && windowButtons} end={windowActions} />
-          ) : (
-            <div className="flex-1 flex items-center justify-center text-[12px]" style={{ color: 'var(--muted)' }}>
-              워크스페이스 커널 준비 중...
-            </div>
-          )}
-        </main>
-
-        {bootPhase === 'hydrated' && rightSidebarOpen && (
-          resolvedSidePanel ? (
-            <PluginErrorBoundary
-              key={resolvedSidePanel.tab.id}
-              pluginId={resolvedSidePanel.tab.ownerPluginId}
-              slotId="pane.type"
-              compact
-            >
-              <resolvedSidePanel.SidePanel
-                groupId={resolvedSidePanel.groupId}
-                tab={resolvedSidePanel.tab}
-                top
-              />
-            </PluginErrorBoundary>
-          ) : (
+        <ActivityRail isMac={isMac} />
+        <div className="flex-1 min-w-0 min-h-0 flex rounded-tl-[12px] border-t border-l border-[var(--border)] overflow-hidden bg-[var(--bg)]">
+          {sidebarOpen && (
             <aside
-              aria-label="세션 맥락"
-              className="w-[clamp(276px,24vw,356px)] shrink-0 h-full min-h-0 flex flex-col border-l border-[var(--border)] bg-[var(--sidebar)] text-[var(--fg)] text-[13px]"
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') {
-                  e.stopPropagation();
-                  setRightSidebarOpen(false);
-                }
-              }}
+              className="w-[260px] shrink-0 border-r border-[var(--border)] bg-[var(--sidebar)] flex flex-col select-none min-h-0"
+              data-desk-slot="sidebar.section"
             >
-              <header className="h-11 app-drag flex items-center gap-1 pl-3.5 pr-2 shrink-0 border-b border-[var(--border)] bg-[var(--bg)]">
-                <GitBranch size={14} className="text-[var(--accent)] shrink-0" />
-                <h3 className="text-[13px] font-semibold tracking-[-0.01em] ml-1 mr-auto">세션 맥락</h3>
-                <button
-                  type="button"
-                  onClick={() => setRightSidebarOpen(false)}
-                  aria-label="세션 맥락 닫기"
-                  title="세션 맥락 닫기"
-                  className="app-no-drag grid size-7 place-items-center rounded-lg text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
-                >
-                  <PanelRight size={14.5} />
-                </button>
-              </header>
-              <div className="flex-1 flex items-center justify-center px-5 text-center text-[12px] text-[var(--muted)]">
-                채팅 탭을 선택하면 세션 맥락이 표시됩니다.
-              </div>
+              {activeRail === 'workflow' || activeRail === 'extensions' ? (
+                // Both hubs use their first child as the drawer header.
+                <div className="h-full min-h-0 [&>div>div:first-child]:h-11 [&>div>div:first-child]:shrink-0 [&>div>div:first-child]:px-3.5 [&>div>div:first-child]:py-0 [&>div>div:first-child]:border-b [&>div>div:first-child]:border-[var(--border)]">
+                  {activeRail === 'workflow' ? <WorkflowSidebarPanel /> : <ExtensionsSidebarPanel />}
+                </div>
+              ) : (
+                <SlotOutlet slotId="sidebar.section" zone="body" />
+              )}
             </aside>
-          )
-        )}
+          )}
+
+          <main className="flex-1 min-w-0 min-h-0 flex">
+            {bootPhase === 'hydrated' ? (
+              <SplitTree node={layout} top start={windowButtons} end={windowActions} />
+            ) : (
+              <div className="flex-1 flex items-center justify-center text-[12px]" style={{ color: 'var(--muted)' }}>
+                워크스페이스 커널 준비 중...
+              </div>
+            )}
+          </main>
+
+          {bootPhase === 'hydrated' && rightSidebarOpen && (
+            resolvedSidePanel ? (
+              <PluginErrorBoundary
+                key={resolvedSidePanel.tab.id}
+                pluginId={resolvedSidePanel.tab.ownerPluginId}
+                slotId="pane.type"
+                compact
+              >
+                <resolvedSidePanel.SidePanel
+                  groupId={resolvedSidePanel.groupId}
+                  tab={resolvedSidePanel.tab}
+                  top
+                />
+              </PluginErrorBoundary>
+            ) : (
+              <aside
+                aria-label="세션 X-Ray"
+                className="w-[clamp(276px,24vw,356px)] shrink-0 h-full min-h-0 flex flex-col border-l border-[var(--border)] bg-[var(--sidebar)] text-[var(--fg)] text-[13px]"
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setRightSidebarOpen(false);
+                  }
+                }}
+              >
+                <header className="h-11 app-drag flex items-center gap-1 pl-3.5 pr-2 shrink-0 border-b border-[var(--border)] bg-[var(--bg)]">
+                  <ScanEye size={14} className="text-[var(--accent)] shrink-0" />
+                  <h3 className="text-[13px] font-semibold tracking-[-0.01em] ml-1 mr-auto">세션 X-Ray</h3>
+                  <button
+                    type="button"
+                    onClick={() => setRightSidebarOpen(false)}
+                    aria-label="X-Ray 닫기"
+                    title="X-Ray 닫기"
+                    className="app-no-drag grid size-7 place-items-center rounded-lg text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-active)] cursor-pointer transition-colors"
+                  >
+                    <PanelRight size={14.5} />
+                  </button>
+                </header>
+                <div className="flex-1 flex items-center justify-center px-5 text-center text-[12px] text-[var(--muted)]">
+                  채팅 탭을 선택하면 세션 X-Ray가 표시됩니다.
+                </div>
+              </aside>
+            )
+          )}
+        </div>
       </div>
 
       {/* 전역 오버레이 슬롯 (SettingsModal, CommandPalette, UI X-Ray, Toast HUD) */}

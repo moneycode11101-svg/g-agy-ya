@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgyAgentProfile } from '../../../src/plugins/agent-agy/types';
+import type {
+  AgyAgentDeleteResult,
+  AgyAgentProfile,
+  AgyAgentSaveRequest,
+  AgyAgentSaveResult,
+} from '../../../src/plugins/agent-agy/types';
 
 export const SAFE_AGENT_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/i;
 
@@ -144,6 +149,7 @@ export function parseAgentProfileMarkdown(
 
   const trimmedBody = body.trim();
   const bodyPreview = trimmedBody ? trimmedBody.slice(0, 2400) : undefined;
+  const fullBody = trimmedBody ? trimmedBody.slice(0, 32_000) : undefined;
 
   return {
     id,
@@ -155,6 +161,7 @@ export function parseAgentProfileMarkdown(
     ...(tools.length > 0 ? { tools } : {}),
     ...(sourcePath ? { sourcePath } : {}),
     ...(bodyPreview ? { bodyPreview } : {}),
+    ...(fullBody ? { body: fullBody } : {}),
   };
 }
 
@@ -203,6 +210,83 @@ export function listAgyAgentProfiles(opts?: { agentsDir?: string }): AgyAgentPro
   });
 
   return [DEFAULT_AGY_AGENT_PROFILE, ...discovered];
+}
+
+function yamlSingleLine(value: string): string {
+  const clean = value.replace(/[\r\n]+/g, ' ').trim();
+  return JSON.stringify(clean);
+}
+
+export function saveAgyAgentProfile(
+  req: AgyAgentSaveRequest,
+  opts?: { agentsDir?: string }
+): AgyAgentSaveResult {
+  const rawId = typeof req?.id === 'string' ? req.id.trim() : '';
+  if (!rawId || rawId.toLowerCase() === 'default' || !SAFE_AGENT_NAME_RE.test(rawId)) {
+    return {
+      ok: false,
+      error: '에이전트 ID는 영문·숫자로 시작하고 영문·숫자·-·_만 사용할 수 있습니다 (default 제외).',
+    };
+  }
+  const dir = opts?.agentsDir ?? resolveGeminiAgentsDir();
+  const targetPath = path.join(dir, `${rawId}.md`);
+  const description = typeof req.description === 'string' ? req.description.trim() : '';
+  const body = typeof req.body === 'string' ? req.body.trim() : '';
+  const policy =
+    typeof req.commandExecutionPolicy === 'string' && req.commandExecutionPolicy.trim()
+      ? req.commandExecutionPolicy.trim()
+      : undefined;
+  const tools = Array.isArray(req.tools)
+    ? req.tools.map((t) => String(t).trim()).filter((t) => SAFE_AGENT_NAME_RE.test(t))
+    : [];
+
+  const fmLines: string[] = ['---', `name: ${rawId}`];
+  if (description) fmLines.push(`description: ${yamlSingleLine(description)}`);
+  if (req.excludeDefaultComponents !== undefined) {
+    fmLines.push(`excludeDefaultComponents: ${req.excludeDefaultComponents ? 'true' : 'false'}`);
+  }
+  fmLines.push('mainAgent: true');
+  if (policy) fmLines.push(`commandExecutionPolicy: ${yamlSingleLine(policy)}`);
+  if (tools.length > 0) {
+    fmLines.push('tools:');
+    for (const tool of tools) {
+      fmLines.push(`  - ${tool}`);
+    }
+  }
+  fmLines.push('---', '');
+  const content = fmLines.join('\n') + (body ? `${body}\n` : '');
+
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(targetPath, content, 'utf8');
+    const parsed = parseAgentProfileMarkdown(content, rawId, targetPath);
+    if (!parsed) {
+      return { ok: false, error: '저장한 에이전트 프로필을 파싱하지 못했습니다.' };
+    }
+    return { ok: true, profile: parsed };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export function deleteAgyAgentProfile(
+  rawId: string,
+  opts?: { agentsDir?: string }
+): AgyAgentDeleteResult {
+  const id = typeof rawId === 'string' ? rawId.trim() : '';
+  if (!id || id.toLowerCase() === 'default' || !SAFE_AGENT_NAME_RE.test(id)) {
+    return { ok: false, error: '삭제할 수 없는 에이전트 ID입니다.' };
+  }
+  const dir = opts?.agentsDir ?? resolveGeminiAgentsDir();
+  const targetPath = path.join(dir, `${id}.md`);
+  try {
+    if (fs.existsSync(targetPath)) {
+      fs.unlinkSync(targetPath);
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export function buildAgyDaemonKey(sandbox: boolean, agentProfile?: string | null): string {

@@ -74,6 +74,27 @@ export interface AgyAgentProfile {
   readonly tools?: readonly string[];
   readonly sourcePath?: string;
   readonly bodyPreview?: string;
+  readonly body?: string;
+}
+
+export interface AgyAgentSaveRequest {
+  readonly id: string;
+  readonly description: string;
+  readonly body: string;
+  readonly commandExecutionPolicy?: string;
+  readonly excludeDefaultComponents?: boolean;
+  readonly tools?: readonly string[];
+}
+
+export interface AgyAgentSaveResult {
+  readonly ok: boolean;
+  readonly profile?: AgyAgentProfile;
+  readonly error?: string;
+}
+
+export interface AgyAgentDeleteResult {
+  readonly ok: boolean;
+  readonly error?: string;
 }
 
 export interface AgyGenerationPrompt {
@@ -105,6 +126,8 @@ export const AGY_RPC = {
   ASSETS_TOGGLE: 'agent-agy:assets.toggle',
   AGENTS_LIST: 'agent-agy:agents.list',
   AGENTS_SET_DEFAULT: 'agent-agy:agents.setDefault',
+  AGENTS_SAVE: 'agent-agy:agents.save',
+  AGENTS_DELETE: 'agent-agy:agents.delete',
 } as const;
 
 export const AGY_BUS = {

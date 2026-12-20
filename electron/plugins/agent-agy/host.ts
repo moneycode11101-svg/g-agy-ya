@@ -18,7 +18,12 @@ import {
   type OrchestratorHostService,
 } from '../../../src/plugins/agent-orchestrator/types';
 import { readGenerationPrompt } from './generationPrompt';
-import { listAgyAgentProfiles, normalizeAgentProfileId } from './agentProfiles';
+import {
+  deleteAgyAgentProfile,
+  listAgyAgentProfiles,
+  normalizeAgentProfileId,
+  saveAgyAgentProfile,
+} from './agentProfiles';
 import { AgyPluginBridge } from './bridge';
 import { ensureBundledAgyPluginsInstalled } from './bundledPlugins';
 import { AgyQuotaService } from './quota';
@@ -309,6 +314,30 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
         return { ok: valid, defaultAgentProfile: next };
       }
     );
+    ctx.rpc.handle<
+      import('../../../src/plugins/agent-agy/types').AgyAgentSaveRequest,
+      import('../../../src/plugins/agent-agy/types').AgyAgentSaveResult
+    >(AGY_RPC.AGENTS_SAVE, (payload) => {
+      const res = saveAgyAgentProfile(payload);
+      if (res.ok) {
+        ctx.bus.publish('agent-agy:profiles.updated', { id: res.profile?.id });
+      }
+      return res;
+    });
+    ctx.rpc.handle<
+      { id: string },
+      import('../../../src/plugins/agent-agy/types').AgyAgentDeleteResult
+    >(AGY_RPC.AGENTS_DELETE, async (payload) => {
+      const res = deleteAgyAgentProfile(payload?.id || '');
+      if (res.ok) {
+        const currentDefault = ctx.config.get().defaultAgentProfile;
+        if (currentDefault === payload?.id) {
+          await ctx.config.set({ defaultAgentProfile: 'default' });
+        }
+        ctx.bus.publish('agent-agy:profiles.updated', { deleted: payload?.id });
+      }
+      return res;
+    });
 
     // Non-blocking initial quota refresh + ACP daemon warmup
     void quota.fetchLiveQuota(false);

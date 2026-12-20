@@ -32,6 +32,7 @@ import {
   type ClientAgentAdapterDescriptor,
 } from '../../shared/agentProtocol';
 import type { AgentEvent, OrchestrationMode, SessionSummary } from '../../shared/types';
+import { useShellNavStore } from '../../store/shellNavStore';
 import { fmtAgo, shortModelLabel } from '../../utils/formatKo';
 import { AGY_BUS } from '../agent-agy/types';
 import type { ChatTabState } from '../pane-chat/chatStore';
@@ -61,7 +62,7 @@ import {
 } from './types';
 
 import {
-  CheckCircleIcon, DashedSpinnerIcon, FilterLinesIcon,
+  CheckCircleIcon, ComposeIcon, DashedSpinnerIcon, FilterLinesIcon,
   ShieldAlertIcon, SwarmIcon, WorkspacePlusIcon,
 } from './SidebarIcons';
 import {
@@ -91,9 +92,9 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   const [history, setHistory] = useState<Record<string, SessionSummary[]>>({});
   const recentSessions = useMemo(() => Object.values(history).flat()
     .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, sessionLimit), [history, sessionLimit]);
-  const view = cfg.viewMode === 'orchestration' ? 'orchestration'
-    : cfg.viewMode === 'recent' || cfg.showWorkspaceDock === false ? 'recent' : 'folders';
-  const orchestration = view === 'orchestration';
+  const activeRail = useShellNavStore((s) => s.activeRail);
+  const isRunsMode = activeRail === 'runs';
+  const view = cfg.viewMode === 'recent' || cfg.showWorkspaceDock === false ? 'recent' : 'folders';
   const leadOnly = cfg.leadOnly ?? false;
   const autoExpandAttention = cfg.autoExpandAttention ?? true;
   const snapshot = useActivity<ReturnType<OrchestratorActivityService['getSnapshot']>>(
@@ -141,7 +142,10 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
   const [filterMode, setFilterMode] = useState<SessionFilterMode>('all');
   const [workingCollapsed, setWorkingCollapsed] = useState(false);
   const [settledCollapsed, setSettledCollapsed] = useState(true);
-  const [filterQuery, setFilterQuery] = useState('');
+  const [chatQuery, setChatQuery] = useState('');
+  const [runsQuery, setRunsQuery] = useState('');
+  const filterQuery = isRunsMode ? runsQuery : chatQuery;
+  const setFilterQuery = isRunsMode ? setRunsQuery : setChatQuery;
   const [collapsedKeys, setCollapsedKeys] = useState<Record<string, boolean>>({});
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
@@ -544,11 +548,87 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-      <div className="shrink-0 px-2.5 pt-2 pb-1 relative z-10">
+      <header className="h-11 px-3.5 border-b border-[var(--border)] flex items-center justify-between shrink-0 app-drag relative z-10">
+        <h2 className="text-[14px] font-semibold tracking-[-0.015em]">{isRunsMode ? '협업' : '대화'}</h2>
+        <div className="flex items-center gap-0.5 app-no-drag">
+          {isRunsMode ? (
+            <button type="button" className={iconButton} onClick={openBoard}
+              title="협업 보드 열기 (⌘⇧O)" aria-label="협업 보드 열기">
+              <SwarmIcon size={16} />
+            </button>
+          ) : (
+            <>
+              <button type="button" className={iconButton} onClick={() => ctx.workspace.openTab('chat')}
+                title="새 채팅" aria-label="새 채팅">
+                <ComposeIcon size={15} />
+              </button>
+              <div ref={projectMenuWrapRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setProjectMenuOpen((v) => !v)}
+                  aria-expanded={projectMenuOpen}
+                  className={iconButton}
+                  title="새 프로젝트 (⌘⇧N)"
+                  aria-label="새 프로젝트"
+                >
+                  <WorkspacePlusIcon size={15} />
+                </button>
+
+                {projectMenuOpen && (
+                  <div
+                    className="absolute right-0 top-full mt-1 z-[110] min-w-[184px] max-h-[60vh] overflow-y-auto rounded-xl border p-1 text-[12.5px] select-none"
+                    style={{
+                      background: 'var(--card)',
+                      borderColor: 'var(--border-strong)',
+                      boxShadow: 'var(--shadow-popover)',
+                      color: 'var(--fg)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => openProjectModal({ mode: 'create' })}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--surface)]"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <FolderPlus size={13} style={{ color: 'var(--fg-soft)' }} className="shrink-0" />
+                        <span className="truncate font-medium">새 프로젝트</span>
+                      </span>
+                      <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--muted)' }}>
+                        ⌘⇧N
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleQuickAddExistingFolder()}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--surface)]"
+                    >
+                      <FolderOpen size={13} style={{ color: 'var(--muted)' }} className="shrink-0" />
+                      <span className="truncate">기존 폴더 열기...</span>
+                    </button>
+                    <button type="button" onClick={() => { setProjectMenuOpen(false); void refreshAll(); }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--surface)]">
+                      <RefreshCw size={13} className="text-[var(--muted)]" />목록 새로고침
+                    </button>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+          <button type="button" className={iconButton} aria-label="새로고침" title="새로고침"
+            onClick={() => {
+              void refreshAll();
+              if (isRunsMode) void ctx.services.get<OrchestratorActivityService>('orchestrator:activity')?.refresh();
+            }}>
+            <RefreshCw size={14} className={loadingSessions ? 'animate-spin' : undefined} />
+          </button>
+        </div>
+      </header>
+      <div className="shrink-0 px-2.5 pt-2 pb-1">
         <div className="flex items-center gap-1 text-[var(--fg-soft)]">
           <div className="flex flex-1 min-w-0 h-[30px] items-center gap-1.5 px-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)] focus-within:border-[var(--border-strong)] transition-colors text-[var(--muted)]" style={{ boxShadow: 'var(--shadow-sm)' }}>
             <Search size={12.5} className="shrink-0" />
-            <input ref={filterInputRef} value={filterQuery} placeholder="대화 검색" aria-label="프로젝트·대화 검색"
+            <input ref={filterInputRef} value={filterQuery} placeholder={isRunsMode ? '대화·작업 검색' : '대화 검색'}
+              aria-label={isRunsMode ? '대화·작업 검색' : '프로젝트·대화 검색'}
               className="min-w-0 flex-1 bg-transparent outline-none text-[12px] text-[var(--fg)] placeholder:text-[var(--placeholder)]"
               onChange={event => setFilterQuery(event.target.value)}
               onKeyDown={event => {
@@ -565,7 +645,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                 }}><X size={11} /></button>
             )}
           </div>
-          {view === 'recent' && (
+          {!isRunsMode && view === 'recent' && (
             <button type="button" className={`${iconButton} relative`} aria-label={`대화 필터 · ${filterLabels[filterMode]}`}
               title={`세션 필터: ${filterLabels[filterMode]} → ${filterLabels[filterCycle[filterMode]]}`}
               onClick={() => setFilterMode(filterCycle[filterMode])}>
@@ -573,80 +653,19 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
               {filterMode !== 'all' && <span className="absolute -bottom-1 text-[8px] leading-none">{filterLabels[filterMode]}</span>}
             </button>
           )}
-          <div ref={projectMenuWrapRef} className="relative">
-            <button
-              type="button"
-              onClick={() => setProjectMenuOpen((v) => !v)}
-              aria-expanded={projectMenuOpen}
-              className={iconButton}
-              title="새 프로젝트 (⌘⇧N)"
-              aria-label="새 프로젝트"
-            >
-              <WorkspacePlusIcon size={15} />
-            </button>
-
-            {projectMenuOpen && (
-              <div
-                className="absolute right-0 top-full mt-1 z-[110] min-w-[184px] max-h-[60vh] overflow-y-auto rounded-xl border p-1 text-[12.5px] select-none"
-                style={{
-                  background: 'var(--card)',
-                  borderColor: 'var(--border-strong)',
-                  boxShadow: 'var(--shadow-popover)',
-                  color: 'var(--fg)',
-                }}
-              >
-                <button
-                  type="button"
-                  onClick={() => openProjectModal({ mode: 'create' })}
-                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--surface)]"
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <FolderPlus size={13} style={{ color: 'var(--fg-soft)' }} className="shrink-0" />
-                    <span className="truncate font-medium">새 프로젝트</span>
-                  </span>
-                  <span className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--muted)' }}>
-                    ⌘⇧N
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleQuickAddExistingFolder()}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer transition-colors hover:bg-[var(--surface)]"
-                >
-                  <FolderOpen size={13} style={{ color: 'var(--muted)' }} className="shrink-0" />
-                  <span className="truncate">기존 폴더 열기...</span>
-                </button>
-                <button type="button" onClick={() => { setProjectMenuOpen(false); void refreshAll(); }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--surface)]">
-                  <RefreshCw size={13} className="text-[var(--muted)]" />목록 새로고침
-                </button>
-              </div>
-            )}
+        </div>
+        {!isRunsMode && cfg.showWorkspaceDock !== false && (
+          <div role="group" aria-label="대화 보기" className="mt-2 flex gap-0.5 rounded-full bg-[var(--surface-active)] p-0.5">
+            {(['folders', 'recent'] as const).map(viewMode => (
+              <button key={viewMode} type="button" aria-pressed={view === viewMode}
+                onClick={() => void ctx.config.set({ viewMode })}
+                className="flex-1 h-6 rounded-full text-[11.5px] font-medium cursor-pointer transition-colors text-[var(--muted)] hover:text-[var(--fg)] aria-pressed:text-[var(--fg)] aria-pressed:bg-[var(--card)] aria-pressed:shadow-sm">
+                {viewMode === 'folders' ? '프로젝트' : '최근'}
+              </button>
+            ))}
           </div>
-        </div>
-        <div className="mt-2.5 flex h-6 items-center text-[11.5px] text-[var(--muted)]">
-          <button type="button" title="목록 보기 변경" aria-label="목록 보기 변경" className="flex items-center gap-1 rounded-md px-1.5 h-6 font-semibold hover:bg-[var(--surface-active)] hover:text-[var(--fg)] transition-colors cursor-pointer"
-            onClick={e => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              ctx.ui.showContextMenu(rect.left, rect.bottom, [
-                ...(['folders', 'recent', 'orchestration'] as const)
-                  .filter(v => v !== 'folders' || cfg.showWorkspaceDock !== false)
-                  .map(viewMode => ({
-                    type: 'item' as const, label: (viewMode === 'folders' ? '프로젝트' : viewMode === 'recent' ? '최근 대화' : '협업') + (viewMode === view ? '  ✓' : ''),
-                    onSelect: () => void ctx.config.set({ viewMode }),
-                  })),
-              ]);
-            }}>
-            {view === 'folders' ? '프로젝트' : view === 'recent' ? '최근 대화' : '협업'}
-            <ChevronDown size={12} />
-          </button>
-          {(counts.runningCount + counts.attentionCount > 0) && <button type="button" onClick={openBoard}
-            className="ml-auto flex items-center gap-1.5 cursor-pointer text-[11px]">
-            {counts.attentionCount > 0 && <span className="text-[var(--sig-amber)]">승인 {counts.attentionCount}</span>}
-            {counts.runningCount > 0 && <span>진행 {counts.runningCount}</span>}
-          </button>}
-        </div>
-        {orchestration && (
+        )}
+        {isRunsMode && (
           <>
             <OrchestrationSidebarControls ctx={ctx} mcpListening={snapshot?.mcpListening} />
             <div className="mt-1.5 flex items-center gap-1 text-[11px] text-[var(--muted)]">
@@ -661,29 +680,25 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
               </button>
               <button
                 type="button"
+                title="승인 대기 펼치기"
                 aria-pressed={autoExpandAttention}
                 onMouseDown={(e) => e.preventDefault()}
                 className="rounded px-1.5 py-1 cursor-pointer hover:bg-[var(--surface-active)] aria-pressed:bg-[var(--surface-active)] aria-pressed:text-[var(--fg)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40"
                 onClick={() => void ctx.config.set({ autoExpandAttention: !autoExpandAttention })}
               >
-                승인 대기 펼치기
+                승인 대기
               </button>
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={openBoard}
-                title="협업 보드 열기 (⌘⇧O)"
-                aria-label="협업 보드 열기"
-                className="ml-auto rounded-md p-1.5 cursor-pointer hover:bg-[var(--surface-active)] hover:text-[var(--fg)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40"
-              >
-                <SwarmIcon size={14} style={{ color: '#8b5cf6' }} />
-              </button>
+              {(counts.runningCount + counts.attentionCount > 0) && <button type="button" onClick={openBoard}
+                className="ml-auto flex items-center gap-1.5 cursor-pointer text-[11px]">
+                {counts.attentionCount > 0 && <span className="text-[var(--sig-amber)]">승인 {counts.attentionCount}</span>}
+                {counts.runningCount > 0 && <span>진행 {counts.runningCount}</span>}
+              </button>}
             </div>
           </>
         )}
       </div>
 
-      {orchestration ? (
+      {isRunsMode ? (
         <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 py-1.5">
           <HierarchyTree
             ctx={ctx}

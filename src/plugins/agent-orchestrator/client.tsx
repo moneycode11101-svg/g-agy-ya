@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   Cpu,
+  Layers,
   Lock,
   Network,
   RefreshCw,
@@ -17,6 +18,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
+import { useShellNavStore } from '../../store/shellNavStore';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import { create } from 'zustand';
 import {
@@ -1586,7 +1588,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const nextMoonshot =
         typeof patch.moonshotBoost === 'boolean' ? patch.moonshotBoost : undefined;
 
-      void ctx.config.set(patch);
+      const saved = ctx.config.set(patch);
 
       if (nextMode !== undefined || typeof nextMoonshot === 'boolean') {
         syncTabsWithGlobalMode({
@@ -1597,6 +1599,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
           forceAll: false,
         });
       }
+      return saved;
     };
 
     const handleApplyModeToAllChats = () => {
@@ -2260,97 +2263,8 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       );
     };
 
-    // 4. 사이드바 상단 협업 메뉴
-    const SidebarOrchestratorEntryButton: React.FC = () => {
-      const groups = useLayoutStore((s) => s.groups);
-      const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
-      const snapshot = useOrchestratorUiStore((s) => s.snapshot);
-      const cfg = ctx.config.useConfig();
-
-      const { focusedTab, mode, moonshotBoost: rawMoonshotBoost } = resolveFocusedChatOrchestration(
-        groups,
-        focusedGroupId,
-        cfg
-      );
-      const isFocused = focusedTab?.paneType === 'orchestrator';
-      const isEnabled = cfg.enabled !== false && (snapshot ? snapshot.enabled : true);
-      const sidebarModeText = !isEnabled ? '꺼짐' : ORCHESTRATION_MODE_META[mode].label;
-      const moonshotBoost = rawMoonshotBoost && isEnabled;
-      const active = snapshot?.activeTaskCount ?? 0;
-      const queued = snapshot?.queuedTaskCount ?? 0;
-      const cooldownCount = snapshot?.cooldowns.length ?? 0;
-      const brakeOpen = snapshot != null && snapshot.brakeState !== 'closed';
-      const busy = active > 0 || queued > 0;
-
-      return (
-        <button
-          type="button"
-          data-orchestrator-sidebar-entry="true"
-          onClick={() => openOrchestratorPane({ splitIfMissing: false })}
-          className="desk-nav-row justify-between"
-          style={{
-            background: isFocused ? 'var(--surface-active)' : undefined,
-            color: isFocused ? 'var(--fg)' : 'var(--fg-soft)',
-            fontWeight: isFocused ? 600 : 500,
-          }}
-          title="멀티모델 협업 단독 페이지 열기 (⌘⇧O)"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Network
-              size={15}
-              style={{
-                color: brakeOpen
-                  ? 'var(--sig-red)'
-                  : cooldownCount > 0
-                    ? 'var(--sig-amber)'
-                    : busy
-                      ? 'var(--accent)'
-                      : 'var(--fg-soft)',
-              }}
-              className="shrink-0"
-            />
-            <div className="truncate">멀티모델 협업</div>
-          </div>
-          <span className="flex items-center gap-1 shrink-0">
-            {brakeOpen ? (
-              <span className="text-[10.5px] font-semibold" style={{ color: 'var(--sig-red)' }}>
-                브레이크
-              </span>
-            ) : cooldownCount > 0 ? (
-              <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--sig-amber)' }}>
-                쿨다운 {cooldownCount}
-              </span>
-            ) : busy ? (
-              <>
-                <span
-                  className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
-                  style={{ background: 'var(--accent)' }}
-                />
-                <span className="num text-[10.5px] font-semibold" style={{ color: 'var(--accent)' }}>
-                  워커 {active + queued}
-                </span>
-              </>
-            ) : (
-              <>
-                <span
-                  className="w-1.5 h-1.5 rounded-full shrink-0"
-                  style={{
-                    background: isEnabled && mode !== 'solo' && snapshot?.mcpListening
-                      ? 'var(--sig-green)'
-                      : 'var(--muted)',
-                    opacity: isEnabled ? 0.9 : 0.45,
-                  }}
-                />
-                <span className="text-[10.5px] font-medium whitespace-nowrap" style={{ color: 'var(--muted)' }}>
-                  {sidebarModeText}
-                </span>
-                {moonshotBoost && <Sparkles size={10} style={{ color: 'var(--sig-amber)' }} className="shrink-0" />}
-              </>
-            )}
-          </span>
-        </button>
-      );
-    };
+    // ActivityRail owns workflow navigation; retain the existing slot contract.
+    const SidebarOrchestratorEntryButton: React.FC = () => null;
 
     // 5. 설정 섹션 (`settings.section` — 핵심 3설정 + CLI 연결 확인 + 우승 레시피 + 14-Way 벤치 + 접이식 고급 설정)
     const OrchestratorSettingsSection: React.FC = () => {
@@ -2392,6 +2306,47 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
         />
       );
     };
+
+    const WorkflowDetailPane = React.lazy(async () => {
+      const { WorkflowDetailPane: Detail, WorkflowConfigContext } = await import('../workflow-hub/WorkflowDetailPane');
+      return {
+        default: (props: PaneComponentProps) => (
+          <WorkflowConfigContext.Provider value={handlePatchConfig}>
+            <Detail {...props} />
+          </WorkflowConfigContext.Provider>
+        ),
+      };
+    });
+
+    ctx.panes.registerType({
+      type: 'workflow',
+      label: '워크플로우',
+      icon: Layers,
+      shortcut: '⌘⇧L',
+      showInLauncher: true,
+      showInOmnibox: true,
+      createDefaultState: () => ({ title: '워크플로우', state: {} }),
+      Component: WorkflowDetailPane,
+    });
+
+    ctx.commands.register({
+      id: 'workflow:open',
+      title: '워크플로우 열기',
+      shortcut: 'Mod+Shift+L',
+      run: () => {
+        useShellNavStore.getState().setActiveRail('workflow');
+        const layout = useLayoutStore.getState();
+        layout.setSidebarOpen(true);
+        for (const [groupId, group] of Object.entries(layout.groups)) {
+          const existing = group.tabs.find(tab => tab.paneType === 'workflow');
+          if (existing) {
+            layout.setActiveTab(groupId, existing.id);
+            return;
+          }
+        }
+        layout.openTab('workflow');
+      },
+    });
 
     ctx.panes.registerType({
       type: 'orchestrator',

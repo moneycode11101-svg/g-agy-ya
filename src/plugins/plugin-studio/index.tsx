@@ -1,5 +1,5 @@
-import React, { useEffect } from 'react';
-import { Blocks, ScanEye, X } from 'lucide-react';
+import React from 'react';
+import { Blocks, X } from 'lucide-react';
 import {
   useIntrospectionStore,
   useLayoutStore,
@@ -8,150 +8,13 @@ import {
   type DeskClientContext,
 } from '../../kernel/client';
 import { PLUGIN_STUDIO_MANIFEST } from './manifest';
-import { usePluginStudioUiStore } from './studioState';
+import { useShellNavStore } from '../../store/shellNavStore';
 
-const PluginStudioPane = React.lazy(() => import('./PluginStudioPane').then(module => ({ default: module.PluginStudioPane })));
-const XrayOverlay = React.lazy(() => import('./XrayOverlay').then(module => ({ default: module.XrayOverlay })));
-
-const SidebarStudioEntryButton: React.FC = () => {
-  const studioOpen = usePluginStudioUiStore((s) => s.studioOpen);
-  const toggleStudio = usePluginStudioUiStore((s) => s.toggleStudio);
-  const snapshot = useIntrospectionStore((s) => s.snapshot);
-  const groups = useLayoutStore((s) => s.groups);
-  const focusedGroupId = useLayoutStore((s) => s.focusedGroupId);
-
-  const focusedGroup = groups[focusedGroupId];
-  const activeTab = focusedGroup?.tabs.find((t) => t.id === focusedGroup.activeTabId);
-  const isStudioFocused = studioOpen || activeTab?.paneType === 'plugin-studio';
-
-  const errorCount = snapshot
-    ? Object.values(snapshot.plugins).filter(
-        (p) => p.lifecycleState === 'error' || p.lifecycleState === 'quarantined'
-      ).length
-    : 0;
-  const localCount = snapshot
-    ? Object.values(snapshot.plugins).filter((p) => p.origin === 'local-dev').length
-    : 0;
-
-
-  return (
-    <button
-      type="button"
-      onClick={() => toggleStudio()}
-      className="desk-nav-row"
-      style={{
-        background: isStudioFocused ? 'var(--surface-active)' : undefined,
-        color: isStudioFocused ? 'var(--fg)' : undefined,
-      }}
-      title={`라이브 플러그인 스튜디오 열기 (⌘⇧P) · 로컬 ${localCount}개 · 오류 ${errorCount}개`}
-      aria-label="플러그인 스튜디오"
-    >
-      <Blocks size={15} />플러그인
-      {errorCount > 0 && <span className="ml-auto text-[11px] text-[var(--sig-red)]">오류 {errorCount}</span>}
-    </button>
-  );
-};
-
-const TitlebarVisualControls: React.FC = () => {
-  const xrayActive = useIntrospectionStore((s) => s.xrayActive);
-  const toggleXray = useIntrospectionStore((s) => s.toggleXray);
-  const snapshot = useIntrospectionStore((s) => s.snapshot);
-  const studioOpen = usePluginStudioUiStore((s) => s.studioOpen);
-  const toggleStudio = usePluginStudioUiStore((s) => s.toggleStudio);
-  const setStudioOpen = usePluginStudioUiStore((s) => s.setStudioOpen);
-
-  if (!studioOpen && !xrayActive) return null;
-
-  const hasError = snapshot
-    ? Object.values(snapshot.plugins).some(
-        (p) => p.lifecycleState === 'error' || p.lifecycleState === 'quarantined'
-      )
-    : false;
-
-  return (
-    <div className="flex items-center gap-0.5 pl-1 ml-0.5 border-l border-[var(--border)] app-no-drag">
-      <button
-        type="button"
-        onClick={() => {
-          if (!xrayActive && studioOpen) setStudioOpen(false);
-          toggleXray();
-        }}
-        className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag"
-        style={{
-          color: xrayActive ? 'var(--accent)' : 'var(--muted)',
-          background: xrayActive ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : undefined,
-        }}
-        title="UI X-Ray 투시 오버레이 토글 (⌘⇧X)"
-      >
-        <ScanEye size={14.5} />
-      </button>
-      <button
-        type="button"
-        onClick={() => {
-          if (!studioOpen && xrayActive) toggleXray();
-          toggleStudio();
-        }}
-        className="relative h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-[var(--surface-active)] cursor-pointer transition-colors app-no-drag"
-        style={{
-          color: studioOpen ? 'var(--accent)' : 'var(--muted)',
-          background: studioOpen ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : undefined,
-        }}
-        title="플러그인 스튜디오 열기 (⌘⇧P)"
-      >
-        <Blocks size={14.5} />
-        {hasError && (
-          <span
-            className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"
-            style={{ background: 'var(--danger)' }}
-          />
-        )}
-      </button>
-    </div>
-  );
-};
-
-const FullWindowStudioOverlay: React.FC = () => {
-  const studioOpen = usePluginStudioUiStore((s) => s.studioOpen);
-  const setStudioOpen = usePluginStudioUiStore((s) => s.setStudioOpen);
-  const selectedNodeId = usePluginStudioUiStore((s) => s.selectedNodeId);
-  const xrayActive = useIntrospectionStore((s) => s.xrayActive);
-
-  useEffect(() => {
-    if (!studioOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !selectedNodeId) {
-        setStudioOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [studioOpen, selectedNodeId, setStudioOpen]);
-
-  // Hide full-window studio while X-Ray is active so the user can inspect their actual workspace panes
-  if (!studioOpen || xrayActive) return null;
-
-  return (
-    <div
-      className="fixed inset-x-0 top-11 bottom-0 z-[82] flex flex-col"
-      style={{ background: 'var(--bg)' }}
-    >
-      <PluginStudioPane
-        groupId="__studio_overlay__"
-        tab={{
-          id: '__studio_overlay_tab__',
-          paneType: 'plugin-studio',
-          ownerPluginId: 'plugin-studio',
-          title: '플러그인 스튜디오',
-          state: {},
-        }}
-        active
-        updateState={() => {}}
-        updateTabMeta={() => {}}
-        onCloseOverlay={() => setStudioOpen(false)}
-      />
-    </div>
-  );
-};
+const ExtensionsDetailPane = React.lazy(() =>
+  import('../extensions-hub/ExtensionsDetailPane').then(({ ExtensionsDetailPane }) => ({
+    default: ExtensionsDetailPane,
+  }))
+);
 
 const StudioToastHud: React.FC = () => {
   const toasts = useIntrospectionStore((s) => s.toasts);
@@ -196,72 +59,33 @@ const StudioToastHud: React.FC = () => {
 
 const pluginStudioClient: ClientPluginModule = {
   activate(ctx: DeskClientContext) {
-    // 1. Register `plugin-studio` split pane type (Live 3-tier Architecture Board)
-    ctx.panes.registerType({
-      type: 'plugin-studio',
-      label: '플러그인 스튜디오',
-      description: '실시간 3단 아키텍처 보드 · 플러그인 ON/OFF · 이벤트 펄스',
+    const pane = {
+      label: '익스텐션',
+      description: '내장 기능, 로컬 플러그인 및 MCP 커넥터 관리',
       icon: Blocks,
       accentColor: '#6366f1',
+      keepAlive: 'never' as const,
+      order: 50,
+      createDefaultState: () => ({ title: '익스텐션', state: {} }),
+      Component: ExtensionsDetailPane,
+    };
+    ctx.panes.registerType({
+      ...pane,
+      type: 'extensions',
       shortcut: '⌘⇧P',
-      keepAlive: 'never',
       showInLauncher: true,
       showInOmnibox: true,
-      order: 50,
-      createDefaultState: () => ({
-        title: '플러그인 스튜디오',
-        state: {},
-      }),
-      matchOmnibox: (q: string) => {
-        const lower = q.trim().toLowerCase();
-        if (
-          lower === 'studio' ||
-          lower === 'plugin' ||
-          lower === 'plugins' ||
-          lower === '스튜디오' ||
-          lower === '플러그인' ||
-          lower === 'xray'
-        ) {
-          return { score: 95, label: '플러그인 스튜디오 열기', init: {} };
-        }
-        return null;
-      },
-      Component: PluginStudioPane,
+      matchOmnibox: (query) =>
+        /^(extensions?|plugins?|studio|익스텐션|플러그인)$/i.test(query.trim())
+          ? { score: 95, label: '익스텐션 열기', init: {} }
+          : null,
     });
-
-    // 2. Register Sidebar navigation entry button ("플러그인 스튜디오")
-    ctx.slots.register('sidebar.section', {
-      id: 'plugin-studio-nav',
-      zone: 'top',
-      order: 10,
-      Component: SidebarStudioEntryButton,
-    });
-
-    // 3. Register Titlebar quick open & UI X-Ray toggle buttons
-    ctx.slots.register('titlebar.actions', {
-      id: 'plugin-studio-titlebar',
-      zone: 'right',
-      order: 35,
-      Component: TitlebarVisualControls,
-    });
-
-    // 4. Register Full-Window Studio Overlay, UI X-Ray Overlay & Toast HUD in overlay.layer
-    ctx.slots.register('overlay.layer', {
-      id: 'plugin-studio-full-overlay',
-      zLayer: 'modal',
-      order: 5,
-      Component: FullWindowStudioOverlay,
-    });
-
-    ctx.slots.register('overlay.layer', {
-      id: 'ui-xray-overlay',
-      zLayer: 'xray',
-      order: 10,
-      Component: () => {
-        const active = useIntrospectionStore(s => s.xrayActive);
-        const ping = usePluginStudioUiStore(s => Boolean(s.pingedPluginId || s.pingedSlotId));
-        return active || ping ? <XrayOverlay /> : null;
-      },
+    // Preserve saved tabs without a duplicate launcher entry.
+    ctx.panes.registerType({
+      ...pane,
+      type: 'plugin-studio',
+      showInLauncher: false,
+      showInOmnibox: false,
     });
 
     ctx.slots.register('overlay.layer', {
@@ -271,37 +95,22 @@ const pluginStudioClient: ClientPluginModule = {
       Component: StudioToastHud,
     });
 
-    // 5. Register declarative settings section so ⌘F global search indexes Studio & X-Ray options
-    ctx.slots.register('settings.section', {
-      id: 'plugin-studio-settings',
-      group: '플러그인',
-      title: '플러그인 스튜디오 · X-Ray',
-      description: '실시간 플러그인 보드 반응형 폭, 이벤트 펄스 및 UI X-Ray 오버레이 표시를 설정합니다.',
-      icon: Blocks,
-      schema: PLUGIN_STUDIO_MANIFEST.configSchema,
-      order: 60,
-    });
-
-    // 6. Register keyboard commands
     ctx.commands.register({
       id: 'plugin-studio:open',
-      title: '플러그인 스튜디오 열기',
+      title: '익스텐션 열기',
       shortcut: 'Mod+Shift+P',
       run: () => {
-        const ui = usePluginStudioUiStore.getState();
-        if (!ui.studioOpen && useIntrospectionStore.getState().xrayActive) {
-          useIntrospectionStore.getState().setXrayActive(false);
+        useShellNavStore.getState().setActiveRail('extensions');
+        const layout = useLayoutStore.getState();
+        layout.setSidebarOpen(true);
+        for (const group of Object.values(layout.groups)) {
+          const tab = group.tabs.find((item) => item.paneType === 'extensions');
+          if (tab) {
+            layout.setActiveTab(group.id, tab.id);
+            return;
+          }
         }
-        ui.toggleStudio();
-      },
-    });
-
-    ctx.commands.register({
-      id: 'plugin-studio:toggle-xray',
-      title: 'UI X-Ray 오버레이 토글',
-      shortcut: 'Mod+Shift+X',
-      run: () => {
-        useIntrospectionStore.getState().toggleXray();
+        layout.openTab('extensions');
       },
     });
 
@@ -317,13 +126,6 @@ const pluginStudioClient: ClientPluginModule = {
         }
       },
     });
-
-    // Cleanly disable X-Ray pointer shield if plugin-studio itself is deactivated
-    ctx.scope.onDispose(() => {
-      if (useIntrospectionStore.getState().xrayActive) {
-        useIntrospectionStore.getState().setXrayActive(false);
-      }
-    }, 'plugin-studio:reset-xray');
   },
 };
 

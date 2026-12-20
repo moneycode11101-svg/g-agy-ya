@@ -564,7 +564,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
           setDraggedTab(null);
           setTabDropTargetId(null);
         }}
-        className={`desk-tab-bar ${top ? 'h-11 app-drag' : 'h-9'} shrink-0 px-2 flex items-center gap-1 select-none`}
+        className={`desk-tab-bar ${top ? 'h-11 app-drag' : 'h-9'} shrink-0 ${start ? 'pl-1.5 pr-2' : 'px-2'} flex items-center gap-1 select-none`}
         data-desk-slot="pane.header.action"
       >
         {start}

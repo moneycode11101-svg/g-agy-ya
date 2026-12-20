@@ -7,10 +7,12 @@ import {
   DEFAULT_AGY_AGENT_PROFILE,
   buildAgyAcpArgs,
   buildAgyDaemonKey,
+  deleteAgyAgentProfile,
   listAgyAgentProfiles,
   normalizeAgentProfileId,
   parseAgentProfileMarkdown,
   parseAgyDaemonKey,
+  saveAgyAgentProfile,
 } from '../electron/plugins/agent-agy/agentProfiles';
 import {
   DEFAULT_DELEGATION_PROMPTS,
@@ -135,6 +137,51 @@ Subagent advisor.
   it('returns builtin default only when agents dir does not exist', () => {
     const missing = path.join(os.tmpdir(), `agy-profiles-missing-${Date.now()}`);
     assert.deepEqual(listAgyAgentProfiles({ agentsDir: missing }), [DEFAULT_AGY_AGENT_PROFILE]);
+  });
+
+  it('saves, reads back, rejects invalid IDs, and deletes custom agent profiles', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-profiles-crud-'));
+    try {
+      const bad = saveAgyAgentProfile(
+        { id: '../escape', description: 'bad', body: 'no' },
+        { agentsDir: tmpDir }
+      );
+      assert.equal(bad.ok, false);
+
+      const defaultReject = saveAgyAgentProfile(
+        { id: 'default', description: 'collision', body: 'no' },
+        { agentsDir: tmpDir }
+      );
+      assert.equal(defaultReject.ok, false);
+
+      const saved = saveAgyAgentProfile(
+        {
+          id: 'front-worker',
+          description: '프론트엔드 전담 워커',
+          body: '# Front Worker\nKeep CSS crisp and semantic.',
+          commandExecutionPolicy: 'eager',
+          excludeDefaultComponents: true,
+          tools: ['read_file', 'edit_file'],
+        },
+        { agentsDir: tmpDir }
+      );
+      assert.equal(saved.ok, true);
+      assert.equal(saved.profile?.id, 'front-worker');
+      assert.deepEqual(saved.profile?.tools, ['read_file', 'edit_file']);
+      assert.ok(saved.profile?.body?.includes('Keep CSS crisp'));
+
+      const listed = listAgyAgentProfiles({ agentsDir: tmpDir });
+      assert.deepEqual(listed.map((p) => p.id), ['default', 'front-worker']);
+
+      const delDefault = deleteAgyAgentProfile('default', { agentsDir: tmpDir });
+      assert.equal(delDefault.ok, false);
+
+      const del = deleteAgyAgentProfile('front-worker', { agentsDir: tmpDir });
+      assert.equal(del.ok, true);
+      assert.deepEqual(listAgyAgentProfiles({ agentsDir: tmpDir }).map((p) => p.id), ['default']);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

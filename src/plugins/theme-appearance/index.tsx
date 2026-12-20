@@ -64,12 +64,15 @@ export function buildThemeTokens(cfg: Record<string, unknown>): {
 
   const palette: Record<string, string> = isDark
     ? {
-        '--sidebar': '#15161a',
-        '--surface': '#1c1e24',
-        '--surface-active': 'rgba(255, 255, 255, 0.07)',
-        '--card': '#1a1c22',
-        '--border': contrast === 'high' ? '#3b4252' : 'rgba(255, 255, 255, 0.08)',
-        '--border-strong': contrast === 'high' ? '#4c566a' : 'rgba(255, 255, 255, 0.14)',
+        '--rail': '#0a0b0d',
+        '--rail-active': 'rgba(255, 255, 255, 0.11)',
+        '--sidebar': '#131417',
+        '--surface': '#1a1c21',
+        '--surface-active': 'rgba(255, 255, 255, 0.075)',
+        '--card': '#16181d',
+        '--pill-bg': 'rgba(255, 255, 255, 0.065)',
+        '--border': contrast === 'high' ? '#3b4252' : 'rgba(255, 255, 255, 0.075)',
+        '--border-strong': contrast === 'high' ? '#4c566a' : 'rgba(255, 255, 255, 0.13)',
         '--fg-soft': '#c8ced9',
         '--muted': contrast === 'high' ? '#a7b0c0' : '#8b92a1',
         '--placeholder': '#5f6878',
@@ -84,10 +87,13 @@ export function buildThemeTokens(cfg: Record<string, unknown>): {
         '--sidebar-row-active-shadow': 'inset 0 0 0 1px rgba(255, 255, 255, 0.08)',
       }
     : {
-        '--sidebar': bg.toLowerCase() === '#ffffff' ? '#f7f7f9' : `color-mix(in srgb, ${bg} 96.5%, #0f172a 3.5%)`,
+        '--rail': bg.toLowerCase() === '#ffffff' ? '#f1f2f5' : `color-mix(in srgb, ${bg} 93.5%, #0f172a 6.5%)`,
+        '--rail-active': 'rgba(15, 23, 42, 0.08)',
+        '--sidebar': bg.toLowerCase() === '#ffffff' ? '#f7f8fa' : `color-mix(in srgb, ${bg} 96.5%, #0f172a 3.5%)`,
         '--surface': '#f1f2f5',
-        '--surface-active': 'rgba(15, 23, 42, 0.06)',
+        '--surface-active': 'rgba(15, 23, 42, 0.055)',
         '--card': bg,
+        '--pill-bg': 'rgba(15, 23, 42, 0.055)',
         '--border': contrast === 'high' ? '#cbd2dc' : 'rgba(15, 23, 42, 0.08)',
         '--border-strong': contrast === 'high' ? '#9aa5b4' : 'rgba(15, 23, 42, 0.14)',
         '--fg-soft': '#3f4450',
