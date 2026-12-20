@@ -5,6 +5,7 @@ import type {
   McpToolGateResult,
   McpToolName,
 } from '../../../src/plugins/agent-orchestrator/types';
+import type { AgentAdapterId } from '../../../src/shared/agentProtocol';
 import type { ChatMode } from '../../../src/shared/types';
 
 export const CHAT_MODE_RANK: Readonly<Record<ChatMode, number>> = Object.freeze({
@@ -49,7 +50,8 @@ function isValidChatMode(value: unknown): value is ChatMode {
  */
 export function resolveDelegatedChatMode(
   parentMode: ChatMode,
-  requestedMode?: ChatMode
+  requestedMode?: ChatMode,
+  targetAdapterId?: AgentAdapterId
 ): DelegatedModeResolutionResult {
   if (!isValidChatMode(parentMode)) {
     return {
@@ -69,6 +71,11 @@ export function resolveDelegatedChatMode(
       code: 'mode_escalation_denied',
       message: `알 수 없는 자식 권한 모드입니다: '${String(requestedMode)}'`,
     };
+  }
+
+  // Pi auto requires edit/write approval; accept-edits would bypass it.
+  if (targetAdapterId === 'agent-pi' && parentMode === 'auto' && requestedMode === 'accept-edits') {
+    return { ok: true, mode: 'auto' };
   }
 
   const parentRank = CHAT_MODE_RANK[parentMode];

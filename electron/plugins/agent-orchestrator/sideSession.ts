@@ -6,7 +6,7 @@ import type { ChatMode } from '../../../src/shared/types';
 import type { DelegateTaskInput, DelegateTaskResult, McpCallerScope } from '../../../src/plugins/agent-orchestrator/types';
 import type { McpToolDefinition } from './mcpServer';
 
-const adapters = ['agent-agy', 'agent-claude', 'agent-codex'];
+const adapters = ['agent-agy', 'agent-claude', 'agent-codex', 'agent-pi'];
 const titleField = { type: 'string', minLength: 1, maxLength: 200 };
 const adapterField = { type: 'string', enum: adapters };
 const briefField = { type: 'string', minLength: 1, maxLength: 32_000 };

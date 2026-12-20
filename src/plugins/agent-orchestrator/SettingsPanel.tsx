@@ -61,7 +61,8 @@ const CLI_DISPLAY_ORDER: readonly {
 }[] = [
   { id: 'agent-agy', name: '반중력 (agy)', color: '#3b82f6', roleHint: '지휘 · 네온' },
   { id: 'agent-claude', name: 'Claude Code', color: '#d97706', roleHint: '오푸스 · 페이블' },
-  { id: 'agent-codex', name: 'Codex CLI', color: '#10b981', roleHint: '6.2 아스트라' },
+  { id: 'agent-codex', name: 'Codex CLI', color: '#10b981', roleHint: '6.3 아스트라' },
+  { id: 'agent-pi', name: 'Pi', color: '#ea9162', roleHint: 'Pi Harness' },
 ];
 
 const QUOTA_BADGE_META: Record<QuotaHealthState, { label: string; color: string }> = {
@@ -110,7 +111,7 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
   const moonshotBoost = Boolean(cfg.moonshotBoost);
 
   const installedIds: readonly AgentAdapterId[] =
-    cliCheck?.installedIds ?? snapshot?.installedAdapters ?? ['agent-agy', 'agent-claude', 'agent-codex'];
+    cliCheck?.installedIds ?? snapshot?.installedAdapters ?? ['agent-agy', 'agent-claude', 'agent-codex', 'agent-pi'];
   const installedSet = new Set(installedIds);
 
   const resolved = resolveEffectiveRecipe({
@@ -304,7 +305,7 @@ export const OrchestratorSettingsPanel: React.FC<OrchestratorSettingsPanelProps>
           style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
         >
           {/* 3사 CLI 연결 카드 */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {CLI_DISPLAY_ORDER.map((item) => {
               const probe = cliStatusById.get(item.id);
               const isInstalled = probe ? probe.installed : installedSet.has(item.id);

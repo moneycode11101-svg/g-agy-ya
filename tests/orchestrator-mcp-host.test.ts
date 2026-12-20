@@ -204,6 +204,7 @@ function makeHealthyRegistry(emitEvent: (ev: AgentEvent) => void) {
     [
       { value: 'gpt-6.2-sol', label: 'GPT 6.2 Sol', isDefault: true },
       { value: 'gpt-6.2-astra', label: 'GPT 6.2 Astra' },
+      { value: 'gpt-6.3-astra', label: 'GPT 6.3 Astra' },
     ],
     emitEvent
   );
@@ -1127,7 +1128,7 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       assert.equal(waitRes.ok, true);
       assert.equal(waitRes.adapterId, 'agent-codex');
       assert.equal(waitRes.status, 'completed');
-      assert.match(waitRes.output ?? '', /\[agent-codex:gpt-6\.2-astra\] done/);
+      assert.match(waitRes.output ?? '', /\[agent-codex:gpt-6\.3-astra\] done/);
       // Confirm child received MCP injection + delegation metadata
       assert.equal(codex.sentPrompts.length, 1);
       assert.equal(codex.sentPrompts[0].delegatedFrom?.parentAdapterId, 'agent-agy');
@@ -1219,6 +1220,10 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       assert.equal(codexSlot?.active, 0, 'Slot lease must be released on cancel');
 
       // 7. plan_only continuation in real service loop: 1st turn narrates plan -> auto-continued -> 2nd turn runs tool & completes
+      let discoveries = 0;
+      codex.service.listProfiles = () => [{
+        id: String(++discoveries).padStart(24, '0'), label: 'worker', homePath: '/worker', planTier: 'plus', email: null,
+      }];
       let attempt = 0;
       codex.setHandler((req, emitEv) => {
         attempt += 1;
@@ -1258,6 +1263,8 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       assert.equal(contRes.ok, true);
       assert.equal(attempt, 2, 'Expected 1 automatic plan_only continuation');
       assert.equal(contRes.output, '구현 완료했습니다.');
+      assert.equal(discoveries, 1);
+      assert.deepEqual(codex.sentPrompts.slice(-2).map(p => p.profileId), ['1'.padStart(24, '0'), '1'.padStart(24, '0')]);
 
       // 8. Full HTTP MCP tools/call E2E: orchestrator_capabilities, delegate_task (with pre-exposure usage_limit hop),
       //    post-exposure RouteVerdict::Stay (no hop after text emitted), task_status, list_tasks, and send_message reply.
@@ -2085,7 +2092,9 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       const checkAll = await service.checkCliConnections();
       assert.deepEqual(checkAll.installedIds, ['agent-agy', 'agent-claude', 'agent-codex']);
       assert.equal(checkAll.activeRecipeId, 'performance_3way');
-      assert.equal(checkAll.adapters.every((a) => a.installed && a.modelCount > 0), true);
+      assert.equal(checkAll.adapters.length, 4);
+      assert.equal(checkAll.adapters.find(a => a.adapterId === 'agent-pi')?.installed, false);
+      assert.equal(checkAll.adapters.filter(a => a.adapterId !== 'agent-pi').every(a => a.installed && a.modelCount > 0), true);
 
       // 5. CLI_CHECK when codex reports `미설치` -> automatically falls back to performance_opus (Opus x2)!
       codexVersion = '미설치';
@@ -3238,4 +3247,118 @@ describe('OrchestratorCoreService & agentOrchestratorHostPlugin integration', ()
       await service.dispose();
     }
   });
+});
+
+it('delegates AGY as lean and distributes concurrent Codex tasks by canonical home and quota', async () => {
+  const { agy, codex, registry } = makeHealthyRegistry(ev => service.onAgentEvent(ev));
+  const service = new OrchestratorCoreService({
+    adapters: registry, getConfig: () => DEFAULT_ORCHESTRATOR_CONFIG,
+    stdioBridgePath: resolveBuiltStdioBridgePath(), nodeExecPath: process.execPath,
+    watchdogSweepIntervalMs: 0,
+  });
+  const caller = { tabSessionId: 'parent', adapterId: 'agent-claude', cwd: process.cwd(), mode: 'auto' as const };
+  const homes = ['.', 'src', 'tests'];
+  const workers = homes.map((home, i) => ({
+    id: String(i + 1).repeat(24), label: 'opaque', homePath: fs.realpathSync(home), planTier: 'plus', email: null,
+  }));
+  codex.service.listProfiles = async () => [
+    { id: '0'.repeat(24), label: 'default', homePath: '/home/.codex', planTier: 'free', email: null },
+    ...workers,
+  ];
+  await service.refreshAdapterModels();
+  try {
+    const result = await service.delegateFromHost(caller, {
+      role: 'fast', targetAdapter: 'agent-agy', prompt: 'Inspect docs', waitMode: 'wait', timeoutMs: 5000,
+    });
+    assert.ok(result.ok);
+    assert.equal(agy.sentPrompts[0]?.agentProfile, 'lean');
+    service.onQuotaUpdated('agent-codex', {
+      updatedAt: new Date().toISOString(),
+      buckets: ['mon1', 'mui2', 'pil3', 'default'].map((accountId, i) => ({
+        id: 'codex-5h', group: 'codex', accountId, accountHome: homes[i] ?? '/home/.codex',
+        remainingFraction: [0.7, 0.95, 0.85, 1][i], resetTime: null, resetInSeconds: null,
+      })),
+    });
+    const results = await Promise.all(workers.map((_, i) => service.delegateFromHost(caller, {
+      role: 'coder', prompt: 'Implement helper ' + i, waitMode: 'wait', timeoutMs: 5000,
+    })));
+    assert.ok(results.every(r => r.ok));
+    assert.deepEqual(codex.sentPrompts.map(p => p.profileId), [workers[1].id, workers[2].id, workers[0].id]);
+  } finally {
+    await service.dispose();
+  }
+});
+
+it('pins the healthy Pi profile and edit approval mode through a plan continuation', async () => {
+  const pi = createMockAdapter('agent-pi', 'Pi', [{ value: 'gpt-6.3-astra', label: 'Astra', isDefault: true }],
+    ev => service.onAgentEvent(ev));
+  const service = new OrchestratorCoreService({
+    adapters: { getAdapters: () => [pi.service], getAdapter: id => id === 'agent-pi' ? pi.service : undefined },
+    getConfig: () => ({ ...DEFAULT_ORCHESTRATOR_CONFIG, enablePlanOnlyContinuation: true }),
+    stdioBridgePath: resolveBuiltStdioBridgePath(), nodeExecPath: process.execPath, watchdogSweepIntervalMs: 0,
+  });
+  const profiles = ['empty', 'full'].map(id => ({ id, label: id, homePath: '/tmp/' + id, email: null, planTier: null }));
+  let discoveries = 0;
+  pi.service.listProfiles = async () => ++discoveries === 1 ? profiles : profiles.slice(0, 1);
+  pi.setHandler((req, emit) => {
+    const base = { adapterId: 'agent-pi', tabSessionId: req.tabSessionId };
+    setTimeout(() => {
+      emit({ ...base, type: 'session_init', agyConversationId: 'pi1:full:chat' });
+      emit({ ...base, type: 'text_delta', delta: pi.sentPrompts.length === 1 ? '먼저 테스트 파일을 확인하겠습니다.' : '구현 완료했습니다.' });
+      emit({ ...base, type: 'done', exitCode: 0 });
+    }, 5);
+    return { ok: true };
+  });
+  try {
+    await service.refreshAdapterModels();
+    service.onQuotaUpdated('agent-pi', {
+      updatedAt: new Date().toISOString(),
+      buckets: profiles.map(({ id }, i) => ({ id: 'codex-5h', group: 'codex', accountId: id,
+        remainingFraction: i, resetTime: null, resetInSeconds: null })),
+    });
+    const result = await service.delegateFromHost(
+      { tabSessionId: 'parent', adapterId: 'agent-agy', cwd: process.cwd(), mode: 'auto' },
+      { role: 'coder', targetAdapter: 'agent-pi', mode: 'accept-edits', prompt: 'Fix parser', waitMode: 'wait', timeoutMs: 5000 }
+    );
+    assert.ok(result.ok, result.error);
+    assert.equal(discoveries, 1);
+    assert.deepEqual(pi.sentPrompts.map(p => [p.profileId, p.mode]), [['full', 'auto'], ['full', 'auto']]);
+  } finally {
+    await service.dispose();
+  }
+});
+
+it('shares Codex depletion and occupancy between default and worker aliases', async () => {
+  const { codex, registry } = makeHealthyRegistry(ev => service.onAgentEvent(ev));
+  const service = new OrchestratorCoreService({
+    adapters: registry, getConfig: () => DEFAULT_ORCHESTRATOR_CONFIG,
+    stdioBridgePath: resolveBuiltStdioBridgePath(), nodeExecPath: process.execPath, watchdogSweepIntervalMs: 0,
+  });
+  const profiles = ['default', 'worker', 'other'].map((id, i) => ({
+    id, label: 'opaque', homePath: '/tmp/' + id, planTier: 'plus',
+    email: ['SAME@example.com', 'same@example.com', 'other@example.com'][i],
+  }));
+  codex.service.listProfiles = async () => profiles;
+  const send = (prompt: string) => service.delegateFromHost(
+    { tabSessionId: 'parent', adapterId: 'agent-agy', cwd: process.cwd(), mode: 'auto' },
+    { role: 'coder', targetAdapter: 'agent-codex', prompt, waitMode: 'wait', timeoutMs: 5000 }
+  );
+  try {
+    await service.refreshAdapterModels();
+    for (const remaining of [0, 1]) {
+      service.onQuotaUpdated('agent-codex', {
+        updatedAt: new Date().toISOString(),
+        buckets: profiles.slice(1).map((p, i) => ({
+          id: 'codex-5h', group: 'codex', accountId: p.id, accountHome: p.homePath,
+          remainingFraction: i ? 0.75 : remaining, resetTime: null, resetInSeconds: null,
+        })),
+      });
+      const results = await Promise.all([send('Fix A'), send('Fix B')]);
+      assert.ok(results.every(r => r.ok));
+      const ids = codex.sentPrompts.slice(-2).map(p => p.profileId);
+      assert.equal(ids.filter(id => id === 'other').length, remaining ? 1 : 2);
+    }
+  } finally {
+    await service.dispose();
+  }
 });

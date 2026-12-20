@@ -211,7 +211,7 @@ export const VERIFIED_RECIPES: readonly VerifiedRecipeCard[] = Object.freeze([
     title: '네온 → 6.2 아스트라 × 2',
     subtitle: '양대 심판 만장일치 3위(89.50점)면서 최상위 중 가장 빠르고 토큰 효율이 최고입니다.',
     leadLabel: '반중력 (네온)',
-    workersLabel: 'Codex 6.2 아스트라 × 2',
+    workersLabel: '6.2 아스트라 실측 · 현행 Codex 6.3 아스트라 × 2 라우팅',
     scoreLabel: '89.50점',
     speedLabel: '352초',
     tokenLabel: '123k',
@@ -225,7 +225,7 @@ export const VERIFIED_RECIPES: readonly VerifiedRecipeCard[] = Object.freeze([
     title: '네온 → 오푸스 + 아스트라',
     subtitle: 'Claude 심판 1위(89.0) · 합의 90.25점. 서로 다른 모델 계열의 시각을 교차 검증합니다.',
     leadLabel: '반중력 (네온)',
-    workersLabel: 'Codex 아스트라 + Claude 오푸스',
+    workersLabel: '6.2 아스트라 실측 · 현행 Codex 6.3 아스트라 + Claude 오푸스 라우팅',
     scoreLabel: '90.25점',
     speedLabel: '549초',
     tokenLabel: '141k',
@@ -253,7 +253,7 @@ export const VERIFIED_RECIPES: readonly VerifiedRecipeCard[] = Object.freeze([
     title: '페이블 → 6.2 아스트라 × 2',
     subtitle: '반중력(agy) 없이 Claude + Codex만으로 가장 빠른 응답(291초)과 86.00점을 기록합니다.',
     leadLabel: 'Claude (페이블)',
-    workersLabel: 'Codex 6.2 아스트라 × 2',
+    workersLabel: '6.2 아스트라 실측 · 현행 Codex 6.3 아스트라 × 2 라우팅',
     scoreLabel: '86.00점',
     speedLabel: '291초',
     tokenLabel: '149k',
@@ -410,14 +410,27 @@ export function resolveEffectiveRecipe(params: {
     }
   }
 
-  if (installed.size === 1) {
-    const only = [...installed][0];
-    const name =
-      only === 'agent-agy'
-        ? '반중력 (네온)'
-        : only === 'agent-claude'
-          ? 'Claude (오푸스/페이블)'
-          : 'Codex (6.2 아스트라)';
+  const names = [...installed].map(id => {
+    switch (id) {
+      case 'agent-agy': return '반중력 (네온)';
+      case 'agent-claude': return 'Claude (오푸스/페이블)';
+      case 'agent-codex': return 'Codex (6.3 아스트라)';
+      case 'agent-pi': return 'Pi (GPT-6.3 Astra)';
+      default: return id;
+    }
+  });
+  if (names.length > 1) {
+    return {
+      id: 'single_cli', // No matching verified recipe.
+      title: names.join(' + ') + ' 연결',
+      leadLabel: '자동 선택',
+      workersLabel: names.join(', '),
+      fallbackChain: '일치하는 검증 레시피가 없어 연결된 CLI 기준으로 자동 라우팅합니다.',
+      matchedFromAuto: true,
+    };
+  }
+  if (names.length === 1) {
+    const name = names[0];
     return {
       id: 'single_cli',
       title: `${name} 단독 연결`,
@@ -434,7 +447,7 @@ export function resolveEffectiveRecipe(params: {
     title: '연결된 CLI 없음',
     leadLabel: '미연결',
     workersLabel: '미연결',
-    fallbackChain: '반중력(agy), Claude Code, Codex CLI 중 최소 2개를 로그인하면 멀티협업이 활성화됩니다.',
+    fallbackChain: '반중력(agy), Claude Code, Codex CLI, Pi 중 최소 2개를 로그인하면 멀티협업이 활성화됩니다.',
     matchedFromAuto: true,
     warning: '로그인된 CLI를 찾지 못했습니다. [내 CLI 연결 확인]을 눌러 상태를 점검하세요.',
   };

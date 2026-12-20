@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import { readCodexAuthMeta } from '../agent-codex/quota';
+import { sessionProfile, type ChatProfile } from '../../../src/shared/chatProfiles';
 import crypto from 'node:crypto';
 import { SessionUx } from './sessionUx';
 import { redact } from './sessionDirectory';
@@ -63,7 +66,7 @@ import {
   evaluateRouteFallback,
   type RouterAdapterAvailability,
 } from './quotaRouter';
-import { evaluateQuotaScope, inferQuotaScope } from './quotaSnapshot';
+import { evaluateQuotaScope, inferQuotaScope, rankQuotaAccounts } from './quotaSnapshot';
 import { hashDelegationPrompt, resolveDelegatedChatMode } from './security';
 import { ProviderSlotBroker, type SlotLease } from './slotBroker';
 import {
@@ -104,6 +107,7 @@ export const DEFAULT_ORCHESTRATOR_CONFIG: Readonly<OrchestratorPluginConfig> = O
   agyMaxConcurrency: 3,
   claudeMaxConcurrency: 2,
   codexMaxConcurrency: 4,
+  piMaxConcurrency: 3,
   plannerAdapter: 'agent-agy',
   coderAdapter: 'agent-codex',
   reviewerAdapter: 'agent-claude',
@@ -154,6 +158,8 @@ export interface OrchestratorCoreServiceOptions {
 }
 
 interface SessionContextInfo {
+  readonly profileId?: string;
+  readonly agentProfile?: string;
   readonly adapterId: AgentAdapterId;
   readonly cwd: string;
   readonly mode: ChatMode;
@@ -165,6 +171,8 @@ interface SessionContextInfo {
 }
 
 interface MutableTaskState {
+  profileId?: string | null; // null pins the adapter default when no profiles are available
+  agentProfile?: string;
   readonly sideSession: boolean;
   readonly taskId: string;
   readonly clientRequestId?: string;
@@ -554,6 +562,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       'agent-agy': initialCfg.agyMaxConcurrency,
       'agent-claude': initialCfg.claudeMaxConcurrency,
       'agent-codex': initialCfg.codexMaxConcurrency,
+      'agent-pi': Number(initialCfg.piMaxConcurrency) || 3,
     });
 
     this.awaits = new AgentAwaits(this.now);
@@ -810,6 +819,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         1,
         Math.min(8, Number(raw.claudeMaxConcurrency ?? DEFAULT_ORCHESTRATOR_CONFIG.claudeMaxConcurrency) || 2)
       ),
+      piMaxConcurrency: Math.max(1, Math.min(8, Number(raw.piMaxConcurrency) || 3)),
       codexMaxConcurrency: Math.max(
         1,
         Math.min(8, Number(raw.codexMaxConcurrency ?? DEFAULT_ORCHESTRATOR_CONFIG.codexMaxConcurrency) || 4)
@@ -822,6 +832,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     // In-place resize (#3464): never replace ResizableSemaphore instances.
     this.slotBroker.setLimit('agent-agy', Math.max(1, Math.floor(merged.agyMaxConcurrency || 3)));
     this.slotBroker.setLimit('agent-claude', Math.max(1, Math.floor(merged.claudeMaxConcurrency || 2)));
+    this.slotBroker.setLimit('agent-pi', Math.max(1, Math.floor(Number(merged.piMaxConcurrency) || 3)));
     this.slotBroker.setLimit('agent-codex', Math.max(1, Math.floor(merged.codexMaxConcurrency || 4)));
     this.startQuotaHeartbeatTimer();
     if (merged.enabled && merged.orchestrationMode !== 'solo') {
@@ -1163,6 +1174,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     agentProfile?: string;
     delegatedFrom?: AgentDelegationMetadata;
     skipTurnDirective?: boolean;
+    /** Opt in to committing directive state only after transport acceptance. */
+    deferTurnDelivery?: (confirm: () => void, soloDirective?: string) => void;
   }): SessionInjectionResult | null {
     const cfg = this.getEffectiveConfig();
     const depth = params.delegatedFrom?.depth ?? 0;
@@ -1195,6 +1208,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       adapterId: params.adapterId,
       cwd: params.cwd,
       mode: params.mode,
+      ...(prevCtx?.adapterId === params.adapterId && prevCtx.cwd === params.cwd
+        ? { profileId: prevCtx.profileId, agentProfile: prevCtx.agentProfile } : {}),
       ...(prevCtx?.externalSessionId && prevCtx.adapterId === params.adapterId && prevCtx.cwd === params.cwd
         ? { externalSessionId: prevCtx.externalSessionId } : {}),
       orchestrationMode: mode,
@@ -1222,20 +1237,24 @@ export class OrchestratorCoreService implements OrchestratorHostService {
           this.sessionScopes.delete(params.tabSessionId);
         }
         if (!params.skipTurnDirective) {
-          const prevKey = this.lastDeliveredOrchMode.get(params.tabSessionId);
-          if (prevKey && !prevKey.startsWith('solo|')) {
-            this.lastDeliveredOrchMode.set(params.tabSessionId, 'solo|0|auto');
-            this.pendingSoloDirectives.set(
-              params.tabSessionId,
-              buildOrchestratorTurnDirective({
+          const sid = params.tabSessionId;
+          const prevKey = this.lastDeliveredOrchMode.get(sid);
+          const directive = prevKey && !prevKey.startsWith('solo|')
+            ? buildOrchestratorTurnDirective({
                 orchestrationMode: 'solo',
                 callerAdapterId: params.adapterId,
                 agentProfile: params.agentProfile,
                 delegationPrompts: cfg.delegationPrompts,
               })
-            );
-          } else if (!prevKey) {
-            this.lastDeliveredOrchMode.set(params.tabSessionId, 'solo|0|auto');
+            : this.pendingSoloDirectives.get(sid);
+          if (params.deferTurnDelivery) {
+            params.deferTurnDelivery(() => {
+              this.lastDeliveredOrchMode.set(sid, 'solo|0|auto');
+              this.pendingSoloDirectives.delete(sid);
+            }, directive);
+          } else {
+            this.lastDeliveredOrchMode.set(sid, 'solo|0|auto');
+            if (directive) this.pendingSoloDirectives.set(sid, directive);
           }
         }
       }
@@ -1286,7 +1305,6 @@ export class OrchestratorCoreService implements OrchestratorHostService {
 
     let turnDirective: string | undefined;
     if (depth === 0) {
-      this.pendingSoloDirectives.delete(params.tabSessionId);
       const profileTag = params.agentProfile?.toLowerCase() === 'coordinator' ? 'coordinator' : 'std';
       const promptHash = hashDelegationPrompt(cfg.delegationPrompts?.[mode] ?? '');
       const modeKey = `${mode}|${moonshotBoost ? 1 : 0}|${effectiveRecipePreset}|${profileTag}|${promptHash.slice(0, 8)}`;
@@ -1299,7 +1317,14 @@ export class OrchestratorCoreService implements OrchestratorHostService {
           agentProfile: params.agentProfile,
           delegationPrompts: cfg.delegationPrompts,
         });
-        this.lastDeliveredOrchMode.set(params.tabSessionId, modeKey);
+      }
+      if (!params.skipTurnDirective) {
+        const confirm = () => {
+          this.pendingSoloDirectives.delete(params.tabSessionId);
+          this.lastDeliveredOrchMode.set(params.tabSessionId, modeKey);
+        };
+        if (params.deferTurnDelivery) params.deferTurnDelivery(confirm);
+        else confirm();
       }
     }
 
@@ -1321,7 +1346,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
   async checkCliConnections(): Promise<OrchestratorCliCheckResult> {
     const startedMs = this.now();
     const cfg = this.getEffectiveConfig();
-    const canonicalIds: AgentAdapterId[] = ['agent-agy', 'agent-claude', 'agent-codex'];
+    const canonicalIds: AgentAdapterId[] = ['agent-agy', 'agent-claude', 'agent-codex', 'agent-pi'];
     const registered = this.opts.adapters.getAdapters();
     const extraIds = registered
       .map((a) => a.id)
@@ -1332,6 +1357,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       'agent-agy': '반중력 (agy)',
       'agent-claude': 'Claude Code',
       'agent-codex': 'Codex CLI',
+      'agent-pi': 'Pi',
     };
 
     const statuses: OrchestratorCliAdapterStatus[] = await Promise.all(
@@ -2042,9 +2068,14 @@ export class OrchestratorCoreService implements OrchestratorHostService {
   // ==========================================================================
 
   private registerChild(task: MutableTaskState) {
+    // Check the actual route on every attempt, including cross-provider fallback.
+    const resolved = resolveDelegatedChatMode(task.parentMode, task.mode, task.adapterId);
+    if (resolved.ok) task.mode = resolved.mode;
+
     const { childSessionId: tabSessionId, adapterId, mode, cwd, model, effort, parentSessionId, title } = task;
     const parent = this.sessionContext.get(parentSessionId);
     this.sessionContext.set(tabSessionId, {
+      profileId: task.profileId ?? undefined, agentProfile: task.agentProfile,
       adapterId, mode, cwd, model, effort, externalSessionId: task.childExternalSessionId,
       orchestrationMode: task.orchestrationMode, moonshotBoost: task.moonshotBoost,
     });
@@ -2215,6 +2246,81 @@ export class OrchestratorCoreService implements OrchestratorHostService {
   // Internal Execution, Fallback, Liveness & Settlement Pipelines
   // ==========================================================================
 
+  private selectQuotaProfile(
+    adapterId: AgentAdapterId,
+    profiles: readonly (ChatProfile & { accountId?: string | null })[]
+  ): string | undefined {
+    if (!profiles.length) return undefined;
+    const cfg = this.getEffectiveConfig();
+    const snapshot = this.quotaSnapshots.get(adapterId);
+    const pi = adapterId === 'agent-pi';
+    const realHome = (home: string) => {
+      try { return fs.realpathSync(home); } catch { return home; }
+    };
+    const identities = profiles.map(profile => {
+      if (pi) return { profile, key: profile.id };
+      const home = realHome(profile.homePath);
+      const meta = readCodexAuthMeta(home);
+      const accountId = profile.accountId || meta.chatgptAccountId;
+      const summary = snapshot?.accounts?.find(a => a.homePath && realHome(a.homePath) === home);
+      const bucket = snapshot?.buckets.find(b => b.accountHome && realHome(b.accountHome) === home);
+      const email = (profile.email || meta.email || summary?.email || bucket?.accountEmail)?.trim().toLowerCase();
+      return { profile, home, accountId, email, key: accountId || email || home };
+    });
+    // A default home can lack metadata that is present on its worker alias.
+    for (const entry of identities) {
+      if (!entry.accountId && entry.email) {
+        entry.key = identities.find(i => i.email === entry.email && i.accountId)?.accountId ?? entry.key;
+      }
+    }
+    // Merge aliases BEFORE ranking so the tightest window and live load apply to every home.
+    const representatives = new Map<string, ChatProfile>();
+    for (const { key, profile } of identities) {
+      if (!representatives.has(key)) representatives.set(key, profile);
+    }
+    const buckets = snapshot?.buckets.map(bucket => {
+      if (pi) return bucket;
+      const id = bucket.accountId;
+      const summary = snapshot.accounts?.find(a => a.id === id);
+      const home = summary?.homePath ?? bucket.accountHome;
+      const email = (summary?.email || bucket.accountEmail)?.trim().toLowerCase();
+      const path = home && realHome(home);
+      const match = (path && identities.find(i => i.home === path))
+        || (id && identities.find(i => i.accountId === id || i.profile.id === id))
+        || (email && identities.find(i => i.email === email))
+        || (id && identities.find(i => i.profile.label === id || i.home?.endsWith('/' + id)));
+      if (match) representatives.set(match.key, match.profile);
+      return match ? { ...bucket, accountId: match.key, accountPlan: summary?.planTier ?? bucket.accountPlan } : bucket;
+    });
+    const ranked = rankQuotaAccounts(snapshot && buckets ? { ...snapshot, buckets } : snapshot, {
+      adapterId,
+      warningThresholdPct: cfg.warningThresholdPct,
+      dangerThresholdPct: cfg.dangerThresholdPct,
+      nowMs: this.now(),
+    });
+    const occupancy = new Map<string, number>();
+    for (const task of this.tasks.values()) {
+      if (task.adapterId !== adapterId || !task.profileId || isTerminalStatus(task.status)) continue;
+      const key = identities.find(i => i.profile.id === task.profileId)?.key;
+      if (key) occupancy.set(key, (occupancy.get(key) ?? 0) + 1);
+    }
+    const candidates = Array.from(representatives, ([key, profile]) => {
+      const account = ranked.find(a => a.accountId === key);
+      const tier = (account?.planTier ?? profile.planTier)?.toLowerCase();
+      const worker = !pi && (tier ? tier !== 'free' : profile.managed || !profile.homePath.endsWith('/.codex'));
+      return { profile, account, worker, load: occupancy.get(key) ?? 0 };
+    });
+    // Preserve quota order within each health class, spreading live work before reusing an account.
+    const health = (state?: string) => ['healthy', 'warning', 'unknown', 'danger', 'depleted'].indexOf(state ?? 'unknown');
+    candidates.sort((a, b) =>
+      health(a.account?.state) - health(b.account?.state) ||
+      Number(b.worker) - Number(a.worker) ||
+      a.load - b.load ||
+      (a.account && b.account ? ranked.indexOf(a.account) - ranked.indexOf(b.account) : 0)
+    );
+    return candidates[0]?.profile.id;
+  }
+
   private async dispatchTaskAttempt(
     task: MutableTaskState,
     promptToSend: string,
@@ -2311,7 +2417,20 @@ export class OrchestratorCoreService implements OrchestratorHostService {
 
     // 4. Dispatch prompt to L2 adapter via in-process AgentAdapterHostService.
     try {
+      if (task.adapterId === 'agent-agy') task.agentProfile = 'lean';
+      if ((task.adapterId === 'agent-codex' || task.adapterId === 'agent-pi') && task.profileId === undefined) {
+        const profiles = await adapter.listProfiles?.();
+        if (isTerminalStatus(task.status) || this.disposed || task.currentLease !== lease) return;
+        // Select and reserve synchronously after discovery so concurrent attempts see each other.
+        task.profileId = this.selectQuotaProfile(task.adapterId, profiles ?? []) ?? null;
+      }
+      const ctx = this.sessionContext.get(task.childSessionId);
+      if (ctx) this.sessionContext.set(task.childSessionId, {
+        ...ctx, profileId: task.profileId ?? undefined, agentProfile: task.agentProfile,
+      });
       const sendRes = await adapter.sendPrompt({
+        profileId: task.profileId ?? undefined,
+        agentProfile: task.agentProfile,
         tabSessionId: task.childSessionId,
         agyConversationId: isContinuation ? task.childExternalSessionId : null,
         externalSessionId: isContinuation ? task.childExternalSessionId : null,
@@ -2528,6 +2647,10 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       ) {
         this.closeTaskChildSession(task.adapterId, task.childSessionId);
         task.fallbackAttempts += 1;
+        if (task.adapterId !== nextRoute.selected.adapterId) {
+          task.profileId = undefined;
+          task.agentProfile = undefined;
+        }
         task.adapterId = nextRoute.selected.adapterId;
         task.model = nextRoute.selected.model;
         task.effort = resolveCalibratedWorkerEffort({
@@ -3236,7 +3359,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       const batches = messages.length ? [messages] : pending;
       if (!batches?.length) return;
       this.deferredInboxBatches.delete(recipientId);
-      const ctx = this.sessionContext.get(recipientId);
+      let ctx = this.sessionContext.get(recipientId);
       const adapter = ctx && this.opts.adapters.getAdapter(ctx.adapterId);
       if (!ctx || !adapter) {
         this.failUndelivered(batches.flat());
@@ -3253,8 +3376,30 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       const finish = this.ux.beginDelivery(recipientId, outgoing);
       const child = this.tasks.get(this.taskByChildSession.get(recipientId) ?? '');
       try {
+        let profileId = child?.profileId ?? ctx.profileId;
+        if (ctx.adapterId === 'agent-pi' && !profileId) {
+          profileId = sessionProfile(ctx.adapterId, ctx.externalSessionId);
+          if (!profileId && child?.profileId !== null) {
+            const profiles = await adapter.listProfiles?.();
+            const current = this.sessionContext.get(recipientId);
+            if (this.disposed || !current || current.adapterId !== ctx.adapterId || current.cwd !== ctx.cwd) {
+              finish();
+              this.failUndelivered(outgoing);
+              return;
+            }
+            ctx = current;
+            profileId = child?.profileId ?? ctx.profileId ?? sessionProfile(ctx.adapterId, ctx.externalSessionId)
+              ?? this.selectQuotaProfile(ctx.adapterId, profiles ?? []);
+          }
+          if (profileId) {
+            if (child) child.profileId = profileId;
+            this.sessionContext.set(recipientId, { ...ctx, profileId });
+          }
+        }
         const res = await adapter.sendPrompt({
           tabSessionId: recipientId,
+          profileId,
+          agentProfile: child?.agentProfile ?? ctx.agentProfile,
           agyConversationId: ctx.externalSessionId ?? null,
           externalSessionId: ctx.externalSessionId ?? null,
           prompt: outgoing.map(formatTrailingEnvelope).join('\n\n'),

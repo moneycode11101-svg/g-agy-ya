@@ -1,3 +1,7 @@
+import { PiEventCoalescer } from './coalescer';
+import { PiConfirmationRegistry } from './confirmation';
+import { fetchPiQuota } from './quota';
+import type { QuotaBucket } from '../../../src/shared/types';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -15,7 +19,11 @@ interface Runner {
   child: ChildProcess;
   profile: ChatProfile;
   ready: boolean;
+  generation: number;
   idle?: NodeJS.Timeout;
+  stopWhenIdle?: boolean;
+  readySince?: number;
+  quota?: { key: string; promise: Promise<QuotaBucket[]>; finish: (items?: QuotaBucket[]) => void };
   boot?: NodeJS.Timeout;
   catalog?: { key: string; promise: Promise<PiModel[]>; finish: (items?: PiModel[]) => void };
   steering: Map<string, (ok: boolean) => void>;
@@ -71,19 +79,31 @@ export class PiBridge {
   private readonly runners = new Map<string, Runner>();
   private readonly catalogs = new Map<string, { at: number; items: PiModel[] }>();
   private readonly tabs = new Map<string, Tab>();
+  private generation = 0;
+  private blocker?: number;
+  private readonly confirmations = new PiConfirmationRegistry((sid, turn, requestId) => {
+    const active = this.tabs.get(sid)?.active;
+    if (active?.id === turn && active.permissions[0]?.requestId === requestId) {
+      this.respond(sid, requestId, null);
+    }
+  });
+  private readonly events: PiEventCoalescer;
   readonly login: PiLogin;
 
   constructor(
     readonly accounts: PiAccounts,
-    private readonly publish: (event: AgentEvent) => void,
+    publish: (event: AgentEvent) => void,
     open: (url: string) => Promise<void>,
     private readonly launch: Launch = launchPi,
+    private readonly power?: Electron.PowerSaveBlocker,
+    foreground?: (sid: string) => boolean,
   ) {
+    this.events = new PiEventCoalescer(publish, foreground);
     this.login = new PiLogin(accounts, open, launch);
   }
 
   private emit(tabSessionId: string, event: AgentEvent) {
-    this.publish({ ...event, tabSessionId, adapterId: 'agent-pi' } as AgentEvent);
+    this.events.push({ ...event, tabSessionId, adapterId: 'agent-pi' } as AgentEvent);
   }
 
   startLogin(name: string, id?: string) {
@@ -134,34 +154,81 @@ export class PiBridge {
     return promise;
   }
 
-  private scheduleIdle(runner: Runner) {
-    const id = runner.profile.id;
-    if (this.runners.get(id) !== runner || runner.catalog || this.busy(id)) return;
-    clearTimeout(runner.idle);
-    runner.idle = setTimeout(() => this.stop(runner), 60000);
+  getActiveTurnId(sid: string) { return this.tabs.get(sid)?.active?.id ?? null; }
+  getProcessPid(sid: string) { return this.tabs.get(sid)?.active?.runner.child.pid ?? null; }
+  listProfiles() { return this.accounts.list(); }
+
+  private updatePower() {
+    if (!this.power) return;
+    if ([...this.tabs.values()].some(tab => tab.active)) {
+      this.blocker ??= this.power.start('prevent-app-suspension');
+    } else if (this.blocker !== undefined) {
+      this.power.stop(this.blocker);
+      this.blocker = undefined;
+    }
+  }
+
+  async profileQuota(id: string) {
+    if (this.login.activeProfile === id) throw Error('busy');
+    const runner = this.runners.get(id);
+    if (!runner) return fetchPiQuota(this.accounts.read(id));
+    if (runner.quota) return runner.quota.promise;
+    const key = randomUUID();
+    let finish!: (items?: QuotaBucket[]) => void;
+    const promise = new Promise<QuotaBucket[]>((resolve, reject) => {
+      const timer = setTimeout(() => finish(), 18000);
+      finish = items => {
+        if (runner.quota?.key !== key) return;
+        clearTimeout(timer);
+        runner.quota = undefined;
+        if (items) resolve(items);
+        else reject(Error('quota'));
+        this.scheduleIdle(runner);
+      };
+    });
+    runner.quota = { key, promise, finish };
+    if (runner.ready) runner.child.send({ type: 'quota', key });
+    return promise;
+  }
+
+  private scheduleIdle(runner: Runner, closing = false) {
+    if (this.runners.get(runner.profile.id) !== runner) return;
+    if ([...this.tabs.values()].some(tab => tab.profileId === runner.profile.id)) return;
+    if (closing) runner.stopWhenIdle = true;
+    if (runner.stopWhenIdle) {
+      if (!runner.catalog && !runner.quota) this.stop(runner);
+      return;
+    }
+    if (runner.idle || runner.catalog) return;
+    runner.idle = setTimeout(() => this.scheduleIdle(runner, true), 30 * 60_000);
     runner.idle.unref();
   }
 
   private runner(profile: ChatProfile): Runner {
-    if (!this.accounts.available()) throw new Error('키체인 잠금을 해제해 주세요.');
     const existing = this.runners.get(profile.id);
     if (existing) {
       clearTimeout(existing.idle);
+      existing.idle = undefined;
       return existing;
     }
+    if (!this.accounts.available()) throw new Error('키체인 잠금을 해제해 주세요.');
     const child = this.launch(profile.homePath, false, this.accounts.read(profile.id));
-    const runner: Runner = { child, profile, ready: false, steering: new Map() };
+    const runner: Runner = { child, profile, generation: ++this.generation, ready: false, steering: new Map() };
     this.runners.set(profile.id, runner);
     const stop = () => this.stop(runner);
     runner.boot = setTimeout(stop, 30000);
     child.on('message', (message: Output) => {
-      if (this.runners.get(profile.id) !== runner) return;
+      if (this.runners.get(profile.id)?.generation !== runner.generation) return;
       if (message.type === 'failed') return stop();
       if (message.type === 'ready') {
         clearTimeout(runner.boot);
         runner.ready = true;
+        runner.readySince = Date.now();
+        if (runner.quota) child.send({ type: 'quota', key: runner.quota.key });
         if (runner.catalog) child.send({ type: 'models', key: runner.catalog.key });
         for (const { active } of this.tabs.values()) if (active?.runner === runner) active.start?.();
+      } else if (message.type === 'quota') {
+        if (runner.quota?.key === message.key) runner.quota.finish(message.buckets);
       } else if (message.type === 'models') {
         if (runner.catalog?.key === message.key) runner.catalog.finish(message.items);
       } else if (message.type === 'save') {
@@ -175,7 +242,11 @@ export class PiBridge {
         this.output(runner, message);
       }
     });
-    child.once('exit', stop).on('error', stop);
+    child.once('exit', () => {
+      if (this.runners.get(profile.id) !== runner) return;
+      if (!runner.readySince || Date.now() - runner.readySince < 30_000) console.warn('Pi worker exited before stabilization', runner.generation);
+      stop();
+    }).on('error', stop);
     return runner;
   }
 
@@ -195,10 +266,17 @@ export class PiBridge {
     } else if (event.type === 'metrics') {
       if (event.metrics.conversationId === tab.conversationId) this.emit(sid, event);
     } else if (event.type === 'permission_request') {
-      if (active.permissions.push(event.request) === 1) this.emit(sid, event);
+      if (active.permissions.push(event.request) === 1) this.ask(sid, active);
     } else if (['turn_context', 'turn_state', 'text_delta', 'thinking_delta', 'tool_use', 'tool_result', 'notice'].includes(event.type)) {
       this.emit(sid, event);
     }
+  }
+
+  private ask(sid: string, active: Turn) {
+    const request = active.permissions[0];
+    if (!request) return;
+    this.confirmations.mint(sid, active.id, request.requestId, request.options?.map(o => o.optionId) ?? []);
+    this.emit(sid, { type: 'permission_request', tabSessionId: sid, request });
   }
 
   private finish(sid: string, tab: Tab, result?: string) {
@@ -206,12 +284,16 @@ export class PiBridge {
     const { stopped, runner, permissions } = tab.active;
     clearTimeout(stopped);
     tab.active.cancelDone?.();
+    this.confirmations.revokeTurn(sid, tab.active.id);
     tab.active = undefined;
+    this.updatePower();
     if (!tab.opened) this.tabs.delete(sid);
     if (permissions.length) this.emit(sid, { type: 'permission_cleared', tabSessionId: sid });
     const cancelled = stopped || result === 'cancelled';
     const error = !cancelled && result ? failures[result] ?? failures.runtime : undefined;
-    this.emit(sid, { type: 'done', tabSessionId: sid, exitCode: cancelled ? 130 : error ? 1 : 0, error });
+    const errorClass = !error ? undefined : result === 'limit' ? 'usage_limit' :
+      result === 'login' || result === 'subscription' ? 'auth_required' : undefined;
+    this.emit(sid, { type: 'done', errorClass, tabSessionId: sid, exitCode: cancelled ? 130 : error ? 1 : 0, error });
     this.scheduleIdle(runner);
   }
 
@@ -220,6 +302,7 @@ export class PiBridge {
     this.runners.delete(runner.profile.id);
     runner.catalog?.finish();
     clearTimeout(runner.idle);
+    runner.quota?.finish();
     clearTimeout(runner.boot);
     for (const resolve of runner.steering.values()) resolve(false);
     for (const [sid, tab] of this.tabs) {
@@ -230,12 +313,11 @@ export class PiBridge {
 
   async send(req: AgentSendPromptRequest): Promise<AgentSendPromptResult> {
     try {
-      if (req.delegatedFrom || req.mcpServers?.length || req.systemPromptAppend) throw new Error('Pi는 직접 대화만 지원합니다.');
       const sid = req.tabSessionId;
       const external = req.externalSessionId || req.agyConversationId;
       const parsed = external ? parsePiSession(external) : null;
       const bound = this.tabs.get(sid);
-      const profileId = parsed?.profileId ?? bound?.profileId ?? req.profileId;
+      const profileId = parsed?.profileId ?? bound?.profileId ?? req.profileId ?? (req.delegatedFrom ? this.accounts.list()[0]?.id : undefined);
       if (!sid || !profileId) throw new Error('계정 관리에서 Pi 구독 계정을 연결하고 선택해 주세요.');
       if (req.codexProfileId || (req.externalSessionId && req.agyConversationId && req.externalSessionId !== req.agyConversationId) ||
           (req.profileId !== undefined && req.profileId !== profileId) ||
@@ -260,6 +342,9 @@ export class PiBridge {
         });
         return ok ? { ok, steered: true, turnId: active.id } : { ok, steerRefused: 'turn_conflict' };
       }
+      if (bound?.active && (req.deliveryMode === 'follow_up' || req.deliveryMode === 'auto')) {
+        return { ok: false, steerRefused: 'not_steerable' };
+      }
       if (bound?.active || this.login.activeProfile === profileId) throw new Error('진행 중인 작업이나 로그인을 먼저 완료해 주세요.');
       const id = parsed?.id ?? (bound ? parsePiSession(bound.conversationId).id : randomUUID());
       const conversationId = 'pi1:' + profileId + ':' + id;
@@ -272,16 +357,19 @@ export class PiBridge {
       const { model: selected, effort } = piSelection(this.catalogs.get(profileId)?.items ?? PI_MODELS, req.model, req.effort);
       const model = selected.value;
       const runner = this.runner(profile);
+      runner.stopWhenIdle = false;
       const turn = randomUUID();
       const tab: Tab = bound ?? { cwd, profileId, conversationId, opened: !!parsed };
       this.tabs.set(sid, tab);
       const active: Turn = { id: turn, model, runner, permissions: [] };
       tab.active = active;
+      this.updatePower();
       active.start = () => {
         active.start = undefined;
         runner.child.send({
           type: 'run', turn, tab: sid, cwd, addDirs, prompt: req.prompt, images: req.images,
           id, conversationId, dir, file, modelId: model, mode: req.mode, effort,
+          mcpServers: req.mcpServers, delegatedFrom: req.delegatedFrom, systemPromptAppend: req.systemPromptAppend,
           piHarness: piHarnessMode(req.piHarness),
           multiAgentEffort: selected.multiAgentEffort, persistentBudget: selected.persistentBudget,
         });
@@ -296,12 +384,13 @@ export class PiBridge {
   respond(sid: string, requestId: string, option: string | null) {
     const active = this.tabs.get(sid)?.active;
     if (!active || active.stopped || active.permissions[0]?.requestId !== requestId) return false;
-    if (option && active.permissions[0].options && !active.permissions[0].options.some(item => item.optionId === option)) return false;
+    // Only the head has a grant. Denial must also release an expired request.
+    if (option === null || option === 'deny') this.confirmations.revokeTurn(sid, active.id);
+    else if (!this.confirmations.consume(sid, active.id, requestId, option)) return false;
     active.permissions.shift();
-    active.runner.child.send({ type: 'answer', tab: sid, requestId, allow: option === 'once', option });
+    active.runner.child.send({ type: 'answer', tab: sid, requestId, allow: option === 'once' || option === 'session' || option === 'always', option });
     this.emit(sid, { type: 'permission_cleared', tabSessionId: sid, requestId });
-    const request = active.permissions[0];
-    if (request) this.emit(sid, { type: 'permission_request', tabSessionId: sid, request });
+    this.ask(sid, active);
     return true;
   }
 
@@ -309,6 +398,7 @@ export class PiBridge {
     const tab = this.tabs.get(sid);
     const active = tab?.active;
     if (!tab || !active) return;
+    this.confirmations.revokeTurn(sid, active.id);
     if (active.cancelling) return active.cancelling;
     if (active.start) return this.finish(sid, tab, 'cancelled');
     active.cancelling = new Promise<void>(done => { active.cancelDone = done; });
@@ -324,13 +414,16 @@ export class PiBridge {
   close(sid: string) {
     const tab = this.tabs.get(sid);
     if (!tab) return;
+    this.confirmations.revokeTab(sid);
+    this.events.flush(sid);
     void this.cancel(sid);
     clearTimeout(tab.active?.stopped);
     tab.active?.cancelDone?.();
     this.tabs.delete(sid);
     const runner = this.runners.get(tab.profileId);
-    if (runner && !runner.catalog && !this.busy(tab.profileId)) this.stop(runner);
-    else if (runner?.ready) runner.child.send({ type: 'release', tab: sid });
+    this.updatePower();
+    if (runner?.ready) runner.child.send({ type: 'release', tab: sid });
+    if (runner) this.scheduleIdle(runner, true);
   }
 
   dispose() {
@@ -340,7 +433,10 @@ export class PiBridge {
       clearTimeout(tab.active?.stopped);
       tab.active?.cancelDone?.();
     }
+    this.confirmations.dispose();
     this.tabs.clear();
+    this.updatePower();
+    this.events.dispose();
     for (const runner of this.runners.values()) this.stop(runner);
   }
 }

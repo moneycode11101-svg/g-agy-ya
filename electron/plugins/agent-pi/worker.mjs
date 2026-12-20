@@ -1,10 +1,14 @@
+import { createPiMcpRuntime } from './mcpProxy.mjs';
+import { applyPatchShellInput, evaluatePiToolPolicy } from './approvalPolicy.mjs';
+import { discoverProjectContextFiles } from './contextDiscovery.mjs';
+import { fetchPiQuota } from './quota.ts';
 import fs from 'node:fs';
 import { PiPrompt, deskPreamble, displayPreamble, hasDeskPreamble } from './prompt.ts';
 import path from 'node:path';
 import os from 'node:os';
 import { createServer } from 'node:net';
 import { pathToFileURL } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { contextTool, mediaTools, officialEntry, projectRepeatedResults, resourceTools } from './runtimeTools.mjs';
 import { resultPolicy, withLineSelection } from './resultPages.mjs';
@@ -17,9 +21,17 @@ import { specialistInstructions, specialistCheck } from './specialists.mjs';
 import { projectSpecialist } from './specialistContext.mjs';
 import { streamRecovery } from './streamRecovery.mjs';
 
-const readonly = ['read', 'ls', 'grep', 'find'];
 const editing = ['edit', 'write'];
 const media = ['video_read', 'audio_read'];
+// Pi 1.10 snapshots the allowlist at createAgentSession. These names are not
+// definitions: register and expose only what the scoped server actually lists.
+const orchestratorToolNames = [
+  'delegate_task', 'delegate_parallel', 'wait_tasks', 'task_status', 'task_cancel',
+  'send_message', 'load_orchestrator_tools', 'start_session', 'hand_off_to_session',
+  'list_sessions', 'read_session', 'get_capabilities', 'list_peers', 'send_peer_message',
+  'get_diagnostics', 'orchestrator_capabilities', 'list_tasks', 'get_session',
+  'list_events', 'search_session_transcripts',
+];
 
 export function credentials(initial, save) {
   let current = initial;
@@ -76,19 +88,7 @@ function summary(input) {
 }
 
 export function toolPolicy(roots, mode, name, input) {
-  if (name === 'get_metadata' || name === 'video_view') {
-    if (name === 'video_view' && !input.path && /^video-[a-f0-9-]{36}$/.test(input.source_ref)) return 'allow';
-    return !input.source_ref && input.path && contained(roots.slice(0, 1), input.path) ? 'allow' : 'deny';
-  }
-  if (readonly.includes(name) || media.includes(name)) {
-    return contained(media.includes(name) ? roots.slice(0, 1) : roots, input.path ?? '.', name === 'grep' || name === 'find') ? 'allow' : 'deny';
-  }
-  if (!['auto', 'turbo', 'accept-edits'].includes(mode)) return 'deny';
-  if (name === 'bash') return 'ask';
-  if (editing.includes(name) && contained(roots, input.path)) {
-    return mode === 'auto' ? 'ask' : 'allow';
-  }
-  return 'deny';
+  return evaluatePiToolPolicy({ roots, mode, name, input, containedFn: contained }).action;
 }
 
 export function trimDuplicateMedia(payload) {
@@ -187,7 +187,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   const modeTools = clock?.tools ?? (review ? [review.tool] : []);
   const recovery = streamRecovery();
   const settingsManager = sdk.SettingsManager.inMemory({
-    transport: 'auto', cacheWarming: 'off', retry: { enabled: false, maxRetries: 1, baseDelayMs: 800 },
+    transport: 'auto', cacheWarming: 'streaming', retry: { enabled: false, maxRetries: 1, baseDelayMs: 800 },
   });
   const roots = [cwd, ...addDirs];
   const audio = modelId === 'gpt-6.3-astra';
@@ -208,20 +208,46 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   let priorCheck = history.findLast(row => row.type === 'custom' && row.customType === 'desk.pi.check')?.data?.text ?? '';
   // Keep existing sessions on their original prompt family. A new specialist
   // tab uses the general-purpose preamble even when starting read-only.
+  const contextMarker = 'desk.pi.context_v1';
   const legacy = file ? !hasDeskPreamble(history) : !groups.shell && !procedure;
+  const projectContext = !file || !legacy ||
+    history.some(row => row.type === 'custom' && row.customType === contextMarker);
+  const agentsFiles = projectContext ? discoverProjectContextFiles(cwd) : [];
+  if (!file && agentsFiles.length) sessionManager.appendCustomEntry(contextMarker, {});
   const router = routerDefinition(groups, legacy);
   const deferred = deferredPrompt(groups, legacy);
   const tools = [router.name, ...Object.values(groups).flat()];
   const memory = contextTool(history, data => log('fold', data));
   const resources = resourceTools(cwd, approve);
+  let mcpRuntime, mcpInit, registerMcpTools;
+  let mcpDegraded = false;
+  if (Array.isArray(options.mcpServers) && options.mcpServers.length > 0) {
+    try {
+      mcpRuntime = createPiMcpRuntime(options.mcpServers, {
+        cwd, getTurnSignal: options.getTurnSignal,
+        approve: req => approve({ toolName: `mcp:${req.server}/${req.tool}`, input: req.args }),
+        onToolsChanged: updated => registerMcpTools(updated),
+      });
+      mcpInit = await mcpRuntime.init(options.getTurnSignal?.());
+    } catch {
+      mcpDegraded = true;
+      await mcpRuntime?.dispose().catch(() => {});
+      mcpRuntime = undefined;
+    }
+  }
+  const mcpTools = [...(mcpInit?.directTools ?? []), ...(mcpInit?.proxyTool ? [mcpInit.proxyTool] : [])];
+  const mcpNames = mcpTools.map(tool => tool.name);
+  tools.push(...mcpNames);
+  const allowedTools = options.mcpServers?.some(server => server.internalOrchestrator)
+    ? [...new Set([...tools, ...orchestratorToolNames])] : tools;
   let required = [];
-  let active = new Set([router.name]);
+  let active = new Set([router.name, ...mcpNames]);
   let append = '';
   let systemPrompt = '';
   let reads = [];
   let retryPending = false;
   const reportContext = () => emit({ type: 'turn_context', context: {
-    append, systemPrompt, servers: [], resources: [...reads], activeTools: [...active], availableTools: tools,
+    append, systemPrompt, servers: mcpInit?.serverNames ?? [], resources: [...reads], activeTools: [...active], availableTools: [...tools],
   } });
   let enable;
   const begin = names => {
@@ -232,6 +258,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   };
   const resourceLoader = new sdk.DefaultResourceLoader({
     cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true,
+    agentsFilesOverride: () => ({ agentsFiles }),
     noThemes: true, noPromptTemplates: true, appendSystemPrompt: [], systemPrompt: legacy ? '' : deskPreamble,
     extensionFactories: [pi => {
       enable = (names, notify = true) => {
@@ -240,7 +267,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         if ([...next].some(name => !tools.includes(name))) throw Error('Tool unavailable');
         if (next.size === active.size) return;
         pi.setActiveTools([...next]);
-        active = next;
+        active = new Set(session.getActiveToolNames().filter(name => next.has(name) && session.getToolDefinition(name)));
         if (notify) reportContext();
       };
       if (groups.shell && sdk.createBashToolDefinition) {
@@ -255,7 +282,18 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         return { content: [{ type: 'text', text: 'Available: ' + names.join(', ') }], details: { enabledTools: names } };
       } });
       for (const tool of [...modeTools, ...resources, memory.tool, ...(mediaRuntime?.tools ?? [])]) pi.registerTool(tool);
-      pi.on('session_shutdown', () => mediaRuntime?.clear());
+      for (const tool of mcpTools) pi.registerTool(tool);
+      registerMcpTools = updated => {
+        const added = [];
+        for (const tool of updated) {
+          if (tools.includes(tool.name) || !allowedTools.includes(tool.name)) continue;
+          pi.registerTool(tool);
+          if (!session.getToolDefinition(tool.name)) continue;
+          tools.push(tool.name);
+          added.push(tool.name);
+        }
+        enable(added);
+      };
       pi.on('context_with_system', (event, ctx) => {
         const visible = memory.project(event.messages);
         const projected = projectSpecialist(projectToolLoads(projectRepeatedResults(visible)), harness, !!groups.edit);
@@ -291,7 +329,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         // Keep dynamic mode instructions separate from the conversation preamble.
         event.systemPromptOptions.appendSystemPrompt = [
           mode === 'plan' ? 'Read and plan only. Do not make changes.' : '',
-          modeInstructions(plan),
+          modeInstructions(plan), options.systemPromptAppend,
         ].filter(Boolean).join('\n');
         systemPrompt = '';
         reads = [];
@@ -335,23 +373,35 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
       });
       pi.on('tool_call', async event => {
         if (!active.has(event.toolName)) return { block: true, reason: 'Load the tool first.' };
+        if (event.toolName === 'mcp' || mcpRuntime?.isInternalTool(event.toolName)) return;
         if ([router.name, memory.tool.name, ...resources.map(tool => tool.name), ...modeTools.map(tool => tool.name)].includes(event.toolName)) return;
         try {
-          const action = toolPolicy(roots, mode, event.toolName, event.input);
-          if (action === 'allow' || (action === 'ask' && await approve(event))) return;
+          const reason = event.toolName === 'bash' && applyPatchShellInput(event.input.command);
+          if (reason) return { block: true, reason };
+          const policy = evaluatePiToolPolicy({
+            roots, mode, name: event.toolName, input: event.input,
+            sessionGrants: options.sessionGrants, containedFn: contained,
+          });
+          if (policy.action === 'allow' || (policy.action === 'ask' && await approve({ ...event, policy }))) return;
         } catch {}
         return { block: true, reason: 'Workspace permission denied' };
       });
     }],
   });
-  await resourceLoader.reload();
-  if (resourceLoader.getExtensions().errors.length) throw Error('extensions');
-  const { session } = await sdk.createAgentSession({
-    cwd, agentDir, modelRuntime, model, thinkingLevel: plan.thinkingLevel, resourceLoader, sessionManager, settingsManager, tools,
-  });
+  let session;
+  const dispose = async () => {
+    await Promise.allSettled([mcpRuntime?.dispose(), Promise.resolve().then(() => session?.dispose())]);
+    mediaRuntime?.clear();
+  };
   try {
+    await resourceLoader.reload();
+    if (resourceLoader.getExtensions().errors.length) throw Error('extensions');
+    ({ session } = await sdk.createAgentSession({
+      cwd, agentDir, modelRuntime, model, thinkingLevel: plan.thinkingLevel, resourceLoader, sessionManager, settingsManager, tools: allowedTools,
+    }));
     await session.bindExtensions({});
     active = sessionTools(groups, session.messages, legacy);
+    for (const name of mcpNames) active.add(name);
     // Pi keeps the order of already active names. Start from an empty set so
     // reopening a worker uses the same order as the original conversation.
     session.setActiveToolsByName([]);
@@ -424,9 +474,9 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         emit({ type: 'turn_state', phase: success ? 'compacted' : event.willRetry ? 'retrying' : 'idle' });
       }
     });
-    return { session, clock, begin, recovery, enable: names => enable(names) };
+    return { session, clock, begin, recovery, enable: names => enable(names), dispose, mcpDegraded };
   } catch (error) {
-    session.dispose();
+    await dispose();
     throw error;
   }
 }
@@ -455,12 +505,15 @@ function startWorker() {
   const send = value => { if (process.connected) process.send(value); };
   const turns = new Map();
   const sessions = new Map();
+  const sessionGrants = new Map();
+  const closing = new Set();
   const release = tab => {
     const entry = sessions.get(tab);
     if (!entry) return;
-    clearTimeout(entry.timeout);
-    entry.session.dispose();
     sessions.delete(tab);
+    const done = entry.dispose().finally(() => closing.delete(done));
+    closing.add(done);
+    return done;
   };
   const writes = new Map();
   const agentDir = process.env.PI_CODING_AGENT_DIR;
@@ -487,8 +540,11 @@ function startWorker() {
   const run = async message => {
     const { tab, turn, prompt, images, ...options } = message;
     const emit = event => send({ type: 'event', tab, turn, event });
-    const current = { pending: new Map(), cancelled: false, turn, emit };
+    const current = { pending: new Map(), cancelled: false, turn, emit, turnAbort: new AbortController() };
     turns.set(tab, current);
+    emit({ type: 'turn_state', phase: 'started', turnId: turn });
+    if (sessionGrants.get(tab)?.id !== options.id) sessionGrants.set(tab, { id: options.id, grants: new Set() });
+    options.sessionGrants = sessionGrants.get(tab).grants;
     const approve = event => new Promise(resolve => {
       if (current.cancelled) return resolve(false);
       const requestId = randomUUID();
@@ -498,8 +554,12 @@ function startWorker() {
       const choices = profiles
         ? profiles.map(name => ({ optionId: 'video:' + name, name: name + ' 계정으로 등록', kind: 'allow_once' }))
         : [{ optionId: 'once', name: '이번만 허용', kind: 'allow_once' }];
+      if (event.policy?.optionIds.includes('session')) {
+        choices.push({ optionId: 'session', name: '이 세션에서 허용', kind: 'allow_session' });
+      }
       current.pending.set(requestId, option => {
         const match = choices.find(c => c.optionId === option);
+        if (match && option === 'session') options.sessionGrants.add(event.toolName + '\0' + event.policy.tier);
         resolve(profiles ? (match && match.optionId.slice(6)) : !!match);
       });
       emit({ type: 'permission_request', request: {
@@ -518,16 +578,18 @@ function startWorker() {
       current.prepare = value => prepareInput(value, options, mediaEntry);
       const input = current.prepare(message);
       const key = JSON.stringify([options.id, options.cwd, options.addDirs, options.mode, options.modelId, piHarnessMode(options.piHarness),
-        options.effort, options.multiAgentEffort, options.persistentBudget]);
+        options.effort, options.multiAgentEffort, options.persistentBudget,
+        createHash('sha256').update(JSON.stringify([options.systemPromptAppend, options.mcpServers])).digest('hex')]);
       const cached = sessions.get(tab);
-      if (cached && cached.key !== key) release(tab);
+      if (cached && cached.key !== key) await release(tab);
+      if (current.cancelled) return;
       if (!sessions.has(tab)) {
-        const chat = await openChat(sdk, runtime, { ...options, agentDir, mediaEntry },
+        const getTurnSignal = () => turns.get(tab)?.turnAbort.signal;
+        const chat = await openChat(sdk, runtime, { ...options, agentDir, mediaEntry, getTurnSignal },
           event => turns.get(tab)?.approve(event) ?? false, event => turns.get(tab)?.emit(event));
         sessions.set(tab, { key, ...chat });
       }
       const entry = sessions.get(tab);
-      clearTimeout(entry.timeout);
       const session = entry.session;
       current.session = session;
       entry.begin(input.preload);
@@ -554,19 +616,40 @@ function startWorker() {
     } catch (error) {
       result = ['model', 'effort', 'compact', 'image', 'attachment', 'audio', 'media', 'workspace', 'extensions', 'subscription'].includes(error?.message) ? error.message : 'runtime';
     } finally {
-      const entry = sessions.get(tab);
-      if (current.cancelled || result) release(tab);
-      else if (entry) entry.timeout = setTimeout(() => release(tab), 60000);
+      if (current.cancelled || result || sessions.get(tab)?.mcpDegraded) await release(tab);
       turns.delete(tab);
       send({ type: 'done', tab, turn, result: current.cancelled ? 'cancelled' : result });
     }
   };
-  const shutdown = () => { for (const tab of sessions.keys()) release(tab); process.exit(0); };
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    for (const current of turns.values()) {
+      current.cancelled = true;
+      current.turnAbort.abort();
+    }
+    for (const tab of sessions.keys()) release(tab);
+    await Promise.race([
+      Promise.allSettled([...closing, ...[...turns.values()].map(current => current.job)]),
+      new Promise(resolve => setTimeout(resolve, 2000)),
+    ]);
+    process.exit(0);
+  };
   process.once('disconnect', shutdown);
   process.once('SIGTERM', shutdown);
   process.on('message', message => {
+    if (shuttingDown) return;
     const current = turns.get(message.tab);
     if (message.type === 'init') init(message).catch(() => send({ type: 'failed' }));
+    if (message.type === 'quota') {
+      const reply = buckets => send({ type: 'quota', key: message.key, buckets });
+      void runtime.getAuth(provider, { signal: AbortSignal.timeout(8000) }).then(async resolved => {
+        const current = await store.read(provider);
+        if (!current || current.access !== resolved?.auth?.apiKey) throw Error('subscription');
+        return fetchPiQuota(current);
+      }).then(reply, () => reply());
+    }
     if (message.type === 'models') {
       const reply = items => send({ type: 'models', key: message.key, items });
       void loadSubscriptionModels(runtime, store).then(reply, () => reply());
@@ -579,9 +662,16 @@ function startWorker() {
     }
     if (message.type === 'run') {
       if (current) send({ type: 'done', tab: message.tab, turn: message.turn, result: 'busy' });
-      else void run(message);
+      else {
+        const job = run(message);
+        const started = turns.get(message.tab);
+        if (started) started.job = job;
+      }
     }
-    if (message.type === 'release' && !current) release(message.tab);
+    if (message.type === 'release') {
+      sessionGrants.delete(message.tab);
+      if (!current) void release(message.tab);
+    }
     if (message.type === 'steer') {
       const reply = ok => send({ type: 'steered', key: message.key, ok });
       if (!current?.session?.isStreaming || current.cancelled || message.turn !== current.turn) return reply(false);
@@ -600,6 +690,7 @@ function startWorker() {
     }
     if (message.type === 'cancel' && current) {
       current.cancelled = true;
+      current.turnAbort.abort();
       sessions.get(message.tab)?.recovery.stop();
       for (const resolve of current.pending.values()) resolve(false);
       current.session?.abortCompaction();
@@ -625,7 +716,7 @@ if (!process.send && process.argv[2] === '--preview-prompt' && path.resolve(proc
     .map(name => builtins.createToolDefinition(name, cwd))];
   process.stdout.write(buildSystemPrompt({
     customPrompt: legacy ? undefined : displayPreamble(deskPreamble, !!procedure),
-    cwd, model: { id: model.value, name: model.label, provider },
+    cwd, contextFiles: discoverProjectContextFiles(cwd), model: { id: model.value, name: model.label, provider },
     selectedTools: [...selected, ...(plan.budget ? ['clock_now', 'clock_sleep'] : plan.reviewers ? ['delegate_review'] : [])],
     toolSnippets: Object.fromEntries(definitions.map(t => [t.name, t.promptSnippet])),
     toolGuidelines: Object.fromEntries(definitions.map(t => [t.name, t.promptGuidelines ?? []])),

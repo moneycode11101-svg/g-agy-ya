@@ -10,6 +10,7 @@ const ADAPTER_OPTIONS = [
   { value: 'agent-agy', label: '반중력 (agy)' },
   { value: 'agent-claude', label: 'Claude Code' },
   { value: 'agent-codex', label: 'Codex CLI' },
+  { value: 'agent-pi', label: 'Pi' },
 ] as const;
 
 export const CORE_ORCHESTRATOR_SCHEMA: readonly ConfigFieldSchema[] = [
@@ -210,6 +211,19 @@ export const ADVANCED_ORCHESTRATOR_SCHEMA: readonly ConfigFieldSchema[] = [
     keywords: ['동시성', '세마포어', '슬롯', 'codex', 'concurrency', '문샷'],
   },
   {
+    key: 'piMaxConcurrency',
+    label: 'Pi 최대 동시 턴',
+    description: 'Pi 어댑터에서 동시에 스트리밍할 수 있는 최대 턴 수입니다.',
+    group: '프로바이더 동시성 슬롯',
+    type: 'number',
+    widget: 'slider',
+    defaultValue: 3,
+    min: 1,
+    max: 8,
+    step: 1,
+    keywords: ['동시성', '세마포어', '슬롯', 'pi', 'concurrency'],
+  },
+  {
     key: 'plannerAdapter',
     label: '기획·설계(planner) 기본 어댑터',
     description: 'role="planner" 위임 시 최우선 배정할 프로바이더입니다.',
@@ -223,7 +237,7 @@ export const ADVANCED_ORCHESTRATOR_SCHEMA: readonly ConfigFieldSchema[] = [
   {
     key: 'coderAdapter',
     label: '구현(coder) 기본 어댑터',
-    description: 'role="coder" 위임 시 최우선 배정할 프로바이더입니다 (기본: Codex 6.2 아스트라).',
+    description: 'role="coder" 위임 시 최우선 배정할 프로바이더입니다 (기본: Codex 6.3 아스트라).',
     group: '역할별 수동 라우팅 (기본값 권장)',
     type: 'enum',
     widget: 'select',
@@ -286,6 +300,7 @@ export const AGENT_ORCHESTRATOR_MANIFEST: PluginManifest = {
     BUILTIN_PLUGIN_IDS.AGENT_AGY,
     BUILTIN_PLUGIN_IDS.AGENT_CLAUDE,
     BUILTIN_PLUGIN_IDS.AGENT_CODEX,
+    BUILTIN_PLUGIN_IDS.AGENT_PI,
     BUILTIN_PLUGIN_IDS.PANE_CHAT,
   ],
   provides: [ORCHESTRATOR_SERVICE_TOKEN],

@@ -242,14 +242,9 @@ export function selectHudQuotaView(opts: {
   const updatedAt = snap?.updatedAt || metrics?.quotaUpdatedAt || null;
   const error = snap?.error;
 
-  if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_PI) {
-    return {
-      adapterId, title: 'Pi · 구독', accent: meta.accent, sourceLabel: meta.sourceLabel, buckets: [],
-      updatedAt: null, canToggleAgyPool: false, error: 'Pi는 구독 잔여 한도를 제공하지 않습니다. 토큰은 실제 호출 기록 기준입니다.',
-    };
-  }
-
-  if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_CODEX) {
+  const pi = adapterId === BUILTIN_PLUGIN_IDS.AGENT_PI;
+  if (pi || adapterId === BUILTIN_PLUGIN_IDS.AGENT_CODEX) {
+    const title = pi ? 'Pi · 구독 한도' : 'Codex 한도';
     const accountGroups = extractCodexAccountPools(snap, rawBuckets);
     const sorted =
       accountGroups.length > 0
@@ -258,13 +253,13 @@ export function selectHudQuotaView(opts: {
     const isMulti = accountGroups.length > 1;
     return {
       adapterId,
-      title: isMulti ? `Codex 한도 (${accountGroups.length}계정)` : 'Codex 한도',
+      title: isMulti ? `${title} (${accountGroups.length}계정)` : title,
       accent: meta.accent,
       sourceLabel: isMulti ? `${meta.sourceLabel} (${accountGroups.length}계정)` : meta.sourceLabel,
       buckets: sorted,
       ...(accountGroups.length > 0 ? { accountGroups } : {}),
       updatedAt,
-      error,
+      error: error ?? (pi && !sorted.length ? '새로고침으로 구독 한도를 확인하세요.' : undefined),
       canToggleAgyPool: false,
     };
   }
@@ -383,7 +378,7 @@ export function buildGlobalProviderSummaries(
       const scoped = allBuckets.filter((b) => /^claude-weekly-.+/.test(b.id));
       if (base.length > 0) pools.push({ id: 'claude-base', label: '구독 기본 한도', accent: '#d97706', buckets: base });
       if (scoped.length > 0) pools.push({ id: 'claude-scoped', label: '모델별 주간 한도', accent: '#f59e0b', buckets: scoped });
-    } else if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_CODEX) {
+    } else if (adapterId === BUILTIN_PLUGIN_IDS.AGENT_CODEX || adapterId === BUILTIN_PLUGIN_IDS.AGENT_PI) {
       const codexAccountPools = extractCodexAccountPools(snap, rawBuckets);
       if (codexAccountPools.length > 0) {
         pools.push(...codexAccountPools);
@@ -398,7 +393,7 @@ export function buildGlobalProviderSummaries(
       } else if (allBuckets.length > 0) {
         pools.push({
           id: `${adapterId}-main`,
-          label: 'Codex 구독 한도',
+          label: baseMeta.shortName + ' 구독 한도',
           accent: baseMeta.accent,
           buckets: allBuckets,
         });

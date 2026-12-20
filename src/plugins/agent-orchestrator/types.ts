@@ -426,6 +426,8 @@ export interface OrchestratorHostService {
     agentProfile?: string;
     delegatedFrom?: AgentDelegationMetadata;
     skipTurnDirective?: boolean;
+    /** Opt in to committing directive state only after transport acceptance. */
+    deferTurnDelivery?: (confirm: () => void, soloDirective?: string) => void;
   }): SessionInjectionResult | null;
   consumePendingTurnDirective?(tabSessionId: string): string | null;
   setSessionMode(
@@ -465,6 +467,7 @@ export interface OrchestratorPluginConfig extends Record<string, unknown> {
   agyMaxConcurrency: number;
   claudeMaxConcurrency: number;
   codexMaxConcurrency: number;
+  piMaxConcurrency: number;
   plannerAdapter: AgentAdapterId;
   coderAdapter: AgentAdapterId;
   reviewerAdapter: AgentAdapterId;

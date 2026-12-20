@@ -1,3 +1,4 @@
+import type { ChatProfile } from './chatProfiles';
 import type {
   AccountQuotaSnapshot,
   AgentEvent,
@@ -158,6 +159,7 @@ export interface AgentRuntimeInfo {
 }
 
 export interface AgentAdapterHostService {
+  listProfiles?(): readonly ChatProfile[] | Promise<readonly ChatProfile[]>;
   readonly id: AgentAdapterId;
   readonly displayName: string;
   readonly capabilities: AgentCapabilities;

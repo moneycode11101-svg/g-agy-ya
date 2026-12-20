@@ -589,7 +589,7 @@ const IN_BAND_ERROR_SIGNATURES: readonly InBandErrorSignature[] = [
     slug: 'generic_usage_limit',
     errorClass: 'usage_limit',
     pattern: /^(?:■\s*|⚠\ufe0f?\s*)?(?:insufficient_quota|usage_limit_exceeded|usage limit (?:exceeded|reached)|quota exceeded)\s*(?:[:=.,-]\s*\S.*)?$/i,
-    adapters: ['agent-agy', 'agent-claude', 'agent-codex'],
+    adapters: ['agent-agy', 'agent-claude', 'agent-codex', 'agent-pi'],
   },
   // Rate limiting (429)
   {
@@ -597,7 +597,7 @@ const IN_BAND_ERROR_SIGNATURES: readonly InBandErrorSignature[] = [
     errorClass: 'rate_limited',
     pattern:
       /^(?:■\s*|⚠\ufe0f?\s*)?(?:API ?Error(?:\s*\([^)\n]{1,80}\))?\s*:\s*429\b.*|Rate limit exceeded\s*[,.:]\s*(?:retry|try|please)\b.*|rate_limit(?:_error)?\s*[:=]\s*(?:rate limit|too many|exceeded|retry|try)\b.*|429\s*:\s*rate limit(?:ing|ed)?(?:\s+exceeded)?(?:\s*[,.:].*)?|429\s+Too Many Requests(?:\s*[,.:].*)?|(?:stream error\s*:\s*)?unexpected status\s+429\b.*)$/i,
-    adapters: ['agent-agy', 'agent-claude', 'agent-codex'],
+    adapters: ['agent-agy', 'agent-claude', 'agent-codex', 'agent-pi'],
   },
   // Authentication failures
   {
@@ -611,7 +611,7 @@ const IN_BAND_ERROR_SIGNATURES: readonly InBandErrorSignature[] = [
     errorClass: 'auth_required',
     pattern:
       /^(?:■\s*|⚠\ufe0f?\s*)?(?:API ?Error(?:\s*\([^)\n]{1,80}\))?\s*:\s*401\b.*|(?:Authentication failed|Not authenticated|Sign in required|Invalid API key|invalid_api_key)\s*[:=]\s*\S.+|(?:stream error\s*:\s*)?unexpected status\s+401\b.*)$/i,
-    adapters: ['agent-claude', 'agent-codex'],
+    adapters: ['agent-claude', 'agent-codex', 'agent-pi'],
   },
   // Context overflow
   {
@@ -619,7 +619,7 @@ const IN_BAND_ERROR_SIGNATURES: readonly InBandErrorSignature[] = [
     errorClass: 'context_overflow',
     pattern:
       /^(?:■\s*|⚠\ufe0f?\s*)?(?:context_length_exceeded|prompt is too long|maximum context length|context window exceeded)\s*(?:[:=.,(-]\s*\S.*)?$/i,
-    adapters: ['agent-agy', 'agent-claude', 'agent-codex'],
+    adapters: ['agent-agy', 'agent-claude', 'agent-codex', 'agent-pi'],
   },
   // Overloaded / 503 / 529
   {
@@ -627,27 +627,27 @@ const IN_BAND_ERROR_SIGNATURES: readonly InBandErrorSignature[] = [
     errorClass: 'overloaded',
     pattern:
       /^(?:■\s*|⚠\ufe0f?\s*)?(?:API ?Error(?:\s*\([^)\n]{1,80}\))?\s*:\s*(?:503|529)\b.*|overloaded_error\s*[:=]\s*\S.+|service(?: is)? overloaded\s*[:.,-].*|(?:stream error\s*:\s*)?unexpected status\s+(?:503|529)\b.*)$/i,
-    adapters: ['agent-agy', 'agent-claude', 'agent-codex'],
+    adapters: ['agent-agy', 'agent-claude', 'agent-codex', 'agent-pi'],
   },
   // Adapter-scoped provider errors (Claude/Codex HTTP 4xx/5xx, Codex model errors, AGY executor errors)
   {
     slug: 'api_error',
     errorClass: 'provider_error',
     pattern: /^(?:■\s*|⚠\ufe0f?\s*)?(?:API ?Error(?:\s*\([^)\n]{1,80}\))?\s*:\s*[45]\d{2}\b.*)$/i,
-    adapters: ['agent-claude', 'agent-codex'],
+    adapters: ['agent-claude', 'agent-codex', 'agent-pi'],
   },
   {
     slug: 'codex_unexpected_status',
     errorClass: 'provider_error',
     pattern: /^(?:■|⚠\ufe0f?)\s*(?:stream error\s*:\s*)?unexpected status\s+[45]\d{2}\b.*$/i,
-    adapters: ['agent-codex'],
+    adapters: ['agent-codex', 'agent-pi'],
   },
   {
     slug: 'codex_model_not_available',
     errorClass: 'provider_error',
     pattern:
       /^(?:(?:\d{3}\s+)?Invocation of model ID\s+.+?\s+(?:isn't supported|is not supported|not found|unavailable|is invalid)\s*[.!]?|(?:Unknown|Unsupported|Invalid|Undefined)\s+model\s*[:=]\s*\S.*|Model\s+(?=[A-Za-z0-9._/-]*[0-9._-])[A-Za-z0-9][A-Za-z0-9._/-]*\s+(?:isn't supported|is not supported|not found|unavailable)(?:\s+by this account)?\s*[.!]?)$/i,
-    adapters: ['agent-codex'],
+    adapters: ['agent-codex', 'agent-pi'],
   },
   {
     slug: 'agy_executor_error',

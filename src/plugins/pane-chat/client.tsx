@@ -218,7 +218,7 @@ function normalizeChatState(raw: Record<string, unknown>, ctx: DeskClientContext
       piHarness: restoredPiHarness(externalSessionId,
         raw.profileId && raw.profileId !== profileId ? undefined : raw.piHarness, savedOrchPref, raw.sessionId),
     }),
-    orchestrationMode: adapterId === 'agent-pi' ? 'solo' : orchestrationMode,
+    orchestrationMode,
     ...(orchestrationModePinned ? { orchestrationModePinned: true } : {}),
     moonshotBoost,
     ...(moonshotBoostPinned ? { moonshotBoostPinned: true } : {}),

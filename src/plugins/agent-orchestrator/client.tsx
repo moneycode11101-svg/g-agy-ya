@@ -159,6 +159,7 @@ function adapterMeta(adapterId: string): { label: string; color: string } {
   if (adapterId === 'agent-agy') return { label: '반중력', color: '#3b82f6' };
   if (adapterId === 'agent-claude') return { label: 'Claude', color: '#d97706' };
   if (adapterId === 'agent-codex') return { label: 'Codex', color: '#10b981' };
+  if (adapterId === 'agent-pi') return { label: 'Pi', color: '#ea9162' };
   return { label: adapterId, color: 'var(--muted)' };
 }
 
@@ -699,89 +700,87 @@ const OrchestratorPopoverPanel: React.FC<{
         {tab === 'config' && (
           <div className="py-1.5 divide-y divide-[var(--border)]">
             {/* 위임 방식 (Mixdog 2-line rows) */}
-            {(session || focusedOrch.focusedTab?.state?.adapterId !== 'agent-pi') && (
-              <div className="px-2 pb-1.5">
-                <div
-                  className="px-2 pt-1 pb-1.5 flex items-center justify-between gap-2 text-[10.5px] font-medium"
-                  style={{ color: 'var(--muted)' }}
-                >
-                  <span>위임 방식</span>
-                  <span className="text-[10px]">
-                    {session || focusedOrch.focusedChatState ? '이 대화' : '새 채팅 기본'}
-                  </span>
-                </div>
-                <div className="space-y-0.5" role="group" aria-label="위임 방식 선택">
-                  {MODE_POPOVER_OPTIONS.map((opt) => {
-                    const selected = activeMode === opt.id;
-                    const plan = opt.id !== 'solo' ? snapshot?.optimalPlansByMode?.[opt.id] : undefined;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        aria-pressed={selected}
-                        data-orchestrator-mode={opt.id}
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => {
-                          (session?.select ?? actions.selectModeForFocusedOrGlobal)(opt.id);
-                        }}
-                        className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
-                        style={{
-                          background: selected ? 'var(--surface)' : 'transparent',
-                        }}
-                        title={
-                          plan?.dynamicApplied
-                            ? `${plan.recipeTitle} · ${plan.reason}`
-                            : ORCHESTRATION_MODE_META[opt.id].tooltip
-                        }
-                      >
-                        <div className="min-w-0">
-                          <div
-                            className="text-[12.5px] leading-tight"
-                            style={{ color: 'var(--fg)', fontWeight: selected ? 600 : 500 }}
-                          >
-                            {opt.label}
-                          </div>
-                          <div className="text-[11px] leading-snug mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
-                            {opt.desc}
-                          </div>
-                        </div>
-                        <span className="w-4 flex items-center justify-center shrink-0">
-                          {selected && <Check size={14} strokeWidth={2.2} style={{ color: 'var(--fg)' }} />}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {session && activeMode !== 'solo' && (
-                  <button
-                    type="button"
-                    data-orchestrator-moonshot="true"
-                    aria-pressed={session.moonshot}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={session.toggle}
-                    className={`mt-1 w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
-                    title="정석 워커 외 파격 가설 워커를 병렬 투입합니다"
-                  >
-                    <span className="inline-flex items-center gap-1.5 text-[11.5px]" style={{ color: session.moonshot ? 'var(--accent)' : 'var(--fg-soft)' }}>
-                      <Sparkles size={12} />
-                      <span>문샷 부스트</span>
-                    </span>
-                    <span
-                      className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium"
-                      style={{
-                        background: session.moonshot
-                          ? 'color-mix(in srgb, var(--accent) 14%, var(--surface))'
-                          : 'var(--surface)',
-                        color: session.moonshot ? 'var(--accent)' : 'var(--muted)',
-                      }}
-                    >
-                      {session.moonshot ? '켬' : '끔'}
-                    </span>
-                  </button>
-                )}
+            <div className="px-2 pb-1.5">
+              <div
+                className="px-2 pt-1 pb-1.5 flex items-center justify-between gap-2 text-[10.5px] font-medium"
+                style={{ color: 'var(--muted)' }}
+              >
+                <span>위임 방식</span>
+                <span className="text-[10px]">
+                  {session || focusedOrch.focusedChatState ? '이 대화' : '새 채팅 기본'}
+                </span>
               </div>
-            )}
+              <div className="space-y-0.5" role="group" aria-label="위임 방식 선택">
+                {MODE_POPOVER_OPTIONS.map((opt) => {
+                  const selected = activeMode === opt.id;
+                  const plan = opt.id !== 'solo' ? snapshot?.optimalPlansByMode?.[opt.id] : undefined;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={selected}
+                      data-orchestrator-mode={opt.id}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        (session?.select ?? actions.selectModeForFocusedOrGlobal)(opt.id);
+                      }}
+                      className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2.5 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
+                      style={{
+                        background: selected ? 'var(--surface)' : 'transparent',
+                      }}
+                      title={
+                        plan?.dynamicApplied
+                          ? `${plan.recipeTitle} · ${plan.reason}`
+                          : ORCHESTRATION_MODE_META[opt.id].tooltip
+                      }
+                    >
+                      <div className="min-w-0">
+                        <div
+                          className="text-[12.5px] leading-tight"
+                          style={{ color: 'var(--fg)', fontWeight: selected ? 600 : 500 }}
+                        >
+                          {opt.label}
+                        </div>
+                        <div className="text-[11px] leading-snug mt-0.5 truncate" style={{ color: 'var(--muted)' }}>
+                          {opt.desc}
+                        </div>
+                      </div>
+                      <span className="w-4 flex items-center justify-center shrink-0">
+                        {selected && <Check size={14} strokeWidth={2.2} style={{ color: 'var(--fg)' }} />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {session && activeMode !== 'solo' && (
+                <button
+                  type="button"
+                  data-orchestrator-moonshot="true"
+                  aria-pressed={session.moonshot}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={session.toggle}
+                  className={`mt-1 w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:bg-[var(--surface)] ${FOCUS_RING_CLS}`}
+                  title="정석 워커 외 파격 가설 워커를 병렬 투입합니다"
+                >
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px]" style={{ color: session.moonshot ? 'var(--accent)' : 'var(--fg-soft)' }}>
+                    <Sparkles size={12} />
+                    <span>문샷 부스트</span>
+                  </span>
+                  <span
+                    className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium"
+                    style={{
+                      background: session.moonshot
+                        ? 'color-mix(in srgb, var(--accent) 14%, var(--surface))'
+                        : 'var(--surface)',
+                      color: session.moonshot ? 'var(--accent)' : 'var(--muted)',
+                    }}
+                  >
+                    {session.moonshot ? '켬' : '끔'}
+                  </span>
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -2048,7 +2047,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       const [open, setOpen] = useState(false);
       const btnRef = useRef<HTMLButtonElement | null>(null);
 
-      if (cfg.enabled === false || tab.state?.adapterId === 'agent-pi') return null;
+      if (cfg.enabled === false) return null;
 
       const tabState = (tab.state || {}) as {
         sessionId?: string;

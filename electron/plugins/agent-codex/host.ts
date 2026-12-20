@@ -65,6 +65,7 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
     ctx.host.registerRuntimeAssetProvider(assetProvider);
 
     const adapterService: AgentAdapterHostService = {
+      listProfiles: () => bridge.profiles(),
       id: 'agent-codex',
       displayName: 'Codex CLI (app-server)',
       capabilities: {

@@ -591,7 +591,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     const adapterId = state.adapterId || 'agent-agy';
     const pi = adapterId === 'agent-pi';
     const harness = pi ? { piHarness: piHarnessMode(state.piHarness ?? latestState?.piHarness) } : {};
-    const effectiveOrchestrationMode = pi ? 'solo' : latestState?.orchestrationMode ?? state.orchestrationMode;
+    const effectiveOrchestrationMode = latestState?.orchestrationMode ?? state.orchestrationMode;
     const effectiveMoonshotBoost =
       typeof latestState?.moonshotBoost === 'boolean'
         ? latestState.moonshotBoost
@@ -1189,13 +1189,16 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       return { permissionPrompts: next };
     });
     try {
-      await cbs.invokeRpc<boolean>(agentRpc(adapterId, 'permission.respond'), {
+      const accepted = await cbs.invokeRpc<boolean>(agentRpc(adapterId, 'permission.respond'), {
         tabSessionId,
         requestId,
         optionId,
       });
+      if (accepted === false) {
+        set(prev => ({ noticesBySession: warnSession(prev, tabSessionId, '승인 요청이 만료됐거나 응답을 처리하지 못했습니다.') }));
+      }
     } catch {
-      // ignore
+      set(prev => ({ noticesBySession: warnSession(prev, tabSessionId, '승인 응답을 전송하지 못했습니다.') }));
     }
   },
 
@@ -1333,14 +1336,14 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         ...(ev.model ? { model: ev.model } : {}),
         source: 'cli',
       });
-      if (currentTab?.state.adapterId === 'agent-pi') {
-        saveSessionOrchestrationPref(ev.agyConversationId, { piHarness: piHarnessMode(currentTab.state.piHarness) });
-      } else if (
+      const isPi = currentTab?.state.adapterId === 'agent-pi';
+      if (
         ev.agyConversationId &&
         currentTab?.state &&
-        (currentTab.state.orchestrationModePinned || currentTab.state.moonshotBoostPinned)
+        (isPi || currentTab.state.orchestrationModePinned || currentTab.state.moonshotBoostPinned)
       ) {
         saveSessionOrchestrationPref(ev.agyConversationId, {
+          ...(isPi ? { piHarness: piHarnessMode(currentTab.state.piHarness) } : {}),
           ...(currentTab.state.orchestrationModePinned
             ? { orchestrationMode: currentTab.state.orchestrationMode }
             : {}),

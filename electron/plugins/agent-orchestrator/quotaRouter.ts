@@ -45,42 +45,42 @@ const ALL_ROLES: readonly OrchestratorRole[] = [
 /**
  * 14-Way 듀얼 블라인드 벤치마크(Spearman ρ=0.82) 검증 기반 역할 프리셋.
  * - 카본(gemini-4-carbon-*)은 단가가 높아 자동 라우팅/폴백 프리셋에서 완전히 제외.
- * - coder: Codex 6.2 Astra → Claude Opus → Gemini 4 Neon (Codex 고갈 시 자동으로 Opus×2 구성!)
- * - reviewer: Claude Opus → Codex 6.2 Astra → Gemini 4 Neon (Claude 고갈 시 자동으로 Astra×2 구성!)
+ * - coder: Codex 6.3 Astra → Claude Opus → Gemini 4 Neon (Codex 고갈 시 자동으로 Opus×2 구성!)
+ * - reviewer: Claude Opus → Codex 6.3 Astra → Gemini 4 Neon (Claude 고갈 시 자동으로 Astra×2 구성!)
  */
 export const ROLE_PRESETS: Readonly<Record<OrchestratorRole, readonly PresetRung[]>> = {
   planner: [
     { adapterId: 'agent-agy', model: 'gemini-4-neon-high' },
     { adapterId: 'agent-claude', model: 'opus' },
-    { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
+    { adapterId: 'agent-codex', model: 'gpt-6.3-astra', preferredModels: ['gpt-6.3-astra', 'gpt-6.2-astra'] },
   ],
   coder: [
-    { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
+    { adapterId: 'agent-codex', model: 'gpt-6.3-astra', preferredModels: ['gpt-6.3-astra', 'gpt-6.2-astra'] },
     { adapterId: 'agent-claude', model: 'opus' },
     { adapterId: 'agent-agy', model: 'gemini-4-neon-high' },
   ],
   reviewer: [
     { adapterId: 'agent-claude', model: 'opus' },
-    { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
+    { adapterId: 'agent-codex', model: 'gpt-6.3-astra', preferredModels: ['gpt-6.3-astra', 'gpt-6.2-astra'] },
     { adapterId: 'agent-agy', model: 'gemini-4-neon-high' },
   ],
   researcher: [
     { adapterId: 'agent-agy', model: 'gemini-4-neon-high' },
     { adapterId: 'agent-claude', model: 'opus' },
-    { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
+    { adapterId: 'agent-codex', model: 'gpt-6.3-astra', preferredModels: ['gpt-6.3-astra', 'gpt-6.2-astra'] },
   ],
   fast: [
     {
       adapterId: 'agent-agy',
-      model: 'gemini-3.8-flash-medium',
-      preferredModels: ['gemini-3.8-flash-medium', 'gemini-4-hydrogen-low', 'gemini-4-hydrogen-medium'],
+      model: 'gemini-4-hydrogen-low',
+      preferredModels: ['gemini-4-hydrogen-low', 'gemini-4-hydrogen-medium', 'gemini-helium-low', 'gemini-3.8-flash-medium'],
     },
     { adapterId: 'agent-claude', model: 'haiku', preferredModels: ['haiku', 'sonnet'] },
     { adapterId: 'agent-codex', model: 'gpt-6.2-sol' },
   ],
   general: [
     { adapterId: 'agent-agy', model: 'gemini-4-neon-high' },
-    { adapterId: 'agent-codex', model: 'gpt-6.2-astra' },
+    { adapterId: 'agent-codex', model: 'gpt-6.3-astra', preferredModels: ['gpt-6.3-astra', 'gpt-6.2-astra'] },
     { adapterId: 'agent-claude', model: 'opus' },
   ],
 };
@@ -118,7 +118,7 @@ function isForeignModelForAdapter(adapterId: AgentAdapterId, model: string): boo
   const m = model.trim().toLowerCase();
   if (!m || m === 'default') return false;
 
-  if (adapterId === 'agent-codex') {
+  if (adapterId === 'agent-codex' || adapterId === 'agent-pi') {
     if (CLAUDE_TIER_ALIASES.has(m)) return true;
     if (m.startsWith('claude') || m.startsWith('gemini')) return true;
     return false;

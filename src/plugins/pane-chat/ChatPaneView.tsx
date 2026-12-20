@@ -120,6 +120,7 @@ const MODE_OPTIONS: Array<{ value: ChatMode; label: string; desc: string }> = [
 ];
 
 const PI_MODES: typeof MODE_OPTIONS = [
+  { value: 'turbo', label: '터보', desc: '위험 명령 외 도구 자동 실행' },
   { value: 'auto', label: '승인 요청', desc: '파일 편집과 셸 실행 전 확인' },
   { value: 'accept-edits', label: '편집 허용', desc: '셸 실행 전 확인' },
   { value: 'plan', label: '계획', desc: '읽기와 계획만 허용' },
@@ -129,7 +130,8 @@ const PI_MODES: typeof MODE_OPTIONS = [
 function translatePermissionOption(opt: { optionId: string; name: string; kind?: string }): string {
   if (opt.optionId.startsWith('video:')) return opt.name;
   const k = (opt.kind || opt.optionId || '').toLowerCase();
-  if (k.includes('allow_always') || opt.name.toLowerCase().includes('always')) return '이 세션에서 항상 허용';
+  if (k.includes('allow_session')) return '이 세션에서 허용';
+  if (k.includes('allow_always') || opt.name.toLowerCase().includes('always')) return '항상 허용';
   if (k.includes('allow_once') || k === 'allow' || opt.name.toLowerCase() === 'allow') return '허용';
   if (k.includes('reject') || k.includes('deny') || opt.name.toLowerCase().includes('deny') || opt.name.toLowerCase().includes('reject')) {
     return '거부';
@@ -728,7 +730,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       adapterId: nextAdapterId,
       profileId: cfg.defaultProfiles?.[nextAdapterId],
       piHarness: nextAdapterId === 'agent-pi' ? 'efficiency' : undefined,
-      ...(nextAdapterId === 'agent-pi' && { orchestrationMode: 'solo' as const, mode: 'auto' as const }),
+      ...(nextAdapterId === 'agent-pi' && { mode: 'auto' as const }),
       model: resolved.model,
       effort: resolved.effort,
       externalSessionId: null,

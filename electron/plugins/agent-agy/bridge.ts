@@ -1582,27 +1582,14 @@ export class AgyPluginBridge {
 
     const cfg = this.getConfig();
     const effectiveMode: ChatMode = req.mode || cfg.localPermission || 'auto';
-    const availableProfiles = listAgyAgentProfiles();
-    const allowedProfileIds = new Set(availableProfiles.map((p) => p.id));
-    const explicitProfile =
-      typeof req.agentProfile === 'string' && req.agentProfile.trim().length > 0
-        ? req.agentProfile.trim()
-        : undefined;
-    let effectiveAgentProfile = 'default';
-    if (explicitProfile && explicitProfile.toLowerCase() !== 'default') {
-      const normalized = normalizeAgentProfileId(explicitProfile);
-      if (normalized === 'default' || !allowedProfileIds.has(normalized)) {
-        return this.refusePrompt(
-          req.tabSessionId,
-          `선택한 AGY 에이전트 프로필(${explicitProfile})을 찾을 수 없습니다.`
-        );
-      }
-      effectiveAgentProfile = normalized;
-    } else if (!explicitProfile && cfg.defaultAgentProfile) {
-      const normalizedDefault = normalizeAgentProfileId(cfg.defaultAgentProfile);
-      if (allowedProfileIds.has(normalizedDefault)) {
-        effectiveAgentProfile = normalizedDefault;
-      }
+    const effectiveAgentProfile = resolvePromptProfile(
+      req.agentProfile, cfg.defaultAgentProfile, Boolean(req.delegatedFrom), listAgyAgentProfiles()
+    );
+    if (!effectiveAgentProfile) {
+      return this.refusePrompt(
+        req.tabSessionId,
+        `선택한 AGY 에이전트 프로필(${req.agentProfile?.trim()})을 찾을 수 없습니다.`
+      );
     }
     const daemonKey: DaemonKey = buildAgyDaemonKey(effectiveMode === 'strict', effectiveAgentProfile);
     const known = this.evictedBindings.get(req.tabSessionId) ?? prior;
@@ -4121,4 +4108,24 @@ export class AgyPluginBridge {
     child.on('close', (code) => finish(code ?? 0));
     return { ok: true, turnId };
   }
+}
+
+export function resolvePromptProfile(
+  requested: string | undefined,
+  configured: string | undefined,
+  delegated: boolean,
+  profiles: readonly { id: string; isCoordinator?: boolean }[]
+): string | null {
+  const explicit = typeof requested === 'string' ? requested.trim() : '';
+  const id = normalizeAgentProfileId(explicit || configured);
+  const installed = profiles.find(p => p.id === id);
+  if (explicit) {
+    if (delegated && (id === 'coordinator' || installed?.isCoordinator)) return 'default';
+    if (explicit.toLowerCase() === 'default') return 'default';
+    return id !== 'default' && installed ? id : delegated ? 'default' : null;
+  }
+  if (delegated && (id === 'coordinator' || installed?.isCoordinator)) {
+    return profiles.some(p => p.id === 'lean' && !p.isCoordinator) ? 'lean' : 'default';
+  }
+  return installed ? id : 'default';
 }

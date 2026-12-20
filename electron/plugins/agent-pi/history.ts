@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { PiPrompt } from './prompt';
+import { stripInjectedSystemMessages } from '../../../src/shared/agentProtocol';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ChatProfile } from '../../../src/shared/chatProfiles';
@@ -82,8 +83,9 @@ async function transcript(entry: Entry, preview: boolean) {
       if (!preview && row.message.role === 'system') prompt.apply(row.message);
       const { role, content, timestamp } = row.message;
       if (role !== 'user' && role !== 'assistant') continue;
-      const text = typeof content === 'string' ? content :
+      const raw = typeof content === 'string' ? content :
         content.filter((part: { type: string }) => part.type === 'text').map((part: { text: string }) => part.text).join('\n');
+      const text = role === 'user' ? stripInjectedSystemMessages(raw) : raw;
       if (!preview && role === 'assistant' && text) lastPrompt = prompt.render();
       if (text || role === 'user') messages.push({ id: row.id, role, text, createdAt: timestamp || Date.parse(row.timestamp) });
       if (preview && role === 'user') break;

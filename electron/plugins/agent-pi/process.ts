@@ -2,7 +2,7 @@ import { promisify } from 'node:util';
 import { PI_MODELS } from '../../../src/plugins/agent-pi/models';
 import { execFile, fork, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
-import type { AgentEvent } from '../../../src/shared/types';
+import type { AgentEvent, QuotaBucket } from '../../../src/shared/types';
 import type { ChatProfile } from '../../../src/shared/chatProfiles';
 import type { PiModel } from '../../../src/plugins/agent-pi/models';
 import { piHarnessMode, type PiHarnessMode } from '../../../src/shared/piHarness';
@@ -11,6 +11,7 @@ import { discoverPi, workerEnv } from './runtime';
 
 export type Output =
   | { type: 'ready' | 'failed' | 'callback_unavailable' }
+  | { type: 'quota'; key: string; buckets?: QuotaBucket[] }
   | { type: 'models'; key: string; items?: PiModel[] }
   | { type: 'browser'; url: string }
   | { type: 'save'; credential: Subscription; key: string }

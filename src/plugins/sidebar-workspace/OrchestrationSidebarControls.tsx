@@ -89,9 +89,8 @@ export function OrchestrationSidebarControls({
   }, [focusedChat?.id]);
 
   const orchEnabled = orchCfg.enabled !== false;
-  const isPiChat = focusedState.adapterId === 'agent-pi';
   const isAgyChat = focusedState.adapterId === 'agent-agy';
-  const showModeRow = orchEnabled && !isPiChat;
+  const showModeRow = orchEnabled;
   const showProfileRow = agyProfiles.length > 0 && (isAgyChat || !focusedChat);
 
   if (!showModeRow && !showProfileRow) return null;

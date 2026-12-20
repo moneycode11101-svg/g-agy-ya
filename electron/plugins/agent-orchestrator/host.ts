@@ -128,7 +128,7 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
       });
     }
 
-    // Dynamically track L2 adapters (`agent-agy`, `agent-claude`, `agent-codex`) without modifying kernel core.
+    // Dynamically track L2 adapters (`agent-agy`, `agent-claude`, `agent-codex`, `agent-pi`) without modifying kernel core.
     const unsubWhenAvailable = ctx.services.whenAvailable<AgentAdapterHostService>(
       'agent-adapter',
       (adapter) => {
@@ -154,7 +154,7 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
     );
 
     const unsubAgentEvent = ctx.bus.subscribe<AgentEvent>(AGENT_BUS.EVENT, (env) => {
-      if (env.payload && ['agent-claude', 'agent-agy', 'agent-codex'].includes(env.source) &&
+      if (env.payload && ['agent-claude', 'agent-agy', 'agent-codex', 'agent-pi'].includes(env.source) &&
           (!('adapterId' in env.payload) || !env.payload.adapterId || env.payload.adapterId === env.source)) {
         service.onAgentEvent(env.payload);
       }

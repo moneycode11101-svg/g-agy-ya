@@ -105,7 +105,8 @@ const CLI_PROVIDERS: readonly {
 }[] = [
   { id: 'agent-agy', name: '반중력 (agy)', shortName: '반중력', color: '#3b82f6', roleHint: '지휘 · 네온' },
   { id: 'agent-claude', name: 'Claude Code', shortName: 'Claude', color: '#d97706', roleHint: '오푸스 · 페이블' },
-  { id: 'agent-codex', name: 'Codex CLI', shortName: 'Codex', color: '#10b981', roleHint: '6.2 아스트라' },
+  { id: 'agent-codex', name: 'Codex CLI', shortName: 'Codex', color: '#10b981', roleHint: '6.3 아스트라' },
+  { id: 'agent-pi', name: 'Pi', shortName: 'Pi', color: '#ea9162', roleHint: 'Pi Harness' },
 ];
 
 const MODE_CARDS: readonly {
@@ -202,6 +203,7 @@ function adapterDisplay(adapterId: string): { label: string; color: string } {
   if (adapterId === 'agent-agy') return { label: '반중력', color: '#3b82f6' };
   if (adapterId === 'agent-claude') return { label: 'Claude', color: '#d97706' };
   if (adapterId === 'agent-codex') return { label: 'Codex', color: '#10b981' };
+  if (adapterId === 'agent-pi') return { label: 'Pi', color: '#ea9162' };
   return { label: adapterId, color: 'var(--muted)' };
 }
 
@@ -663,7 +665,7 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
   const moonshotBoost = Boolean(cfg.moonshotBoost);
 
   const installedIds: readonly AgentAdapterId[] =
-    cliCheck?.installedIds ?? snapshot?.installedAdapters ?? ['agent-agy', 'agent-claude', 'agent-codex'];
+    cliCheck?.installedIds ?? snapshot?.installedAdapters ?? ['agent-agy', 'agent-claude', 'agent-codex', 'agent-pi'];
   const installedSet = useMemo(() => new Set(installedIds), [installedIds]);
 
   const resolved = useMemo(
@@ -1586,7 +1588,7 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 @[760px]:grid-cols-3 gap-3.5">
+          <div className="grid grid-cols-1 @[760px]:grid-cols-4 gap-3.5">
             {CLI_PROVIDERS.map((item) => {
               const probe = cliStatusById.get(item.id);
               const isInstalled = probe ? probe.installed : installedSet.has(item.id);
@@ -1605,7 +1607,7 @@ export const OrchestratorPane: React.FC<OrchestratorPaneProps> = ({
               const abundanceRatio = abundanceRow?.weeklyAbundanceRatio ?? quotaRow?.weeklyAbundanceRatio ?? null;
               const abundanceScore = abundanceRow?.abundanceScore ?? quotaRow?.abundanceScore ?? null;
               const slotActive = slot?.active ?? 0;
-              const slotLimit = slot?.limit ?? (item.id === 'agent-codex' ? 4 : item.id === 'agent-agy' ? 3 : 2);
+              const slotLimit = slot?.limit ?? (item.id === 'agent-codex' ? 4 : item.id === 'agent-agy' || item.id === 'agent-pi' ? 3 : 2);
               const slotQueued = slot?.queued ?? 0;
               const slotPct = slotLimit > 0 ? Math.min(100, Math.round((slotActive / slotLimit) * 100)) : 0;
 

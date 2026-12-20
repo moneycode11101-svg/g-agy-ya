@@ -80,7 +80,7 @@ export const ORCHESTRATOR_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'orchestrator_capabilities',
     description:
-      'Inspect available agy-desk agent adapters (agy, claude, codex), discovered models, quota health states, active cooldowns, concurrency slots, and role routing presets.',
+      'Inspect available agy-desk agent adapters (agy, claude, codex, pi), discovered models, quota health states, active cooldowns, concurrency slots, and role routing presets.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -104,7 +104,7 @@ export const ORCHESTRATOR_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         targetAdapter: {
           type: 'string',
-          description: 'Optional target adapter ID (agent-agy, agent-claude, agent-codex).',
+          description: 'Optional target adapter ID (agent-agy, agent-claude, agent-codex, agent-pi).',
         },
         targetModel: { type: 'string', description: 'Optional target model ID.' },
         effort: {

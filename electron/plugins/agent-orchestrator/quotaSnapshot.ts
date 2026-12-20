@@ -204,7 +204,7 @@ function selectBucketsForScope(
     return buckets.filter((b) => b.group === quotaScope);
   }
 
-  if (adapterId === 'agent-codex') {
+  if (adapterId === 'agent-codex' || adapterId === 'agent-pi') {
     if (quotaScope === 'codex') {
       return buckets.filter((b) => !b.group || b.group === 'codex');
     }
@@ -230,7 +230,7 @@ const STATE_SEVERITY: Readonly<Record<QuotaHealthState, number>> = {
  * - `agent-agy` -> `'claude'` for Claude/GPT/o1/o3/o4 models, `'gemini'` otherwise
  */
 export function inferQuotaScope(adapterId: AgentAdapterId, model?: string): QuotaScopeKey {
-  if (adapterId === 'agent-codex') return 'codex';
+  if (adapterId === 'agent-codex' || adapterId === 'agent-pi') return 'codex';
   if (adapterId === 'agent-claude') return 'claude';
   const idLower = String(adapterId || '').toLowerCase();
   if (adapterId !== 'agent-agy') {
@@ -377,6 +377,53 @@ function evaluateMeasurableBuckets(params: {
   };
 }
 
+export function rankQuotaAccounts(
+  snapshot: AccountQuotaSnapshot | null | undefined,
+  opts: {
+    adapterId?: AgentAdapterId;
+    quotaScope?: QuotaScopeKey;
+    warningThresholdPct?: number;
+    dangerThresholdPct?: number;
+    nowMs?: number;
+  } = {}
+) {
+  const adapterId = opts.adapterId ?? snapshot?.adapterId ?? 'agent-codex';
+  const quotaScope = opts.quotaScope ?? inferQuotaScope(adapterId);
+  const nowMs = opts.nowMs ?? Date.now();
+  const measurable = selectBucketsForScope(adapterId, quotaScope, snapshot?.buckets ?? [])
+    .filter(b => b.remainingFraction != null && Number.isFinite(b.remainingFraction));
+  const byAccount = new Map<string, QuotaBucket[]>();
+  for (const b of measurable) {
+    if (!b.accountId) continue;
+    const list = byAccount.get(b.accountId) || [];
+    list.push(b);
+    byAccount.set(b.accountId, list);
+  }
+
+  const evals = Array.from(byAccount, ([accountId, buckets]) => {
+    const account = snapshot?.accounts?.find(a => a.id === accountId);
+    return {
+      accountId,
+      homePath: account?.homePath ?? buckets[0]?.accountHome,
+      planTier: account?.planTier ?? buckets[0]?.accountPlan,
+      ...evaluateMeasurableBuckets({
+        adapterId, quotaScope, measurable: buckets, nowMs, updatedAt: snapshot?.updatedAt ?? null,
+        warningThresholdPct: opts.warningThresholdPct ?? DEFAULT_WARNING_THRESHOLD_PCT,
+        dangerThresholdPct: opts.dangerThresholdPct ?? DEFAULT_DANGER_THRESHOLD_PCT,
+      }),
+    };
+  });
+  evals.sort((a, b) => {
+    const sevDiff = STATE_SEVERITY[a.state] - STATE_SEVERITY[b.state];
+    if (sevDiff !== 0) return sevDiff;
+    const scoreA = a.abundanceScore ?? -1;
+    const scoreB = b.abundanceScore ?? -1;
+    if (scoreA !== scoreB) return scoreB - scoreA;
+    return (a.maxUsedPct ?? 100) - (b.maxUsedPct ?? 100);
+  });
+  return evals;
+}
+
 /**
  * Pure quota scope health evaluator consistent with `hud-token-bar/quotaModel.ts`
  * (70% warning, pace + 10% warning, 85% danger, 99%+ / remainingFraction <= 0.01 depleted).
@@ -443,35 +490,10 @@ export function evaluateQuotaScope(params: {
     };
   }
 
-  const byAccount = new Map<string, QuotaBucket[]>();
-  for (const b of measurable) {
-    if (!b.accountId) continue;
-    const list = byAccount.get(b.accountId) || [];
-    list.push(b);
-    byAccount.set(b.accountId, list);
-  }
-
-  if (byAccount.size >= 2) {
-    const evals = Array.from(byAccount.values()).map((acctBuckets) =>
-      evaluateMeasurableBuckets({
-        adapterId,
-        quotaScope,
-        measurable: acctBuckets,
-        warningThresholdPct,
-        dangerThresholdPct,
-        nowMs,
-        updatedAt,
-      })
-    );
-    evals.sort((a, b) => {
-      const sevDiff = STATE_SEVERITY[a.state] - STATE_SEVERITY[b.state];
-      if (sevDiff !== 0) return sevDiff;
-      const scoreA = a.abundanceScore ?? -1;
-      const scoreB = b.abundanceScore ?? -1;
-      if (scoreA !== scoreB) return scoreB - scoreA;
-      return (a.maxUsedPct ?? 100) - (b.maxUsedPct ?? 100);
-    });
-    return evals[0]!;
+  if (new Set(measurable.map(b => b.accountId).filter(Boolean)).size >= 2) {
+    const [best] = rankQuotaAccounts(snapshot, { ...params, nowMs });
+    const { accountId, homePath, planTier, ...evaluation } = best!;
+    return evaluation;
   }
 
   return evaluateMeasurableBuckets({

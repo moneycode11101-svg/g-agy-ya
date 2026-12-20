@@ -169,7 +169,7 @@ export class SessionDirectory {
   }
 
   upsert(row: DirectorySession): void {
-    if (!row.sessionId || !row.cwd || !['agent-agy', 'agent-codex', 'agent-claude'].includes(row.adapterId)) return;
+    if (!row.sessionId || !row.cwd || !['agent-agy', 'agent-codex', 'agent-claude', 'agent-pi'].includes(row.adapterId)) return;
     const old = this.sessions.get(row.sessionId);
     const replaced = old && (old.adapterId !== row.adapterId || old.cwd !== row.cwd || old.mode !== row.mode ||
       (old.externalSessionId && old.externalSessionId !== row.externalSessionId));

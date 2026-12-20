@@ -14,6 +14,7 @@ const DEFAULT_PROVIDER_LIMITS: Readonly<Record<string, number>> = {
   'agent-agy': 3,
   'agent-claude': 2,
   'agent-codex': 3,
+  'agent-pi': 3,
 };
 
 const FALLBACK_DEFAULT_LIMIT = 2;

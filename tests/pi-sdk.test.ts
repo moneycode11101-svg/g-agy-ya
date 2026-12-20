@@ -107,7 +107,7 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
             return use('manage_context', { action: 'page', ids: [id], query: 'marked=' });
           },
           context => msg(context.messages.at(-1).content[0].text.includes('marked=183') ? 'via page' : 'no match'),
-          use('bash', { command: 'cat lookup.txt', match: 'target=' }),
+          use('bash', { command: 'cat lookup.txt | cat', match: 'target=' }),
           context => {
             const value = context.messages.find(m => m.role === 'toolResult' && m.toolName === 'bash').content[0].text;
             const id = value.match(/[a-f0-9]{16}/)?.[0];
@@ -120,12 +120,16 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
           use('write', { path: 'model-a.txt', content: 'a' }),
           use('write', { path: 'model-b.txt', content: 'b' }),
           msg('saved both'), msg('resumed'), msg('new field'), msg('back to default'),
+          msg('plan'), msg('resume'), msg('degraded'), use('load_orchestrator_tools', { group: 'sessions' }),
+          use('start_session', { title: 'offline' }), msg('expanded'),
+          use('wait_tasks', {}),
         ];
         model.setResponses(responses);
         runtime.streamSimple = (selected, context, opts) => {
           const { requestTools, input } = prepareResponsesPrompt(selected, context, new Set(['openai-codex']), selected.compat);
           const wire = [...requestTools, ...input.filter(x => x.type === 'additional_tools').flatMap(x => x.tools)];
           appendFileSync(${JSON.stringify(trace)}, JSON.stringify({
+            router: getCurrentTools(context.messages).find(t => t.name === 'load_tools')?.description,
             prompt: getCurrentSystemPrompt(context.messages), tools: getCurrentTools(context.messages).map(t => t.name),
             instructions: input.filter(x => x.role === 'developer').map(x => x.content).join(' '),
             tail: input.slice(-2).map(x => x.type || x.role),
@@ -182,7 +186,10 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
     const result = await bridge.send(request);
     assert.ok(result.ok, result.error);
     const { request: ask } = await waitFor('permission_request');
+    assert.ok(events.some(e => e.type === 'turn_state' && e.phase === 'started'));
     assert.equal(ask.toolName, 'write');
+    assert.deepEqual(ask.options?.map(o => o.optionId), ['once', 'session', 'deny']);
+    assert.equal(bridge.respond('studio', ask.requestId, 'always'), false);
     assert.ok(bridge.respond('studio', ask.requestId, option));
     const done = await waitFor('done');
     assert.equal(done.exitCode, 0, done.error);
@@ -278,7 +285,7 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.deepEqual(readTrace()[5].wire.sort(), resumed);
   assert.equal(readTrace()[5].prompt, preview);
   const compact = await send('/compact');
-  assert.deepEqual(events.filter(e => e.type === 'turn_state').map(e => e.phase), ['compacting', 'compacted']);
+  assert.deepEqual(events.filter(e => e.type === 'turn_state').map(e => e.phase), ['started', 'compacting', 'compacted']);
   assert.equal(compact.contextEstimated, true);
   assert.equal(compact.recentTurns[0].compacted, true);
   assert.ok(compact.sessionCumulative > before.sessionCumulative);
@@ -448,4 +455,74 @@ test('installed Pi SDK streams tools, permissions, isolated media and restored c
   assert.match(plain[0].prompt, /Check results against the request/);
   assert.doesNotMatch(plain[0].instructions, /<pi_task>|<pi_check>|training data|measured signals/);
   assert.equal(fs.existsSync(path.join(accounts.profile(profileId).homePath, 'auth.json')), false);
+
+  // Start a read-only session with project guidance. First handshake fails,
+  // so an identical second turn must actually reopen the SDK and reconnect.
+  const project = path.join(root, 'project');
+  fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, 'AGENTS.md'), 'workspace-guidance-v1');
+  const guided = { ...planned, cwd: project, tabSessionId: 'guided', piHarness: 'efficiency' as const };
+  events.length = 0;
+  assert.ok((await bridge.send(guided)).ok);
+  assert.equal((await waitFor('done')).exitCode, 0);
+  const guidedId = (await waitFor('session_init')).agyConversationId;
+  assert.ok(guidedId);
+  bridge.close(guided.tabSessionId);
+  events.length = 0;
+  assert.ok((await bridge.send({ ...guided, tabSessionId: 'guided-resume', agyConversationId: guidedId })).ok);
+  assert.equal((await waitFor('done')).exitCode, 0);
+  const [initial, guidedResume] = readTrace().slice(-2);
+  assert.ok(initial.router);
+  assert.equal(guidedResume.router, initial.router);
+  for (const turn of [initial, guidedResume]) {
+    assert.doesNotMatch(turn.prompt, /Reuse confirmed facts/);
+    assert.match(turn.prompt, /<project_instructions[^>]*>\s*workspace-guidance-v1/);
+  }
+  const code = `
+    const fs = require('node:fs');
+    if (!fs.existsSync('attempt')) {
+      fs.writeFileSync('attempt', '1');
+      process.exit(1);
+    }
+    let loaded = false;
+    process.stdin.on('end', () => fs.writeFileSync('mcp-closed', 'yes'));
+    require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      if (!id) return;
+      if (params.name === 'load_orchestrator_tools') loaded = true;
+      if (params.name === 'wait_tasks') { fs.writeFileSync('waiting', 'yes'); return; }
+      const names = ['load_orchestrator_tools', 'wait_tasks', ...(loaded ? ['start_session'] : [])];
+      const result = method === 'tools/list'
+        ? { tools: names.map(name => ({ name, inputSchema: { type: 'object', properties: {} } })) }
+        : { content: [{type: 'text', text: params.name || 'ok'}] };
+      console.log(JSON.stringify({ id, result }));
+    });
+  `;
+  const retry = { ...planned, cwd: project, tabSessionId: 'retry', piHarness: 'efficiency' as const,
+    mcpServers: [{ name: 'internal', internalOrchestrator: true, stdio: { type: 'stdio' as const, command: process.execPath, args: ['-e', code] } }] };
+  events.length = 0;
+  assert.ok((await bridge.send(retry)).ok);
+  assert.equal((await waitFor('done')).exitCode, 0);
+  assert.match(readTrace().at(-1).prompt, /workspace-guidance-v1/);
+  assert.ok(!readTrace().at(-1).tools.includes('load_orchestrator_tools'));
+  fs.writeFileSync(path.join(project, 'AGENTS.md'), 'workspace-guidance-v2');
+  events.length = 0;
+  assert.ok((await bridge.send(retry)).ok);
+  const retried = await waitFor('done');
+  assert.equal(retried.exitCode, 0, retried.error);
+  const [beforeLoad, afterLoad, afterStart] = readTrace().slice(-3);
+  assert.match(beforeLoad.prompt, /workspace-guidance-v2/);
+  assert.ok(beforeLoad.tools.includes('load_orchestrator_tools') && !beforeLoad.tools.includes('start_session'));
+  assert.ok(afterLoad.tools.includes('start_session'));
+  assert.ok(afterStart.tools.includes('start_session'));
+  assert.ok(events.some(e => e.type === 'tool_result' && !e.isError && e.output === 'start_session'));
+  events.length = 0;
+  assert.ok((await bridge.send(retry)).ok);
+  for (let i = 0; i < 200 && !fs.existsSync(path.join(project, 'waiting')); i++) await delay(10);
+  assert.ok(fs.existsSync(path.join(project, 'waiting')));
+  const cancelAt = Date.now();
+  await bridge.cancel(retry.tabSessionId);
+  assert.ok(Date.now() - cancelAt < 2000);
+  assert.equal((await waitFor('done')).exitCode, 130);
+  assert.ok(fs.existsSync(path.join(project, 'mcp-closed')));
 });

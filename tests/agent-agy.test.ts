@@ -39,6 +39,7 @@ import {
   parseAgySemver,
   parseInitializeCapabilities,
   resolveAutoCompactConfig,
+  resolvePromptProfile,
   selectAllowOnceOption,
   shouldTriggerAutoCompact,
   supportsAgyPromptSteering,
@@ -2922,4 +2923,18 @@ describe('Modern AGY maintenance with fake ACP', () => {
     assert.deepEqual(prompts().map(c => c.params.prompt[0].text), ['HEAVY_220000', '/compact']);
     assert.equal(events.filter(e => e.type === 'done').length, 1);
   });
+});
+
+it('keeps delegated AGY workers off inherited coordinator profiles and tolerates missing lean', () => {
+  const profiles = [{ id: 'coordinator' }, { id: 'readonly', isCoordinator: true }, { id: 'lean' }];
+  for (const id of ['coordinator', 'readonly']) {
+    assert.equal(resolvePromptProfile(undefined, id, true, profiles), 'lean');
+    assert.equal(resolvePromptProfile('', id, true, profiles.slice(0, 2)), 'default');
+    assert.equal(resolvePromptProfile(undefined, id, false, profiles), id);
+  }
+  const readonlyLean = [{ id: 'lean', isCoordinator: true }];
+  assert.equal(resolvePromptProfile('lean', undefined, true, readonlyLean), 'default');
+  assert.equal(resolvePromptProfile('lean', undefined, false, readonlyLean), 'lean');
+  assert.equal(resolvePromptProfile('lean', 'coordinator', true, []), 'default');
+  assert.equal(resolvePromptProfile('lean', 'coordinator', false, []), null);
 });

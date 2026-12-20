@@ -19,9 +19,15 @@ export type CodexRuntimeInfo = AgentRuntimeInfo;
 
 export const FALLBACK_CODEX_MODELS: CodexModelOption[] = [
   {
+    value: 'gpt-6.3-astra',
+    label: 'GPT-6.3 Astra',
+    isDefault: true,
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    defaultEffort: 'low',
+  },
+  {
     value: 'gpt-6.2-sol',
     label: 'GPT-6.2-Sol',
-    isDefault: true,
     supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
     defaultEffort: 'medium',
   },

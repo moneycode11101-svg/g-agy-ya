@@ -114,7 +114,7 @@ function setupChat(t: TestContext) {
   return { store, state, requests };
 }
 
-test('Pi starts solo, steers by turn ID and keeps the submitted mode when a follow-up leaves the queue', async t => {
+test('Pi respects the selected orchestration mode, steers by turn ID and keeps the submitted mode when a follow-up leaves the queue', async t => {
   const { store, state, requests } = setupChat(t);
   await store.sendPrompt('g', 't', state, 'first');
   assert.equal(requests[0].piHarness, 'efficiency');
@@ -131,7 +131,7 @@ test('Pi starts solo, steers by turn ID and keeps the submitted mode when a foll
   assert.equal(requests[2].piHarness, 'twin');
   assert.equal(state.piHarness, 'coding');
   for (const req of requests) {
-    assert.equal(req.orchestrationMode, 'solo');
+    assert.equal(req.orchestrationMode, 'performance');
     assert.equal(req.effort, 'high');
     assert.equal(req.mode, 'strict');
   }
@@ -150,4 +150,22 @@ test('Pi session opening persists its mode across tab disposal and keeps unrelat
   await store.sendPrompt('g', 't', state, 'other');
   assert.equal('piHarness' in requests[0], false);
   assert.equal(requests[0].orchestrationMode, 'performance');
+});
+
+test('Pi session_init saves pinned orchestration preferences together with the harness', t => {
+  const { store, state } = setupChat(t);
+  state.piHarness = 'coding';
+  state.orchestrationModePinned = state.moonshotBoostPinned = true;
+  state.moonshotBoost = true;
+  store.handleAgentEvent({ type: 'session_init', adapterId: 'agent-pi', tabSessionId: 's', agyConversationId: first });
+  assert.deepEqual(load(first), { orchestrationMode: 'performance', moonshotBoost: true, piHarness: 'coding' });
+});
+
+test('permission RPC refusal raises a visible warning instead of silently clearing the prompt', async t => {
+  const { store } = setupChat(t);
+  t.mock.method(chat.getState().callbacks!, 'invokeRpc', async () => false);
+  await store.respondPermission('s', 'expired', 'once');
+  const warning = chat.getState().noticesBySession.s.at(-1);
+  assert.equal(warning?.level, 'warn');
+  assert.match(warning!.text, /승인/);
 });

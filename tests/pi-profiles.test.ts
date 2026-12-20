@@ -167,9 +167,10 @@ test('three Pi profiles start on demand, isolate events and route steering, perm
   assert.equal(sent.type, 'steer');
   children[0].output({ type: 'steered', key: sent.key, ok: true });
   assert.equal((await steer).steered, true);
-  const permission = { type: 'permission_request', request: { requestId: 'same' } };
+  const permission = { type: 'permission_request', request: { requestId: 'same', options: [{ optionId: 'once' }, { optionId: 'deny' }] } };
   children[0].output({ ...spoof, event: permission });
   assert.equal(bridge.respond('t1', 'same', 'once'), false);
+  assert.equal(bridge.respond('t0', 'same', 'session'), false);
   assert.equal(bridge.respond('t0', 'same', 'once'), true);
   assert.equal(bridge.respond('t0', 'same', 'once'), false);
   assert.equal(children[0].calls.at(-1).allow, true);
@@ -267,6 +268,13 @@ test('Pi resumes only the requested account and transcript, and refuses moved pa
   assert.equal((await bridge.send({ ...req, tabSessionId: 'duplicate' })).ok, false);
   children[0].output({ type: 'ready' });
   assert.equal(children[0].calls[0].file, file);
+  children[0].emit('exit');
+  assert.equal(bridge.getActiveTurnId('restored'), null);
+  const resumed = await bridge.send({ ...req, externalSessionId: undefined });
+  assert.ok(resumed.ok);
+  children[1].output({ type: 'ready' });
+  assert.equal(children[1].calls[0].file, file);
+  assert.equal(bridge.getActiveTurnId('restored'), resumed.turnId);
   bridge.close('restored');
   fs.renameSync(file, path.join(root, 'outside'));
   fs.symlinkSync(path.join(root, 'outside'), file);
@@ -381,6 +389,91 @@ test('Pi worker rejects foreign provider updates, disables ambient credentials a
   }
   assert.equal(toolPolicy([root], 'auto', 'read', { path: '../outside' }), 'deny');
   assert.equal(toolPolicy([root], 'auto', 'read', { path: 'link/data' }), 'deny');
-  assert.equal(toolPolicy([root], 'turbo', 'bash', { command: 'pwd' }), 'ask');
+  assert.equal(toolPolicy([root], 'turbo', 'bash', { command: 'pwd' }), 'allow');
   assert.equal(toolPolicy([root], 'accept-edits', 'write', { path: 'file' }), 'allow');
+});
+
+test('expired and evicted Pi grants deny exactly one worker request and advance the queue', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+  const { accounts, bridge, children, request, events } = fixture(t);
+  const id = accounts.save('alpha', subscription('a'));
+  const start = await bridge.send(request(id, 'first'));
+  const child = children[0];
+  child.output({ type: 'ready' });
+  const ask = (tab: string, turn: string | undefined, requestId: string) =>
+    child.output({ type: 'event', tab, turn, event: { type: 'permission_request',
+      request: { requestId, options: [{ optionId: 'once' }, { optionId: 'deny' }] } } });
+  ask('first', start.turnId, 'stale');
+  ask('first', start.turnId, 'next');
+  t.mock.timers.tick(300_000);
+  const denied = (requestId: string) => ({ type: 'answer', tab: 'first', requestId, allow: false, option: null });
+  assert.deepEqual(child.calls.at(-1), denied('stale'));
+  assert.ok(events.some(e => e.type === 'permission_cleared' && e.requestId === 'stale'));
+  assert.equal(bridge.respond('first', 'stale', 'once'), false);
+  t.mock.timers.setTime(Date.now() + 301_000);
+  assert.equal(bridge.respond('first', 'next', null), true);
+  assert.deepEqual(child.calls.at(-1), denied('next'));
+  ask('first', start.turnId, 'oldest');
+  for (let i = 0; i < 64; i++) {
+    const tab = 'other-' + i;
+    ask(tab, (await bridge.send(request(id, tab))).turnId, 'p');
+  }
+  assert.deepEqual(child.calls.at(-1), denied('oldest'));
+  assert.equal(bridge.respond('first', 'oldest', 'once'), false);
+  assert.equal(child.calls.filter(m => m.type === 'answer').length, 3);
+});
+
+test('busy followups are queueable and closing the last tab stops after catalog and quota settle', async t => {
+  const { accounts, bridge, children, request } = fixture(t);
+  const id = accounts.save('alpha', subscription('a'));
+  const req = request(id, 'first');
+  assert.ok((await bridge.send(req)).ok);
+  const child = children[0];
+  child.output({ type: 'ready' });
+  for (const deliveryMode of ['follow_up', 'auto'] as const) {
+    assert.deepEqual(await bridge.send({ ...req, deliveryMode }), { ok: false, steerRefused: 'not_steerable' });
+  }
+  const catalog = bridge.models(id, true);
+  const quota = bridge.profileQuota(id);
+  bridge.close('first');
+  assert.ok(!child.killed);
+  child.output({ ...child.calls.find(m => m.type === 'quota'), buckets: [] });
+  await quota;
+  assert.ok(!child.killed);
+  child.output({ ...child.calls.find(m => m.type === 'models'), items: [] });
+  await catalog;
+  assert.ok(child.killed);
+});
+
+test('background quota does not reset the Pi idle deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { accounts, bridge, children } = fixture(t);
+  const id = accounts.save('alpha', subscription('a'));
+  const catalog = bridge.models(id, true);
+  const child = children[0];
+  child.output({ type: 'ready' });
+  child.output({ ...child.calls.at(-1), items: [] });
+  await catalog;
+  t.mock.timers.tick(29 * 60_000);
+  const quota = bridge.profileQuota(id);
+  child.output({ ...child.calls.at(-1), buckets: [] });
+  await quota;
+  t.mock.timers.tick(60_000);
+  assert.ok(child.killed);
+});
+
+test('restored user messages and sidebar titles hide orchestration directives', async t => {
+  const { root, accounts } = fixture(t);
+  const id = accounts.save('alpha', subscription('a'));
+  const conversation = randomUUID();
+  const file = path.join(sessionsDir(accounts.profile(id)), '2026-12-19T12-00-00-000Z_' + conversation + '.jsonl');
+  const rows = [
+    { type: 'session', cwd: root, id: conversation },
+    { type: 'message', id: 'a', message: { role: 'user', content: 'topic\n<SYSTEM_MESSAGE>private</SYSTEM_MESSAGE>' } },
+    { type: 'message', id: 'b', message: { role: 'user', content: [{ type: 'text', text: 'hello\n<SYSTEM_MESSAGE>tail' }] } },
+  ];
+  fs.writeFileSync(file, rows.map(r => JSON.stringify(r)).join('\n'));
+  const [summary] = await listPiSessions(accounts, 5);
+  assert.equal(summary.title, '[alpha] topic');
+  assert.deepEqual((await loadPiSession(accounts, summary.conversationId)).messages.map(m => m.text), ['topic', 'hello']);
 });

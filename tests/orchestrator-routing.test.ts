@@ -55,6 +55,7 @@ function makeDefaultConfig(
     agyMaxConcurrency: 3,
     claudeMaxConcurrency: 2,
     codexMaxConcurrency: 3,
+    piMaxConcurrency: 3,
     plannerAdapter: 'agent-agy',
     coderAdapter: 'agent-codex',
     reviewerAdapter: 'agent-claude',
@@ -94,6 +95,7 @@ function makeFullAdapters(): RouterAdapterAvailability[] {
       models: [
         { value: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', isDefault: true },
         { value: 'gpt-6.2-astra', label: 'GPT-6.2-Astra' },
+        { value: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' },
         { value: 'gpt-5.4', label: 'GPT-5.4' },
       ],
     },
@@ -114,6 +116,8 @@ function makeQuotaSnap(
 
 describe('quotaSnapshot: inferQuotaScope & evaluateQuotaScope', () => {
   it('infers quota scopes consistently with hud-token-bar/quotaModel.ts', () => {
+    assert.equal(inferQuotaScope('agent-pi'), 'codex');
+    assert.equal(inferQuotaScope('agent-pi', 'gpt-6.3-astra'), 'codex');
     assert.equal(inferQuotaScope('agent-codex', 'gpt-6.2-sol'), 'codex');
     assert.equal(inferQuotaScope('agent-claude', 'opus'), 'claude');
     assert.equal(inferQuotaScope('agent-agy', 'gemini-4-neon-high'), 'gemini');
@@ -746,7 +750,7 @@ describe('quotaRouter: snapshots, 6-stage resolution, __direct__, exactServedRun
       now: () => nowMs,
     });
 
-    // 1. coder primary (agent-codex / gpt-6.2-astra) is at 90% danger; auto policy falls back to agent-claude (opus)
+    // 1. coder primary (agent-codex / gpt-6.3-astra) is at 90% danger; auto policy falls back to agent-claude (opus)
     const autoDecision = router.resolve({ role: 'coder', reservePolicy: 'auto' });
     assert.equal(autoDecision.ok, true);
     assert.equal(autoDecision.selected?.adapterId, 'agent-claude');
@@ -950,11 +954,22 @@ describe('quotaRouter: snapshots, 6-stage resolution, __direct__, exactServedRun
       now: () => nowMs,
     });
 
-    // Healthy 3-provider state: coder -> gpt-6.2-astra, reviewer -> opus
+    const legacy = new QuotaRouter({
+      getConfig: () => currentConfig,
+      cooldowns,
+      getAdapters: () => makeFullAdapters().map(a => ({
+        ...a, models: a.models.filter(m => m.value !== 'gpt-6.3-astra'),
+      })),
+      getQuotaSnapshots: () => quotaMap,
+      now: () => nowMs,
+    });
+    assert.equal(legacy.resolve({ role: 'coder' }).selected?.model, 'gpt-6.2-astra');
+
+    // Healthy 3-provider state: coder -> gpt-6.3-astra, reviewer -> opus
     const coderHealthy = router.resolve({ role: 'coder' });
     const reviewerHealthy = router.resolve({ role: 'reviewer' });
     assert.equal(coderHealthy.selected?.adapterId, 'agent-codex');
-    assert.equal(coderHealthy.selected?.model, 'gpt-6.2-astra');
+    assert.equal(coderHealthy.selected?.model, 'gpt-6.3-astra');
     assert.equal(reviewerHealthy.selected?.adapterId, 'agent-claude');
     assert.equal(reviewerHealthy.selected?.model, 'opus');
 
@@ -1006,9 +1021,9 @@ describe('quotaRouter: snapshots, 6-stage resolution, __direct__, exactServedRun
     const coderAfterClaudeCd = router.resolve({ role: 'coder' });
     const reviewerAfterClaudeCd = router.resolve({ role: 'reviewer' });
     assert.equal(coderAfterClaudeCd.selected?.adapterId, 'agent-codex');
-    assert.equal(coderAfterClaudeCd.selected?.model, 'gpt-6.2-astra');
+    assert.equal(coderAfterClaudeCd.selected?.model, 'gpt-6.3-astra');
     assert.equal(reviewerAfterClaudeCd.selected?.adapterId, 'agent-codex');
-    assert.equal(reviewerAfterClaudeCd.selected?.model, 'gpt-6.2-astra');
+    assert.equal(reviewerAfterClaudeCd.selected?.model, 'gpt-6.3-astra');
     assert.equal(reviewerAfterClaudeCd.provenance, 'cooldown_fallback');
 
     // Scenario C: Both Codex & Claude in cooldown -> falls back to Gemini 4 Neon High (NEVER Carbon!)
@@ -1861,4 +1876,22 @@ describe('quotaOptimizer: 3-provider abundance scoring, dynamic cost-efficiency 
     assert.equal(depletedEval.state, 'depleted');
     assert.equal(depletedEval.fiveHourRemainingPct, 0);
   });
+});
+
+it('preserves Pi edit approval under auto without changing other delegation modes', () => {
+  assert.deepEqual(resolveDelegatedChatMode('auto', 'accept-edits', 'agent-pi'), { ok: true, mode: 'auto' });
+  assert.deepEqual(resolveDelegatedChatMode('auto', 'accept-edits', 'agent-codex'), { ok: true, mode: 'accept-edits' });
+  assert.deepEqual(resolveDelegatedChatMode('accept-edits', undefined, 'agent-pi'), { ok: true, mode: 'accept-edits' });
+});
+
+it('reports Pi-only and unmatched mixed installations and distinguishes Astra measurements from routing', () => {
+  const title = (...installedAdapters: string[]) => resolveEffectiveRecipe({ mode: 'efficiency', installedAdapters }).title;
+  assert.equal(title('agent-pi'), 'Pi (GPT-6.3 Astra) 단독 연결');
+  for (const [adapter, name] of [['agent-agy', '반중력'], ['agent-codex', 'Codex'], ['agent-claude', 'Claude']]) {
+    const mixed = title('agent-pi', adapter);
+    assert.ok(mixed.includes('Pi') && mixed.includes(name));
+  }
+  for (const card of VERIFIED_RECIPES.filter(c => c.requiredAdapters.includes('agent-codex'))) {
+    assert.match(card.workersLabel, /6\.2 아스트라 실측.*6\.3 아스트라.*라우팅/);
+  }
 });

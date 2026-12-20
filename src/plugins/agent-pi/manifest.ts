@@ -13,7 +13,7 @@ export const PI_ADAPTER: ClientAgentAdapterDescriptor = {
   busEventTopic: 'agent-pi:event',
   busQuotaTopic: 'agent-pi:quota.updated',
   capabilities: {
-    quota: false,
+    quota: true,
     runtimeAssets: false,
     sessionHistory: true,
     interactiveApproval: true,
