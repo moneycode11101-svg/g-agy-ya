@@ -76,6 +76,11 @@ export const LOAD_ORCHESTRATOR_TOOLS_DEF: McpToolDefinition = {
   },
 };
 
+const workflowAgentSchema = {
+  type: 'string',
+  description: 'Optional configured workflow agent ID (e.g. worker, reviewer, computer-use, heavy-worker) to route via its model chain and instructions.',
+};
+
 export const ORCHESTRATOR_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'orchestrator_capabilities',
@@ -97,6 +102,7 @@ export const ORCHESTRATOR_MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         prompt: { type: 'string', description: 'Task prompt for the delegated worker.' },
         title: { type: 'string', description: 'Short display title for the task.' },
+        agent: workflowAgentSchema,
         role: {
           type: 'string',
           enum: ['planner', 'coder', 'reviewer', 'researcher', 'fast', 'general'],
@@ -163,6 +169,7 @@ export const ORCHESTRATOR_MCP_TOOLS: readonly McpToolDefinition[] = [
             properties: {
               prompt: { type: 'string', description: 'Concise, surgical task prompt for this worker.' },
               title: { type: 'string', description: 'Short display title.' },
+              agent: workflowAgentSchema,
               role: {
                 type: 'string',
                 enum: ['planner', 'coder', 'reviewer', 'researcher', 'fast', 'general'],

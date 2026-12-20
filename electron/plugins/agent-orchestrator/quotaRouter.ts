@@ -334,10 +334,24 @@ export function evaluateRouteFallback(
   return 'stay';
 }
 
+export function findWorkflowAgent(
+  config: Readonly<OrchestratorPluginConfig>,
+  agentId?: string
+) {
+  const norm = agentId?.trim().toLowerCase();
+  if (!norm) return undefined;
+  return config.workflowHub?.agents?.find(a =>
+    a.enabled === true && (a.id.toLowerCase() === norm || a.name.toLowerCase() === norm)
+  );
+}
+
 function resolveWorkflowHubRoleChain(
   config: Readonly<OrchestratorPluginConfig>,
-  role: OrchestratorRole
+  role: OrchestratorRole,
+  agentId?: string
 ) {
+  const agent = findWorkflowAgent(config, agentId);
+  if (agent?.models?.length) return agent.models;
   const { routes, agents } = config.workflowHub ?? {};
   if (role === 'researcher') return routes?.web_search?.models ?? [];
   if (role === 'planner' || role === 'fast') {
@@ -875,7 +889,7 @@ export class QuotaRouter {
     }
 
     // Stage 2c: Keep the configured workflow order ahead of automatic quota optimization.
-    const chain = resolveWorkflowHubRoleChain(config, role);
+    const chain = resolveWorkflowHubRoleChain(config, role, req.agentId);
     if (chain.length) {
       [...chain, ...roleOrderedRungs].forEach(({ adapterId, model }, index) => {
         pushUnique({

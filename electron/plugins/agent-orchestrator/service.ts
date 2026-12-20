@@ -66,6 +66,7 @@ import {
 } from './mcpServer';
 import {
   QuotaRouter,
+  findWorkflowAgent,
   evaluateRouteFallback,
   type RouterAdapterAvailability,
 } from './quotaRouter';
@@ -174,6 +175,7 @@ interface SessionContextInfo {
 }
 
 interface MutableTaskState {
+  readonly agentId?: string;
   profileId?: string | null; // null pins the adapter default when no profiles are available
   agentProfile?: string;
   readonly sideSession: boolean;
@@ -1379,9 +1381,12 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       depth === 0 && enabledAgents.length > 0
         ? [
             '[Configured Workflow Agents — delegate via delegate_task / delegate_parallel]',
-            'Specify role only; the router follows the configured model chain. Omit targetAdapter and targetModel.',
+            `Pass agent="<id>" (and role) to route via that agent's configured model chain and instructions; omit targetAdapter and targetModel.`,
             ...enabledAgents.map((a) =>
-              `- ${a.name} (role=${a.linkedRole ?? (a.id === 'reviewer' ? 'reviewer' : 'coder')}): ${a.whenToUse || 'delegated work'}`
+              `- ${a.name} (agent="${a.id}", role=${a.linkedRole ?? (a.id === 'reviewer' ? 'reviewer' : 'coder')}): ${a.whenToUse || 'delegated work'}`
+            ),
+            ...enabledAgents.filter(a => a.linkedRole).map(a =>
+              `Role link: ${a.name} (role=${a.linkedRole})`
             ),
           ].join('\n')
         : '';
@@ -1644,6 +1649,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     const cfg = this.getEffectiveConfig();
     return this.router.resolve({
       role: req?.role ?? 'general',
+      agentId: req?.agentId,
       targetAdapter: req?.targetAdapter,
       targetModel: req?.targetModel,
       targetEffort: req?.targetEffort,
@@ -1771,7 +1777,9 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       scopeMoonshot: caller.moonshotBoost,
     });
     const effectiveOrchMode = callerOrch.orchestrationMode;
+    const taskAgentId = input.agent?.trim() || undefined;
     const routeDecision = this.createRouter(() => cfg).resolve({
+      agentId: taskAgentId,
       role,
       targetAdapter: input.targetAdapter,
       preferredAdapter: internalRouting?.preferredAdapter,
@@ -1871,6 +1879,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       title,
       prompt,
       promptHash: hashDelegationPrompt(prompt),
+      agentId: taskAgentId,
       role,
       parentSessionId: caller.tabSessionId,
       parentAdapterId: caller.adapterId,
@@ -2523,8 +2532,10 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       });
     }
 
-    const agents = this.getEffectiveConfigForSession(task.parentSessionId).workflowHub?.agents;
-    const agent = agents?.find((a) => a.enabled && a.name.trim() && task.title.startsWith(a.name.trim()))
+    const config = this.getEffectiveConfigForSession(task.parentSessionId);
+    const agents = config.workflowHub?.agents;
+    const agent = findWorkflowAgent(config, task.agentId)
+      ?? agents?.find((a) => a.enabled && a.name.trim() && task.title.startsWith(a.name.trim()))
       ?? agents?.find((a) => a.enabled && a.linkedRole === task.role);
     const persona = agent?.personaMd?.trim();
     const instructions = agent?.agentMd?.trim();
@@ -2773,6 +2784,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     if (verdict === 'hop' && !task.pinDirect && task.fallbackAttempts < 1) {
       const cfg = this.getEffectiveConfigForSession(task.parentSessionId);
       const nextRoute = this.createRouter(() => cfg).resolve({
+        agentId: task.agentId,
         role: task.role,
         callerAdapterId: task.parentAdapterId,
         reservePolicy: cfg.usageReservePolicy,
@@ -3221,6 +3233,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
         const input: DelegateTaskInput = {
           prompt: String(args.prompt ?? ''),
           title: typeof args.title === 'string' ? args.title : undefined,
+          agent: typeof args.agent === 'string' ? args.agent.trim().slice(0, 128) || undefined : undefined,
           role: typeof args.role === 'string' ? (args.role as OrchestratorRole) : undefined,
           targetAdapter: typeof args.targetAdapter === 'string' ? (args.targetAdapter as AgentAdapterId) : undefined,
           targetModel: typeof args.targetModel === 'string' ? args.targetModel : undefined,
@@ -3246,6 +3259,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
           .map((item) => ({
             prompt: String(item.prompt ?? ''),
             title: typeof item.title === 'string' ? item.title : undefined,
+            agent: typeof item.agent === 'string' ? item.agent.trim().slice(0, 128) || undefined : undefined,
             role: typeof item.role === 'string' ? (item.role as OrchestratorRole) : undefined,
             targetAdapter:
               typeof item.targetAdapter === 'string' ? (item.targetAdapter as AgentAdapterId) : undefined,
@@ -3634,6 +3648,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       ...(task.clientRequestId ? { clientRequestId: task.clientRequestId } : {}),
       title: task.title,
       prompt: task.prompt,
+      agentId: task.agentId,
       role: task.role,
       parentSessionId: task.parentSessionId,
       parentAdapterId: task.parentAdapterId,

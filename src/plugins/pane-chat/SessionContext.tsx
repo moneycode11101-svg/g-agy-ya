@@ -12,7 +12,7 @@ import {
   type OrchestrationMode,
   type OrchestratorTaskRecord,
 } from '../agent-orchestrator/types';
-import type { WorkflowRuleItem } from '../workflow-hub/workflowTypes';
+import { DEFAULT_WORKFLOW_AGENTS, type WorkflowRuleItem } from '../workflow-hub/workflowTypes';
 import { ProviderIcon } from '../../components/ProviderIcon';
 import { agentRpc } from '../../shared/agentProtocol';
 import type { ChatMessage, ToolCallItem } from '../../shared/types';
@@ -115,6 +115,16 @@ function useGenerationPrompt(ctx: Props['ctx'], id: string | null, running: bool
 const row = 'flex items-center gap-2 h-8 px-2 rounded-md cursor-pointer text-left text-[var(--fg-soft)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--fg)]';
 const summary = 'ml-auto text-[11px] font-mono tabular-nums text-[var(--muted)]';
 
+function formatModelLabel(model: string) {
+  return model === 'gpt-6.1-terra' ? 'GPT-6.1 Terra' : panelModelLabel(model);
+}
+
+function roleDisplay(t: OrchestratorTaskRecord) {
+  const agentId = 'agentId' in t ? (t as { agentId?: string }).agentId : undefined;
+  if (!agentId) return t.role === 'reviewer' ? 'Reviewer' : 'Worker';
+  return DEFAULT_WORKFLOW_AGENTS.find(agent => agent.id === agentId)?.name ?? agentId;
+}
+
 function Disclosure({ title, hint, children }: { title: string; hint: React.ReactNode; children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
@@ -150,7 +160,7 @@ function ModelMenu({ ctx, state, locked, commit }: Pick<Props, 'ctx' | 'state'> 
     const cfg = usePluginConfigStore.getState().configsByPlugin['pane-chat'] as PaneChatConfig | undefined;
     const tokens = useChatSessionStore.getState().metricsBySession[state.sessionId]?.currentContext ?? 0;
     if (cfg?.warnOnCacheReset !== false && model !== state.model && tokens > 5000 &&
-        !window.confirm(`${panelModelLabel(model)} 모델로 변경하면 프롬프트 캐시가 초기화될 수 있습니다. 변경할까요?`)) return;
+        !window.confirm(`${formatModelLabel(model)} 모델로 변경하면 프롬프트 캐시가 초기화될 수 있습니다. 변경할까요?`)) return;
     const { patch, notice } = resolveModelSwitch(state, model, models.find(m => m.value === model)?.defaultEffort);
     commit(patch);
     if (notice) useChatSessionStore.getState().showInfoNotice(state.sessionId, notice);
@@ -191,10 +201,10 @@ function ModelMenu({ ctx, state, locked, commit }: Pick<Props, 'ctx' | 'state'> 
       </label>
       <label>모델
         <select className={selectStyle} value={state.model} onChange={e => chooseModel(e.target.value)}>
-          {!models.some(m => m.value === state.model) && <option value={state.model}>{panelModelLabel(state.model)}</option>}
+          {!models.some(m => m.value === state.model) && <option value={state.model}>{formatModelLabel(state.model)}</option>}
           {models.map(m => (
             <option key={m.value} value={m.value} disabled={m.requiresUpgrade}>
-              {isReadonlyOrchestratorModel(m.value) ? m.label : panelModelLabel(m.value)}
+              {isReadonlyOrchestratorModel(m.value) ? m.label : formatModelLabel(m.value)}
             </option>
           ))}
         </select>
@@ -470,7 +480,7 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
             </button>
             <button type="button" className={row + ' w-full'} onClick={() => setMenu('model')}>
               <ProviderIcon adapterId={adapterId} size={14} tone="brand" title={adapterLabel} />
-              <span className="truncate">{panelModelLabel(state.model)}</span>
+              <span className="truncate">{formatModelLabel(state.model)}</span>
               <span className={summary + ' shrink-0'}>{MODE_LABELS[state.mode]}</span>
             </button>
             <div className="flex items-center">
@@ -502,12 +512,12 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
         </Disclosure>
         <Disclosure title="워크플로우" hint={workflowStatus}>
           <div className="flex items-center gap-2">
-            Lead <span className="truncate">{panelModelLabel(state.model)}</span>
+            Lead <span className="truncate">{formatModelLabel(state.model)}</span>
             <button type="button" className={miniBtn + ' ml-auto shrink-0'} onClick={() => setDetailTab('runs')}>판 이력 →</button>
           </div>
           {workerTasks.map(t => (
             <div key={t.taskId} className="flex items-center gap-2">
-              Worker <span className="truncate">{panelModelLabel(t.model)}</span>
+              <span className="shrink-0">{roleDisplay(t)}</span> <span className="truncate">{formatModelLabel(t.model)}</span>
               <span className={summary + ' shrink-0'}>
                 {formatDuration(t.startedAtMs ?? t.createdAtMs, t.endedAtMs)}{' '}
                 {{ stalled: '지연', running: '실행 중', queued: '대기', awaiting_user: '승인 필요', completed: '완료', failed: '실패', cancelled: '취소' }[t.status]}

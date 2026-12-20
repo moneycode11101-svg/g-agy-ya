@@ -175,6 +175,7 @@ export type RouteProvenance =
   | 'system_default';
 
 export interface RouteResolutionRequest {
+  readonly agentId?: string;
   readonly role?: OrchestratorRole;
   readonly targetAdapter?: AgentAdapterId;
   /** Soft routing preference used for dynamic parallel pair-balancing (never overrides explicit targetAdapter/pinDirect). */
@@ -300,6 +301,7 @@ export type LivenessState =
   | 'failed';
 
 export interface OrchestratorTaskRecord {
+  readonly agentId?: string;
   readonly taskId: string;
   readonly clientRequestId?: string;
   readonly title: string;
@@ -332,6 +334,7 @@ export interface OrchestratorTaskRecord {
 }
 
 export interface DelegateTaskInput {
+  readonly agent?: string;
   readonly title?: string;
   readonly prompt: string;
   readonly role?: OrchestratorRole;

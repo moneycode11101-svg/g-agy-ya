@@ -231,6 +231,42 @@ export const DEFAULT_WORKFLOW_AGENTS: readonly WorkflowAgentItem[] = [
     ].join('\n'),
     isBuiltin: true,
   },
+  {
+    id: 'computer-use',
+    name: 'Computer Use',
+    enabled: false,
+    whenToUse:
+      'Desktop GUI automation, launching and controlling local apps, visual screen inspection, and live end-to-end verification.',
+    models: [
+      { id: 'm_cu_1', adapterId: 'agent-codex', model: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
+      { id: 'm_cu_2', adapterId: 'agent-pi', model: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
+    ],
+    personaMd: '',
+    agentMd: [
+      'Launch and control macOS apps with agent-desktop and approved local CLI control scripts.',
+      'Inspect screen captures with ~/Documents/hand/bench/eyes/look before acting and verify each result.',
+      'Stop immediately and report unexpected login or OTP prompts or loss of target window focus.',
+      'Record live end-to-end runs, archive each recording and logs separately, and report results and paths.',
+    ].join('\n'),
+    isBuiltin: true,
+  },
+  {
+    id: 'media',
+    name: 'Media',
+    enabled: false,
+    whenToUse:
+      'Video and audio inspection, frame/transcript extraction, timeline review, and ffmpeg media processing.',
+    models: [
+      { id: 'm_media_1', adapterId: 'agent-pi', model: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' },
+    ],
+    personaMd: '',
+    agentMd: [
+      'Inspect video and audio with video_read and audio_read. Check stream metadata with ffprobe.',
+      'Use ffmpeg to extract evidence frames or clips without overwriting the source.',
+      'Report timeline findings with timestamps, frame paths and relevant transcript excerpts.',
+    ].join('\n'),
+    isBuiltin: true,
+  },
 ];
 
 export interface SelectableModelGroup {
@@ -266,6 +302,7 @@ export const WORKFLOW_MODEL_GROUPS: readonly SelectableModelGroup[] = [
     options: [
       { value: 'gpt-6.3-astra', label: 'GPT-6.3-Astra' },
       { value: 'gpt-6.2-astra', label: 'GPT-6.2-Astra' },
+      { value: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
       { value: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' },
     ],
   },

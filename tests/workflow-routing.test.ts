@@ -254,3 +254,56 @@ it('bounds hidden links by parent mode, directory and session lifetime', (t) => 
   ux.close('next');
   assert.deepEqual(links(), []);
 });
+
+it('routes same-role agents through independent preset chains and instructions', { timeout: 5000 }, async (t) => {
+  const root = useWorkflowRoot(t);
+  const computer = { id: 'codex', adapterId: 'agent-codex', model: 'gpt-6.1-terra' } as const;
+  assert.ok(saveWorkflowFile({
+    id: 'split', name: 'Split', body: 'Instructions',
+    agents: {
+      'computer-use': { enabled: true, models: [computer] },
+      worker: { enabled: true, models: [models[0]] },
+    },
+  }).ok);
+  const agents = [
+    { ...worker, linkedRole: 'coder' as const, agentMd: 'Worker instructions' },
+    { ...worker, id: 'computer-use', name: 'Computer', agentMd: 'Computer instructions' },
+  ];
+  type Sent = Parameters<AgentAdapterHostService['sendPrompt']>[0];
+  let capture!: (value: { adapterId: string; request: Sent }) => void;
+  const adapters = [computer, models[0]].map(({ adapterId, model }) => ({
+    id: adapterId,
+    listModels: async () => [{ value: model, label: model }],
+    sendPrompt: async (request: Sent) => {
+      capture({ adapterId, request });
+      return { ok: true };
+    },
+    closeSession: async () => {},
+  })) as unknown as AgentAdapterHostService[];
+  const service = new OrchestratorCoreService({
+    getConfig: () => ({ ...DEFAULT_ORCHESTRATOR_CONFIG, workflowHub: { agents } }),
+    adapters: { getAdapters: () => adapters, getAdapter: id => adapters.find(a => a.id === id) },
+    stdioBridgePath: 'unused',
+  });
+  t.after(() => service.dispose());
+  t.mock.getter(service['mcpServer'], 'isListening', () => true);
+  t.mock.getter(service['mcpServer'], 'endpointUrl', () => 'http://127.0.0.1:1234/mcp');
+  service.setSessionWorkflow('parent', 'split');
+  const caller = { tabSessionId: 'parent', cwd: root, mode: 'auto' as const, adapterId: 'agent-agy' };
+  const prompt = service.prepareSessionInjection(caller)?.systemPromptAppend ?? '';
+  assert.match(prompt, /Computer \(agent="computer-use", role=coder\)/);
+  for (const [agent, expected, other] of [
+    [agents[1], computer, agents[0]],
+    [agents[0], models[0], agents[1]],
+  ] as const) {
+    const sent = new Promise<{ adapterId: string; request: Sent }>(resolve => { capture = resolve; });
+    await service.delegateFromHost(caller, {
+      role: 'coder', agent: agent.id, title: other.name, prompt: 'Run ' + agent.id, waitMode: 'async',
+    });
+    const { adapterId, request } = await sent;
+    assert.equal(adapterId, expected.adapterId);
+    assert.equal(request.model, expected.model);
+    assert.ok(request.systemPromptAppend?.includes(agent.agentMd));
+    assert.ok(!request.systemPromptAppend?.includes(other.agentMd));
+  }
+});
