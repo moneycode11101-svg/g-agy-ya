@@ -1,0 +1,252 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  DEFAULT_WORKFLOW_BODY,
+  type WorkflowRuleItem,
+} from '../../../src/plugins/workflow-hub/workflowTypes';
+
+export const SAFE_WORKFLOW_ID_RE = /^[a-z0-9][a-z0-9_-]*$/i;
+
+export function resolveGeminiWorkflowsDir(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir()
+): string {
+  const customRoot = env.AGY_GEMINI_DIR?.trim();
+  if (customRoot) {
+    const direct = path.join(customRoot, 'workflows');
+    if (fs.existsSync(direct)) return direct;
+    return path.join(customRoot, 'config', 'workflows');
+  }
+  return path.join(homeDir, '.gemini', 'config', 'workflows');
+}
+
+function unquoteYaml(raw: string): string {
+  const t = raw.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+  }
+  return t;
+}
+
+function quoteYaml(raw: string): string {
+  const cleaned = raw.replace(/\r?\n/g, ' ').trim();
+  if (!cleaned) return '""';
+  if (/[:#"'[\]{},&*?|>!%@`]|^\s|\s$/.test(cleaned)) {
+    return `"${cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  }
+  return cleaned;
+}
+
+export function slugifyWorkflowId(rawId: string | undefined, name: string): string {
+  const candidate = (rawId ?? '').trim();
+  if (candidate && SAFE_WORKFLOW_ID_RE.test(candidate)) {
+    return candidate.toLowerCase();
+  }
+  const ascii = name
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  if (ascii && SAFE_WORKFLOW_ID_RE.test(ascii) && ascii !== 'default') {
+    return ascii;
+  }
+  return `wf-${Date.now().toString(36)}`;
+}
+
+export function parseWorkflowMarkdown(
+  raw: string,
+  fallbackId: string,
+  sourcePath?: string
+): WorkflowRuleItem | null {
+  if (!SAFE_WORKFLOW_ID_RE.test(fallbackId)) return null;
+  const id = fallbackId.toLowerCase();
+
+  let body = raw;
+  const fm = new Map<string, string>();
+  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (match) {
+    body = raw.slice(match[0].length);
+    for (const line of match[1].split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const kv = trimmed.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+      if (!kv) continue;
+      fm.set(kv[1].toLowerCase(), unquoteYaml(kv[2]));
+    }
+  }
+
+  const name = fm.get('name')?.trim() || (id === 'default' ? 'Default' : id);
+  const description = fm.get('description')?.trim() || '';
+  const cwd = fm.get('cwd')?.trim() || undefined;
+
+  return {
+    id,
+    name,
+    description,
+    ...(cwd ? { cwd } : {}),
+    body: body.replace(/^\r?\n/, ''),
+    isDefault: id === 'default',
+    ...(sourcePath ? { sourcePath } : {}),
+  };
+}
+
+export function serializeWorkflowMarkdown(rule: {
+  name: string;
+  description?: string;
+  cwd?: string;
+  body: string;
+}): string {
+  const lines = ['---', `name: ${quoteYaml(rule.name)}`];
+  if (rule.description?.trim()) {
+    lines.push(`description: ${quoteYaml(rule.description)}`);
+  }
+  if (rule.cwd?.trim()) {
+    lines.push(`cwd: ${quoteYaml(rule.cwd)}`);
+  }
+  lines.push('---', '');
+  return `${lines.join('\n')}${rule.body.trimEnd()}\n`;
+}
+
+export function ensureDefaultWorkflowFile(dir = resolveGeminiWorkflowsDir()): void {
+  fs.mkdirSync(dir, { recursive: true });
+  const defaultPath = path.join(dir, 'default.md');
+  if (!fs.existsSync(defaultPath)) {
+    const content = serializeWorkflowMarkdown({
+      name: 'Default',
+      description: 'Handle tasks as requested.',
+      body: DEFAULT_WORKFLOW_BODY,
+    });
+    fs.writeFileSync(defaultPath, content, 'utf-8');
+  }
+}
+
+export function listWorkflowFiles(dir = resolveGeminiWorkflowsDir()): WorkflowRuleItem[] {
+  ensureDefaultWorkflowFile(dir);
+  let entries: string[] = [];
+  try {
+    entries = fs.readdirSync(dir).filter((f) => f.endsWith('.md'));
+  } catch {
+    return [];
+  }
+
+  const items: WorkflowRuleItem[] = [];
+  for (const file of entries) {
+    const id = file.slice(0, -3);
+    if (!SAFE_WORKFLOW_ID_RE.test(id)) continue;
+    const fullPath = path.join(dir, file);
+    try {
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile()) continue;
+      const raw = fs.readFileSync(fullPath, 'utf-8');
+      const parsed = parseWorkflowMarkdown(raw, id, fullPath);
+      if (parsed) items.push(parsed);
+    } catch {
+      // skip unreadable file
+    }
+  }
+
+  items.sort((a, b) => {
+    if (a.id === 'default') return -1;
+    if (b.id === 'default') return 1;
+    return a.name.localeCompare(b.name, 'ko');
+  });
+  return items;
+}
+
+export function readWorkflowFile(
+  id: string,
+  dir = resolveGeminiWorkflowsDir()
+): WorkflowRuleItem | null {
+  const cleanId = id.trim().toLowerCase();
+  if (!cleanId || !SAFE_WORKFLOW_ID_RE.test(cleanId)) return null;
+  ensureDefaultWorkflowFile(dir);
+  const fullPath = path.join(dir, `${cleanId}.md`);
+  if (!fs.existsSync(fullPath)) return null;
+  try {
+    const raw = fs.readFileSync(fullPath, 'utf-8');
+    return parseWorkflowMarkdown(raw, cleanId, fullPath);
+  } catch {
+    return null;
+  }
+}
+
+export function saveWorkflowFile(
+  input: {
+    id?: string;
+    name: string;
+    description?: string;
+    cwd?: string;
+    body: string;
+  },
+  dir = resolveGeminiWorkflowsDir()
+): { ok: boolean; rule?: WorkflowRuleItem; error?: string } {
+  const name = input.name?.trim();
+  const body = input.body ?? '';
+  if (!name) return { ok: false, error: '워크플로우 이름을 입력하세요.' };
+  if (!body.trim()) return { ok: false, error: 'WORKFLOW.md 본문을 입력하세요.' };
+
+  fs.mkdirSync(dir, { recursive: true });
+  const id = slugifyWorkflowId(input.id, name);
+  const fullPath = path.join(dir, `${id}.md`);
+  const content = serializeWorkflowMarkdown({
+    name,
+    description: input.description ?? '',
+    cwd: input.cwd?.trim() || undefined,
+    body,
+  });
+
+  try {
+    fs.writeFileSync(fullPath, content, 'utf-8');
+    const saved = parseWorkflowMarkdown(content, id, fullPath);
+    return saved ? { ok: true, rule: saved } : { ok: false, error: '워크플로우 파싱 실패' };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export function deleteWorkflowFile(
+  id: string,
+  dir = resolveGeminiWorkflowsDir()
+): { ok: boolean; error?: string } {
+  const cleanId = id.trim().toLowerCase();
+  if (!cleanId || !SAFE_WORKFLOW_ID_RE.test(cleanId)) {
+    return { ok: false, error: '올바르지 않은 워크플로우 ID입니다.' };
+  }
+  if (cleanId === 'default') {
+    return { ok: false, error: 'Default 워크플로우는 삭제할 수 없습니다.' };
+  }
+  const fullPath = path.join(dir, `${cleanId}.md`);
+  try {
+    if (fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export function watchWorkflowsDir(
+  onChange: () => void,
+  dir = resolveGeminiWorkflowsDir()
+): () => void {
+  ensureDefaultWorkflowFile(dir);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let watcher: fs.FSWatcher | null = null;
+  try {
+    watcher = fs.watch(dir, () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        onChange();
+      }, 150);
+    });
+  } catch {
+    // ignore fs.watch failure on unsupported environments
+  }
+  return () => {
+    if (timer) clearTimeout(timer);
+    watcher?.close();
+  };
+}

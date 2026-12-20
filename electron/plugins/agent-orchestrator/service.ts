@@ -43,6 +43,7 @@ import {
 import { resolveEffectiveRecipe } from '../../../src/plugins/agent-orchestrator/benchmarks';
 import { DEFAULT_DELEGATION_PROMPTS } from '../../../src/plugins/agent-orchestrator/defaults';
 import { QuotaCooldownStore } from './cooldownStore';
+import { readWorkflowFile } from './workflowFiles';
 import {
   AgentAwaits,
   AgentInbox,
@@ -519,6 +520,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     string,
     { orchestrationMode?: OrchestrationMode; moonshotBoost?: boolean }
   >();
+  private readonly sessionWorkflows = new Map<string, string>();
   private readonly lastDeliveredOrchMode = new Map<string, string>();
   private readonly pendingSoloDirectives = new Map<string, string>();
   private readonly consumedWaitTasks = new Set<string>();
@@ -766,6 +768,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     this.cooldowns.dispose();
     this.sessionScopes.clear();
     this.sessionOverrides.clear();
+    this.sessionWorkflows.clear();
     this.lastDeliveredOrchMode.clear();
     this.pendingSoloDirectives.clear();
     this.deferredInboxBatches.clear();
@@ -1127,10 +1130,23 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     return resolved;
   }
 
+  setSessionWorkflow(tabSessionId: string, workflowId?: string | null): string {
+    const sid = (tabSessionId || '').trim();
+    const cleaned = (workflowId || '').trim().toLowerCase();
+    if (!sid) return cleaned || 'default';
+    if (!cleaned || cleaned === 'default') {
+      this.sessionWorkflows.delete(sid);
+      return 'default';
+    }
+    this.sessionWorkflows.set(sid, cleaned);
+    return cleaned;
+  }
+
   clearSessionMode(tabSessionId: string): void {
     const sid = (tabSessionId || '').trim();
     if (!sid) return;
     const hadOverride = this.sessionOverrides.delete(sid);
+    this.sessionWorkflows.delete(sid);
     this.sessionContext.delete(sid);
     this.ux.close(sid);
     this.mcpServer.revokeBySession(sid);
@@ -1307,12 +1323,25 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       mode === (cfg.orchestrationMode ?? 'efficiency') ? (cfg.recipePreset ?? 'auto') : 'auto';
 
     let turnDirective: string | undefined;
+    const activeWorkflowId = depth === 0 ? (this.sessionWorkflows.get(params.tabSessionId) ?? 'default') : 'default';
+    const activeWorkflow =
+      depth === 0 && activeWorkflowId !== 'default' ? readWorkflowFile(activeWorkflowId) : null;
+    const workflowBlock = activeWorkflow
+      ? [
+          `[Active Workflow: ${activeWorkflow.name}]`,
+          ...(activeWorkflow.description ? [`Description: ${activeWorkflow.description}`] : []),
+          activeWorkflow.body.trim(),
+        ].join('\n')
+      : '';
+
     if (depth === 0) {
       const profileTag = params.agentProfile?.toLowerCase() === 'coordinator' ? 'coordinator' : 'std';
-      const promptHash = hashDelegationPrompt(cfg.delegationPrompts?.[mode] ?? '');
-      const modeKey = `${mode}|${moonshotBoost ? 1 : 0}|${effectiveRecipePreset}|${profileTag}|${promptHash.slice(0, 8)}`;
+      const promptHash = hashDelegationPrompt(
+        `${cfg.delegationPrompts?.[mode] ?? ''}\n${workflowBlock}`
+      );
+      const modeKey = `${mode}|${moonshotBoost ? 1 : 0}|${effectiveRecipePreset}|${profileTag}|${activeWorkflowId}|${promptHash.slice(0, 8)}`;
       if (!params.skipTurnDirective && this.lastDeliveredOrchMode.get(params.tabSessionId) !== modeKey) {
-        turnDirective = buildOrchestratorTurnDirective({
+        const baseDirective = buildOrchestratorTurnDirective({
           orchestrationMode: mode,
           moonshotBoost,
           recipePreset: effectiveRecipePreset,
@@ -1320,6 +1349,7 @@ export class OrchestratorCoreService implements OrchestratorHostService {
           agentProfile: params.agentProfile,
           delegationPrompts: cfg.delegationPrompts,
         });
+        turnDirective = workflowBlock ? `${baseDirective}\n\n${workflowBlock}` : baseDirective;
       }
       if (!params.skipTurnDirective) {
         const confirm = () => {
@@ -1331,17 +1361,20 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       }
     }
 
+    const baseAppend = buildOrchestratorSystemPromptAppend({
+      depth,
+      maxDepth,
+      parentTaskId,
+      callerAdapterId: params.adapterId,
+      orchestrationMode: mode,
+      moonshotBoost,
+      recipePreset: effectiveRecipePreset,
+    });
+    const systemPromptAppend = workflowBlock ? `${baseAppend}\n\n${workflowBlock}` : baseAppend;
+
     return {
       mcpServer,
-      systemPromptAppend: buildOrchestratorSystemPromptAppend({
-        depth,
-        maxDepth,
-        parentTaskId,
-        callerAdapterId: params.adapterId,
-        orchestrationMode: mode,
-        moonshotBoost,
-        recipePreset: effectiveRecipePreset,
-      }),
+      systemPromptAppend,
       ...(turnDirective ? { turnDirective } : {}),
     };
   }

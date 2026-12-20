@@ -28,6 +28,12 @@ import {
   type RouteResolutionRequest,
   type SessionOrchestrationOverride,
 } from '../../../src/plugins/agent-orchestrator/types';
+import {
+  deleteWorkflowFile,
+  listWorkflowFiles,
+  saveWorkflowFile,
+  watchWorkflowsDir,
+} from './workflowFiles';
 import { OrchestratorCoreService, type AdapterRegistryLike } from './service';
 
 function resolveStdioBridgePath(): string {
@@ -305,7 +311,53 @@ export const agentOrchestratorHostPlugin: HostPluginModule<OrchestratorPluginCon
       }
     );
 
+    ctx.rpc.handle(ORCHESTRATOR_RPC.WORKFLOWS_LIST, () => listWorkflowFiles());
+
+    ctx.rpc.handle<
+      { id?: string; name?: string; description?: string; cwd?: string; body?: string } | undefined,
+      ReturnType<typeof saveWorkflowFile>
+    >(ORCHESTRATOR_RPC.WORKFLOWS_SAVE, (payload) => {
+      const result = saveWorkflowFile({
+        id: payload?.id,
+        name: String(payload?.name ?? ''),
+        description: payload?.description,
+        cwd: payload?.cwd,
+        body: String(payload?.body ?? ''),
+      });
+      if (result.ok) {
+        ctx.bus.publish(ORCHESTRATOR_BUS.WORKFLOWS_UPDATED, {});
+      }
+      return result;
+    });
+
+    ctx.rpc.handle<
+      { id?: string } | undefined,
+      ReturnType<typeof deleteWorkflowFile>
+    >(ORCHESTRATOR_RPC.WORKFLOWS_DELETE, (payload) => {
+      const result = deleteWorkflowFile(String(payload?.id ?? ''));
+      if (result.ok) {
+        ctx.bus.publish(ORCHESTRATOR_BUS.WORKFLOWS_UPDATED, {});
+      }
+      return result;
+    });
+
+    ctx.rpc.handle<
+      { tabSessionId?: string; workflowId?: string | null } | undefined,
+      { ok: true; workflowId: string }
+    >(ORCHESTRATOR_RPC.SESSION_WORKFLOW_SET, (payload) => {
+      const workflowId = service.setSessionWorkflow(
+        String(payload?.tabSessionId ?? ''),
+        payload?.workflowId
+      );
+      return { ok: true, workflowId };
+    });
+
+    const stopWorkflowWatch = watchWorkflowsDir(() => {
+      ctx.bus.publish(ORCHESTRATOR_BUS.WORKFLOWS_UPDATED, {});
+    });
+
     ctx.scope.onDispose(async () => {
+      stopWorkflowWatch();
       unsubWhenAvailable();
       unsubAgentEvent();
       unsubQuota();

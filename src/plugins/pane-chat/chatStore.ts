@@ -119,6 +119,7 @@ export interface ChatTabState extends Record<string, unknown> {
   moonshotBoost?: boolean;
   moonshotBoostPinned?: boolean;
   agentProfile?: string;
+  workflowId?: string;
   source?: 'cli' | 'app' | 'new';
   initialPrompt?: string;
 }

@@ -14,8 +14,10 @@ export interface WorkflowRuleItem {
   readonly id: string;
   readonly name: string;
   readonly description: string;
+  readonly cwd?: string;
   readonly body: string;
   readonly isDefault?: boolean;
+  readonly sourcePath?: string;
 }
 
 export interface RouteSlotConfig {

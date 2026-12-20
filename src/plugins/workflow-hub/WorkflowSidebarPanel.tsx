@@ -1,13 +1,15 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Bot, ChevronRight, Globe, Layers, Plus } from 'lucide-react';
 import {
   getDeskKernelBridge,
   usePluginConfigStore,
 } from '../../kernel/client';
-import type {
-  OrchestrationMode,
-  OrchestratorPluginConfig,
-  OrchestratorRole,
+import {
+  ORCHESTRATOR_BUS,
+  ORCHESTRATOR_RPC,
+  type OrchestrationMode,
+  type OrchestratorPluginConfig,
+  type OrchestratorRole,
 } from '../agent-orchestrator/types';
 import {
   RouteAgentModal,
@@ -71,11 +73,36 @@ export const WorkflowSidebarPanel: React.FC = () => {
   ) as Partial<OrchestratorPluginConfig> | undefined;
 
   const [modal, setModal] = useState<ActiveModal>(null);
+  const [fileWorkflows, setFileWorkflows] = useState<WorkflowRuleItem[] | null>(null);
 
   const hubState = useMemo(
     () => resolveWorkflowHubState(orchCfg?.workflowHub),
     [orchCfg?.workflowHub]
   );
+
+  const workflows = fileWorkflows ?? hubState.workflows;
+
+  const loadWorkflowFiles = useCallback(async () => {
+    const bridge = getDeskKernelBridge();
+    if (!bridge) return;
+    try {
+      const list = await bridge.rpc.invoke<WorkflowRuleItem[]>(ORCHESTRATOR_RPC.WORKFLOWS_LIST);
+      if (Array.isArray(list) && list.length > 0) {
+        setFileWorkflows(list);
+      }
+    } catch {
+      // orchestrator unavailable
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadWorkflowFiles();
+    const bridge = getDeskKernelBridge();
+    if (!bridge) return;
+    return bridge.bus.subscribe(ORCHESTRATOR_BUS.WORKFLOWS_UPDATED, () => {
+      void loadWorkflowFiles();
+    });
+  }, [loadWorkflowFiles]);
 
   const persistOrchPatch = useCallback(
     async (patch: Partial<OrchestratorPluginConfig>) => {
@@ -108,47 +135,43 @@ export const WorkflowSidebarPanel: React.FC = () => {
     [persistOrchPatch]
   );
 
-  // Handlers: Workflows (작업 규칙)
+  // Handlers: Workflows (작업 규칙 — ~/.gemini/config/workflows/*.md 실파일)
   const handleSaveWorkflow = useCallback(
     async (rule: WorkflowRuleItem) => {
-      const exists = hubState.workflows.some((w) => w.id === rule.id);
-      const nextWorkflows = exists
-        ? hubState.workflows.map((w) => (w.id === rule.id ? rule : w))
-        : [...hubState.workflows, rule];
-
-      const extraPatch: Partial<OrchestratorPluginConfig> = {};
-      if (rule.isDefault || rule.id === 'default') {
-        const mode = normalizeMode(orchCfg?.orchestrationMode);
-        extraPatch.delegationPrompts = {
-          ...(orchCfg?.delegationPrompts ?? {}),
-          [mode]: rule.body,
-        };
+      const bridge = getDeskKernelBridge();
+      if (bridge) {
+        await bridge.rpc.invoke(ORCHESTRATOR_RPC.WORKFLOWS_SAVE, {
+          id: rule.id || undefined,
+          name: rule.name,
+          description: rule.description,
+          cwd: rule.cwd,
+          body: rule.body,
+        });
+        await loadWorkflowFiles();
       }
 
-      await saveWorkflowHub(
-        {
-          workflows: nextWorkflows,
-          routes: hubState.routes,
-          agents: hubState.agents,
-        },
-        extraPatch
-      );
+      if (rule.isDefault || rule.id === 'default') {
+        const mode = normalizeMode(orchCfg?.orchestrationMode);
+        await persistOrchPatch({
+          delegationPrompts: {
+            ...(orchCfg?.delegationPrompts ?? {}),
+            [mode]: rule.body,
+          },
+        });
+      }
     },
-    [hubState, orchCfg?.delegationPrompts, orchCfg?.orchestrationMode, saveWorkflowHub]
+    [loadWorkflowFiles, orchCfg?.delegationPrompts, orchCfg?.orchestrationMode, persistOrchPatch]
   );
 
   const handleDeleteWorkflow = useCallback(
     async (ruleId: string) => {
-      const nextWorkflows = hubState.workflows.filter(
-        (w) => w.id !== ruleId || w.isDefault || w.id === 'default'
-      );
-      await saveWorkflowHub({
-        workflows: nextWorkflows,
-        routes: hubState.routes,
-        agents: hubState.agents,
-      });
+      const bridge = getDeskKernelBridge();
+      if (bridge) {
+        await bridge.rpc.invoke(ORCHESTRATOR_RPC.WORKFLOWS_DELETE, { id: ruleId });
+        await loadWorkflowFiles();
+      }
     },
-    [hubState, saveWorkflowHub]
+    [loadWorkflowFiles]
   );
 
   // Handlers: Route slots (Lead, Web Search, Explore, Maintainer)
@@ -222,7 +245,7 @@ export const WorkflowSidebarPanel: React.FC = () => {
 
   const activeWorkflowForEdit =
     modal?.kind === 'workflow-edit'
-      ? hubState.workflows.find((w) => w.id === modal.ruleId)
+      ? workflows.find((w) => w.id === modal.ruleId)
       : undefined;
 
   const activeAgentForEdit =
@@ -272,7 +295,7 @@ export const WorkflowSidebarPanel: React.FC = () => {
             </button>
           </div>
           <div className="space-y-0.5">
-            {hubState.workflows.map((wf) => (
+            {workflows.map((wf) => (
               <button
                 key={wf.id}
                 type="button"

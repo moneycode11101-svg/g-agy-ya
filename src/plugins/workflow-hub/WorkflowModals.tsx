@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, GripVertical, Plus, Trash2, X } from 'lucide-react';
+import { ChevronDown, FolderOpen, GripVertical, Plus, Trash2, X } from 'lucide-react';
+import { getDeskKernelBridge } from '../../kernel/client';
 import type { AgentAdapterId } from '../../shared/agentProtocol';
 import {
   NEW_WORKFLOW_TEMPLATE,
@@ -374,8 +375,20 @@ export const WorkflowRuleModal: React.FC<{
 
   const [name, setName] = useState(isEdit ? initial!.name : '');
   const [description, setDescription] = useState(isEdit ? initial!.description : '');
+  const [cwd, setCwd] = useState(isEdit ? initial!.cwd ?? '' : '');
   const [body, setBody] = useState(isEdit ? initial!.body : NEW_WORKFLOW_TEMPLATE);
   const [saving, setSaving] = useState(false);
+
+  const handlePickCwd = async () => {
+    const bridge = getDeskKernelBridge();
+    if (!bridge) return;
+    try {
+      const picked = await bridge.rpc.invoke<string | null>('kernel:dialog:pick-dir');
+      if (picked) setCwd(picked);
+    } catch {
+      // cancelled or unavailable
+    }
+  };
 
   const nameRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -389,9 +402,10 @@ export const WorkflowRuleModal: React.FC<{
     setSaving(true);
     try {
       await onSave({
-        id: isEdit ? initial!.id : makeId('wf'),
+        id: isEdit ? initial!.id : '',
         name: name.trim(),
         description: description.trim(),
+        cwd: cwd.trim() || undefined,
         body,
         isDefault,
       });
@@ -499,6 +513,43 @@ export const WorkflowRuleModal: React.FC<{
             color: 'var(--fg)',
           }}
         />
+      </div>
+
+      <div className="space-y-1.5">
+        <label className="block text-[13px] font-semibold" htmlFor="wf-cwd-input">
+          작업 폴더 <span className="font-normal text-[11.5px]" style={{ color: 'var(--muted)' }}>(선택)</span>
+        </label>
+        <p className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
+          입력창에서 이 워크플로우를 선택할 때 기본으로 연결할 폴더입니다.
+        </p>
+        <div className="flex items-center gap-2">
+          <input
+            id="wf-cwd-input"
+            type="text"
+            value={cwd}
+            onChange={(e) => setCwd(e.target.value)}
+            placeholder="비워 두면 현재 채팅 폴더 유지"
+            className="flex-1 min-w-0 rounded-lg border px-3 py-2 font-mono text-[12px] outline-none transition-colors focus:border-[var(--accent)]"
+            style={{
+              borderColor: 'var(--border)',
+              background: 'var(--surface)',
+              color: 'var(--fg)',
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => void handlePickCwd()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-[12px] font-medium shrink-0 cursor-pointer transition-colors hover:bg-[var(--surface-active)]"
+            style={{
+              borderColor: 'var(--border)',
+              background: 'var(--surface)',
+              color: 'var(--fg)',
+            }}
+          >
+            <FolderOpen size={13.5} />
+            찾아보기
+          </button>
+        </div>
       </div>
 
       <div className="space-y-1.5">

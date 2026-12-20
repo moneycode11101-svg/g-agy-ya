@@ -30,6 +30,10 @@ export const ORCHESTRATOR_RPC = {
   QUOTA_HEARTBEAT_RUN: 'agent-orchestrator:quota.heartbeat',
   SESSION_MODE_SET: 'agent-orchestrator:session.setMode',
   SESSION_MODE_CLEAR: 'agent-orchestrator:session.clearMode',
+  WORKFLOWS_LIST: 'agent-orchestrator:workflows.list',
+  WORKFLOWS_SAVE: 'agent-orchestrator:workflows.save',
+  WORKFLOWS_DELETE: 'agent-orchestrator:workflows.delete',
+  SESSION_WORKFLOW_SET: 'agent-orchestrator:session.setWorkflow',
 } as const;
 
 export const ORCHESTRATOR_BUS = {
@@ -39,6 +43,7 @@ export const ORCHESTRATOR_BUS = {
   TASK_UPDATED: 'agent-orchestrator:task.updated',
   ROUTE_DECIDED: 'agent-orchestrator:route.decided',
   RESERVE_CONFIRM_REQUIRED: 'agent-orchestrator:reserve.confirm',
+  WORKFLOWS_UPDATED: 'agent-orchestrator:workflows.updated',
 } as const;
 
 // ============================================================================
