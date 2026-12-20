@@ -1,3 +1,9 @@
+import {
+  isReadonlyOrchestratorModel,
+  READONLY_ORCHESTRATOR_FAMILY_ID,
+  READONLY_ORCHESTRATOR_MODEL_PREFIX,
+  READONLY_ORCHESTRATOR_MODELS,
+} from '../agent-agy/readonlyOrchestrator';
 import type { AgentModelOption } from '../../shared/agentProtocol';
 
 export interface ModelVariant {
@@ -127,6 +133,7 @@ const TIER_ORDER: Record<string, number> = {
 
 const AGY_FAMILY_ORDER: Record<string, number> = {
   'gemini-4-neon': 10,
+  [READONLY_ORCHESTRATOR_FAMILY_ID]: 15,
   'gemini-4-carbon': 20,
   'gemini-4-argon': 30,
   'gemini-4-hydrogen': 40,
@@ -249,6 +256,16 @@ function parseModelOption(opt: AgentModelOption): {
 } {
   const val = opt.value;
   const lbl = opt.label;
+
+  if (isReadonlyOrchestratorModel(val)) {
+    const tierKey = val.slice(READONLY_ORCHESTRATOR_MODEL_PREFIX.length);
+    return {
+      familyId: READONLY_ORCHESTRATOR_FAMILY_ID,
+      familyName: '오케스트레이터 네온 (읽기전용)',
+      tierKey,
+      tierLabel: TIER_KO[tierKey],
+    };
+  }
 
   // Orchestrator group
   if (val.startsWith('gemini-pro-orchestrator') || /^orchestrator\b/i.test(lbl)) {
@@ -442,22 +459,24 @@ export function groupModelsIntoFamilies(models: readonly AgentModelOption[]): Mo
       defaultVariantEffort = preferred?.effort;
     }
 
+    // Neon tiers use concrete model IDs, not a separate effort parameter.
+    const readonlyNeon = id === READONLY_ORCHESTRATOR_FAMILY_ID;
     groups.push({
       firstSeenIndex: bucket.firstSeenIndex,
       group: {
         id,
         name: bucket.name,
-        resolvedModel: bucket.resolvedModel,
-        description: bucket.description,
-        isDefault: bucket.isDefault,
+        resolvedModel: readonlyNeon ? undefined : bucket.resolvedModel,
+        description: readonlyNeon ? READONLY_ORCHESTRATOR_MODELS[0].description : bucket.description,
+        isDefault: readonlyNeon ? false : bucket.isDefault,
         isLegacy: bucket.isLegacy,
         requiresUpgrade: bucket.requiresUpgrade,
         requiredPlan: bucket.requiredPlan,
         variants: sorted,
         defaultVariantValue,
         defaultVariantEffort,
-        badge: bucket.badge,
-        isEffortSubmenu: bucket.isEffortSubmenu,
+        badge: readonlyNeon ? { label: '읽기전용 코디', tone: 'new' } : bucket.badge,
+        isEffortSubmenu: readonlyNeon || bucket.isEffortSubmenu,
       },
     });
   }
@@ -536,7 +555,7 @@ export function resolveConcreteModelSelection(opts: {
   }
 
   const effortFamily = matchedCurrent || (!explicitCurrent ? targetFamily : undefined);
-  if (effortFamily?.isEffortSubmenu) {
+  if (effortFamily?.defaultVariantEffort) {
     const pickValidEffort = (eff?: string): string | undefined => {
       if (!eff || eff === 'default') return undefined;
       const lower = eff.trim().toLowerCase();
@@ -566,6 +585,11 @@ export function formatModelDisplayLabel(
       ? resolveConcreteModelSelection({ models: concreteModels }).model
       : modelValue;
   if (!effectiveValue) return adapterShortLabel;
+  if (isReadonlyOrchestratorModel(effectiveValue)) {
+    const tier = effectiveValue.slice(READONLY_ORCHESTRATOR_MODEL_PREFIX.length);
+    const label = tier === 'xhigh' ? 'XHigh' : tier === 'high' ? 'High' : 'Medium';
+    return `오케스트레이터 네온 (${label})`;
+  }
   const found =
     concreteModels.find((m) => m.value === effectiveValue) ||
     concreteModels.find((m) => m.resolvedModel === effectiveValue);

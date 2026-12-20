@@ -1,3 +1,4 @@
+import { READONLY_ORCHESTRATOR_FAMILY_ID } from '../agent-agy/readonlyOrchestrator';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -208,7 +209,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
 
   const resolveEffectiveEffort = useCallback(
     (fam: ModelFamilyGroup): string => {
-      if (!fam.isEffortSubmenu) return '';
+      if (!fam.defaultVariantEffort) return '';
       const raw = currentEffort && currentEffort !== 'default' ? currentEffort.toLowerCase() : '';
       if (raw && (pi || fam.variants.some((v) => v.effort === raw))) return raw;
       return fam.defaultVariantEffort || fam.variants[0]?.effort || '';
@@ -666,13 +667,13 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
               const isSelectedFamily = activeModelFamily?.id === fam.id;
               const effectiveEffort = resolveEffectiveEffort(fam);
               const activeVariant = isSelectedFamily
-                ? fam.isEffortSubmenu
+                ? fam.defaultVariantEffort
                   ? fam.variants.find((v) => v.effort === effectiveEffort) || fam.variants[0]
                   : fam.variants.find((v) => v.value === currentModel)
                 : undefined;
               const isExpanded = expandedFamily?.id === fam.id;
               const hasMultiple = fam.variants.length > 1;
-              const shownTier = fam.isEffortSubmenu
+              const shownTier = fam.defaultVariantEffort
                 ? isSelectedFamily && effectiveEffort
                   ? TIER_KO[effectiveEffort] || effectiveEffort
                   : ''
@@ -693,7 +694,9 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                       else setActiveFamilyId(null);
                     }}
                     onClick={() => {
-                      if (!hasMultiple || !isInlineMode) {
+                      if (hasMultiple && fam.id === READONLY_ORCHESTRATOR_FAMILY_ID) {
+                        setActiveFamilyId(fam.id);
+                      } else if (!hasMultiple || !isInlineMode) {
                         const keep = isSelectedFamily && fam.variants.some(v => v.effort === effectiveEffort);
                         onSelectModel(fam.defaultVariantValue, keep ? effectiveEffort : fam.defaultVariantEffort);
                       } else {
@@ -750,7 +753,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                       {fam.variants.map((v) => {
                         const active =
                           isSelectedFamily &&
-                          (fam.isEffortSubmenu
+                          (fam.defaultVariantEffort
                             ? v.effort === effectiveEffort
                             : currentModel === v.value);
                         return (
@@ -965,7 +968,8 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
               {expandedFamily.name}
             </div>
             <div className="text-[10px]" style={{ color: 'var(--muted)' }}>
-              {expandedFamily.id === 'orchestrator' ? '백엔드 모델 선택' :
+              {expandedFamily.id === READONLY_ORCHESTRATOR_FAMILY_ID ? '추론 강도 (읽기·위임 전담)' :
+                expandedFamily.id === 'orchestrator' ? '백엔드 모델 선택' :
                 expandedFamily.variants.some(v => modeHint(v.effort)) ? '추론 강도 및 모드' : '추론 강도 선택'}
             </div>
           </div>
@@ -977,7 +981,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
             const expandedEffectiveEffort = resolveEffectiveEffort(expandedFamily);
             const active =
               isExpandedSelected &&
-              (expandedFamily.isEffortSubmenu
+              (expandedFamily.defaultVariantEffort
                 ? v.effort === expandedEffectiveEffort
                 : currentModel === v.value);
             return (

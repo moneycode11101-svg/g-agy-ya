@@ -8,6 +8,7 @@ import {
   buildAgyAcpArgs,
   buildAgyDaemonKey,
   deleteAgyAgentProfile,
+  ensureCoordinatorAgentProfile,
   listAgyAgentProfiles,
   normalizeAgentProfileId,
   parseAgentProfileMarkdown,
@@ -292,4 +293,29 @@ describe('Orchestrator delegation prompt overrides and coordinator guardrail', (
     });
     assert.ok(!solo.includes('Coordinator profile is active'));
   });
+});
+
+it('seeds only the verified coordinator frontmatter and preserves existing files', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-coordinator-'));
+  const agentsDir = path.join(root, 'agents');
+  const target = path.join(agentsDir, 'coordinator.md');
+  try {
+    assert.deepEqual(ensureCoordinatorAgentProfile({ agentsDir }), { created: true, path: target });
+    assert.equal(fs.readFileSync(target, 'utf8'), `---
+name: coordinator
+description: 멀티에이전트 작업 분해·위임·검수 전담 코디네이터 (ACP용)
+excludeDefaultComponents: true
+mainAgent: true
+subagent: false
+commandExecutionPolicy: off
+tools:
+  - read_file
+---
+`);
+    fs.writeFileSync(target, 'custom');
+    assert.deepEqual(ensureCoordinatorAgentProfile({ agentsDir }), { created: false, path: target });
+    assert.equal(fs.readFileSync(target, 'utf8'), 'custom');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

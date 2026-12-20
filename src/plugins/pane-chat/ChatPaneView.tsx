@@ -1,3 +1,7 @@
+import {
+  isReadonlyOrchestratorModel,
+  READONLY_ORCHESTRATOR_AGENT_PROFILE,
+} from '../agent-agy/readonlyOrchestrator';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useChatProfiles } from './useChatProfiles';
 import { sessionProfile, supportsProfiles } from '../../shared/chatProfiles';
@@ -22,6 +26,7 @@ import {
   Image as ImageIcon,
   KeyRound,
   Loader2,
+  Lock,
   MessageSquare,
   Minimize2,
   Paperclip,
@@ -79,6 +84,7 @@ import { ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
 import {
   useChatSessionStore,
   withRuntimeMetrics,
+  resolveModelSwitch,
   type ChatPromptDeliveryOption,
   type ChatTabState,
   type QueuedPromptItem,
@@ -285,7 +291,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const [queueCardCollapsed, setQueueCardCollapsed] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState('');
-  const [pendingSwitch, setPendingSwitch] = useState<{ patch: Partial<ChatTabState>; label: string } | null>(null);
+  const [pendingSwitch, setPendingSwitch] = useState<{ model: string; effort: string; label: string } | null>(null);
 
   const nearBottom = useRef(true);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -515,7 +521,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
           (f) => f.variants.some((v) => v.value === state.model) || f.resolvedModel === state.model
         ) || null;
     const needsEffortMigration =
-      Boolean(activeFam?.isEffortSubmenu) && (!state.effort || state.effort === 'default');
+      Boolean(activeFam?.defaultVariantEffort) && (!state.effort || state.effort === 'default');
     if (!needsModelMigration && !needsEffortMigration) return;
 
     const adapterCfg = (usePluginConfigStore.getState().configsByPlugin[adapterId] || {}) as {
@@ -678,13 +684,29 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
+  // Apply side effects only after any cache-reset confirmation.
+  const commitModelSwitch = (model: string, effort: string) => {
+    const { patch, notice } = resolveModelSwitch(state, model, effort);
+    updateState(patch);
+    if (patch.orchestrationMode) {
+      const prefs = { orchestrationMode: patch.orchestrationMode, moonshotBoost: state.moonshotBoost };
+      void ctx.rpc.invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+        tabSessionId: sessionId,
+        ...prefs,
+      }).catch(() => {});
+      if (externalSessionId) saveSessionOrchestrationPref(externalSessionId, prefs);
+    }
+    if (notice) useChatSessionStore.getState().showInfoNotice(sessionId, notice);
+  };
+
   // Independent `warnOnCacheReset` — works even when `hud-token-bar` plugin is OFF (mandatory fix c)
   const requestSwitchModel = (modelValue: string, effort?: string) => {
     setModelMenuOpen(false);
     const nextEffort = effort && effort !== 'default' ? effort : '';
     const curEffort = state.effort && state.effort !== 'default' ? state.effort : '';
-    if (modelValue === state.model && nextEffort === curEffort) return;
-    const patch: Partial<ChatTabState> = { model: modelValue, effort: nextEffort };
+    const needsCoordinator = isReadonlyOrchestratorModel(modelValue) &&
+      (state.agentProfile !== READONLY_ORCHESTRATOR_AGENT_PROFILE || state.orchestrationMode === 'solo');
+    if (modelValue === state.model && nextEffort === curEffort && !needsCoordinator) return;
     const ctxTokens = metrics?.currentContext ?? 0;
     const modelChanged = modelValue !== state.model;
     if (cfg.warnOnCacheReset !== false && modelChanged && ctxTokens > 5000) {
@@ -697,9 +719,9 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       const label = nextEffort
         ? `${baseLabel} · ${EFFORT_LABELS[nextEffort] || nextEffort}`
         : baseLabel;
-      setPendingSwitch({ patch, label });
+      setPendingSwitch({ model: modelValue, effort: nextEffort, label });
     } else {
-      updateState(patch);
+      commitModelSwitch(modelValue, nextEffort);
     }
   };
 
@@ -728,6 +750,9 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     });
     updateState({
       adapterId: nextAdapterId,
+      ...(isReadonlyOrchestratorModel(state.model) && state.agentProfile === READONLY_ORCHESTRATOR_AGENT_PROFILE
+        ? { agentProfile: undefined }
+        : {}),
       profileId: cfg.defaultProfiles?.[nextAdapterId],
       piHarness: nextAdapterId === 'agent-pi' ? 'efficiency' : undefined,
       ...(nextAdapterId === 'agent-pi' && { mode: 'auto' as const }),
@@ -1535,7 +1560,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                 <button
                   type="button"
                   onClick={() => {
-                    updateState(pendingSwitch.patch);
+                    commitModelSwitch(pendingSwitch.model, pendingSwitch.effort);
                     setPendingSwitch(null);
                   }}
                   className="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
@@ -2414,7 +2439,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   )}
                 </div>
 
-                <div className="relative min-w-0">
+                <div className="relative flex items-center gap-1 min-w-0">
                   <button
                     ref={modelBtnRef}
                     aria-label={`모델 선택 · ${currentModelLabel}${currentEffortSuffix}${harnessSuffix}`}
@@ -2445,6 +2470,11 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                     <ChevronDown size={12.5} className="shrink-0" style={{ color: 'var(--muted)' }} />
                   </button>
 
+                  {(isReadonlyOrchestratorModel(state.model) || state.agentProfile === READONLY_ORCHESTRATOR_AGENT_PROFILE) && (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--surface)] px-1.5 py-0.5 text-[10px] text-[var(--fg-soft)]">
+                      <Lock size={11} />읽기전용
+                    </span>
+                  )}
                   <ModelPickerPopover
                     open={modelMenuOpen}
                     anchorRef={modelBtnRef}

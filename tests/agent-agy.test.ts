@@ -40,6 +40,8 @@ import {
   parseInitializeCapabilities,
   resolveAutoCompactConfig,
   resolvePromptProfile,
+  normalizeReadonlyOrchestratorPrompt,
+  resolveModelWithEffort,
   selectAllowOnceOption,
   shouldTriggerAutoCompact,
   supportsAgyPromptSteering,
@@ -49,12 +51,21 @@ import {
   inspectTranscriptStepsCompactionState,
   type TranscriptCheckpointInfo,
 } from '../electron/plugins/agent-agy/transcript';
+import { ensureCoordinatorAgentProfile } from '../electron/plugins/agent-agy/agentProfiles';
+import {
+  isReadonlyOrchestratorModel,
+  resolveReadonlyOrchestratorBackendModel,
+  withReadonlyOrchestratorModels,
+} from '../src/plugins/agent-agy/readonlyOrchestrator';
 import { AgyQuotaService, buildAgySpawnEnv } from '../electron/plugins/agent-agy/quota';
 import { AGENT_AGY_MANIFEST } from '../src/plugins/agent-agy/manifest';
 import { resolveTokenBarCacheStatus } from '../src/plugins/hud-token-bar/quotaModel';
 import { ORCHESTRATOR_MCP_SERVER_NAME } from '../src/plugins/agent-orchestrator/types';
 import type { AgyEvent, PermissionOption, SessionMetrics } from '../src/shared/types';
-import type { McpServerInjection } from '../src/shared/agentProtocol';
+import { agentAgyHostPlugin } from '../electron/plugins/agent-agy/host';
+import { AGY_RPC } from '../src/plugins/agent-agy/types';
+import { OrchestratorCoreService } from '../electron/plugins/agent-orchestrator/service';
+import type { AgentSendPromptRequest, AgentSendPromptResult, McpServerInjection } from '../src/shared/agentProtocol';
 
 // ============================================================================
 // 1. parsePsTable + AgyProcessLineage PGID closure & PID reuse rejection
@@ -2937,4 +2948,196 @@ it('keeps delegated AGY workers off inherited coordinator profiles and tolerates
   assert.equal(resolvePromptProfile('lean', undefined, false, readonlyLean), 'lean');
   assert.equal(resolvePromptProfile('lean', 'coordinator', true, []), 'default');
   assert.equal(resolvePromptProfile('lean', 'coordinator', false, []), null);
+});
+
+describe('read-only Neon orchestrator', () => {
+  const prefix = 'agy-readonly-orchestrator-neon-';
+  const config = {
+    defaultModel: 'gemini-4-carbon-high', defaultEffort: 'low', defaultMode: 'auto',
+    localPermission: 'auto', allowedCommands: [] as string[],
+  } as const;
+  const request = {
+    tabSessionId: 'ro', agyConversationId: null, prompt: 'TRIGGER_PERMISSIONS',
+    model: prefix + 'medium', effort: 'default', mode: 'turbo', orchestrationMode: 'solo',
+    cwd: '', agentProfile: 'default',
+  } as const;
+
+  it('injects once only for Neon and resolves strictly to Neon tiers', () => {
+    const other = [{ value: 'gemini-pro-orchestrator-neon', label: 'Google' }];
+    assert.deepEqual(withReadonlyOrchestratorModels(other), other);
+    const catalog = withReadonlyOrchestratorModels([{ value: 'gemini-4-neon-high', label: 'Neon' }]);
+    assert.equal(catalog.length, 4);
+    assert.deepEqual(withReadonlyOrchestratorModels(catalog), catalog);
+    for (const bad of [null, undefined, other[0].value, prefix + 'low', prefix + 'carbon-high']) {
+      assert.equal(isReadonlyOrchestratorModel(bad), false);
+      assert.equal(resolveReadonlyOrchestratorBackendModel(bad), null);
+    }
+    for (const tier of ['medium', 'high', 'xhigh']) {
+      const alias = prefix + tier;
+      assert.ok(isReadonlyOrchestratorModel(alias));
+      assert.equal(resolveReadonlyOrchestratorBackendModel(alias), 'gemini-4-neon-' + tier);
+      assert.equal(resolveModelWithEffort(alias, 'max', config), 'gemini-4-neon-' + tier);
+      assert.equal(resolveModelWithEffort(request.model, tier, config), 'gemini-4-neon-' + tier);
+    }
+  });
+
+  it('promotes solo without reducing worker permission ceilings and strips delegated aliases', () => {
+    const parent = normalizeReadonlyOrchestratorPrompt(request);
+    assert.equal(parent.mode, 'turbo');
+    assert.equal(parent.agentProfile, 'coordinator');
+    assert.equal(parent.orchestrationMode, 'efficiency');
+    const child = normalizeReadonlyOrchestratorPrompt({
+      ...parent, effort: 'xhigh', delegatedFrom: {
+        taskId: 'task', parentSessionId: 'parent', parentAdapterId: 'agent-agy',
+        parentMode: 'turbo', depth: 1, maxDepth: 2, isUnattended: true,
+      },
+    });
+    assert.equal(child.agentProfile, 'default');
+    assert.equal(resolveModelWithEffort(child.model, child.effort, config), 'gemini-4-neon-high');
+  });
+
+  it('denies all but reads and internal MCP even in turbo', () => {
+    const params = { readonlyCoordinator: true, mode: 'turbo', options: [
+      { optionId: 'once', kind: 'allow_once', name: 'Allow once' },
+    ] } as const;
+    const decide = (toolCall: Record<string, unknown>) => decideAgyPermission({ ...params, toolCall });
+    const internal = {
+      name: 'call_mcp_tool', title: 'MCP Tool task_status', kind: 'execute',
+      rawInput: { ServerName: 'agy-desk-orchestrator', ToolName: 'task_status', Arguments: { taskId: '1' } },
+    };
+    assert.deepEqual(decide(internal), {
+      action: 'auto_approve', optionId: 'once', reason: 'internal_orchestrator_mcp',
+    });
+    assert.equal(decideAgyPermission({ ...params, options: [], toolCall: internal }).action, 'ask_user');
+    assert.equal(decide({ toolCallId: 'interaction_question' }).reason, 'interaction_protected');
+    const toolCallId = 'interaction_1';
+    for (const name of [undefined, 'ask_question']) {
+      assert.deepEqual(decide({ toolCallId, name }), { action: 'ask_user', reason: 'interaction_protected' });
+    }
+    for (const name of ['read_file', 'grep_search', 'list_resources', 'read_resource']) {
+      assert.equal(decide({ name }).action, 'auto_approve');
+    }
+    for (const call of [
+      { title: 'Run mcp_agy-desk-orchestrator_foo', kind: 'edit' },
+      { title: 'read_file' }, { title: 'read_file', kind: 'execute' },
+      { name: 'call_mcp_tool', title: 'Run mcp_agy-desk-orchestrator_foo' },
+      { name: 'call_mcp_tool', rawInput: { ServerName: internal.rawInput.ServerName } },
+      { name: 'read_resource', rawInput: { ServerName: 'external' } },
+      { name: 'read_file', kind: 'EXECUTE' }, { name: 'read_file', args: { CommandLine: 'echo' } },
+      { ...internal, args: { ServerName: 'external' } }, { ...internal, kind: 'edit' },
+      { ...internal, title: 'MCP Tool task_cancel' },
+      { ...internal, title: 'MCP Tool foo', rawInput: { ...internal.rawInput, ToolName: 'foo' } },
+      { toolCallId, name: 'edit_file' }, { toolCallId, kind: 'edit' }, { toolCallId, kind: 'execute' },
+      ...['manage_task', 'send_message', 'edit_file', 'write_file', 'run_command', 'bash', 'delete_file', 'unknown'].map(name => ({ name })),
+      { name: 'call_mcp_tool', rawInput: { ServerName: 'yeop_yeop' } },
+      { name: 'read_file', rawInput: { CommandLine: 'echo hi' } },
+      { ...internal, rawInput: { ...internal.rawInput, CommandLine: 'echo hi' } },
+      { name: 'bash', title: 'Run mcp_agy-desk-orchestrator_delegate_task' },
+    ]) {
+      assert.deepEqual(decide(call), { action: 'cancel', reason: 'readonly_coordinator_blocked' });
+    }
+  });
+
+  it('strips privileged RPC fields and requires a ready coordinator injection', async t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ro-host-'));
+    const previous = process.env.AGY_GEMINI_DIR;
+    // The host's bundled-plugin resolver expects CommonJS __dirname in this ESM test bundle.
+    const disposers: Array<() => void> = [];
+    const priorDir = Object.getOwnPropertyDescriptor(globalThis, '__dirname');
+    Object.defineProperty(globalThis, '__dirname', { configurable: true, value: home });
+    t.after(() => {
+      if (priorDir) Object.defineProperty(globalThis, '__dirname', priorDir);
+      else Reflect.deleteProperty(globalThis, '__dirname');
+      for (const dispose of disposers.reverse()) dispose();
+      if (previous === undefined) delete process.env.AGY_GEMINI_DIR;
+      else process.env.AGY_GEMINI_DIR = previous;
+      fs.rmSync(home, { recursive: true, force: true });
+    });
+    process.env.AGY_GEMINI_DIR = path.join(home, '.gemini');
+    t.mock.method(os, 'homedir', () => home);
+    t.mock.method(AgyPluginBridge.prototype, 'warmup', () => {});
+    t.mock.method(AgyQuotaService.prototype, 'fetchLiveQuota', async () => ({}));
+    const send = t.mock.method(AgyPluginBridge.prototype, 'sendPrompt', async () => ({ ok: true }));
+    type Handler = (req: AgentSendPromptRequest) => Promise<AgentSendPromptResult>;
+    let rpc!: Handler;
+    let available = false;
+    const prepare = t.mock.fn((_params: Partial<AgentSendPromptRequest>) => null);
+    await agentAgyHostPlugin.activate({
+      config: { get: () => config, onChange: () => () => {} },
+      scope: { onDispose: (fn: () => void) => disposers.push(fn) },
+      host: { onWindowFocus() {}, registerRuntimeAssetProvider() {} },
+      services: { provide() {}, get: () => available ? { prepareSessionInjection: prepare } : undefined },
+      rpc: { handle(id: string, fn: Handler) { if (id === AGY_RPC.PROMPT_SEND) rpc = fn; } },
+    } as never);
+    const spoof = { ...request, mcpServers: [], delegatedFrom: {}, systemPromptAppend: 'spoof' } as AgentSendPromptRequest;
+    for (available of [false, true]) {
+      const result = await rpc(spoof);
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? '', /오케스트레이터 MCP/);
+    }
+    assert.equal(send.mock.callCount(), 0);
+    const [params] = prepare.mock.calls[0].arguments;
+    assert.equal(params.agentProfile, 'coordinator');
+    assert.equal(params.model, request.model);
+    assert.equal(params.effort, request.effort);
+    assert.equal(params.delegatedFrom, undefined);
+    await rpc({ ...spoof, model: 'gemini-4-neon-high' });
+    const [sent] = send.mock.calls[0].arguments;
+    for (const key of ['delegatedFrom', 'mcpServers', 'systemPromptAppend']) assert.ok(!(key in sent));
+  });
+
+  it('updates and retains root inbox settings only for the same adapter and cwd', async t => {
+    const service = new OrchestratorCoreService({
+      adapters: { getAdapters: () => [], getAdapter: () => undefined },
+      getConfig: () => ({ enabled: false }), stdioBridgePath: '',
+    });
+    t.after(() => service.dispose());
+    const root = { tabSessionId: 'ro', adapterId: 'agent-agy', cwd: '/root', mode: 'auto' } as const;
+    service.prepareSessionInjection({ ...root, agentProfile: 'lean', model: 'old', effort: 'low' });
+    service.prepareSessionInjection({ ...root, agentProfile: 'coordinator', model: request.model, effort: 'high' });
+    service.prepareSessionInjection(root);
+    const contexts = service['sessionContext'];
+    assert.equal(contexts.get('ro')?.agentProfile, 'coordinator');
+    assert.equal(contexts.get('ro')?.model, request.model);
+    assert.equal(contexts.get('ro')?.effort, 'high');
+    service.prepareSessionInjection({ ...root, cwd: '/other' });
+    assert.equal(contexts.get('ro')?.model, undefined);
+    assert.equal(contexts.get('ro')?.effort, undefined);
+    assert.equal(contexts.get('ro')?.agentProfile, undefined);
+  });
+
+  it('isolates coordinator and ordinary Neon permissions on the same ACP tab', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ro-'));
+    const previous = process.env.AGY_GEMINI_DIR;
+    const { binPath, logPath } = writeFakeAgyBinary(cwd);
+    const events: AgyEvent[] = [];
+    const quota = new AgyQuotaService();
+    const bridge = new AgyPluginBridge({
+      getConfig: () => config, quota, emit: ev => events.push(ev),
+      resolveBinary: () => binPath, persistSideEffects: false, appVersion: '0.1.3',
+    });
+    try {
+      process.env.AGY_GEMINI_DIR = cwd;
+      ensureCoordinatorAgentProfile({ agentsDir: path.join(cwd, 'agents') });
+      for (const model of [request.model, 'gemini-4-neon-medium']) {
+        events.length = 0;
+        const result = await bridge.sendPrompt({ ...request, model, cwd });
+        assert.ok(result.ok, result.error);
+        await waitFor(() => events.find(ev => ev.type === 'done'));
+      }
+      const logs = fs.readFileSync(logPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.ok(logs.some(row => row.args?.includes('coordinator')));
+      const messages = logs.filter(row => row.msg).map(row => row.msg);
+      assert.deepEqual(messages.filter(m => m.method === 'session/set_model').map(m => m.params.modelId),
+        ['gemini-4-neon-medium', 'gemini-4-neon-medium']);
+      assert.deepEqual(messages.filter(m => m.id === 9002).map(m => m.result.outcome.outcome),
+        ['cancelled', 'selected']);
+    } finally {
+      if (previous === undefined) delete process.env.AGY_GEMINI_DIR;
+      else process.env.AGY_GEMINI_DIR = previous;
+      bridge.dispose();
+      quota.dispose();
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });

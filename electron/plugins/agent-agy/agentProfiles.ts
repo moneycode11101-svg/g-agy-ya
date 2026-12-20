@@ -325,3 +325,31 @@ export function buildAgyAcpArgs(key: string, allowedProfileIds?: ReadonlySet<str
   }
   return args;
 }
+
+export function ensureCoordinatorAgentProfile(opts?: { agentsDir?: string }): {
+  created: boolean;
+  path: string;
+} {
+  const dir = opts?.agentsDir ?? resolveGeminiAgentsDir();
+  const target = path.join(dir, 'coordinator.md');
+  // ACP exposes MCP automatically; call_mcp_tool is not a registered profile component.
+  const content = `---
+name: coordinator
+description: 멀티에이전트 작업 분해·위임·검수 전담 코디네이터 (ACP용)
+excludeDefaultComponents: true
+mainAgent: true
+subagent: false
+commandExecutionPolicy: off
+tools:
+  - read_file
+---
+`;
+  fs.mkdirSync(dir, { recursive: true });
+  try {
+    fs.writeFileSync(target, content, { flag: 'wx' });
+    return { created: true, path: target };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    return { created: false, path: target };
+  }
+}

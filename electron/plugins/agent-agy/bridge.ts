@@ -1,3 +1,9 @@
+import {
+  READONLY_ORCHESTRATOR_AGENT_PROFILE,
+  isReadonlyOrchestratorModel,
+  resolveReadonlyOrchestratorBackendModel,
+  withReadonlyOrchestratorModels,
+} from '../../../src/plugins/agent-agy/readonlyOrchestrator';
 import { turnContextEvent } from '../agent-core/turnContext';
 import { ChildProcess, execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -32,6 +38,7 @@ import {
   type AgyModelOption,
   type AgyPluginConfig,
 } from '../../../src/plugins/agent-agy/types';
+import { ORCHESTRATOR_MCP_TOOLS } from '../agent-orchestrator/mcpServer';
 import { ORCHESTRATOR_MCP_SERVER_NAME } from '../../../src/plugins/agent-orchestrator/types';
 import {
   buildAgyAcpArgs,
@@ -373,7 +380,13 @@ export interface AgyPermissionDecision {
   readonly reason?: string;
 }
 
+const COORDINATOR_READ_TOOLS = new Set([
+  'read_file', 'list_dir', 'find_by_name', 'grep_search', 'view_file',
+  'view_file_outline', 'view_code_item', 'list_resources', 'read_resource',
+]);
+
 export function decideAgyPermission(params: {
+  readonlyCoordinator?: boolean;
   mode: ChatMode | null;
   toolCall: Record<string, unknown>;
   options: readonly PermissionOption[];
@@ -386,6 +399,48 @@ export function decideAgyPermission(params: {
     params.toolCallId || params.toolCall.toolCallId || params.toolCall.id || ''
   );
 
+  if (params.readonlyCoordinator) {
+    const call = params.toolCall;
+    const server = params.orchestratorServerName ?? ORCHESTRATOR_MCP_SERVER_NAME;
+    const blocked = { action: 'cancel', reason: 'readonly_coordinator_blocked' } as const;
+    const kind = String(call.kind ?? '').trim().toLowerCase();
+    const raw = call.rawInput as Record<string, unknown> | undefined;
+    const args = call.args as Record<string, unknown> | undefined;
+    if (!params.mode || ['edit', 'write', 'delete', 'move', 'shell', 'terminal', 'fetch'].includes(kind) ||
+        [raw, args].some(input => input != null && (typeof input !== 'object' ||
+          'CommandLine' in input || ('ServerName' in input && input.ServerName !== server)))) {
+      return blocked;
+    }
+
+    const name = call.name;
+    if (toolCallId.startsWith('interaction_')) {
+      if (kind === 'execute' || (name !== undefined && name !== 'ask_question') ||
+          raw?.ToolName !== undefined || args?.ToolName !== undefined) return blocked;
+      return { action: 'ask_user', reason: 'interaction_protected' };
+    }
+
+    // Unlike the legacy matcher, require server and registered tool identity in rawInput.
+    const title = typeof call.title === 'string' ? call.title.trim() : '';
+    const titleTool = /^MCP Tool ([A-Za-z0-9_]+)\??$/.exec(title)?.[1];
+    const tool = raw?.ToolName;
+    const internal = raw?.ServerName === server && typeof tool === 'string' &&
+      ORCHESTRATOR_MCP_TOOLS.some(entry => entry.name === tool) &&
+      (args?.ToolName === undefined || args.ToolName === tool) &&
+      (!titleTool || titleTool === tool) &&
+      (name === 'call_mcp_tool' || name === `mcp_${server}_${tool}` ||
+        (name === undefined && titleTool === tool));
+    const read = typeof name === 'string' && COORDINATOR_READ_TOOLS.has(name) &&
+      kind !== 'execute' && !titleTool && raw?.ToolName === undefined && args?.ToolName === undefined;
+    if (!internal && !read) return blocked;
+    const once = params.options.find(option => option.kind === 'allow_once' && !isAlwaysAllowOption(option));
+    if (!once) return { action: 'ask_user', reason: 'no_allow_once_option' };
+    return {
+      action: 'auto_approve',
+      optionId: once.optionId,
+      reason: internal ? 'internal_orchestrator_mcp' : 'readonly_coordinator_read',
+    };
+  }
+
   // `interaction_*` asks the user a question/choice — never auto-approve, even in turbo mode!
   if (toolCallId.startsWith('interaction_')) {
     return { action: 'ask_user', reason: 'interaction_protected' };
@@ -396,6 +451,7 @@ export function decideAgyPermission(params: {
   }
 
   const toolName = String(params.toolCall.name || params.toolCall.title || '');
+
   if (
     params.adminPolicy &&
     isAlwaysAllowBlockedByPolicy(params.adminPolicy, toolName, params.argsSummary)
@@ -709,13 +765,37 @@ function parseStepsPayload(args: unknown): ChatStepItem[] | null {
   return out.length > 0 ? out : null;
 }
 
-function resolveModelWithEffort(
+export function normalizeReadonlyOrchestratorPrompt(
+  req: AgentSendPromptRequest,
+  defaultModel?: string
+): AgentSendPromptRequest {
+  const model = req.model && req.model !== 'default' ? req.model : defaultModel;
+  if (!model || !isReadonlyOrchestratorModel(model)) return req;
+  if (req.delegatedFrom) {
+    return { ...req, model: 'gemini-4-neon-high', effort: 'default', agentProfile: 'default' };
+  }
+  // Preserve the parent's permission ceiling for delegated workers.
+  return {
+    ...req,
+    model,
+    agentProfile: READONLY_ORCHESTRATOR_AGENT_PROFILE,
+    orchestrationMode: !req.orchestrationMode || req.orchestrationMode === 'solo'
+      ? 'efficiency' : req.orchestrationMode,
+  };
+}
+
+export function resolveModelWithEffort(
   reqModel: string,
   reqEffort: string,
   cfg: Readonly<AgyPluginConfig>
 ): string {
   const effectiveModel = reqModel && reqModel !== 'default' ? reqModel : cfg.defaultModel || '';
   if (!effectiveModel || effectiveModel === 'default') return '';
+
+  const neon = resolveReadonlyOrchestratorBackendModel(effectiveModel);
+  if (neon) {
+    return ['medium', 'high', 'xhigh'].includes(reqEffort) ? `gemini-4-neon-${reqEffort}` : neon;
+  }
 
   const modelHasEmbeddedTier = /-(low|medium|high|xhigh|max)$/i.test(effectiveModel);
   const effectiveEffort =
@@ -821,6 +901,7 @@ interface AgyMaintenance {
 }
 
 interface TabSessionBinding {
+  readonlyCoordinator: boolean;
   maintenance?: AgyMaintenance;
   lastMetrics?: SessionMetrics;
   tabSessionId: string;
@@ -1224,7 +1305,11 @@ export class AgyPluginBridge {
     return this.cachedVersion;
   }
 
-  listModels(force = false): Promise<AgyModelOption[]> {
+  async listModels(force = false): Promise<AgyModelOption[]> {
+    return withReadonlyOrchestratorModels(await this.listBackendModels(force));
+  }
+
+  private listBackendModels(force: boolean): Promise<AgyModelOption[]> {
     if (
       !force &&
       this.cachedModels &&
@@ -1280,7 +1365,7 @@ export class AgyPluginBridge {
     if (this.persistSideEffects) {
       saveCachedAdapterModels('agent-agy', items);
     }
-    this.onModelsUpdated?.(items);
+    this.onModelsUpdated?.(withReadonlyOrchestratorModels(items));
   }
 
   private emitMetricsIfChanged(tabSessionId: string, metrics: SessionMetrics | null): void {
@@ -1491,7 +1576,7 @@ export class AgyPluginBridge {
     if (!pending || pending.tabSessionId !== tabSessionId) return false;
     this.pendingPermissions.delete(requestId);
 
-    let effectiveOptionId = optionId;
+    let effectiveOptionId = pending.options.some(o => o.optionId === optionId) ? optionId : null;
     if (effectiveOptionId && pending.alwaysAllowBlocked) {
       const matched = pending.options.find((o) => o.optionId === effectiveOptionId);
       if (matched && isAlwaysAllowOption(matched)) {
@@ -1582,8 +1667,10 @@ export class AgyPluginBridge {
 
     const cfg = this.getConfig();
     const effectiveMode: ChatMode = req.mode || cfg.localPermission || 'auto';
+    req = normalizeReadonlyOrchestratorPrompt(req, cfg.defaultModel);
+    const profiles = listAgyAgentProfiles();
     const effectiveAgentProfile = resolvePromptProfile(
-      req.agentProfile, cfg.defaultAgentProfile, Boolean(req.delegatedFrom), listAgyAgentProfiles()
+      req.agentProfile, cfg.defaultAgentProfile, Boolean(req.delegatedFrom), profiles
     );
     if (!effectiveAgentProfile) {
       return this.refusePrompt(
@@ -1591,6 +1678,8 @@ export class AgyPluginBridge {
         `선택한 AGY 에이전트 프로필(${req.agentProfile?.trim()})을 찾을 수 없습니다.`
       );
     }
+    const readonlyCoordinator = effectiveAgentProfile === READONLY_ORCHESTRATOR_AGENT_PROFILE ||
+      profiles.some(profile => profile.id === effectiveAgentProfile && profile.isCoordinator);
     const daemonKey: DaemonKey = buildAgyDaemonKey(effectiveMode === 'strict', effectiveAgentProfile);
     const known = this.evictedBindings.get(req.tabSessionId) ?? prior;
     const cwdExists = Boolean(req.cwd && fs.existsSync(req.cwd));
@@ -1668,6 +1757,7 @@ export class AgyPluginBridge {
     const canReuseBinding = Boolean(
       binding &&
         binding.daemonKey === daemonKey &&
+        binding.readonlyCoordinator === readonlyCoordinator &&
         binding.sessionId &&
         binding.sessionId === resumeConvId &&
         binding.cwd === cwd &&
@@ -1782,6 +1872,7 @@ export class AgyPluginBridge {
       if (resumedModels?.length) this.recordDiscoveredModels(resumedModels);
 
       binding = {
+        readonlyCoordinator,
         tabSessionId: req.tabSessionId,
         daemonKey,
         sessionId,
@@ -1882,6 +1973,13 @@ export class AgyPluginBridge {
         });
         binding.model = desiredModel;
       } catch {
+        if (isReadonlyOrchestratorModel(req.model)) {
+          const error = `Neon 모델을 설정하지 못했습니다: ${desiredModel}`;
+          if (binding.turnToken === myTurnToken && binding.inTurn) {
+            this.finalizeTurn(binding, { exitCode: 1, error });
+          }
+          return { ok: false, error };
+        }
         // Non-fatal: continue with server default if model alias unsupported
       }
     }
@@ -3529,11 +3627,14 @@ export class AgyPluginBridge {
 
     const adminPolicy = loadAdminPolicy();
     const alwaysAllowBlocked = isAlwaysAllowBlockedByPolicy(adminPolicy, toolName, argsSummary);
-    const visibleOptions = filterBlockedPermissionOptions(options, alwaysAllowBlocked);
+    const visibleOptions = binding.readonlyCoordinator
+      ? options.filter(o => !isAlwaysAllowOption(o) && (o.kind === 'allow_once' || o.kind === 'reject_once'))
+      : filterBlockedPermissionOptions(options, alwaysAllowBlocked);
 
     // Workaround ③: `allow_once` only, `interaction_*` always asks user, internal MCP auto-allowed,
     // and admin-blocked Always allow rules never auto-approve or appear in prompts.
     const decision = decideAgyPermission({
+      readonlyCoordinator: binding.readonlyCoordinator,
       mode: binding ? binding.mode : null,
       toolCall: tc,
       options: visibleOptions,
@@ -3572,7 +3673,7 @@ export class AgyPluginBridge {
       daemon,
       tabSessionId: binding.tabSessionId,
       sessionId,
-      options,
+      options: binding.readonlyCoordinator ? visibleOptions : options,
       alwaysAllowBlocked,
     });
 

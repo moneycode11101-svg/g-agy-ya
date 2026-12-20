@@ -1,3 +1,7 @@
+import {
+  isReadonlyOrchestratorModel,
+  READONLY_ORCHESTRATOR_AGENT_PROFILE,
+} from '../agent-agy/readonlyOrchestrator';
 import { create } from 'zustand';
 import {
   agentRpc,
@@ -119,6 +123,42 @@ export interface ChatTabState extends Record<string, unknown> {
   initialPrompt?: string;
 }
 
+type CoordinatorState = Pick<ChatTabState, 'model' | 'agentProfile' | 'orchestrationMode'>;
+
+export function resolveModelSwitch(state: CoordinatorState, model: string, effort = '') {
+  const patch: Partial<ChatTabState> = { model, effort };
+  let notice: string | undefined;
+  if (isReadonlyOrchestratorModel(model)) {
+    patch.agentProfile = READONLY_ORCHESTRATOR_AGENT_PROFILE;
+    if (!state.orchestrationMode || state.orchestrationMode === 'solo') {
+      patch.orchestrationMode = 'efficiency';
+      patch.orchestrationModePinned = true;
+      notice = '오케스트레이터 네온(읽기전용) 활성화 — 직접 수정·명령 차단, 멀티에이전트 위임 전담';
+    }
+  } else if (isReadonlyOrchestratorModel(state.model) && state.agentProfile === READONLY_ORCHESTRATOR_AGENT_PROFILE) {
+    patch.agentProfile = undefined;
+  }
+  return { patch, notice };
+}
+
+export function resolveOutgoingPromptCoordinatorParams(
+  state: CoordinatorState & { adapterId?: string },
+  orchestrationMode = state.orchestrationMode
+) {
+  if (isReadonlyOrchestratorModel(state.model)) {
+    return {
+      agentProfile: READONLY_ORCHESTRATOR_AGENT_PROFILE,
+      orchestrationMode: !orchestrationMode || orchestrationMode === 'solo' ? 'efficiency' : orchestrationMode,
+    };
+  }
+  return {
+    ...(orchestrationMode ? { orchestrationMode } : {}),
+    ...((state.adapterId || 'agent-agy') === 'agent-agy' && state.agentProfile && state.agentProfile !== 'default'
+      ? { agentProfile: state.agentProfile }
+      : {}),
+  };
+}
+
 // A queued follow-up keeps the mode the author saw at submission, even after a picker change.
 function queuedState(state: ChatTabState, item: QueuedPromptItem): ChatTabState {
   return item.piHarness && state.adapterId === 'agent-pi' ? { ...state, piHarness: item.piHarness } : state;
@@ -217,6 +257,7 @@ export interface ChatSessionStoreState {
     answers: Record<string, string | string[]> | null
   ) => Promise<void>;
   dismissNotice: (tabSessionId: string, noticeId: string) => void;
+  showInfoNotice: (tabSessionId: string, text: string) => void;
   appendLocalNotice: (tabSessionId: string, text: string) => void;
   attachStartedSession: (tabSessionId: string) => void;
   handleAgyEvent: (ev: AgentEvent) => void;
@@ -591,7 +632,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     const adapterId = state.adapterId || 'agent-agy';
     const pi = adapterId === 'agent-pi';
     const harness = pi ? { piHarness: piHarnessMode(state.piHarness ?? latestState?.piHarness) } : {};
-    const effectiveOrchestrationMode = latestState?.orchestrationMode ?? state.orchestrationMode;
+    const coordinatorParams = resolveOutgoingPromptCoordinatorParams(state, latestState?.orchestrationMode);
     const effectiveMoonshotBoost =
       typeof latestState?.moonshotBoost === 'boolean'
         ? latestState.moonshotBoost
@@ -696,11 +737,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             effort: state.effort,
             mode: state.mode,
             ...harness,
-            ...(effectiveOrchestrationMode ? { orchestrationMode: effectiveOrchestrationMode } : {}),
+            ...coordinatorParams,
             ...(typeof effectiveMoonshotBoost === 'boolean' ? { moonshotBoost: effectiveMoonshotBoost } : {}),
-            ...(adapterId === 'agent-agy' && state.agentProfile && state.agentProfile !== 'default'
-              ? { agentProfile: state.agentProfile }
-              : {}),
             images,
             deliveryMode: 'steer' as AgentDeliveryMode,
             expectedTurnId: decision.expectedTurnId ?? activeTurnId,
@@ -845,11 +883,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           effort: state.effort,
           mode: state.mode,
           ...harness,
-          ...(effectiveOrchestrationMode ? { orchestrationMode: effectiveOrchestrationMode } : {}),
+          ...coordinatorParams,
           ...(typeof effectiveMoonshotBoost === 'boolean' ? { moonshotBoost: effectiveMoonshotBoost } : {}),
-          ...(adapterId === 'agent-agy' && state.agentProfile && state.agentProfile !== 'default'
-            ? { agentProfile: state.agentProfile }
-            : {}),
           images,
           deliveryMode: 'follow_up' as AgentDeliveryMode,
         }
@@ -1232,6 +1267,14 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       },
     }));
   },
+
+  // Unlike a transcript message, a banner is visible even before the first prompt.
+  showInfoNotice: (sid, text) => set(prev => ({
+    noticesBySession: {
+      ...prev.noticesBySession,
+      [sid]: [...(prev.noticesBySession[sid] || []).slice(-3), { id: uid('nt'), level: 'info' as const, text }],
+    },
+  })),
 
   appendLocalNotice: (tabSessionId, text) => {
     const clean = text.trim();

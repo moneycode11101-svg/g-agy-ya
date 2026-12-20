@@ -1171,6 +1171,8 @@ export class OrchestratorCoreService implements OrchestratorHostService {
     mode: ChatMode;
     orchestrationMode?: OrchestrationMode;
     moonshotBoost?: boolean;
+    model?: string;
+    effort?: string;
     agentProfile?: string;
     delegatedFrom?: AgentDelegationMetadata;
     skipTurnDirective?: boolean;
@@ -1204,14 +1206,15 @@ export class OrchestratorCoreService implements OrchestratorHostService {
       return null;
     }
     const prevCtx = this.sessionContext.get(params.tabSessionId);
+    const previous = prevCtx?.adapterId === params.adapterId && prevCtx.cwd === params.cwd ? prevCtx : undefined;
     this.sessionContext.set(params.tabSessionId, {
+      ...previous,
       adapterId: params.adapterId,
       cwd: params.cwd,
       mode: params.mode,
-      ...(prevCtx?.adapterId === params.adapterId && prevCtx.cwd === params.cwd
-        ? { profileId: prevCtx.profileId, agentProfile: prevCtx.agentProfile } : {}),
-      ...(prevCtx?.externalSessionId && prevCtx.adapterId === params.adapterId && prevCtx.cwd === params.cwd
-        ? { externalSessionId: prevCtx.externalSessionId } : {}),
+      model: params.model ?? previous?.model,
+      effort: params.effort ?? previous?.effort,
+      agentProfile: params.agentProfile ?? previous?.agentProfile,
       orchestrationMode: mode,
       moonshotBoost,
     });

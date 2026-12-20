@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { isReadonlyOrchestratorModel } from '../../../src/plugins/agent-agy/readonlyOrchestrator';
 import { assetText, type AssetRead } from '../agent-core/assetText';
 import type { DeskHostContext, HostPluginModule } from '../../../src/kernel/shared/types';
 import {
@@ -20,11 +21,12 @@ import {
 import { readGenerationPrompt } from './generationPrompt';
 import {
   deleteAgyAgentProfile,
+  ensureCoordinatorAgentProfile,
   listAgyAgentProfiles,
   normalizeAgentProfileId,
   saveAgyAgentProfile,
 } from './agentProfiles';
-import { AgyPluginBridge } from './bridge';
+import { AgyPluginBridge, normalizeReadonlyOrchestratorPrompt } from './bridge';
 import { ensureBundledAgyPluginsInstalled } from './bundledPlugins';
 import { AgyQuotaService } from './quota';
 import { AgyRuntimeAssetProvider } from './runtimeAssets';
@@ -33,6 +35,11 @@ import { listRecentSessions, loadTranscriptMessagesWithMeta, watchTranscriptRevi
 
 export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
   activate(ctx: DeskHostContext<AgyPluginConfig>) {
+    try {
+      ensureCoordinatorAgentProfile();
+    } catch (err) {
+      console.warn('[agent-agy] unable to seed coordinator profile', err);
+    }
     // Seed default bundled skills/plugins (`korean-pack`, `token-band`) on first launch
     const seedResult = ensureBundledAgyPluginsInstalled();
     if (seedResult.installed.length > 0) {
@@ -142,8 +149,10 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
           return bridge.supportsSteering();
         },
       },
-      sendPrompt: (req) => {
-        if (req.mcpServers === undefined) {
+      sendPrompt: async (request) => {
+        const req = normalizeReadonlyOrchestratorPrompt(request, ctx.config.get().defaultModel);
+        const requiresInjection = !req.delegatedFrom && isReadonlyOrchestratorModel(req.model);
+        if (req.mcpServers === undefined || requiresInjection) {
           const orchestrator = ctx.services.get<OrchestratorHostService>(ORCHESTRATOR_SERVICE_TOKEN);
           if (orchestrator) {
             const effectiveMode = req.mode || ctx.config.get().localPermission || 'auto';
@@ -153,6 +162,8 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
               adapterId: 'agent-agy',
               cwd: req.cwd,
               mode: effectiveMode,
+              model: req.model,
+              effort: req.effort,
               orchestrationMode: req.orchestrationMode,
               moonshotBoost: req.moonshotBoost,
               agentProfile: req.agentProfile ?? ctx.config.get().defaultAgentProfile,
@@ -166,11 +177,14 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
               return bridge.sendPrompt({
                 ...req,
                 ...localTurnPrompt(req.prompt, isSlashOrSteer ? undefined : injection.turnDirective),
-                mcpServers: [injection.mcpServer],
+                mcpServers: [
+                  injection.mcpServer,
+                  ...(req.mcpServers ?? []).filter(server => server.name !== injection.mcpServer.name),
+                ],
                 ...(mergedPromptAppend ? { systemPromptAppend: mergedPromptAppend } : {}),
               });
             }
-            if (!isSlashOrSteer && !req.delegatedFrom) {
+            if (!requiresInjection && !isSlashOrSteer && !req.delegatedFrom) {
               const pendingDirective = orchestrator.consumePendingTurnDirective?.(req.tabSessionId);
               if (pendingDirective) {
                 return bridge.sendPrompt({
@@ -180,6 +194,9 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
               }
             }
           }
+        }
+        if (requiresInjection) {
+          return { ok: false, error: '오케스트레이터 MCP 서버가 준비되지 않아 읽기전용 코디네이터를 시작할 수 없습니다. 잠시 후 다시 시도하거나 일반 모델로 전환해 주세요.' };
         }
         return bridge.sendPrompt(req);
       },
@@ -249,7 +266,8 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
     );
     ctx.rpc.handle<AgentSendPromptRequest, AgentSendPromptResult>(
       AGY_RPC.PROMPT_SEND,
-      async (payload) => await adapterService.sendPrompt(payload)
+      ({ mcpServers: _mcp, delegatedFrom: _del, systemPromptAppend: _sys, ...request }) =>
+        adapterService.sendPrompt(request)
     );
     ctx.rpc.handle<{ tabSessionId: string; cancelAutoResumeAt?: number }, void>(
       AGY_RPC.PROMPT_CANCEL,

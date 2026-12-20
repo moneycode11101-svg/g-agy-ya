@@ -423,6 +423,8 @@ export interface OrchestratorHostService {
     mode: ChatMode;
     orchestrationMode?: OrchestrationMode;
     moonshotBoost?: boolean;
+    model?: string;
+    effort?: string;
     agentProfile?: string;
     delegatedFrom?: AgentDelegationMetadata;
     skipTurnDirective?: boolean;
