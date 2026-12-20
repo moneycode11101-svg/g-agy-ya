@@ -4,6 +4,7 @@ import type {
   McpServerInjection,
 } from '../../shared/agentProtocol';
 import type { AgentErrorClass, ChatMode, OrchestrationMode } from '../../shared/types';
+import type { WorkflowHubConfig } from '../workflow-hub/workflowTypes';
 
 export type { OrchestrationMode };
 
@@ -479,4 +480,5 @@ export interface OrchestratorPluginConfig extends Record<string, unknown> {
   newTaskPromptMode?: 'ask' | 'here' | 'new_session';
   peerMessagePolicy?: 'hold' | 'auto';
   delegationPrompts?: Partial<Record<OrchestrationMode, string>>;
+  workflowHub?: WorkflowHubConfig;
 }

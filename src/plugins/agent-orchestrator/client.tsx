@@ -2334,16 +2334,7 @@ export const agentOrchestratorClientPlugin: ClientPluginModule<OrchestratorPlugi
       shortcut: 'Mod+Shift+L',
       run: () => {
         useShellNavStore.getState().setActiveRail('workflow');
-        const layout = useLayoutStore.getState();
-        layout.setSidebarOpen(true);
-        for (const [groupId, group] of Object.entries(layout.groups)) {
-          const existing = group.tabs.find(tab => tab.paneType === 'workflow');
-          if (existing) {
-            layout.setActiveTab(groupId, existing.id);
-            return;
-          }
-        }
-        layout.openTab('workflow');
+        useLayoutStore.getState().setSidebarOpen(true);
       },
     });
 
