@@ -38,9 +38,9 @@
   --border: rgba(0, 0, 0, 0.055);
   --border-strong: rgba(0, 0, 0, 0.095);
   --fg: #141518;
-  --fg-soft: #4b5563;
-  --muted: #858d99;
-  --placeholder: #9ca3af;
+  --fg-soft: #2d333d;
+  --muted: #5a6270;
+  --placeholder: #7b8494;
   --accent: #2f75c3;
   --accent-hover: color-mix(in srgb, var(--accent) 86%, #000000);
   --ok: #16a34a;
@@ -152,6 +152,12 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+input::placeholder,
+textarea::placeholder {
+  color: var(--placeholder);
+  opacity: 1;
+}
+
 button:focus:not(:focus-visible),
 [role="button"]:focus:not(:focus-visible),
 [role="tab"]:focus:not(:focus-visible),
@@ -244,10 +250,10 @@ summary:focus:not(:focus-visible) {
   position: relative;
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   border-radius: 10px;
-  color: var(--muted);
+  color: var(--fg-soft);
   cursor: pointer;
   transition: background 130ms ease, color 130ms ease, box-shadow 130ms ease;
 }
@@ -343,7 +349,7 @@ summary:focus:not(:focus-visible) {
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 500;
-  color: var(--muted);
+  color: var(--fg-soft);
   transition: background 120ms ease, color 120ms ease;
 }
 
@@ -365,7 +371,7 @@ summary:focus:not(:focus-visible) {
 }
 
 .desk-tab-leading {
-  opacity: 0.65;
+  opacity: 0.85;
 }
 
 .desk-tab .astryx-tab-indicator { display: none; }
@@ -730,7 +736,7 @@ summary:focus:not(:focus-visible) {
   border: none;
   font-size: 0.85em;
   background: var(--md-inline-bg);
-  color: var(--fg-soft);
+  color: var(--fg);
 }
 .md-prose ul,
 .md-prose ol {
@@ -786,7 +792,7 @@ summary:focus:not(:focus-visible) {
   text-align: left;
 }
 .md-prose th {
-  color: var(--muted);
+  color: var(--fg-soft);
   font-weight: 600;
 }
 .md-prose img.md-chat-img {

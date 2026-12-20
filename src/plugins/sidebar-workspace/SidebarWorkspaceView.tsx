@@ -529,7 +529,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
           {status === 'running' ? (
             <StatusIcon status={status} />
           ) : (
-            <ProviderIcon adapterId={sessAdapter} size={13} tone="mono" className="text-[var(--muted)] opacity-65" />
+            <ProviderIcon adapterId={sessAdapter} size={13.5} tone="mono" className="text-[var(--fg-soft)] opacity-80" />
           )}
           <span className="truncate">{sess.title}</span>
         </button>
@@ -976,9 +976,9 @@ function FeedSection({ label, count, collapsed, onToggle, children }: React.Prop
   return (
     <section>
       <button type="button" aria-expanded={!collapsed} onClick={onToggle}
-        className="flex w-full h-7 items-center gap-1 px-1.5 cursor-pointer text-[11.5px] text-[var(--muted)] hover:text-[var(--fg)]">
+        className="flex w-full h-7 items-center gap-1 px-1.5 cursor-pointer text-[11.5px] font-medium text-[var(--fg-soft)] hover:text-[var(--fg)]">
         {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-        {label} <span className="tabular-nums opacity-65">{count}</span>
+        {label} <span className="tabular-nums text-[var(--muted)] font-normal">{count}</span>
       </button>
       {!collapsed && children}
     </section>
@@ -1300,7 +1300,7 @@ function HierarchyTree({
               adapterId={nodeAdapterId}
               size={13.5}
               tone="mono"
-              className="text-[var(--muted)] opacity-65"
+              className="text-[var(--fg-soft)] opacity-80"
               title={provider.label}
             />
             <span

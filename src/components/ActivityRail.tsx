@@ -1,10 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Bot,
-  Box,
+  Blocks,
+  Gauge,
   Layers,
   MessageSquare,
-  PieChart,
   Settings,
   UsersRound,
 } from 'lucide-react';
@@ -27,7 +26,7 @@ interface RailItemDef {
 const PRIMARY_ITEMS: readonly RailItemDef[] = [
   { id: 'chats', label: '대화', icon: MessageSquare },
   { id: 'workflow', label: '워크플로우', icon: Layers },
-  { id: 'extensions', label: '익스텐션', icon: Box },
+  { id: 'extensions', label: '익스텐션', icon: Blocks },
 ];
 
 interface OrchTaskMini {
@@ -177,11 +176,11 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({ isMac }) => {
   return (
     <nav
       aria-label="주 활동 막대"
-      className="w-[48px] shrink-0 border-r border-[var(--border)] flex flex-col items-center select-none relative z-20"
+      className="w-[52px] shrink-0 border-r border-[var(--border)] flex flex-col items-center select-none relative z-20"
       style={{ background: 'var(--rail)' }}
     >
       {/* App reserves the full-width macOS drag strip above the rail. */}
-      <div className={`flex flex-col items-center gap-1 app-no-drag ${isMac ? 'pt-1' : 'pt-3'}`}>
+      <div className={`flex flex-col items-center gap-1.5 app-no-drag ${isMac ? 'pt-1.5' : 'pt-3'}`}>
         {PRIMARY_ITEMS.map(({ id, label, icon: Icon }) => {
           const isActive = activeRail === id;
           const isExpanded = isActive && sidebarOpen;
@@ -203,9 +202,9 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({ isMac }) => {
               aria-label={label}
               aria-pressed={isExpanded}
               className="desk-rail-btn"
-              style={isActive && !sidebarOpen ? { color: 'var(--fg-soft)' } : undefined}
+              style={isActive && !sidebarOpen ? { color: 'var(--fg)' } : undefined}
             >
-              <Icon size={17} strokeWidth={isExpanded ? 2 : 1.75} />
+              <Icon size={20} strokeWidth={isExpanded ? 2.1 : 1.85} />
               {dotColor && (
                 <span
                   aria-hidden="true"
@@ -225,7 +224,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({ isMac }) => {
       </div>
 
       {/* 하단 유틸리티 아이콘 */}
-      <div className="mt-auto pb-2.5 flex flex-col items-center gap-1 app-no-drag">
+      <div className="mt-auto pb-3 flex flex-col items-center gap-1.5 app-no-drag">
         <button
           type="button"
           onClick={() => runCommand('hud-token-bar:open-global')}
@@ -233,7 +232,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({ isMac }) => {
           className="desk-rail-btn"
           style={anyQuotaExhausted ? { color: 'var(--danger)' } : undefined}
         >
-          <PieChart size={16.5} strokeWidth={1.75} />
+          <Gauge size={20} strokeWidth={1.85} />
           {anyQuotaExhausted && (
             <span
               aria-hidden="true"
@@ -256,7 +255,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({ isMac }) => {
           aria-label="계정 · 프로필"
           className="desk-rail-btn"
         >
-          <UsersRound size={16.5} strokeWidth={1.75} />
+          <UsersRound size={20} strokeWidth={1.85} />
           <span role="tooltip" className="desk-rail-tooltip">
             계정 · 프로필
           </span>
@@ -268,7 +267,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({ isMac }) => {
           aria-label="설정"
           className="desk-rail-btn"
         >
-          <Settings size={16.5} strokeWidth={1.75} />
+          <Settings size={20} strokeWidth={1.85} />
           <span role="tooltip" className="desk-rail-tooltip">
             설정
             <span className="ml-1.5 text-[10px] text-[var(--muted)]">⌘,</span>
