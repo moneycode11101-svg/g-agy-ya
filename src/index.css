@@ -13,9 +13,11 @@
 
 :root {
   --bg: #ffffff;
-  --rail: #f1f2f5;
+  --rail: #fafafa;
+  --md-pre-border: rgba(0, 0, 0, 0.035);
+  --md-inline-bg: rgba(15, 23, 42, 0.045);
   --rail-active: rgba(15, 23, 42, 0.08);
-  --sidebar: #f7f8fa;
+  --sidebar: #fafafa;
   --pill-bg: rgba(15, 23, 42, 0.055);
   --sig-amber: #b47818;
   --sig-green: #2c8a5a;
@@ -29,14 +31,14 @@
   --ws-layers: #2563eb;
   --sidebar-dock-bg: color-mix(in srgb, var(--sidebar) 95%, #0f172a 5%);
   --sidebar-bar-fill: color-mix(in srgb, var(--fg) 34%, transparent);
-  --surface: #f1f2f5;
-  --surface-active: rgba(15, 23, 42, 0.055);
+  --surface: #f4f5f6;
+  --surface-active: rgba(0, 0, 0, 0.045);
   --card: #ffffff;
-  --border: rgba(15, 23, 42, 0.08);
-  --border-strong: rgba(15, 23, 42, 0.14);
+  --border: rgba(0, 0, 0, 0.055);
+  --border-strong: rgba(0, 0, 0, 0.095);
   --fg: #141518;
-  --fg-soft: #3f4450;
-  --muted: #717886;
+  --fg-soft: #4b5563;
+  --muted: #858d99;
   --placeholder: #9ca3af;
   --accent: #2f75c3;
   --accent-hover: color-mix(in srgb, var(--accent) 86%, #000000);
@@ -45,7 +47,7 @@
   --danger: #b91c1c;
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-md: 0 4px 14px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04);
-  --shadow-composer: 0 4px 20px -2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-composer: 0 1px 2px rgba(0, 0, 0, 0.03);
   --shadow-popover: 0 10px 30px rgba(15, 23, 42, 0.11), 0 2px 6px rgba(15, 23, 42, 0.06);
   --sidebar-row-active: #ffffff;
   --sidebar-row-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.06);
@@ -54,6 +56,8 @@
 :root[data-theme="dark"] {
   --bg: #0f1013;
   --rail: #0a0b0d;
+  --md-pre-border: var(--border);
+  --md-inline-bg: var(--surface);
   --rail-active: rgba(255, 255, 255, 0.11);
   --sidebar: #131417;
   --pill-bg: rgba(255, 255, 255, 0.065);
@@ -107,6 +111,8 @@
     --sidebar-bar-fill: color-mix(in srgb, var(--fg) 36%, transparent);
     --bg: #0f1013;
     --rail: #0a0b0d;
+    --md-pre-border: var(--border);
+    --md-inline-bg: var(--surface);
     --rail-active: rgba(255, 255, 255, 0.11);
     --sidebar: #131417;
     --pill-bg: rgba(255, 255, 255, 0.065);
@@ -260,22 +266,6 @@ summary:focus:not(:focus-visible) {
 
 .desk-tab-bar {
   background: var(--bg);
-  box-shadow: inset 0 -1px var(--border);
-}
-
-.desk-tab-bar.desk-tab-bar-top {
-  background: var(--rail);
-  box-shadow: none;
-}
-
-.desk-pane-body-top {
-  border-top: 1px solid var(--border);
-  background: var(--bg);
-}
-
-.desk-pane-body-top-leading {
-  border-top-left-radius: 12px;
-  border-left: 1px solid var(--border);
 }
 
 .desk-tabs {
@@ -340,15 +330,15 @@ summary:focus:not(:focus-visible) {
 }
 
 .desk-tab .astryx-tab[data-selected] {
-  background: var(--card);
+  background: var(--surface);
   color: var(--fg);
   font-weight: 600;
-  box-shadow: var(--sidebar-row-active-shadow, inset 0 0 0 1px var(--border));
+  border: none;
+  box-shadow: none;
 }
 
-.desk-tab-bar-top .desk-tab .astryx-tab[data-selected] {
-  background: var(--bg);
-  box-shadow: inset 0 0 0 1px var(--border), 0 1px 2px rgba(0, 0, 0, 0.08);
+.desk-tab-leading {
+  opacity: 0.65;
 }
 
 .desk-tab .astryx-tab-indicator { display: none; }
@@ -681,8 +671,8 @@ summary:focus:not(:focus-visible) {
 /* Editorial Antigravity-grade markdown prose */
 .md-prose {
   color: var(--fg);
-  font-size: var(--chat-font-size, 14.5px);
-  line-height: 1.72;
+  font-size: var(--chat-font-size, 14px);
+  line-height: 1.7;
 }
 .md-prose p {
   margin: 0.5em 0;
@@ -695,10 +685,10 @@ summary:focus:not(:focus-visible) {
 }
 .md-prose pre {
   margin: 0.7em 0;
-  padding: 0.85em 1em;
+  padding: 0.9em 1.1em;
   border-radius: 10px;
   background: var(--sidebar);
-  border: 1px solid var(--border);
+  border: 1px solid var(--md-pre-border);
   overflow-x: auto;
   font-size: 12.5px;
   line-height: 1.55;
@@ -708,10 +698,11 @@ summary:focus:not(:focus-visible) {
   font-size: 0.88em;
 }
 .md-prose :not(pre) > code {
-  padding: 0.14em 0.42em;
-  border-radius: 5px;
-  background: var(--surface);
-  color: var(--fg);
+  padding: 0.1em 0.36em;
+  border-radius: 4px;
+  font-size: 0.85em;
+  background: var(--md-inline-bg);
+  color: var(--fg-soft);
 }
 .md-prose ul,
 .md-prose ol {
@@ -738,7 +729,7 @@ summary:focus:not(:focus-visible) {
 .md-prose h2 { font-size: 1.12em; }
 .md-prose h3 { font-size: 1.03em; }
 .md-prose strong {
-  font-weight: 650;
+  font-weight: 600;
 }
 .md-prose a {
   color: var(--accent);

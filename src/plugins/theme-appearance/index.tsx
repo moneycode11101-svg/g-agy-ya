@@ -58,6 +58,7 @@ export function buildThemeTokens(cfg: Record<string, unknown>): {
   const bg = String(isDark ? cfg.darkBg ?? '#0f1013' : cfg.lightBg ?? '#ffffff');
   const fg = String(isDark ? cfg.darkFg ?? '#f1f3f7' : cfg.lightFg ?? '#141518');
   const accent = String(isDark ? cfg.darkAccent || '#4C8DFF' : cfg.lightAccent || '#2F75C3');
+  const lightSidebar = bg.toLowerCase() === '#ffffff' ? '#fafafa' : `color-mix(in srgb, ${bg} 96.5%, #0f172a 3.5%)`;
   const fontSizePx = typeof cfg.fontSizePx === 'number' ? cfg.fontSizePx : 14;
   const fontFamily = typeof cfg.fontFamily === 'string' ? cfg.fontFamily : 'System UI';
   const fontStack = FONT_STACKS[fontFamily] || FONT_STACKS['System UI'];
@@ -87,24 +88,24 @@ export function buildThemeTokens(cfg: Record<string, unknown>): {
         '--sidebar-row-active-shadow': 'inset 0 0 0 1px rgba(255, 255, 255, 0.08)',
       }
     : {
-        '--rail': bg.toLowerCase() === '#ffffff' ? '#f1f2f5' : `color-mix(in srgb, ${bg} 93.5%, #0f172a 6.5%)`,
+        '--rail': lightSidebar,
         '--rail-active': 'rgba(15, 23, 42, 0.08)',
-        '--sidebar': bg.toLowerCase() === '#ffffff' ? '#f7f8fa' : `color-mix(in srgb, ${bg} 96.5%, #0f172a 3.5%)`,
-        '--surface': '#f1f2f5',
-        '--surface-active': 'rgba(15, 23, 42, 0.055)',
+        '--sidebar': lightSidebar,
+        '--surface': '#f4f5f6',
+        '--surface-active': 'rgba(0, 0, 0, 0.045)',
         '--card': bg,
         '--pill-bg': 'rgba(15, 23, 42, 0.055)',
-        '--border': contrast === 'high' ? '#cbd2dc' : 'rgba(15, 23, 42, 0.08)',
-        '--border-strong': contrast === 'high' ? '#9aa5b4' : 'rgba(15, 23, 42, 0.14)',
-        '--fg-soft': '#3f4450',
-        '--muted': contrast === 'high' ? '#4b5563' : '#717886',
+        '--border': contrast === 'high' ? '#cbd2dc' : 'rgba(0, 0, 0, 0.055)',
+        '--border-strong': contrast === 'high' ? '#9aa5b4' : 'rgba(0, 0, 0, 0.095)',
+        '--fg-soft': '#4b5563',
+        '--muted': contrast === 'high' ? '#4b5563' : '#858d99',
         '--placeholder': '#9ca3af',
         '--ok': '#16a34a',
         '--warn': '#b45309',
         '--danger': '#b91c1c',
         '--shadow-sm': '0 1px 2px rgba(15, 23, 42, 0.04)',
         '--shadow-md': '0 4px 14px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04)',
-        '--shadow-composer': '0 4px 20px -2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04)',
+        '--shadow-composer': '0 1px 2px rgba(0, 0, 0, 0.03)',
         '--shadow-popover': '0 10px 30px rgba(15, 23, 42, 0.11), 0 2px 6px rgba(15, 23, 42, 0.06)',
         '--sidebar-row-active': '#ffffff',
         '--sidebar-row-active-shadow': '0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.06)',

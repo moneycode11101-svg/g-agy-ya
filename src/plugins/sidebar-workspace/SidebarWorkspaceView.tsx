@@ -71,6 +71,11 @@ import {
   type SessionFilterMode,
 } from './sidebarModel';
 
+const conversationRow = (selected: boolean) =>
+  `flex h-[34px] items-center rounded-[9px] text-[13px] transition-colors ${selected
+    ? 'bg-[var(--surface-active)] font-medium text-[var(--fg)]'
+    : 'text-[var(--fg-soft)] hover:bg-[var(--surface-active)]/60'}`;
+
 const iconButton = 'grid place-items-center size-7 shrink-0 rounded-lg cursor-pointer transition-colors text-[var(--muted)] hover:bg-[var(--surface-active)] hover:text-[var(--fg)] aria-expanded:bg-[var(--surface-active)] aria-expanded:text-[var(--fg)]';
 const filterLabels = { all: '전체', active: '활성', done: '완료' };
 const menuOption = 'px-1.5 h-6 rounded-md cursor-pointer text-[var(--muted)] hover:text-[var(--fg)] aria-pressed:bg-[var(--surface-active)] aria-pressed:text-[var(--fg)]';
@@ -516,13 +521,17 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
             },
           ]);
         }}
-        className={`group flex h-8 items-center gap-1 rounded-lg px-2.5 cursor-pointer transition-colors hover:bg-[var(--surface-active)] ${isSelected ? 'bg-[var(--surface-active)] text-[var(--fg)]' : 'text-[var(--fg-soft)]'}`}
+        className={`group gap-2.5 px-2.5 cursor-pointer ${conversationRow(isSelected)}`}
         title={tooltip}
       >
         <button type="button" aria-current={isSelected || undefined}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer">
-          <ProviderIcon adapterId={sessAdapter} size={13} className="shrink-0 text-[var(--muted)] opacity-75" />
-          <span className="truncate text-[13px]">{sess.title}</span>
+          className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer">
+          {status === 'running' ? (
+            <StatusIcon status={status} />
+          ) : (
+            <ProviderIcon adapterId={sessAdapter} size={13} tone="mono" className="text-[var(--muted)] opacity-65" />
+          )}
+          <span className="truncate">{sess.title}</span>
         </button>
         {!transient && <button type="button" title="옆 창으로 분할 열기"
           className="hidden group-hover:grid group-focus-within:grid place-items-center size-5 shrink-0 rounded cursor-pointer text-[var(--muted)] hover:text-[var(--fg)]"
@@ -538,7 +547,7 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-      <header className="h-11 px-3.5 border-b border-[var(--border)] flex items-center justify-between shrink-0 app-drag relative z-10">
+      <header className="h-11 px-3.5 flex items-center justify-between shrink-0 app-drag relative z-10">
         <h2 className="text-[14px] font-semibold tracking-[-0.015em]">{isRunsMode ? '협업' : '대화'}</h2>
         <div className="flex items-center gap-0.5 app-no-drag">
           {isRunsMode ? (
@@ -967,9 +976,9 @@ function FeedSection({ label, count, collapsed, onToggle, children }: React.Prop
   return (
     <section>
       <button type="button" aria-expanded={!collapsed} onClick={onToggle}
-        className="flex w-full h-7 items-center gap-1 px-1.5 cursor-pointer text-[11px] text-[var(--muted)] hover:text-[var(--fg)]">
+        className="flex w-full h-7 items-center gap-1 px-1.5 cursor-pointer text-[11.5px] text-[var(--muted)] hover:text-[var(--fg)]">
         {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-        {label} <span className="tabular-nums">{count}</span>
+        {label} <span className="tabular-nums opacity-65">{count}</span>
       </button>
       {!collapsed && children}
     </section>
@@ -1212,8 +1221,8 @@ function HierarchyTree({
                   <ProviderIcon
                     adapterId={slotAdapter}
                     size={12}
-                    tone="brand"
-                    className="shrink-0 opacity-75"
+                    tone="mono"
+                    className="text-[var(--muted)] opacity-65"
                   />
                   <span className="font-medium shrink-0 text-[var(--fg-soft)]">{label}</span>
                   <span className="truncate flex-1 text-[10.5px] opacity-85">
@@ -1262,10 +1271,7 @@ function HierarchyTree({
 
     return (
       <div key={key} className="desk-orch-node">
-        <div
-          className="flex h-8 items-center rounded-lg pr-2 text-[var(--fg-soft)] hover:bg-[var(--surface-active)]"
-          style={selected ? { background: 'var(--sidebar-row-active, var(--surface-active))' } : undefined}
-        >
+        <div className={`${conversationRow(selected)} pr-2.5`}>
           {hasExpandable && !leadOnly ? (
             <button
               type="button"
@@ -1288,13 +1294,13 @@ function HierarchyTree({
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => onOpen(node)}
             title={title + ' · ' + statusLabels[status] + (task ? ' · ' + provider.label : '')}
-            className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40 rounded"
+            className="flex h-full min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/40 rounded"
           >
             <ProviderIcon
               adapterId={nodeAdapterId}
               size={13.5}
-              tone="brand"
-              className={status === 'running' ? 'motion-safe:animate-pulse shrink-0' : 'shrink-0'}
+              tone="mono"
+              className="text-[var(--muted)] opacity-65"
               title={provider.label}
             />
             <span
@@ -1312,7 +1318,7 @@ function HierarchyTree({
             >
               {role}
             </span>
-            <span className="truncate flex-1" style={{ color: selected ? 'var(--fg)' : undefined }}>
+            <span className="truncate flex-1">
               {title}
             </span>
             <span

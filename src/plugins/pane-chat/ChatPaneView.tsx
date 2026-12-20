@@ -1237,7 +1237,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   };
 
   const colMaxWidthClass =
-    cfg.chatWidth === 'wide' ? 'max-w-none' : cfg.chatWidth === 'medium' ? 'max-w-[900px]' : 'max-w-[740px]';
+    cfg.chatWidth === 'wide' ? 'max-w-none' : cfg.chatWidth === 'medium' ? 'max-w-[900px]' : 'max-w-[700px]';
 
   const activeModelFamily = useMemo(() => {
     if (state.model && state.model !== 'default') {
@@ -1480,7 +1480,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
         onClick={handleMarkdownClick}
         className="chat-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden scroll-thin"
       >
-        <div className={`${colMaxWidthClass} mx-auto w-full px-6 py-6 space-y-6 min-w-0`}>
+        <div className={`${colMaxWidthClass} mx-auto w-full px-7 sm:px-10 py-6 space-y-6 min-w-0`}>
           {!adapterAvailable && (
             <div
               className="rounded-2xl border px-4 py-3 flex items-center justify-between gap-3 text-xs"
@@ -1528,7 +1528,13 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   <span className="flex-1 h-px bg-[var(--border)]" />
                 </div>
               ) : m.role === 'user' ? (
-                <div key={m.id} className="space-y-1">
+                <div
+                  key={m.id}
+                  className="space-y-1 [--chat-font-size:13.5px]
+                    [&>div>div.whitespace-pre-wrap]:max-w-[74%] [&>div>div.whitespace-pre-wrap]:rounded-[16px]
+                    [&>div>div.whitespace-pre-wrap]:px-3.5 [&>div>div.whitespace-pre-wrap]:py-2
+                    [&>div>div.whitespace-pre-wrap]:leading-[1.55]"
+                >
                   {m.steered && (
                     <div className="flex justify-end pr-1">
                       <span
@@ -1584,7 +1590,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
 
       {/* 하단 플로팅 영역: 배너 + 동적 위젯 슬롯(chat:above-composer) + 대기 중인 메시지 카드 + 컴포저 */}
       <div className="shrink-0 w-full">
-        <div className={`${colMaxWidthClass} mx-auto w-full px-2.5 @[440px]:px-5 pb-2 pt-1 space-y-2`}>
+        <div className={`${colMaxWidthClass} mx-auto w-full px-7 sm:px-10 pt-2 pb-5 space-y-2`}>
           {pendingSwitch && (
             <div
               className="rounded-xl border px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
@@ -2100,13 +2106,13 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
             }} />}
 
           <div
-            className="rounded-[22px] border transition-all focus-within:border-[color-mix(in_srgb,var(--fg)_24%,var(--border-strong))]"
+            className="rounded-[24px] border border-[var(--border-strong)] transition-colors focus-within:border-[color-mix(in_srgb,var(--fg)_24%,var(--border-strong))]"
             style={{
               background: 'var(--card)',
-              borderColor: dragOverlayKind ? 'var(--accent)' : 'var(--border-strong)',
+              borderColor: dragOverlayKind ? 'var(--accent)' : undefined,
               boxShadow: dragOverlayKind
-                ? '0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent), var(--shadow-composer)'
-                : 'var(--shadow-composer)',
+                ? '0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent)'
+                : undefined,
             }}
           >
             <form
@@ -2233,7 +2239,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                 onOpenLink={(url) => void openExternalSafe(url)}
               />
             </div>
-            <div className="flex items-end gap-2 px-3 py-2 rounded-[22px]">
+            <div className="flex min-h-[44px] items-end gap-2 px-3 py-2 rounded-[24px]">
               <div className="relative shrink-0">
                 <button
                   ref={plusBtnRef}

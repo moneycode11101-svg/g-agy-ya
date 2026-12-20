@@ -314,15 +314,15 @@ export const App: React.FC = () => {
 
       <div className="flex-1 min-h-0 flex">
         <ActivityRail isMac={isMac} />
-        <div className="flex-1 min-w-0 min-h-0 flex rounded-tl-[12px] border-t border-l border-[var(--border)] overflow-hidden bg-[var(--bg)]">
+        <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden bg-[var(--bg)]">
           {sidebarOpen && (
             <aside
-              className="w-[260px] shrink-0 border-r border-[var(--border)] bg-[var(--sidebar)] flex flex-col select-none min-h-0"
+              className="w-[232px] shrink-0 border-r border-[var(--border)] bg-[var(--sidebar)] flex flex-col select-none min-h-0"
               data-desk-slot="sidebar.section"
             >
               {activeRail === 'workflow' || activeRail === 'extensions' ? (
                 // Both hubs use their first child as the drawer header.
-                <div className="h-full min-h-0 [&>div>div:first-child]:h-11 [&>div>div:first-child]:shrink-0 [&>div>div:first-child]:px-3.5 [&>div>div:first-child]:py-0 [&>div>div:first-child]:border-b [&>div>div:first-child]:border-[var(--border)]">
+                <div className="h-full min-h-0 [&>div>div:first-child]:h-11 [&>div>div:first-child]:shrink-0 [&>div>div:first-child]:px-3.5 [&>div>div:first-child]:py-0">
                   {activeRail === 'workflow' ? <WorkflowSidebarPanel /> : <ExtensionsSidebarPanel />}
                 </div>
               ) : (

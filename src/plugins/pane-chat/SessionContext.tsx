@@ -128,7 +128,7 @@ function roleDisplay(t: OrchestratorTaskRecord) {
 function Disclosure({ title, hint, children }: { title: string; hint: React.ReactNode; children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
-    <section className="border-t border-[var(--border)] px-2 py-1">
+    <section className="px-2 pt-1">
       <button type="button" className={row + ' w-full font-medium'} aria-expanded={open} onClick={() => setOpen(!open)}>
         {title}
         <ChevronRight size={12} className={open ? 'rotate-90' : ''} />
@@ -456,7 +456,7 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
   return (
     <aside
       aria-label="세션 정보"
-      className="w-[clamp(284px,24.5vw,368px)] shrink-0 h-full min-h-0 flex flex-col border-l border-[var(--border)] bg-[var(--sidebar)] text-[var(--fg)] text-[12.5px]"
+      className="w-[clamp(248px,21vw,296px)] shrink-0 h-full min-h-0 flex flex-col border-l border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] text-[12.5px]"
       onKeyDown={e => {
         if (e.key === 'Escape') {
           e.stopPropagation();
@@ -465,21 +465,21 @@ export default function SessionContext({ ctx, state, messages, close }: Props & 
         }
       }}
     >
-      <header className="app-drag h-11 shrink-0 px-2 flex items-center justify-between">
-        <button type="button" className={row + ' app-no-drag font-semibold'} aria-expanded={infoOpen}
+      <header className="app-drag h-11 px-4 shrink-0 flex items-center justify-between">
+        <button type="button" className={row + ' -mx-2 app-no-drag font-semibold'} aria-expanded={infoOpen}
           onClick={() => setInfoOpen(!infoOpen)}>
           정보 <ChevronDown size={12} className={infoOpen ? '' : '-rotate-90'} />
         </button>
         <button type="button" aria-label="패널 닫기" className={iconBtn} onClick={close}><PanelRight size={15} /></button>
       </header>
-      <div className="overflow-y-auto scroll-thin min-h-0 flex-1">
+      <div className="overflow-y-auto scroll-thin min-h-0 flex-1 space-y-5 pt-1">
         {infoOpen && (
-          <div className="px-2 pb-3 text-[12px]">
+          <div className="px-2 text-[12px]">
             <button type="button" className={row + ' w-full'} title={cwd} onClick={pickDirectory}>
               <Folder size={14} className="shrink-0 text-[var(--muted)]" /><span className="truncate">{folderName}</span>
             </button>
             <button type="button" className={row + ' w-full'} onClick={() => setMenu('model')}>
-              <ProviderIcon adapterId={adapterId} size={14} tone="brand" title={adapterLabel} />
+              <ProviderIcon adapterId={adapterId} size={14} tone="mono" className="text-[var(--muted)]" title={adapterLabel} />
               <span className="truncate">{formatModelLabel(state.model)}</span>
               <span className={summary + ' shrink-0'}>{MODE_LABELS[state.mode]}</span>
             </button>
@@ -682,7 +682,7 @@ function ThinkingStep({ text }: { text: string }) {
     <div className="relative">
       <span
         aria-hidden="true"
-        className="absolute -left-5 top-[7px] grid size-[15px] place-items-center rounded-full bg-[var(--sidebar)] ring-1 ring-[var(--border-strong)]"
+        className="absolute -left-5 top-[7px] grid size-[15px] place-items-center rounded-full bg-[var(--bg)] ring-1 ring-[var(--border-strong)]"
       >
         <Sparkles size={8.5} className="text-[var(--muted)]" />
       </span>
@@ -740,7 +740,7 @@ function ToolStep({ tool }: { tool: ToolCallItem }) {
       {/* Status Node */}
       <span
         aria-hidden="true"
-        className="absolute -left-5 top-[7px] grid size-[15px] place-items-center rounded-full bg-[var(--sidebar)]"
+        className="absolute -left-5 top-[7px] grid size-[15px] place-items-center rounded-full bg-[var(--bg)]"
         style={{
           boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${statusColor} 45%, transparent)`,
           color: statusColor,
@@ -790,7 +790,7 @@ function ToolStep({ tool }: { tool: ToolCallItem }) {
 
       {open && hasDetail && (
         <div className="mt-1 mb-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] overflow-hidden">
-          <div className="flex items-center justify-between px-2.5 py-1 border-b border-[var(--border)]">
+          <div className="flex items-center justify-between px-2.5 py-1">
             <span className="text-[10px] font-medium text-[var(--muted)]">
               {tool.title || (tool.status === 'error' ? '오류 상세' : '입력 / 출력')}
             </span>
@@ -810,7 +810,7 @@ function ToolStep({ tool }: { tool: ToolCallItem }) {
               </div>
             )}
             {tool.outputPreview && (
-              <div className={tool.argsSummary ? 'pt-2 border-t border-[var(--border)]' : ''}>
+              <div className={tool.argsSummary ? 'pt-2' : ''}>
                 <p className="text-[9.5px] font-semibold uppercase tracking-[0.04em] text-[var(--muted)] mb-1">
                   Output
                 </p>
@@ -897,7 +897,7 @@ function PromptTab({
   );
 
   return (
-    <div className="divide-y divide-[var(--border)]">
+    <div className="space-y-5">
       {/* System Prompt & Directives */}
       <section className="px-4 py-3.5 space-y-3" aria-label="시스템 프롬프트">
         <div className="flex items-center gap-2">
@@ -1228,7 +1228,7 @@ function FilesTab({
   const dirs = [cwd, ...(state.addDirs ?? [])];
 
   return (
-    <div className="divide-y divide-[var(--border)]">
+    <div className="space-y-5">
       {/* 프로젝트 파일 트리 (즉시 펼쳐진 상태) */}
       <section className="px-3 py-3.5 space-y-2" aria-label="프로젝트 파일">
         <div className="flex items-center justify-between px-1">
@@ -1265,7 +1265,7 @@ function FilesTab({
 
       {/* 지침 · 스킬 · 의존성 (non-zero만 기본 노출) */}
       {(nonEmptyGroups.length > 0 || showDepsByDefault || (showEmpty && emptyCount > 0)) && (
-        <section className="divide-y divide-[var(--border)]" aria-label="지침 스킬 의존성">
+        <section className="space-y-5" aria-label="지침 스킬 의존성">
           {[...nonEmptyGroups, ...(showEmpty ? emptyGroups : [])].map(group => (
             <FlatGroup
               key={group.key}
@@ -1411,7 +1411,7 @@ function PromptText({ title, text }: { title: string; text: string }) {
   return (
     <>
       <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] overflow-hidden">
-        <div className="flex items-center gap-1.5 h-8 px-2.5 border-b border-[var(--border)] bg-[color-mix(in_srgb,var(--fg)_2.5%,var(--bg))]">
+        <div className="flex items-center gap-1.5 h-8 px-2.5 bg-[color-mix(in_srgb,var(--fg)_2.5%,var(--bg))]">
           <span className="text-[11px] font-medium text-[var(--fg-soft)] truncate">{title}</span>
           <span className="ml-auto shrink-0 text-[10px] tabular-nums text-[var(--muted)]">
             {formatCompactCount(text.length)}자 · ~{fmtKo(approxTokens)}
@@ -1451,7 +1451,7 @@ function PromptText({ title, text }: { title: string; text: string }) {
         className="m-auto w-[min(860px,90vw)] rounded-xl border border-[var(--border-strong)] bg-[var(--card)] text-[var(--fg)] p-0 overflow-hidden backdrop:bg-black/45 backdrop:backdrop-blur-[2px]"
         style={{ boxShadow: 'var(--shadow-popover)' }}
       >
-        <div className="flex items-center gap-2 px-4 h-11 border-b border-[var(--border)] bg-[var(--sidebar)]">
+        <div className="flex items-center gap-2 px-4 h-11 bg-[var(--bg)]">
           <span className="text-[13px] font-semibold text-[var(--fg)] truncate">{title}</span>
           <span className="ml-auto shrink-0 text-[11px] tabular-nums text-[var(--muted)]">
             {formatCompactCount(text.length)}자 · ~{fmtKo(approxTokens)} tok

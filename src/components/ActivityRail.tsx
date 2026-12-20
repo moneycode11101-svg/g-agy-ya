@@ -177,7 +177,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({ isMac }) => {
   return (
     <nav
       aria-label="주 활동 막대"
-      className="w-[48px] shrink-0 flex flex-col items-center select-none relative z-20"
+      className="w-[48px] shrink-0 border-r border-[var(--border)] flex flex-col items-center select-none relative z-20"
       style={{ background: 'var(--rail)' }}
     >
       {/* App reserves the full-width macOS drag strip above the rail. */}

@@ -323,7 +323,7 @@ export const WorkflowSidebarPanel: React.FC = () => {
       data-workflow-sidebar="true"
     >
       {/* Header */}
-      <div className="px-3.5 pt-3 pb-2 shrink-0 flex items-center justify-between">
+      <div className="h-11 px-3.5 shrink-0 flex items-center justify-between">
         <h2
           className="text-[14px] font-semibold tracking-[-0.015em]"
           style={{ color: 'var(--fg)' }}
@@ -333,7 +333,7 @@ export const WorkflowSidebarPanel: React.FC = () => {
       </div>
 
       {/* Scrollable Sections */}
-      <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 pb-5 space-y-5">
+      <div className="flex-1 min-h-0 overflow-y-auto desk-sidebar-scroll px-2 pt-1.5 pb-5 space-y-5">
         {/* Section 1: 작업 규칙 */}
         <section aria-label="작업 규칙">
           <div className="flex items-center justify-between px-2 pb-1.5">
@@ -361,11 +361,7 @@ export const WorkflowSidebarPanel: React.FC = () => {
                   type="button"
                   aria-pressed={wf.id === selectedWorkflowId}
                   onClick={() => selectWorkflow(wf)}
-                  className={`${rowBaseClass} pr-9`}
-                  style={{
-                    color: 'var(--fg)',
-                    background: wf.id === selectedWorkflowId ? 'var(--surface-active)' : undefined,
-                  }}
+                  className={`${rowBaseClass} pr-9 text-[var(--fg)] aria-pressed:bg-[var(--surface-active)]`}
                 >
                   <span
                     className="w-6 h-6 rounded-md flex items-center justify-center shrink-0"
