@@ -5,10 +5,11 @@ import {
   RefreshCw, Search, Sparkles, Terminal, Users, Workflow, Wrench, X, Loader2, type LucideIcon,
 } from 'lucide-react';
 import { ContextDetailModal, type ContextCategory } from './ContextDetailModal';
-import { getDeskKernelBridge, usePluginConfigStore, type RuntimeAssetsProjection, type RuntimeContextAsset } from '../../kernel/client';
+import { getDeskKernelBridge, useLayoutStore, usePluginConfigStore, type RuntimeAssetsProjection, type RuntimeContextAsset } from '../../kernel/client';
 import {
   ORCHESTRATOR_BUS,
   ORCHESTRATOR_RPC,
+  type OrchestrationMode,
   type OrchestratorTaskRecord,
 } from '../agent-orchestrator/types';
 import {
@@ -557,10 +558,41 @@ function OverviewTab({
   // Scrubbing state: null means follow the latest turn automatically.
   const [pinnedTurnIdx, setPinnedTurnIdx] = useState<number | null>(null);
   const [infoOpen, setInfoOpen] = useState(true);
-  const [ctxOpen, setCtxOpen] = useState(true);
   const [wfOpen, setWfOpen] = useState(true);
+  const [delegationOpen, setDelegationOpen] = useState(false);
   const [detailTab, setDetailTab] = useState<'context' | 'runs' | null>(null);
   const [workerTasks, setWorkerTasks] = useState<OrchestratorTaskRecord[]>([]);
+
+  const activeDelegationMode: OrchestrationMode =
+    state.orchestrationMode === 'solo' || state.orchestrationMode === 'performance'
+      ? state.orchestrationMode
+      : 'efficiency';
+
+  const handleChangeDelegationMode = (nextMode: OrchestrationMode) => {
+    setDelegationOpen(false);
+    const layout = useLayoutStore.getState();
+    for (const [gid, grp] of Object.entries(layout.groups)) {
+      const targetTab = grp.tabs.find(
+        (t) => t.paneType === 'chat' && t.state?.sessionId === state.sessionId
+      );
+      if (targetTab) {
+        layout.updateTabState(gid, targetTab.id, {
+          orchestrationMode: nextMode,
+          orchestrationModePinned: true,
+        });
+        break;
+      }
+    }
+    const bridge = getDeskKernelBridge();
+    if (bridge && state.sessionId) {
+      void bridge.rpc
+        .invoke(ORCHESTRATOR_RPC.SESSION_MODE_SET, {
+          tabSessionId: state.sessionId,
+          orchestrationMode: nextMode,
+        })
+        .catch(() => {});
+    }
+  };
   const workflowHub = usePluginConfigStore(
     (s) => s.configsByPlugin['agent-orchestrator']?.workflowHub
   ) as WorkflowHubConfig | undefined;
@@ -678,113 +710,90 @@ function OverviewTab({
               </span>
             </div>
 
-            {/* 위임 방식 + 워크플로우 */}
-            <button
-              type="button"
-              onClick={() => useShellNavStore.getState().setActiveRail('workflow')}
-              title="워크플로우 설정 열기"
-              className="w-full flex items-center gap-2.5 min-w-0 cursor-pointer text-[var(--fg-soft)] hover:text-[var(--fg)] transition-colors text-left"
-            >
-              <Users size={13.5} className="shrink-0 text-[var(--muted)]" />
-              <span className="truncate">{workflowPrimary || '효율'}</span>
-              <span className="text-[var(--muted)]">·</span>
-              <Layers size={12.5} className="shrink-0 text-[var(--muted)]" />
-              <span className="truncate text-[var(--fg)]">{activeWorkflowLabel}</span>
-            </button>
-
-            {/* 1줄 토큰·속도·캐시 요약 */}
-            <div className="flex items-center gap-2.5 min-w-0 text-[11.5px] text-[var(--muted)] font-mono tabular-nums">
-              <Activity size={13.5} className="shrink-0" />
-              <span className="truncate">
-                {metrics && metrics.currentContext > 0
-                  ? `${fmtKo(metrics.currentContext)} 토큰${metrics.tokPerSec ? ` · ${metrics.tokPerSec.toFixed(0)} tok/s` : ''} · 캐시 히트 ${cacheHitPct}%`
-                  : '0 토큰 · 캐시 히트 0%'}
-              </span>
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* Mixdog-faithful Flat Context Section */}
-      <section className="px-4 py-3.5 space-y-2.5" aria-label="컨텍스트 요약">
-        <div className="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => setCtxOpen((v) => !v)}
-            className="flex items-center gap-1 text-[12px] font-semibold text-[var(--fg)] cursor-pointer"
-          >
-            <span>컨텍스트</span>
-            <ChevronDown
-              size={12}
-              className={`text-[var(--muted)] transition-transform ${ctxOpen ? '' : '-rotate-90'}`}
-            />
-          </button>
-          <span className="text-[11px] font-mono tabular-nums text-[var(--muted)]">
-            {metrics && metrics.currentContext > 0 ? fmtKo(metrics.currentContext) : '0'}
-            {contextWindow > 0 ? ` / ${fmtKo(contextWindow)}` : ''}
-            {` · `}
-            <strong className="text-[var(--fg)]">{usedPct}%</strong>
-          </span>
-        </div>
-
-        {ctxOpen && (
-          <div className="space-y-3">
-            {/* 4px Segmented Context Bar */}
-            <div
-              className="h-[4px] w-full rounded-full overflow-hidden flex"
-              style={{ background: 'color-mix(in srgb, var(--fg) 9%, transparent)' }}
-              role="progressbar"
-              aria-valuenow={usedPct}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-label="컨텍스트 사용률"
-            >
-              {detailCategories.map((cat) =>
-                cat.pct > 0 ? (
+            {/* 위임 방식 드롭다운 (Mixdog 스타일) + 현재 워크플로우 */}
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  aria-label="위임 방식 선택"
+                  onClick={() => setDelegationOpen((v) => !v)}
+                  className="inline-flex items-center gap-1.5 py-0.5 pr-1 rounded hover:bg-[var(--surface-active)] cursor-pointer text-[var(--fg-soft)] hover:text-[var(--fg)] transition-colors"
+                >
+                  <Users size={13.5} className="shrink-0 text-[var(--muted)]" />
+                  <span>
+                    {activeDelegationMode === 'solo'
+                      ? '단독'
+                      : activeDelegationMode === 'performance'
+                        ? '성능'
+                        : '효율'}
+                  </span>
+                  <ChevronDown size={11} className="text-[var(--muted)]" />
+                </button>
+                {delegationOpen && (
                   <div
-                    key={cat.id}
-                    style={{ width: `${Math.max(1, cat.pct)}%`, background: cat.color }}
-                    title={`${cat.name} ${cat.pct.toFixed(1)}%`}
-                  />
-                ) : null
-              )}
-              {usedPct > 0 && detailCategories.every((c) => c.pct === 0) && (
-                <div className="h-full" style={{ width: `${usedPct}%`, background: barColor }} />
-              )}
+                    role="menu"
+                    className="absolute left-0 top-full mt-1 w-40 rounded-lg border p-1 shadow-lg z-40 space-y-0.5"
+                    style={{
+                      background: 'var(--card)',
+                      borderColor: 'var(--border)',
+                    }}
+                  >
+                    {(
+                      [
+                        ['solo', '단독', '위임 없음'],
+                        ['efficiency', '효율', '리드 → 워커 분담'],
+                        ['performance', '성능', '교차검증 포함'],
+                      ] as const
+                    ).map(([modeVal, title, desc]) => (
+                      <button
+                        key={modeVal}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={activeDelegationMode === modeVal}
+                        onClick={() => handleChangeDelegationMode(modeVal)}
+                        className="w-full text-left px-2 py-1.5 rounded cursor-pointer hover:bg-[var(--surface-active)] transition-colors"
+                        style={{
+                          background:
+                            activeDelegationMode === modeVal ? 'var(--surface-active)' : undefined,
+                        }}
+                      >
+                        <div className="text-[12px] font-medium text-[var(--fg)]">{title}</div>
+                        <div className="text-[10.5px] text-[var(--muted)]">{desc}</div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <span className="text-[var(--muted)] shrink-0">·</span>
+
+              <button
+                type="button"
+                onClick={() => useShellNavStore.getState().setActiveRail('workflow')}
+                title="워크플로우 설정 열기"
+                className="flex-1 flex items-center gap-1.5 min-w-0 cursor-pointer text-[var(--fg)] hover:text-[var(--accent)] transition-colors text-left"
+              >
+                <Layers size={12.5} className="shrink-0 text-[var(--muted)]" />
+                <span className="truncate font-medium">{activeWorkflowLabel}</span>
+              </button>
             </div>
 
-            {/* Flat Category List (NO card boxes) */}
-            <div className="space-y-1.5 text-[11.5px] font-mono tabular-nums">
-              {detailCategories.map((cat) => (
-                <div key={cat.id} className="flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-2 font-sans text-[var(--muted)] min-w-0">
-                    <span
-                      className="w-2 h-2 rounded-[2px] shrink-0"
-                      style={{ background: cat.color }}
-                    />
-                    <span className="truncate">{cat.name}</span>
-                  </span>
-                  <span className="shrink-0">
-                    <span className="text-[var(--fg)]">
-                      {cat.estTokens > 0 ? fmtKo(cat.estTokens) : `${cat.count}개`}
-                    </span>
-                    <span className="text-[var(--muted)] ml-2 inline-block w-9 text-right">
-                      {cat.pct.toFixed(1)}%
-                    </span>
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            {/* Subtle Ghost Action Button: 세부 항목 보기 */}
-            <div className="flex items-center justify-end pt-0.5">
+            {/* 1줄 토큰·속도·캐시 요약 + 세부 항목(와플) 모달 버튼 */}
+            <div className="flex items-center gap-2 min-w-0 text-[11.5px] text-[var(--muted)] font-mono tabular-nums">
+              <Activity size={13.5} className="shrink-0" />
+              <span className="truncate flex-1">
+                {metrics && metrics.currentContext > 0
+                  ? `${fmtKo(metrics.currentContext)} 토큰${metrics.tokPerSec ? ` · ${metrics.tokPerSec.toFixed(0)} tok/s` : ''} · 캐시 ${cacheHitPct}%`
+                  : '0 토큰 · 캐시 0%'}
+              </span>
               <button
                 type="button"
                 onClick={() => setDetailTab('context')}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-active)] text-[11.5px] font-medium text-[var(--fg-soft)] hover:text-[var(--fg)] cursor-pointer transition-colors"
+                title="컨텍스트 세부 항목 보기"
+                aria-label="세부 항목 보기"
+                className="shrink-0 inline-flex items-center justify-center w-6 h-6 rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-active)] text-[var(--muted)] hover:text-[var(--fg)] cursor-pointer transition-colors"
               >
-                <ListTree size={12.5} />
-                세부 항목 보기
+                <ListTree size={12} />
               </button>
             </div>
           </div>
@@ -881,15 +890,30 @@ function OverviewTab({
                       const isFallback =
                         t.provenance === 'quota_fallback' || t.provenance === 'cooldown_fallback';
                       const isRun = t.status === 'running' || t.status === 'queued';
+                      const isAwaiting = t.status === 'awaiting_user';
+                      const isCancelled = t.status === 'cancelled';
                       const durS = Math.max(
                         0,
                         ((t.endedAtMs ?? Date.now()) - (t.startedAtMs ?? t.createdAtMs)) / 1000
                       );
                       const statusColor = isRun
                         ? 'var(--accent)'
-                        : t.status === 'completed'
-                          ? 'var(--ok, #22c55e)'
-                          : 'var(--danger, #ef4444)';
+                        : isAwaiting
+                          ? 'var(--warn, #d97706)'
+                          : t.status === 'completed'
+                            ? 'var(--ok, #22c55e)'
+                            : isCancelled
+                              ? 'var(--muted)'
+                              : 'var(--danger, #ef4444)';
+                      const statusText = isRun
+                        ? '●'
+                        : isAwaiting
+                          ? '승인 필요'
+                          : t.status === 'completed'
+                            ? '완료'
+                            : isCancelled
+                              ? '중단'
+                              : '실패';
                       return (
                         <div key={t.taskId} className="flex items-center justify-between gap-2">
                           <span className="font-sans text-[var(--fg)] truncate" title={t.title}>
@@ -904,7 +928,7 @@ function OverviewTab({
                               {isRun ? '실행 중' : `${durS.toFixed(1)}s`}
                             </span>
                             <span style={{ color: statusColor }}>
-                              {isRun ? '●' : t.status === 'completed' ? '완료' : '실패'}
+                              {statusText}
                             </span>
                           </span>
                         </div>
@@ -988,26 +1012,6 @@ function OverviewTab({
           </div>
         )}
       </section>
-
-      {/* 활성 컨텍스트 요약 스트립 (non-zero chips only) */}
-      {activeChips.length > 0 && (
-        <section className="px-4 py-3.5 space-y-2.5" aria-label="활성 컨텍스트 요약">
-          <h4 className={sectionLabel}>구성 요약</h4>
-          <div className="flex flex-wrap gap-1.5">
-            {activeChips.map(chip => (
-              <button
-                key={chip.key}
-                type="button"
-                onClick={() => onJump(chip.tab, chip.section)}
-                className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium cursor-pointer transition-colors border border-[var(--border)] bg-[var(--bg)]/60 text-[var(--fg-soft)] hover:text-[var(--fg)] hover:border-[var(--border-strong)] hover:bg-[var(--surface)]"
-              >
-                <span>{chip.label}</span>
-                <span className="tabular-nums text-[var(--muted)]">{chip.count}</span>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
     </div>
   );
 }

@@ -81,7 +81,6 @@ import { SessionActions } from './SessionActions';
 import { followTabLink, watchReviews } from './SessionTabs';
 import { btwQuestion, tabLinkId, type QuickAsk } from './sessionUx';
 import { ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
-import { WorkflowPickerChip, workflowTabPatch } from '../workflow-hub/WorkflowPickerChip';
 import {
   useChatSessionStore,
   withRuntimeMetrics,
@@ -357,6 +356,17 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   }, [ctx, tab.id, appendDraft]);
 
   useEffect(() => { setQuickAsk(null); }, [sessionId]);
+
+  // Keep backend sessionWorkflows map synced for restored/switched tabs
+  useEffect(() => {
+    if (!sessionId) return;
+    void ctx.rpc
+      .invoke(ORCHESTRATOR_RPC.SESSION_WORKFLOW_SET, {
+        tabSessionId: sessionId,
+        workflowId: state.workflowId || 'default',
+      })
+      .catch(() => {});
+  }, [ctx.rpc, sessionId, state.workflowId]);
 
   // Consume one-shot initialPrompt (e.g. from X-Ray "Ask Agent") so it does not repeat on reload
   useEffect(() => {
@@ -2517,22 +2527,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   />
                 </div>
 
-                <div className="flex items-center flex-wrap gap-1 shrink-0">
-                  <SlotOutlet
-                    slotId="pane.widget"
-                    targetPaneType="chat"
-                    anchor={PANE_WIDGET_ANCHORS.CHAT_COMPOSER_BADGE}
-                    groupId={groupId}
-                    tab={tab}
-                    compactError={true}
-                  />
-                  <WorkflowPickerChip
-                    sessionId={sessionId}
-                    workflowId={state.workflowId}
-                    emptyChat={!externalSessionId && messages.length === 0}
-                    onSelectWorkflow={(wf, emptyChat) => updateState(workflowTabPatch(state, wf, emptyChat))}
-                  />
-                </div>
+                {/* Keep composer clean: workflow & delegation controls live in sidebar + X-Ray */}
               </div>
 
               <div className="flex items-center gap-1 shrink-0">

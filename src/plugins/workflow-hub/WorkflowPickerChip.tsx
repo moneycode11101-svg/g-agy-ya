@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, Folder, Layers } from 'lucide-react';
-import { getDeskKernelBridge } from '../../kernel/client';
+import { getDeskKernelBridge, usePluginConfigStore } from '../../kernel/client';
 import { ORCHESTRATOR_BUS, ORCHESTRATOR_RPC } from '../agent-orchestrator/types';
 import { resolveModelSwitch, type ChatTabState } from '../pane-chat/chatStore';
 import { formatModelEntryLabel, type WorkflowRuleItem } from './workflowTypes';
@@ -15,7 +15,22 @@ export function workflowTabPatch(
   if (wf.cwd) patch.cwd = wf.cwd;
   const lead = wf.routes?.lead?.models[0];
   if (!lead) return patch;
-  return { ...patch, adapterId: lead.adapterId, ...resolveModelSwitch(state, lead.model).patch };
+  const adapterCfg = usePluginConfigStore.getState().configsByPlugin[lead.adapterId];
+  const rawMode = adapterCfg?.defaultMode ?? adapterCfg?.localPermission;
+  const nextMode =
+    rawMode === 'turbo' ||
+    rawMode === 'auto' ||
+    rawMode === 'accept-edits' ||
+    rawMode === 'plan' ||
+    rawMode === 'strict'
+      ? rawMode
+      : undefined;
+  return {
+    ...patch,
+    adapterId: lead.adapterId,
+    ...(nextMode ? { mode: nextMode } : {}),
+    ...resolveModelSwitch(state, lead.model).patch,
+  };
 }
 
 function presetSummary(wf: WorkflowRuleItem) {
