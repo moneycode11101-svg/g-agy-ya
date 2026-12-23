@@ -1,6 +1,6 @@
 import React from 'react';
 import { Power, Trash2 } from 'lucide-react';
-import type { PaneTabRecord } from '../shared/types';
+import type { FrozenTabReason, PaneTabRecord } from '../shared/types';
 import { getDeskKernelBridge } from './sharedRuntime';
 import { useSlotRegistry } from './slotRegistry';
 
@@ -13,7 +13,14 @@ export const DormantPanePlaceholder: React.FC<{
   groupId: string;
   tab: PaneTabRecord;
   onCloseTab: () => void;
-}> = ({ tab, onCloseTab }) => {
+  mode?: 'disabled-plugin' | 'hibernated';
+  frozenReason?: FrozenTabReason;
+  frozenAt?: number;
+  onWakeTab?: () => void;
+}> = ({ tab, onCloseTab, mode, frozenReason, frozenAt, onWakeTab }) => {
+  const asleep = mode === 'hibernated';
+  const reasons = { 'startup-lazy': '시작 시 대기', lru: '최근 사용 빈도 낮음', idle: '장시간 미사용', pressure: '메모리 부족', manual: '직접 동결' };
+
   const handleEnable = async () => {
     await getDeskKernelBridge()?.introspection.sendCommand({
       type: 'plugin:toggle',
@@ -23,6 +30,7 @@ export const DormantPanePlaceholder: React.FC<{
   };
 
   const previewKeys = Object.entries(tab.state || {})
+    .filter(([key]) => !asleep || key === 'url' || key === 'cwd')
     .filter(([, v]) => typeof v === 'string' && v.length > 0)
     .slice(0, 3);
 
@@ -41,7 +49,15 @@ export const DormantPanePlaceholder: React.FC<{
         >
           <Power size={18} />
         </div>
-        <div className="space-y-1">
+        {asleep ? (
+          <div className="space-y-1">
+            <div className="text-sm font-semibold">RAM을 절약하기 위해 탭을 잠시 동결했습니다</div>
+            <div className="text-xs" style={{ color: 'var(--muted)' }}>
+              {frozenReason && reasons[frozenReason]}
+              {frozenAt != null && ' · ' + new Date(frozenAt).toLocaleString('ko-KR')}
+            </div>
+          </div>
+        ) : <div className="space-y-1">
           <div className="text-[14px] font-semibold">플러그인이 비활성화됨</div>
           <div className="text-[12px] leading-relaxed" style={{ color: 'var(--muted)' }}>
             이 탭(<span className="font-mono">{tab.paneType}</span>)을 제공하는{' '}
@@ -50,7 +66,7 @@ export const DormantPanePlaceholder: React.FC<{
             </span>{' '}
             플러그인이 꺼져 있습니다. 탭 데이터는 안전하게 보존되어 있습니다.
           </div>
-        </div>
+        </div>}
 
         {previewKeys.length > 0 && (
           <div
@@ -68,11 +84,11 @@ export const DormantPanePlaceholder: React.FC<{
         <div className="flex items-center justify-center gap-2 pt-1">
           <button
             type="button"
-            onClick={() => void handleEnable()}
+            onClick={asleep ? onWakeTab : () => void handleEnable()}
             className="px-3.5 py-1.5 rounded-xl text-[12.5px] font-medium cursor-pointer transition-opacity hover:opacity-90"
             style={{ background: 'var(--accent)', color: '#fff' }}
           >
-            플러그인 다시 켜기
+            {asleep ? '다시 깨우기' : '플러그인 다시 켜기'}
           </button>
           <button
             type="button"

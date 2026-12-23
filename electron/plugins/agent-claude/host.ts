@@ -121,6 +121,7 @@ export const agentClaudeHostPlugin: HostPluginModule<ClaudePluginConfig> = {
       },
       cancelTurn: (tabSessionId) => bridge.cancelTurn(tabSessionId),
       closeSession: (tabSessionId) => bridge.closeSession(tabSessionId),
+      getProcessPid: (tabSessionId) => bridge.getProcessPid(tabSessionId),
       getActiveTurnId: (tabSessionId) => bridge.getActiveTurnId(tabSessionId),
       startCliLogin: (methodId) => bridge.startCliLogin(methodId),
       cancelCliLogin: () => bridge.cancelCliLogin(),

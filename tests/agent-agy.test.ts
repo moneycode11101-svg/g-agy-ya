@@ -1063,10 +1063,10 @@ describe('AgyPluginBridge E2E with fake ACP server', () => {
         systemPromptAppend: 'Use orchestrator tools carefully.',
       });
       const permEv = await waitFor(() =>
-        events.find((e) => e.type === 'permission_request' && e.tabSessionId === 'tab-1')
+        events.find((e) => e.type === 'question_request' && e.tabSessionId === 'tab-1')
       );
-      assert.equal(permEv.type, 'permission_request');
-      assert.equal(permEv.request.toolName, 'ask_question');
+      assert.equal(permEv.type, 'question_request');
+      assert.equal(permEv.request.questions[0].id, 'interaction_q1');
       await waitFor(() => events.find((e) => e.type === 'done' && e.tabSessionId === 'tab-1'));
 
       // 7b) Switching tab-1 from orchestrated -> solo closes prior session and resumes SAME sessionId without MCP/_meta
@@ -1123,6 +1123,7 @@ describe('AgyPluginBridge E2E with fake ACP server', () => {
       assert.deepEqual(initParams?.clientCapabilities, {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        elicitation: { form: {} },
       });
 
       // Workaround ⑧: session/new got stdio MCP entry (NOT http) and _meta.antigravity.systemPrompt.append
@@ -1546,12 +1547,12 @@ if (args[0] === 'acp') {
   return { binPath, logPath };
 }
 
-describe('Gemini 250K auto-compact policy, transcript CHECKPOINT & ACP E2E', () => {
-  it('resolves config defaults (enabled @ 250K, idle @ 8m / 160K), clamps bounds, and exposes manifest fields', () => {
+describe('Gemini 400K auto-compact policy, transcript CHECKPOINT & ACP E2E', () => {
+  it('resolves config defaults (enabled @ 400K, idle @ 8m / 160K), clamps bounds, and exposes manifest fields', () => {
     assert.deepEqual(resolveAutoCompactConfig(undefined), {
       enabled: true,
       thresholdK: DEFAULT_AUTO_COMPACT_THRESHOLD_K,
-      thresholdTokens: 250_000,
+      thresholdTokens: 400_000,
     });
     assert.deepEqual(resolveAutoCompactConfig({ autoCompactEnabled: false, autoCompactThresholdK: 300 }), {
       enabled: false,
@@ -1568,7 +1569,7 @@ describe('Gemini 250K auto-compact policy, transcript CHECKPOINT & ACP E2E', () 
     const idleMinField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'idleCompactionMinTokens');
     const idleMinutesField = AGENT_AGY_MANIFEST.configSchema?.find((f) => f.key === 'idleCompactionMinutes');
     assert.equal(enabledField?.defaultValue, true);
-    assert.equal(thresholdField?.defaultValue, 250);
+    assert.equal(thresholdField?.defaultValue, 400);
     assert.equal(idleEnabledField?.defaultValue, false);
     assert.equal(idleMinField?.defaultValue, 160_000);
     assert.equal(idleMinutesField?.defaultValue, 8);
@@ -2584,7 +2585,7 @@ describe('Modern AGY maintenance with fake ACP', () => {
     await waitFor(() => prompts()[1]);
     assert.equal(metrics()?.compactRecoveryState, 'post_turn_compacting');
     assert.equal(events.filter(e => e.type === 'done').length, 1);
-    assert.equal(metrics()?.autoCompactThreshold, 250_000);
+    assert.equal(metrics()?.autoCompactThreshold, 400_000);
     await send('typed during background');
     await waitFor(() => events.filter(e => e.type === 'done')[1]);
     const ordered = calls().filter(c => c.method === 'session/prompt' || c.method === 'session/cancel')

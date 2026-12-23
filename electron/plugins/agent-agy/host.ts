@@ -80,7 +80,7 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
         ctx.bus.publish(AGY_BUS.EVENT, tagged);
         ctx.bus.publish(AGENT_BUS.EVENT, tagged);
         if (ev.type === 'done' && !ev.error) {
-          // Respect the 120s throttle and failure backoff instead of forcing `agy -p=/usage` on every single turn.
+          // Respect the 5 minute throttle and failure backoff instead of forcing `agy usage --json` on every single turn.
           void quota.fetchLiveQuota(false);
         }
       },
@@ -144,7 +144,7 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
         runtimeAssets: true,
         sessionHistory: true,
         interactiveApproval: true,
-        userQuestions: false,
+        userQuestions: true,
         get steering(): boolean {
           return bridge.supportsSteering();
         },
@@ -204,6 +204,8 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
       submitAuthCode: (tabSessionId, code) => bridge.submitAuthCode(tabSessionId, code),
       startCliLogin: (methodId) => bridge.startCliLogin(methodId),
       cancelCliLogin: () => bridge.cancelCliLogin(),
+      respondQuestion: (tabSessionId, requestId, answers) =>
+        bridge.respondQuestion(tabSessionId, requestId, answers),
       respondPermission: (tabSessionId, requestId, optionId) =>
         bridge.respondPermission(tabSessionId, requestId, optionId),
       watchSession,
@@ -294,6 +296,10 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
     ctx.rpc.handle<{ tabSessionId: string; requestId: string; optionId: string | null }, boolean>(
       AGY_RPC.PERMISSION_RESPOND,
       (payload) => bridge.respondPermission(payload.tabSessionId, payload.requestId, payload.optionId)
+    );
+    ctx.rpc.handle<{ tabSessionId: string; requestId: string; answers: Record<string, string | string[]> | null }, boolean>(
+      'agent-agy:question.respond',
+      payload => adapterService.respondQuestion!(payload.tabSessionId, payload.requestId, payload.answers)
     );
     ctx.rpc.handle<{ force?: boolean } | undefined>(AGY_RPC.QUOTA_GET, (payload) =>
       adapterService.getQuota(Boolean(payload?.force))

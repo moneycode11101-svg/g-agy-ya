@@ -19,6 +19,14 @@ export const AGENT_AGY_MANIFEST: PluginManifest = {
   capabilities: ['fs:read', 'fs:write', 'process:spawn'],
   configSchema: [
     {
+      key: 'defaultAgentProfile',
+      label: '기본 에이전트 프로필',
+      group: '기본 모델 · 추론',
+      type: 'string',
+      widget: 'text',
+      defaultValue: 'default',
+    },
+    {
       key: 'defaultModel',
       label: '기본 모델',
       description: '새 대화 시작 시 agy --model 기본값으로 사용합니다.',
@@ -117,15 +125,15 @@ export const AGENT_AGY_MANIFEST: PluginManifest = {
       key: 'autoCompactThresholdK',
       label: '자동 압축 기준 (천 토큰, K)',
       description:
-        '컨텍스트가 이 토큰 수(K)에 도달하면 자동 /compact를 실행합니다. 기본 250 (= 25만 토큰).',
+        '컨텍스트가 이 토큰 수(K)에 도달하면 자동 /compact를 실행합니다. 기본 400 (= 40만 토큰).',
       group: '컨텍스트 자동 압축 (Gemini)',
       type: 'number',
       widget: 'slider',
-      defaultValue: 250,
+      defaultValue: 400,
       min: 150,
       max: 500,
       step: 25,
-      keywords: ['자동 압축', '임계치', '컴팩트', 'compact', '250', '25만', '토큰', 'threshold'],
+      keywords: ['자동 압축', '임계치', '컴팩트', 'compact', '400', '40만', '토큰', 'threshold'],
     },
     {
       key: 'nonBlockingPostTurnCompact',

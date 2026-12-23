@@ -14,7 +14,7 @@ type Context = DeskClientContext<PaneChatConfig>;
 type Request = { adapterId?: string; sessionId?: string };
 type AuthResult = { ok: boolean; error?: string; profileId?: string };
 const engines = [
-  ['agent-codex', 'Codex'], ['agent-pi', 'Pi'], ['agent-claude', 'Claude'], ['agent-agy', '반중력'],
+  ['agent-agy', '반중력'], ['agent-codex', 'Codex'], ['agent-claude', 'Claude'], ['agent-pi', 'Pi'],
 ] as const;
 const steps = [
   { icon: UsersRound, name: '계정 연결', title: '어떤 계정으로 시작할까요?' },
@@ -52,13 +52,14 @@ function AccountSetup({ ctx, request, close }: { ctx: Context; request: Request;
   const initial = !config.setupComplete && !config.setupDismissed;
   const available = useChatSessionStore(state => state.availableAdapters);
   const choices = engines.filter(([id]) => available.some(item => item.id === id));
-  const [engine, setEngine] = useState(request.adapterId || config.defaultAdapter || choices[0]?.[0] || '');
+  const [selection, setEngine] = useState(request.adapterId || (!initial && config.defaultAdapter) || '');
+  const engine = choices.find(([id]) => id === selection)?.[0] || choices[0]?.[0] || '';
   const [defaults, setDefaults] = useState(config.defaultProfiles ?? {});
   const [name, setName] = useState('');
   const [step, setStep] = useState(0);
   const [folder, setFolder] = useState(config.defaultCwd || '');
   const [mode, setMode] = useState<PaneChatConfig['pendingMessageMode']>(
-    initial && (!config.pendingMessageMode || config.pendingMessageMode === 'auto') ? 'queue' : config.pendingMessageMode || 'auto'
+    config.pendingMessageMode || 'auto'
   );
   const [key, setKey] = useState(config.sendKey || 'enter');
   const [pending, setPending] = useState(false);
@@ -89,23 +90,23 @@ function AccountSetup({ ctx, request, close }: { ctx: Context; request: Request;
   useEffect(() => { heading.current?.focus(); }, [step]);
 
   useEffect(() => {
-    if (!choices.some(([id]) => id === 'agent-pi')) return;
+    if (!isPi) return;
     let live = true;
     void ctx.rpc.invoke<PiStatus>('agent-pi:status').then(value => {
       if (live) setPi(value);
     }).catch(() => { if (live) setPi(undefined); });
     return () => { live = false; };
-  }, [ctx, revision, available]);
+  }, [ctx, revision, isPi]);
 
   useEffect(() => {
     setInfo(undefined);
-    if (!active || profiled) return;
+    if (!active || isPi) return;
     let live = true;
     void ctx.rpc.invoke<AgentRuntimeInfo>(engine + ':runtime.info').then(value => {
       if (live) setInfo(value);
     }).catch(() => { if (live) setNotice('실행 환경을 확인할 수 없습니다.'); });
     return () => { live = false; };
-  }, [ctx, engine, revision, profiled, active]);
+  }, [ctx, engine, revision, isPi, active]);
 
   const choose = (id: string) => {
     setDefaults(prev => ({ ...prev, [engine]: id }));
@@ -248,7 +249,12 @@ function AccountSetup({ ctx, request, close }: { ctx: Context; request: Request;
             </>}
           </>}
           {step === 1 && <>
-            <Diagnostics status={pi} />
+            {isPi ? <Diagnostics status={pi} /> : <div className="acct-checks">
+              <div><Layers size={18} /><div><strong>{label} CLI</strong><small>{info?.cliVersion || '버전 미확인'}</small></div></div>
+              <div><KeyRound size={18} /><div><strong>로그인</strong>
+                <small>{(profiled ? selected?.email || selected?.label : info?.email) || '로그인 상태 미확인'}</small>
+              </div></div>
+            </div>}
             <button className="acct-link" onClick={() => refresh(n => n + 1)}><RefreshCw size={13} />다시 확인</button>
           </>}
           {step === 2 && <>

@@ -45,6 +45,8 @@ interface Tab {
   cwd: string;
   conversationId: string;
   opened: boolean;
+  lastActiveAt: number;
+  released?: boolean;
   active?: Turn;
 }
 
@@ -183,7 +185,7 @@ export class PiBridge {
         runner.quota = undefined;
         if (items) resolve(items);
         else reject(Error('quota'));
-        this.scheduleIdle(runner);
+        if (!runner.idle) this.scheduleIdle(runner);
       };
     });
     runner.quota = { key, promise, finish };
@@ -193,14 +195,38 @@ export class PiBridge {
 
   private scheduleIdle(runner: Runner, closing = false) {
     if (this.runners.get(runner.profile.id) !== runner) return;
-    if ([...this.tabs.values()].some(tab => tab.profileId === runner.profile.id)) return;
-    if (closing) runner.stopWhenIdle = true;
-    if (runner.stopWhenIdle) {
-      if (!runner.catalog && !runner.quota) this.stop(runner);
-      return;
+    clearTimeout(runner.idle);
+    runner.idle = undefined;
+    const now = Date.now();
+    let next = Infinity;
+    let busy = false;
+    for (const [sid, tab] of this.tabs) {
+      if (tab.profileId !== runner.profile.id || tab.released) continue;
+      // Pending approvals belong to the active turn.
+      if (tab.active) {
+        busy = true;
+        continue;
+      }
+      const remaining = tab.lastActiveAt + 15 * 60_000 - now;
+      if (remaining > 0) {
+        next = Math.min(next, remaining);
+        continue;
+      }
+      if (runner.ready) runner.child.send({ type: 'release', tab: sid });
+      tab.released = true; // keep opened + conversationId for disk resume
+      closing = true;
     }
-    if (runner.idle || runner.catalog) return;
-    runner.idle = setTimeout(() => this.scheduleIdle(runner, true), 30 * 60_000);
+    if (next === Infinity) {
+      if (busy) return;
+      if (closing) runner.stopWhenIdle = true;
+      if (runner.stopWhenIdle) {
+        if (!runner.catalog && !runner.quota) this.stop(runner);
+        return;
+      }
+      if (runner.catalog || runner.quota) return;
+      next = 30 * 60_000; // catalog-only runner, no tab sessions
+    }
+    runner.idle = setTimeout(() => this.scheduleIdle(runner, true), next);
     runner.idle.unref();
   }
 
@@ -286,6 +312,7 @@ export class PiBridge {
     tab.active.cancelDone?.();
     this.confirmations.revokeTurn(sid, tab.active.id);
     tab.active = undefined;
+    tab.lastActiveAt = Date.now();
     this.updatePower();
     if (!tab.opened) this.tabs.delete(sid);
     if (permissions.length) this.emit(sid, { type: 'permission_cleared', tabSessionId: sid });
@@ -359,10 +386,12 @@ export class PiBridge {
       const runner = this.runner(profile);
       runner.stopWhenIdle = false;
       const turn = randomUUID();
-      const tab: Tab = bound ?? { cwd, profileId, conversationId, opened: !!parsed };
+      const tab: Tab = bound ?? { cwd, profileId, conversationId, opened: !!parsed, lastActiveAt: Date.now() };
       this.tabs.set(sid, tab);
       const active: Turn = { id: turn, model, runner, permissions: [] };
       tab.active = active;
+      tab.released = false;
+      this.scheduleIdle(runner);
       this.updatePower();
       active.start = () => {
         active.start = undefined;
@@ -422,7 +451,7 @@ export class PiBridge {
     this.tabs.delete(sid);
     const runner = this.runners.get(tab.profileId);
     this.updatePower();
-    if (runner?.ready) runner.child.send({ type: 'release', tab: sid });
+    if (!tab.released && runner?.ready) runner.child.send({ type: 'release', tab: sid });
     if (runner) this.scheduleIdle(runner, true);
   }
 

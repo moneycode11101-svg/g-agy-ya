@@ -2,8 +2,55 @@ import { ChildProcess, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { stripAnsi } from '../../../src/shared/agentProtocol';
 import { buildAugmentedPath } from '../shared/shellPath';
+import { stripVTControlCharacters } from 'node:util';
+
+// t3code protocol + stdio (MIT, © 2026 T3 Tools Inc.; see steerReceipts.ts).
+export const MAX_CONSECUTIVE_STRAY_LINES = 100;
+const STDERR_EXCERPT_MAX_CHARS = 512;
+// `Error: …`, `TypeError: …`, `Error [ERR_MODULE_NOT_FOUND]: …`, `error: …`, `ERROR: …`, `fatal: …`
+const ERROR_LINE_PATTERN = /^(?:[a-z]*error|fatal)(?: ?\[[^\]]+\])?:\s*\S/i;
+const EXIT_SUMMARY_PATTERN = /\b(?:exit status|exit code|exited with code)\s+\d+\.?$/i;
+// Rust panics and aborts end with `note: run with \`RUST_BACKTRACE=1\` …` after the cause.
+const TRAILING_NOTE_PATTERN = /^note:\s/i;
+// Node launchers print the actionable error between a source excerpt and stack frames.
+export const stderrExcerpt = (tail: string): string | undefined => {
+  const lines = stripVTControlCharacters(tail)
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/\s+/g, " "))
+    .filter((line) => line.length > 0);
+  const lastIndex = (matches: (line: string) => boolean) => {
+    for (let i = lines.length - 1; i >= 0; i--) if (matches(lines[i])) return i;
+    return -1;
+  };
+  const errorIndex = lastIndex((candidate) => ERROR_LINE_PATTERN.test(candidate));
+  const causeIndex = lastIndex((candidate) => !TRAILING_NOTE_PATTERN.test(candidate));
+  const endsWithNote = causeIndex !== -1 && causeIndex < lines.length - 1;
+  const lineIndex =
+    errorIndex === -1 || EXIT_SUMMARY_PATTERN.test(lines.at(-1) ?? "")
+      ? endsWithNote
+        ? causeIndex
+        : lines.length - 1
+      : errorIndex;
+  const line = lines[lineIndex];
+  if (line === undefined) {
+    return undefined;
+  }
+  // Wrappers can print the actual failure before their generic exit-status summary,
+  // and a Rust panic prints its location on the line before its message.
+  const contextLines = EXIT_SUMMARY_PATTERN.test(line)
+    ? 2
+    : lineIndex === causeIndex && endsWithNote
+      ? 1
+      : 0;
+  const excerpt = lines.slice(Math.max(0, lineIndex - contextLines), lineIndex + 1).join(" | ");
+  if (excerpt.length <= STDERR_EXCERPT_MAX_CHARS) {
+    return excerpt;
+  }
+  return excerpt !== line
+    ? `…${excerpt.slice(-(STDERR_EXCERPT_MAX_CHARS - 1)).replace(/^[\uDC00-\uDFFF]/, "")}`
+    : `${excerpt.slice(0, STDERR_EXCERPT_MAX_CHARS - 1).replace(/[\uD800-\uDBFF]$/, "")}…`;
+};
 
 const MAX_INCOMING_LINE_BYTES = 128 * 1024 * 1024; // 128 MiB guard (t3code)
 const STDERR_RING_MAX_CHARS = 8192;
@@ -52,12 +99,12 @@ export function resolveCodexBinary(configured?: string): string {
 
   const home = os.homedir();
   const candidates = [
-    '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
-    '/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex',
     path.join(home, '.local', 'bin', 'codex'),
     '/opt/homebrew/bin/codex',
     '/usr/local/bin/codex',
     path.join(home, '.cargo', 'bin', 'codex'),
+    '/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex',
+    '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
   ];
   for (const cand of candidates) {
     try {
@@ -153,6 +200,9 @@ export class CodexAppServerClient {
   private activeServerRequests = new Map<string, AbortController>();
   private decoder = new TextDecoder('utf-8');
   private lineBuf = '';
+  private consecutiveStrayLines = 0;
+  spawnedAtMs = 0;
+  get pid() { return this.proc?.pid; }
   private stderrRing = '';
   private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   private closed = false;
@@ -202,7 +252,10 @@ export class CodexAppServerClient {
 
     const bin = resolveCodexBinary(this.cliPath);
     const args = ['app-server', '-c', 'thread_unload_delay_secs=0'];
+    this.consecutiveStrayLines = 0;
+    this.spawnedAtMs = Date.now();
     const proc = spawn(bin, args, {
+      detached: process.platform !== 'win32', // Own process group for startup helper tracking
       cwd: this.cwd || os.homedir(),
       env: buildCodexSpawnEnv({ codexHome: this.codexHome }),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -214,11 +267,13 @@ export class CodexAppServerClient {
     });
 
     proc.stderr?.on('data', (chunk: Buffer) => {
+      if (this.proc !== proc) return;
       const text = chunk.toString('utf8');
       this.stderrRing = (this.stderrRing + text).slice(-STDERR_RING_MAX_CHARS);
     });
 
     proc.stdout?.on('data', (chunk: Buffer) => {
+      if (this.proc !== proc) return;
       const decoded = this.decoder.decode(chunk, { stream: true });
       this.lineBuf += decoded;
       if (Buffer.byteLength(this.lineBuf, 'utf8') > MAX_INCOMING_LINE_BYTES) {
@@ -232,6 +287,7 @@ export class CodexAppServerClient {
         this.lineBuf = this.lineBuf.slice(nl + 1);
         if (rawLine) {
           this.handleIncomingLine(rawLine);
+          if (this.closed) return;
         }
         nl = this.lineBuf.indexOf('\n');
       }
@@ -239,18 +295,18 @@ export class CodexAppServerClient {
 
     let eofHandled = false;
     const handleStreamEnd = (spawnErr?: Error) => {
-      if (eofHandled) return;
+      if (eofHandled || this.proc !== proc) return;
       eofHandled = true;
       const tail = this.lineBuf.replace(/\r$/, '').trim();
       this.lineBuf = '';
       if (tail) this.handleIncomingLine(tail);
 
       const finalize = () => {
-        if (this.closed) return;
+        if (this.closed || this.proc !== proc) return;
         this.closed = true;
         this.initResult = null;
         this.initPromise = null;
-        const cleanStderr = stripAnsi(this.stderrRing).trim().split('\n').filter(Boolean).slice(-3).join(' | ').slice(-512);
+        const cleanStderr = stderrExcerpt(this.stderrRing);
         const reason = spawnErr
           ? spawnErr.message
           : this.exitInfo
@@ -270,6 +326,7 @@ export class CodexAppServerClient {
     };
 
     proc.on('exit', (code, signal) => {
+      if (this.proc !== proc) return;
       this.exitInfo = { code, signal };
     });
     proc.on('error', (err) => handleStreamEnd(err));
@@ -362,9 +419,17 @@ export class CodexAppServerClient {
     try {
       msg = JSON.parse(line) as Record<string, unknown>;
     } catch {
-      return; // schema/noise tolerance: never crash session on non-JSON stdout line
+      if (++this.consecutiveStrayLines > MAX_CONSECUTIVE_STRAY_LINES && !this.closed) {
+        const reason = `Codex protocol error: more than ${MAX_CONSECUTIVE_STRAY_LINES} consecutive non-JSON stdout lines`;
+        this.failAllPending(reason);
+        this.dispose();
+        this.onUnexpectedClose?.(reason);
+      }
+      return;
     }
 
+    this.consecutiveStrayLines = 0;
+    if (!msg || typeof msg !== 'object') return;
     const hasId = msg.id !== undefined && msg.id !== null;
     const hasMethod = typeof msg.method === 'string' && msg.method.length > 0;
 

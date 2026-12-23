@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import {
   BUILTIN_PLUGIN_IDS,
+  type FrozenTabReason,
+  type FrozenTabRecord,
   type LayoutNode,
   type PaneGroupRecord,
   type PaneTabRecord,
@@ -322,6 +324,11 @@ export interface LayoutStoreState {
   draggingOverlay: boolean;
   savedLayoutSnapshot: PersistedLayoutWorkspace | null; // for Creator Mode layout restore
 
+  lastActiveAtByTabId: Record<string, number>;
+  frozenTabs: Record<string, FrozenTabRecord>;
+  freezeTab(groupId: string, tabId: string, reason: FrozenTabReason): void;
+  wakeTab(groupId: string, tabId: string): void;
+  sweepIdleTabs(now?: number, opts?: { forcePressure?: boolean }): void;
   hydrateWorkspace: () => Promise<void>;
   setFocusedGroup: (groupId: string) => void;
   setDraggedTab: (drag: { groupId: string; tabId: string } | null) => void;
@@ -419,6 +426,37 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
     }
   };
 
+  // All structural changes (including moves and close fallback selection) share
+  // the same activation rules. Never put runtime metadata into persisted tabs.
+  const setWorkspace = (patch: Partial<LayoutStoreState>) => {
+    const prev = get();
+    const groups = patch.groups ?? prev.groups;
+    const startup = patch.bootPhase === 'hydrated';
+    const now = Date.now();
+    const frozenTabs: LayoutStoreState['frozenTabs'] = {};
+    const lastActiveAtByTabId: Record<string, number> = {};
+    for (const group of Object.values(groups)) {
+      const oldActive = prev.groups[group.id]?.activeTabId;
+      for (const tab of group.tabs) {
+        const id = tab.id;
+        const active = id === group.activeTabId;
+        const selected = active && (oldActive !== id || patch.focusedGroupId === group.id);
+        const frozen = prev.frozenTabs[id];
+        if (startup) {
+          if (!active) frozenTabs[id] = { reason: 'startup-lazy', frozenAt: now };
+        } else if (frozen && (!selected || (tab.paneType === 'webview' &&
+          (frozen.reason === 'manual' || frozen.reason === 'pressure')))) {
+          frozenTabs[id] = frozen;
+        }
+        // Idle time starts on deselection, not when a long foreground visit began.
+        lastActiveAtByTabId[id] = startup || selected || id === oldActive && !active
+          ? now : prev.lastActiveAtByTabId[id] ?? now;
+      }
+    }
+    set({ ...patch, frozenTabs, lastActiveAtByTabId });
+    get().sweepIdleTabs(now);
+  };
+
   const closingTabIds = new Set<string>();
 
   const closeTabs = async (groupId: string, mode: 'single' | 'others' | 'right' | 'all' | 'split', anchorId?: string) => {
@@ -489,7 +527,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
           ?? tabs[tabs.length - 1];
         groups[groupId] = { ...group, tabs, activeTabId: active.id };
       }
-      set({ layout, groups, focusedGroupId });
+      setWorkspace({ layout, groups, focusedGroupId });
       persist();
       for (const tab of removed) await runTabDispose(tab);
     } finally {
@@ -508,6 +546,48 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
     draggedTab: null,
     draggingOverlay: false,
     savedLayoutSnapshot: null,
+
+    lastActiveAtByTabId: {},
+    frozenTabs: {},
+    freezeTab(groupId, tabId, reason) {
+      const s = get();
+      if (!s.groups[groupId]?.tabs.some(t => t.id === tabId)) return;
+      set({ frozenTabs: { ...s.frozenTabs, [tabId]: { reason, frozenAt: Date.now() } } });
+    },
+    wakeTab(groupId, tabId) {
+      const s = get();
+      if (!s.groups[groupId]?.tabs.some(t => t.id === tabId)) return;
+      const frozenTabs = { ...s.frozenTabs };
+      delete frozenTabs[tabId];
+      set({ frozenTabs, lastActiveAtByTabId: { ...s.lastActiveAtByTabId, [tabId]: Date.now() } });
+    },
+    sweepIdleTabs(now = Date.now(), opts) {
+      const { groups, lastActiveAtByTabId, frozenTabs } = get();
+      const defs = useSlotRegistry.getState().paneTypes;
+      const candidates = Object.values(groups).flatMap(group =>
+        group.tabs.filter(t => !t.pinned && t.id !== group.activeTabId && !frozenTabs[t.id]));
+      const recent = (t: PaneTabRecord) => lastActiveAtByTabId[t.id] ?? now;
+      const counts = new Map<string, number>();
+      const next = { ...frozenTabs };
+      let changed = false;
+      // Stable ties favor later-created tabs.
+      for (const tab of candidates.reverse().sort((a, b) => recent(b) - recent(a))) {
+        const policy = defs[tab.paneType]?.hibernation;
+        if (!policy || policy.policy === 'never') continue;
+        const count = counts.get(tab.paneType) ?? 0;
+        let reason: FrozenTabReason;
+        if (opts?.forcePressure) reason = 'pressure';
+        else if (policy.policy === 'immediate' || now - recent(tab) >= (policy.idleMs ?? Infinity)) reason = 'idle';
+        else if (count >= (policy.maxWarm ?? Infinity)) reason = 'lru';
+        else {
+          counts.set(tab.paneType, count + 1);
+          continue;
+        }
+        next[tab.id] = { reason, frozenAt: now };
+        changed = true;
+      }
+      if (changed) set({ frozenTabs: next });
+    },
 
     hydrateWorkspace: async () => {
       // 1) Local storage (v4 or lossless migrated v3/v2)
@@ -554,7 +634,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
         }
       }
 
-      set({
+      setWorkspace({
         bootPhase: 'hydrated',
         layout: loaded.layout,
         groups: loaded.groups,
@@ -566,8 +646,14 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
     },
 
     setFocusedGroup: (groupId) => {
-      if (get().focusedGroupId === groupId) return;
-      set({ focusedGroupId: groupId });
+      const s = get();
+      const group = s.groups[groupId];
+      if (!group) return;
+      if (s.focusedGroupId === groupId) {
+        set({ lastActiveAtByTabId: { ...s.lastActiveAtByTabId, [group.activeTabId]: Date.now() } });
+        return;
+      }
+      setWorkspace({ focusedGroupId: groupId });
       persist();
     },
 
@@ -620,7 +706,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
     restoreLayoutSnapshot: () => {
       const snap = get().savedLayoutSnapshot;
       if (!snap) return;
-      set({
+      setWorkspace({
         layout: snap.layout,
         groups: snap.groups,
         focusedGroupId: snap.focusedGroupId,
@@ -637,7 +723,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
         for (const t of grp.tabs) await runTabDispose(t);
       }
       const fresh = createInitialWorkspace();
-      set({
+      setWorkspace({
         layout: fresh.layout,
         groups: fresh.groups,
         focusedGroupId: fresh.focusedGroupId,
@@ -667,7 +753,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       const newTab = createTabFromRegistry(targetType, mergedInit) || createFallbackTab();
       const newGroupId = uid('grp');
       const nextLayout = splitLeafInTree(s.layout, groupId, dir, newGroupId, side);
-      set({
+      setWorkspace({
         layout: nextLayout,
         groups: {
           ...s.groups,
@@ -690,7 +776,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       const newTab = createTabFromRegistry(paneType, mergedInit);
       if (!newTab) return null;
 
-      set({
+      setWorkspace({
         groups: {
           ...s.groups,
           [groupId]: {
@@ -716,12 +802,13 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       const created = createTabFromRegistry(paneType, mergedInit);
       if (!created) return;
 
+      void runTabDispose(target);
       const replaced: PaneTabRecord = {
         ...created,
         pinned: target.pinned,
         color: target.color,
       };
-      set({
+      setWorkspace({
         groups: {
           ...s.groups,
           [groupId]: {
@@ -750,7 +837,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
         copy.splice(oldIdx, 1);
         const targetIdx = insertIndex == null ? copy.length : Math.max(0, Math.min(copy.length, insertIndex));
         copy.splice(targetIdx, 0, moving);
-        set({
+        setWorkspace({
           groups: {
             ...s.groups,
             [fromGroupId]: { ...fromGrp, tabs: sortPinnedTabs(copy), activeTabId: moving.id },
@@ -787,7 +874,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
         nextGroups[fromGroupId] = { ...fromGrp, tabs: fromRemaining, activeTabId: nextFromActive };
       }
 
-      set({ layout: nextLayout, groups: nextGroups, focusedGroupId: toGroupId });
+      setWorkspace({ layout: nextLayout, groups: nextGroups, focusedGroupId: toGroupId });
       persist();
     },
 
@@ -823,7 +910,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
         nextGroups[fromGroupId] = { ...fromGrp, tabs: fromRemaining, activeTabId: nextFromActive };
       }
 
-      set({ layout: nextLayout, groups: nextGroups, focusedGroupId: newGroupId });
+      setWorkspace({ layout: nextLayout, groups: nextGroups, focusedGroupId: newGroupId });
       persist();
     },
 
@@ -870,7 +957,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       const idx = grp.tabs.findIndex((t) => t.id === tabId);
       const nextTabs = [...grp.tabs];
       nextTabs.splice(idx + 1, 0, dup);
-      set({
+      setWorkspace({
         groups: { ...s.groups, [groupId]: { ...grp, tabs: nextTabs, activeTabId: dup.id } },
         focusedGroupId: groupId,
       });
@@ -901,8 +988,12 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
     setActiveTab: (groupId, tabId) => {
       const s = get();
       const grp = s.groups[groupId];
-      if (!grp || (grp.activeTabId === tabId && s.focusedGroupId === groupId)) return;
-      set({
+      if (!grp?.tabs.some(t => t.id === tabId)) return;
+      if (grp.activeTabId === tabId && s.focusedGroupId === groupId) {
+        setWorkspace({ focusedGroupId: groupId });
+        return;
+      }
+      setWorkspace({
         groups: { ...s.groups, [groupId]: { ...grp, activeTabId: tabId } },
         focusedGroupId: groupId,
       });
@@ -952,7 +1043,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
           const entry = counts[tab.ownerPluginId] || { open: 0, hiddenPreserved: 0 };
           entry.open += 1;
           const def = paneTypes[tab.paneType];
-          if (def?.keepAlive === 'group' && tab.id !== grp.activeTabId) {
+          if (def?.keepAlive === 'group' && tab.id !== grp.activeTabId && !s.frozenTabs[tab.id]) {
             entry.hiddenPreserved += 1;
           }
           counts[tab.ownerPluginId] = entry;
@@ -962,3 +1053,14 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
     },
   };
 });
+
+export function startTabSweeper() {
+  const timer = setInterval(() => useLayoutStore.getState().sweepIdleTabs(), 60_000);
+  const unsubscribe = getDeskKernelBridge()?.bus?.subscribe('kernel:memory-pressure', () => {
+    useLayoutStore.getState().sweepIdleTabs(Date.now(), { forcePressure: true });
+  });
+  return () => {
+    clearInterval(timer);
+    unsubscribe?.();
+  };
+}

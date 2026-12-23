@@ -11,7 +11,47 @@ export function isImageFilePath(filePath: string): boolean {
 }
 
 // Renderer-side thumbnail cache keyed by `${maxSize}:${filePath}`
-const thumbnailCache = new Map<string, string | null>();
+export class ThumbnailCache {
+  private entries = new Map<string, string | null>();
+  private bytes = 0;
+
+  has(key: string) { return this.entries.has(key); }
+
+  get(key: string) {
+    const value = this.entries.get(key);
+    if (value !== undefined) {
+      this.entries.delete(key);
+      this.entries.set(key, value);
+    }
+    return value;
+  }
+
+  private remove(key: string) {
+    const old = this.entries.get(key);
+    if (this.entries.delete(key)) this.bytes -= 2 * (key.length + (old?.length ?? 0));
+  }
+
+  set(key: string, value: string | null) {
+    this.remove(key);
+    const bytes = 2 * (key.length + (value?.length ?? 0));
+    const budget = 16 * 1024 * 1024;
+    if (bytes > budget) return;
+    while (this.entries.size >= 80 || this.bytes + bytes > budget) {
+      this.remove(this.entries.keys().next().value!);
+    }
+    this.entries.set(key, value);
+    this.bytes += bytes;
+  }
+}
+
+let thumbnailCache = new ThumbnailCache();
+let stopPressureListener: (() => void) | undefined;
+export function clearThumbnailCache() {
+  stopPressureListener?.();
+  stopPressureListener = undefined;
+  thumbnailCache = new ThumbnailCache();
+}
+
 const inflightRequests = new Map<string, Promise<string | null>>();
 
 function fetchImageThumbnail(filePath: string, maxSize: number): Promise<string | null> {
@@ -25,16 +65,13 @@ function fetchImageThumbnail(filePath: string, maxSize: number): Promise<string 
   const bridge = getDeskKernelBridge();
   if (!bridge) return Promise.resolve(null);
 
+  stopPressureListener ??= bridge.bus.subscribe('kernel:memory-pressure', clearThumbnailCache);
+  const cache = thumbnailCache;
   const req = bridge.rpc
     .invoke<string | null>('pane-chat:getImageThumbnail', { filePath, maxSize })
     .then((dataUrl) => {
       const normalized = typeof dataUrl === 'string' && dataUrl.startsWith('data:') ? dataUrl : null;
-      // Keep cache bounded
-      if (thumbnailCache.size > 240) {
-        const oldest = thumbnailCache.keys().next().value;
-        if (oldest !== undefined) thumbnailCache.delete(oldest);
-      }
-      thumbnailCache.set(key, normalized);
+      if (maxSize < 1400 && cache === thumbnailCache) cache.set(key, normalized);
       return normalized;
     })
     .catch(() => null)

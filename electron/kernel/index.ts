@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +7,7 @@ import {
   KERNEL_API_VERSION,
   type BuiltinPluginPackage,
   type Disposer,
+  type EventEnvelope,
   type IntrospectionCommand,
   type PersistedLayoutWorkspace,
   type PluginErrorRecord,
@@ -131,15 +132,51 @@ export function createHostKernel(opts: {
     bus.publish(topic, payload, sourcePluginId || 'renderer');
   });
 
-  // Forward all bus envelopes to active main window
+  const configuredMB = Number(process.env.AGY_DESK_RSS_LIMIT_MB);
+  const limitMB = Number.isFinite(configuredMB) && configuredMB > 0 ? configuredMB : 750;
+  let lastPressure = 0;
+  const watchdog = setInterval(() => {
+    const now = Date.now();
+    if (now - lastPressure < 60_000) return;
+    const rssMB = app.getAppMetrics().reduce((sum, metric) => sum + metric.memory.workingSetSize, 0) / 1024;
+    if (rssMB <= limitMB) return;
+    lastPressure = now;
+    void session.fromPartition('persist:agy-desk-browser').clearCache().catch(console.warn);
+    // The isolated renderer has no Electron APIs. Evict its HTTP cache here;
+    // the bus listener releases renderer-owned resources.
+    void opts.getMainWindow()?.webContents.session.clearCache().catch(console.warn);
+    bus.publish('kernel:memory-pressure', { reason: 'rss', rssMB, limitMB });
+  }, 30_000);
+  disposers.push(() => clearInterval(watchdog));
+
+  // Chat uses agent:event. Sidebar's AGY compatibility subscription uses
+  // the same onDone callback as agent:event. Keep standalone provider events
+  // and all host subscriptions; coalesce only identical synchronous pairs.
+  const pending = new Set<EventEnvelope>();
+  const forward = (env: EventEnvelope) => {
+    const win = opts.getMainWindow();
+    if (win && !win.isDestroyed()) win.webContents.send(KERNEL_IPC.BUS_EVENT, env);
+  };
   disposers.push(
     bus.subscribe(
       '*',
       (env) => {
-        const win = opts.getMainWindow();
-        if (win && !win.isDestroyed()) {
-          win.webContents.send(KERNEL_IPC.BUS_EVENT, env);
+        if (/^agent-(agy|codex|claude|pi):event$/.test(env.topic)) {
+          pending.add(env);
+          queueMicrotask(() => {
+            if (pending.delete(env)) forward(env);
+          });
+          return;
         }
+        if (env.topic === 'agent:event') {
+          for (const provider of pending) {
+            if (provider.source === env.source && provider.payload === env.payload) {
+              pending.delete(provider);
+              break;
+            }
+          }
+        }
+        forward(env);
       },
       'renderer-bridge'
     )

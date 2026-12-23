@@ -49,7 +49,7 @@ export const agentAgyClientPlugin: ClientPluginModule<AgyPluginConfig> = {
         runtimeAssets: true,
         sessionHistory: true,
         interactiveApproval: true,
-        userQuestions: false,
+        userQuestions: true,
         steering: true,
       },
       fallbackModels: FALLBACK_AGY_MODELS,

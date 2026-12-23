@@ -1,3 +1,21 @@
+// Antigravity ACP parity adapted from t3code (MIT; see acpProtocol.ts).
+import {
+  antigravityApprovalOptions, antigravityToolOutlivesPrompt, copyBoundedText,
+  createAntigravityPromptSteerBoundary, extractAntigravityElicitationForm,
+  extractAntigravityUserInputQuestion, isAntigravityForwardedChildToolUpdate,
+  isAntigravityUserInputRequest, makeAntigravityUpdateStepsPlans, makeAntigravityUserInputResponse,
+  normalizeAntigravityToolCall, stripAntigravityAuthStdout, ToolStream, type Answers,
+} from './acpProtocol';
+import {
+  acceptsUnadvertisedHttpMcp, antigravityAuthMethodId, antigravityModelOptions,
+  antigravitySessionMeta, antigravitySessionMode, antigravityThinkingConfig, buildAntigravityPrompt,
+  configChoices, readAntigravityProfileMcpNames, waitForAntigravityProfileMcpServers,
+  type ConfigOption, type ModeState,
+} from './acpConfig';
+import { antigravityEditPatch, readAntigravityPreEditFile } from './editLocation';
+import { antigravitySessionBelongsToOtherWorkspace, appSummaryOnly } from './sessionFiles';
+import { classifyAntigravityFailure, diskFullBeforeExit, watchAntigravityPromptOutcome, type TurnFailure } from './turnOutcome';
+import { antigravitySubagentLaunches, describeAntigravitySubagentLaunches, discoverArtifacts, readAntigravityChildrenAtWork } from './childWork';
 import {
   READONLY_ORCHESTRATOR_AGENT_PROFILE,
   isReadonlyOrchestratorModel,
@@ -17,6 +35,7 @@ import type {
   ChatMode,
   ChatStepItem,
   PermissionOption,
+  QuestionItem,
   SessionMetrics,
 } from '../../../src/shared/types';
 import {
@@ -43,6 +62,7 @@ import { ORCHESTRATOR_MCP_SERVER_NAME } from '../../../src/plugins/agent-orchest
 import {
   buildAgyAcpArgs,
   buildAgyDaemonKey,
+  parseAgyDaemonKey,
   listAgyAgentProfiles,
   normalizeAgentProfileId,
 } from './agentProfiles';
@@ -50,6 +70,7 @@ import { TextDeltaCoalescer } from '../agent-core/textDeltaCoalescer';
 import { ContextRecovery, isContextOverflow, isEffectiveCompaction } from '../agent-core/contextRecovery';
 import { IdleCompactionScheduler } from '../agent-core/idleCompaction';
 import { LimitAutoResumeEngine } from '../agent-core/limitAutoResume';
+import { networkWatch } from '../agent-core/networkWatch';
 import {
   agyHasOutstandingQuota,
   agyLimitRejection,
@@ -75,14 +96,15 @@ const CLI_ONLY_SLASH_RE = /^\/(usage|help|changelog)\b/i;
 const AUTH_REQUIRED_RE = /authentication required|not logged in|please sign in|unauthenticated/i;
 
 export const AGY_PROMPT_STEERING_MIN_VERSION = [1, 5, 4] as const;
-export const POST_SETTLE_HOLD_MS = 30 * 60_000;
-export const DEFAULT_AGY_IDLE_TTL_MS = 10 * 60_000;
+export const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
+export const POST_SETTLE_HOLD_MS = ANTIGRAVITY_IDLE_TIMEOUT_MS;
+export const DEFAULT_AGY_IDLE_TTL_MS = ANTIGRAVITY_IDLE_TIMEOUT_MS;
 export const ONE_SHOT_TIMEOUT_MS = 300_000;
 const TURN_TEXT_TAIL_MAX_CHARS = 4096;
 const EXIT_GRACE_MS = 250;
 const LINEAGE_SAMPLE_INTERVAL_MS = 10_000;
 
-export const DEFAULT_AUTO_COMPACT_THRESHOLD_K = 250;
+export const DEFAULT_AUTO_COMPACT_THRESHOLD_K = 400;
 export const MIN_AUTO_COMPACT_THRESHOLD_K = 150;
 export const MAX_AUTO_COMPACT_THRESHOLD_K = 500;
 export const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3;
@@ -459,6 +481,11 @@ export function decideAgyPermission(params: {
     return { action: 'ask_user', reason: 'admin_policy_always_allow_blocked' };
   }
 
+  if (params.mode === 'accept-edits' && params.toolCall.kind === 'edit') {
+    const once = selectAllowOnceOption(params.options);
+    if (once) return {action: 'auto_approve', optionId: once.optionId, reason: 'edit_allow_once'};
+  }
+
   if (params.mode === 'turbo') {
     const allowOnce = selectAllowOnceOption(params.options);
     if (allowOnce) {
@@ -675,16 +702,6 @@ function isAuthRequiredError(err: unknown): boolean {
   return AUTH_REQUIRED_RE.test(msg);
 }
 
-const IMAGE_MIME_BY_EXT: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-};
-
-const MAX_INLINE_IMAGE_BYTES = 15 * 1024 * 1024;
-
 function summarizeToolArgs(name: string, title?: string, input?: unknown): string {
   const o = input && typeof input === 'object' ? (input as Record<string, unknown>) : null;
   if (o && typeof o.toolSummary === 'string' && o.toolSummary.trim()) {
@@ -717,15 +734,15 @@ function summarizeToolArgs(name: string, title?: string, input?: unknown): strin
 }
 
 function formatToolOutput(rawOutput: unknown, content?: unknown): string {
-  if (typeof rawOutput === 'string') return rawOutput.slice(0, 1200);
+  if (typeof rawOutput === 'string') return copyBoundedText(rawOutput, 1200);
   if (rawOutput && typeof rawOutput === 'object') {
     const r = rawOutput as Record<string, unknown>;
-    if (typeof r.output === 'string') return r.output.slice(0, 1200);
-    if (typeof r.content === 'string') return r.content.slice(0, 1200);
-    if (typeof r.stdout === 'string') return r.stdout.slice(0, 1200);
-    if (typeof r.error === 'string') return r.error.slice(0, 1200);
+    if (typeof r.output === 'string') return copyBoundedText(r.output, 1200);
+    if (typeof r.content === 'string') return copyBoundedText(r.content, 1200);
+    if (typeof r.stdout === 'string') return copyBoundedText(r.stdout, 1200);
+    if (typeof r.error === 'string') return copyBoundedText(r.error, 1200);
     try {
-      return JSON.stringify(rawOutput, null, 2).slice(0, 1200);
+      return copyBoundedText(JSON.stringify(rawOutput, null, 2), 1200);
     } catch {
       return '';
     }
@@ -742,7 +759,7 @@ function formatToolOutput(rawOutput: unknown, content?: unknown): string {
         parts.push(rec.text);
       }
     }
-    return parts.join('\n').slice(0, 1200);
+    return copyBoundedText(parts.join('\n'), 1200);
   }
   return '';
 }
@@ -807,7 +824,9 @@ export function resolveModelWithEffort(
 
   if (effectiveEffort && effectiveEffort !== 'default') {
     const base = effectiveModel.replace(/-(low|medium|high|xhigh|max)$/i, '');
-    return `${base}-${effectiveEffort}`;
+    const candidate = base + '-' + effectiveEffort;
+    // Use known CLI tiers only; orchestrators and other literal IDs have no variants.
+    if (FALLBACK_AGY_MODELS.some(model => model.value === candidate)) return candidate;
   }
   return effectiveModel;
 }
@@ -815,11 +834,11 @@ export function resolveModelWithEffort(
 function mapChatModeToAcpMode(mode: ChatMode): string {
   switch (mode) {
     case 'turbo':
-      return 'auto';
+      return 'yolo';
     case 'auto':
       return 'auto';
     case 'accept-edits':
-      return 'accept-edits';
+      return 'auto_edit';
     case 'plan':
       return 'plan';
     case 'strict':
@@ -837,6 +856,9 @@ interface PendingRpc {
 }
 
 interface AcpDaemon {
+  authMethods?: {id: string}[];
+  profileMcp: Set<string>;
+  idleTimer?: NodeJS.Timeout;
   key: DaemonKey;
   proc: ChildProcess;
   assetRevision: number;
@@ -901,6 +923,17 @@ interface AgyMaintenance {
 }
 
 interface TabSessionBinding {
+  configOptions: ConfigOption[];
+  requestedEffort?: string;
+  modes?: ModeState;
+  boundary: ReturnType<typeof createAntigravityPromptSteerBoundary>;
+  plans: ReturnType<typeof makeAntigravityUpdateStepsPlans>;
+  stream: ToolStream;
+  patches: Map<string,string>;
+  childCalls: Set<string>;
+  artifacts: Map<string,number>;
+  checkOutcome?: () => TurnFailure | undefined;
+  stallTimer?: NodeJS.Timeout;
   readonlyCoordinator: boolean;
   maintenance?: AgyMaintenance;
   lastMetrics?: SessionMetrics;
@@ -982,6 +1015,7 @@ interface OneShotRun {
  *    and `agy -p` `#76` 300s `SIGKILL` + empty exit-0 guard.
  */
 export class AgyPluginBridge {
+  private readonly openingDaemons = new Map<string, DaemonKey>();
   private daemons = new Map<DaemonKey, AcpDaemon>();
   private tabBindings = new Map<string, TabSessionBinding>();
   private sessionToTab = new Map<string, string>();
@@ -991,6 +1025,11 @@ export class AgyPluginBridge {
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly isAppOnlySession: (sessionId: string) => boolean;
   private tabCloseGen = new Map<string, number>();
+  // ACP session/update has no prompt id. Do not attach a new turn to a cancelled writer.
+  private drainingPrompts = new Set<string>();
+  private pendingQuestions = new Map<string, {
+    tabSessionId: string; daemon: AcpDaemon; rpcId: string | number; respond: (answers: Answers | null) => unknown;
+  }>();
   private pendingPermissions = new Map<string, PendingPermission>();
   private oneShotRuns = new Map<string, OneShotRun>();
   private sessionWatchers = new Map<string, () => void>();
@@ -1021,6 +1060,7 @@ export class AgyPluginBridge {
     cancel: () => void;
   } | null = null;
   private disposed = false;
+  private readonly unwatchNetwork: () => void;
 
   constructor(opts: {
     getConfig: () => Readonly<AgyPluginConfig>;
@@ -1049,7 +1089,7 @@ export class AgyPluginBridge {
     this.onModelsUpdated = opts.onModelsUpdated;
     this.resolveBinary = opts.resolveBinary ?? resolveAgyBinary;
     this.inspectTranscript = opts.inspectTranscript ?? inspectTranscriptCompactionState;
-    this.isAppOnlySession = opts.isAppOnlySession ?? isAgyAppOnlySession;
+    this.isAppOnlySession = opts.isAppOnlySession ?? (id => isAgyAppOnlySession(id) || appSummaryOnly(id));
     this.analyzeSession = opts.analyzeSession ?? analyzeSingleSession;
     this.persistSideEffects = opts.persistSideEffects ?? true;
     this.appVersion = opts.appVersion || '0.1.3';
@@ -1080,6 +1120,25 @@ export class AgyPluginBridge {
     const persistedModels = loadCachedAdapterModels('agent-agy');
     if (persistedModels && persistedModels.length > 0) {
       this.cachedModels = { items: persistedModels, fetchedAt: 0 };
+    }
+    this.unwatchNetwork = networkWatch.subscribe(() => this.releaseIdleSessionsOnNetworkChange());
+  }
+
+  private releaseIdleSessionsOnNetworkChange(): void {
+    if (this.disposed) return;
+    for (const binding of [...this.tabBindings.values()]) {
+      if (
+        binding.inTurn ||
+        binding.inFlightPrompts > 0 ||
+        binding.postSettleHoldTimer !== null ||
+        binding.deferredDoneInfo !== null ||
+        this.openingTabs.has(binding.tabSessionId) ||
+        this.maintenancePending(binding) ||
+        this.hasPendingPermissionForTab(binding.tabSessionId)
+      ) {
+        continue;
+      }
+      void this.closeSession(binding.tabSessionId, { keepWatcher: true, preserveSession: true });
     }
   }
 
@@ -1117,6 +1176,9 @@ export class AgyPluginBridge {
   }
 
   private hasPendingPermissionForTab(tabSessionId: string): boolean {
+    for (const pending of this.pendingQuestions.values()) {
+      if (pending.tabSessionId === tabSessionId) return true;
+    }
     for (const pending of this.pendingPermissions.values()) {
       if (pending.tabSessionId === tabSessionId) return true;
     }
@@ -1190,7 +1252,7 @@ export class AgyPluginBridge {
     await this.awaitSettlement(closing, 2500);
   }
 
-  private async awaitSettlement(request: Promise<unknown>, ms = 1500): Promise<boolean> {
+  private async awaitSettlement(request: Promise<unknown>, ms = 15_000): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
@@ -1239,6 +1301,7 @@ export class AgyPluginBridge {
     if (daemon && !daemon.closed) {
       if (binding.inTurn) {
         binding.cancelledByUser = true;
+        this.clearPrompt(binding);
         binding.inTurn = false;
         binding.activeTurnId = null;
         binding.inFlightPrompts = 0;
@@ -1247,17 +1310,34 @@ export class AgyPluginBridge {
         if (binding.cancelCompact) binding.cancelCompact();
         else if (!binding.isCompacting) this.sendNotification(daemon, 'session/cancel', { sessionId: binding.sessionId });
       }
+      if (binding.activePromptPromise && !await this.awaitSettlement(binding.activePromptPromise)) {
+        this.reserveUntilSettled(binding);
+      }
       await this.sendBestEffortSessionClose(daemon, binding.sessionId);
     }
 
-    if (binding.daemonKey === 'sandbox' && !opts?.keepSandboxDaemon) {
-      const hasRemainingSandbox = Array.from(this.tabBindings.values()).some(
-        (b) => b.daemonKey === 'sandbox'
-      );
-      if (!hasRemainingSandbox) {
-        this.shutdownDaemon('sandbox');
-      }
+    if (daemon && this.daemons.get(binding.daemonKey) === daemon) {
+      this.reapUnusedDaemon(binding.daemonKey, !opts?.keepSandboxDaemon);
     }
+  }
+
+  private reapUnusedDaemon(key: DaemonKey, closeSandbox = false): void {
+    const daemon = this.daemons.get(key);
+    if (!daemon || key === buildAgyDaemonKey(false)) return;
+    clearTimeout(daemon.idleTimer);
+    const inUse = () => [...this.openingDaemons.values()].includes(key) ||
+      [...this.tabBindings.values()].some(binding => binding.daemonKey === key);
+    if (inUse()) return;
+    if (closeSandbox && parseAgyDaemonKey(key).sandbox) {
+      this.shutdownDaemon(key);
+      return;
+    }
+    daemon.idleTimer = setTimeout(() => {
+      if (this.daemons.get(key) === daemon && !inUse()) {
+        this.shutdownDaemon(key);
+      }
+    }, 5 * 60_000);
+    daemon.idleTimer.unref?.();
   }
 
   /** Returns the OS PID associated with the tab session's active CLI process (for watchdog CPU monitoring). */
@@ -1445,11 +1525,20 @@ export class AgyPluginBridge {
     }
     if (!binding.inTurn) return;
     binding.cancelledByUser = true;
+    binding.boundary.settle();
 
     const daemon = this.daemons.get(binding.daemonKey);
     if (binding.cancelCompact) binding.cancelCompact();
     else if (daemon && !daemon.closed && !binding.isCompacting) {
       this.sendNotification(daemon, 'session/cancel', { sessionId: binding.sessionId });
+      const pending = binding.activePromptPromise;
+      if (pending) {
+        void this.awaitSettlement(pending).then(settled => {
+          if (settled || !binding.inTurn || binding.activePromptPromise !== pending) return;
+          this.reserveUntilSettled(binding);
+          this.finalizeTurn(binding, {exitCode: 0});
+        });
+      }
     }
 
     // If the turn was only being held open for background tools after `end_turn`, finish immediately.
@@ -1519,7 +1608,7 @@ export class AgyPluginBridge {
             reject(new Error('로그인 대기 시간이 초과되었습니다 (3분). 다시 시도해 주세요.'));
           }, 180_000);
 
-          this.sendRequest(daemon, 'authenticate', { methodId: chosenMethod })
+          this.sendRequest(daemon, 'authenticate', { methodId: antigravityAuthMethodId(chosenMethod, daemon.authMethods) })
             .then(() => {
               if (timeoutHandle) {
                 clearTimeout(timeoutHandle);
@@ -1539,7 +1628,9 @@ export class AgyPluginBridge {
         if (cancelled) return { ok: false, error: '로그인이 취소되었습니다.' };
 
         // Reset any secondary sandbox daemon so it picks up the fresh CLI credentials
-        this.shutdownDaemon('sandbox');
+        for (const key of this.daemons.keys()) {
+          if (parseAgyDaemonKey(key).sandbox) this.shutdownDaemon(key);
+        }
         this.cachedModels = null;
         void this.listModels(true);
         void this.quota.fetchLiveQuota(true);
@@ -1569,6 +1660,29 @@ export class AgyPluginBridge {
     if (!this.activeAuthLogin) return false;
     this.activeAuthLogin.cancel();
     return true;
+  }
+
+  respondQuestion(tabSessionId: string, requestId: string, answers: Answers | null): boolean {
+    const pending = this.pendingQuestions.get(requestId);
+    if (!pending || pending.tabSessionId !== tabSessionId) return false;
+    this.pendingQuestions.delete(requestId);
+    if (!pending.daemon.closed) this.sendJsonRpcResponse(pending.daemon, pending.rpcId, pending.respond(answers));
+    this.emit({ type: 'question_cleared', tabSessionId, requestId });
+    return true;
+  }
+
+  cancelQuestion(requestId: string): boolean {
+    const pending = this.pendingQuestions.get(requestId);
+    return !!pending && this.respondQuestion(pending.tabSessionId, requestId, null);
+  }
+
+  private askQuestion(daemon: AcpDaemon, rpcId: string | number, binding: TabSessionBinding,
+    questions: QuestionItem[], respond: (answers: Answers | null) => unknown) {
+    const { tabSessionId } = binding;
+    const requestId = crypto.randomUUID();
+    this.pendingQuestions.set(requestId, { daemon, rpcId, tabSessionId, respond });
+    this.flushDeltasForTab(tabSessionId);
+    this.emit({ type: 'question_request', tabSessionId, request: { requestId, questions } });
   }
 
   respondPermission(tabSessionId: string, requestId: string, optionId: string | null): boolean {
@@ -1618,6 +1732,9 @@ export class AgyPluginBridge {
       return await this.sendPromptForTab(req, target);
     } finally {
       this.openingTabs.delete(tab);
+      const key = this.openingDaemons.get(tab);
+      this.openingDaemons.delete(tab);
+      if (key) this.reapUnusedDaemon(key);
     }
   }
 
@@ -1701,7 +1818,6 @@ export class AgyPluginBridge {
       : [];
     const addDirsKey = addDirs.join('|');
     const desiredModel = resolveModelWithEffort(req.model, req.effort, cfg);
-    const desiredAcpMode = mapChatModeToAcpMode(effectiveMode);
     if (resumeConvId) {
       if (!/^[a-zA-Z0-9_-]{1,240}$/.test(resumeConvId) ||
           (req.externalSessionId && req.agyConversationId && req.externalSessionId !== req.agyConversationId)) {
@@ -1722,6 +1838,9 @@ export class AgyPluginBridge {
           return this.refusePrompt(req.tabSessionId, '이 대화는 Antigravity 데스크톱 앱 전용 세션이라 CLI에서 바로 이어갈 수 없습니다. 데스크톱 앱에서 이어가거나 새 대화로 맥락을 옮겨 시작해 주세요.');
         }
       }
+      if (this.drainingPrompts.has(resumeConvId)) {
+        return this.refusePrompt(req.tabSessionId, '이전 요청의 취소를 기다리는 중입니다.');
+      }
       const closing = this.closingSessions.get(resumeConvId);
       if (closing && !await this.awaitSettlement(closing)) {
         return this.refusePrompt(req.tabSessionId, '이전 연결을 종료 중입니다. 잠시 후 같은 대화에 다시 보내 주세요.');
@@ -1734,6 +1853,7 @@ export class AgyPluginBridge {
       return this.sendOneShotCommand(resumeConvId ? { ...req, cwd, externalSessionId: resumeConvId } : req);
     }
 
+    this.openingDaemons.set(req.tabSessionId, daemonKey);
     let daemon: AcpDaemon;
     try {
       // If daemon was marked stale by Layer 2 asset toggle and idle, respawn fresh
@@ -1744,8 +1864,11 @@ export class AgyPluginBridge {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
 
-    const acpMcpServers = buildAcpMcpServers(req.mcpServers, daemon.supportsHttpMcp);
-    const sessionMeta = buildAcpSessionMeta(req.systemPromptAppend, daemon.supportsSystemPromptAppend);
+    const http = daemon.supportsHttpMcp ||
+      (acceptsUnadvertisedHttpMcp && compareSemver(daemon.agentVersion, [1, 5, 22]) >= 0);
+    const acpMcpServers = buildAcpMcpServers(req.mcpServers?.filter(s => !daemon.profileMcp.has(s.name)), http);
+    const sessionMeta = antigravitySessionMeta(daemon.supportsSystemPromptAppend ? req.systemPromptAppend : undefined,
+      [...daemon.profileMcp, ...acpMcpServers.map(s => String(s.name))], compareSemver(daemon.agentVersion, [1, 5, 26]) >= 0);
     const mcpConfigKey = hashKey(JSON.stringify(acpMcpServers));
     const systemPromptHash = hashKey(sessionMeta ? req.systemPromptAppend || '' : '');
 
@@ -1813,7 +1936,7 @@ export class AgyPluginBridge {
         await this.closeSession(req.tabSessionId, {
           preserveSession: true,
           keepWatcher: binding.sessionId === resumeConvId,
-          keepSandboxDaemon: daemonKey === 'sandbox',
+          keepSandboxDaemon: binding.daemonKey === daemonKey && parseAgyDaemonKey(daemonKey).sandbox,
         });
         if (ended() || daemon.closed) return closed;
         if (this.closingSessions.has(binding.sessionId)) {
@@ -1829,6 +1952,9 @@ export class AgyPluginBridge {
       let result: Record<string, unknown>;
       try {
         if (resumeConvId) {
+          if (antigravitySessionBelongsToOtherWorkspace({sessionId: resumeConvId, cwd})) {
+            return this.refusePrompt(req.tabSessionId, '다른 작업 폴더에 연결된 대화입니다. 원래 작업 폴더에서 다시 열어 주세요.');
+          }
           const resume = () => this.sendRequest(daemon, 'session/resume', { sessionId: resumeConvId, ...options });
           try {
             result = await resume() as Record<string, unknown>;
@@ -1872,6 +1998,14 @@ export class AgyPluginBridge {
       if (resumedModels?.length) this.recordDiscoveredModels(resumedModels);
 
       binding = {
+        configOptions: Array.isArray(result.configOptions) ? result.configOptions : [],
+        modes: result.modes as ModeState | undefined,
+        boundary: createAntigravityPromptSteerBoundary(),
+        plans: makeAntigravityUpdateStepsPlans(),
+        stream: new ToolStream(),
+        patches: new Map(),
+        childCalls: new Set(),
+        artifacts: new Map(),
         readonlyCoordinator,
         tabSessionId: req.tabSessionId,
         daemonKey,
@@ -1915,6 +2049,9 @@ export class AgyPluginBridge {
         lastTurnWasDelegated: false,
       };
 
+      for (const artifact of discoverArtifacts(sessionId)) {
+        try { binding.artifacts.set(artifact, fs.statSync(artifact).mtimeMs); } catch { /* rotated */ }
+      }
       this.maintenanceFor(binding);
       this.evictedBindings.delete(req.tabSessionId);
       this.tabBindings.set(req.tabSessionId, binding);
@@ -1965,33 +2102,37 @@ export class AgyPluginBridge {
     const turnId = binding.activeTurnId!;
 
     // Live model switch with ZERO worker restart
-    if (desiredModel && binding.model !== desiredModel) {
+    const effort = req.effort && req.effort !== 'default' ? req.effort : cfg.defaultEffort;
+    if (desiredModel && (binding.model !== desiredModel ||
+        (binding.requestedEffort !== effort && antigravityThinkingConfig(binding.configOptions)))) {
       try {
-        await this.sendRequest(daemon, 'session/set_model', {
-          sessionId: binding.sessionId,
-          modelId: desiredModel,
-        });
+        await this.setModel(daemon, binding, desiredModel, effort);
+        binding.requestedEffort = effort;
         binding.model = desiredModel;
       } catch {
-        if (isReadonlyOrchestratorModel(req.model)) {
-          const error = `Neon 모델을 설정하지 못했습니다: ${desiredModel}`;
-          if (binding.turnToken === myTurnToken && binding.inTurn) {
-            this.finalizeTurn(binding, { exitCode: 1, error });
-          }
-          return { ok: false, error };
+        const error = `${isReadonlyOrchestratorModel(req.model) ? 'Neon ' : ''}모델을 설정하지 못했습니다: ${desiredModel}`;
+        if (binding.turnToken === myTurnToken && binding.inTurn) {
+          this.finalizeTurn(binding, { exitCode: 1, error });
         }
-        // Non-fatal: continue with server default if model alias unsupported
+        return { ok: false, error };
       }
     }
 
     if (ended() || daemon.closed || this.tabBindings.get(req.tabSessionId) !== binding) return closed;
+    const modeOption = binding.configOptions.find(o => o?.category === 'mode' && o.type === 'select');
+    const modes = modeOption ? {availableModes: configChoices(modeOption).map(o => ({id:o.value}))} : binding.modes;
+    const desiredAcpMode = antigravitySessionMode(readonlyCoordinator ? 'default' : mapChatModeToAcpMode(effectiveMode), modes);
     // Live mode switch with ZERO worker restart
     if (binding.acpMode !== desiredAcpMode) {
       try {
-        await this.sendRequest(daemon, 'session/set_mode', {
-          sessionId: binding.sessionId,
-          modeId: desiredAcpMode,
-        });
+        if (modeOption) {
+          await this.writeConfig(daemon, binding, modeOption.id, desiredAcpMode);
+        } else {
+          await this.sendRequest(daemon, 'session/set_mode', {
+            sessionId: binding.sessionId,
+            modeId: desiredAcpMode,
+          });
+        }
         binding.acpMode = desiredAcpMode;
       } catch {
         // Non-fatal
@@ -2029,7 +2170,7 @@ export class AgyPluginBridge {
     }
 
     this.emit(turnContextEvent(req.tabSessionId, 'agent-agy', sessionMeta ? req.systemPromptAppend : undefined, acpMcpServers, req.turnDirective));
-    const contentBlocks = this.buildPromptBlocks(trimmed, req.images);
+    const contentBlocks = buildAntigravityPrompt(trimmed, req.images);
     const autoCfg = resolveAutoCompactConfig(cfg);
     const effectiveModel = activeBinding.model || desiredModel || cfg.defaultModel || '';
     const effectiveWindow =
@@ -2086,6 +2227,11 @@ export class AgyPluginBridge {
     binding.inTurn = true;
     binding.inFlightPrompts = 1;
     binding.cancelledByUser = false;
+    binding.boundary = createAntigravityPromptSteerBoundary();
+    binding.plans = makeAntigravityUpdateStepsPlans();
+    binding.stream = new ToolStream();
+    binding.childCalls.clear();
+    binding.patches.clear();
     binding.emittedToolIds.clear();
     binding.runningTools.clear();
     binding.deferredDoneInfo = null;
@@ -2909,20 +3055,25 @@ export class AgyPluginBridge {
     }
   }
 
-  private steerActiveTurn(
+  private async steerActiveTurn(
     daemon: AcpDaemon,
     activeBinding: TabSessionBinding,
     effectiveMode: ChatMode,
     trimmed: string,
     images?: string[]
-  ): AgentSendPromptResult {
+  ): Promise<AgentSendPromptResult> {
+    const boundary = activeBinding.boundary;
+    if (!await boundary.ready || activeBinding.boundary !== boundary || !activeBinding.inTurn ||
+        activeBinding.cancelledByUser || activeBinding.isCompacting || daemon.closed) {
+      return {ok:false, steerRefused:'not_steerable'};
+    }
     this.clearBindingIdleTimer(activeBinding);
     this.clearPostSettleHold(activeBinding);
     activeBinding.deferredDoneInfo = null;
     activeBinding.mode = effectiveMode;
 
     const myTurnToken = activeBinding.turnToken;
-    const contentBlocks = this.buildPromptBlocks(trimmed, images);
+    const contentBlocks = buildAntigravityPrompt(trimmed, images);
     activeBinding.inFlightPrompts += 1;
 
     const prevPromise = activeBinding.activePromptPromise;
@@ -2938,12 +3089,59 @@ export class AgyPluginBridge {
     };
   }
 
+  private finishNativeFailure(b: TabSessionBinding, failure?: TurnFailure) {
+    if (!failure || b.cancelledByUser) return false;
+    if (failure.broken) {
+      this.invalidateBinding(b);
+      this.evictedBindings.delete(b.tabSessionId);
+    }
+    this.finalizeTurn(b, {
+      error: failure.error, exitCode: 1, errorClass: failure.errorClass,
+      usageLimitResetAt: failure.resetAt, sessionInvalidated: failure.broken, broken: failure.broken,
+    });
+    if (failure.errorClass === 'auth_required') this.emit({
+      type: 'auth_required', tabSessionId: b.tabSessionId, url: failure.validationUrl,
+      message: 'Google 계정을 확인한 다음 다시 시도하세요.',
+    });
+    return true;
+  }
+
+  private reserveUntilSettled(b: TabSessionBinding) {
+    if (!b.activePromptPromise) return;
+    this.drainingPrompts.add(b.sessionId);
+    const release = () => this.drainingPrompts.delete(b.sessionId);
+    void b.activePromptPromise.then(release, release);
+  }
+
+  private clearPrompt(b: TabSessionBinding) {
+    clearTimeout(b.stallTimer);
+    b.boundary.settle();
+    b.checkOutcome = undefined;
+  }
+
+  private armStallTimer(b: TabSessionBinding) {
+    clearTimeout(b.stallTimer);
+    b.stallTimer = setTimeout(() => {
+      if (!b.inTurn || b.isCompacting || !b.inFlightPrompts) return;
+      if (this.hasPendingPermissionForTab(b.tabSessionId)) return this.armStallTimer(b);
+      const daemon = this.daemons.get(b.daemonKey);
+      if (daemon) this.sendNotification(daemon, 'session/cancel', {sessionId:b.sessionId});
+      this.reserveUntilSettled(b);
+      if (!this.finishNativeFailure(b, b.checkOutcome?.())) {
+        this.finalizeTurn(b, {exitCode: 1, errorClass:'watchdog_stalled', error:'Antigravity 응답 대기 시간 초과'});
+      }
+    }, ANTIGRAVITY_IDLE_TIMEOUT_MS);
+    b.stallTimer.unref?.();
+  }
+
   private dispatchSessionPrompt(
     daemon: AcpDaemon,
     activeBinding: TabSessionBinding,
     myTurnToken: number,
     contentBlocks: Array<Record<string, unknown>>
   ): Promise<void> {
+    activeBinding.checkOutcome = watchAntigravityPromptOutcome(activeBinding.sessionId);
+    this.armStallTimer(activeBinding);
     return this.sendRequest(daemon, 'session/prompt', {
       sessionId: activeBinding.sessionId,
       prompt: contentBlocks,
@@ -2961,6 +3159,12 @@ export class AgyPluginBridge {
         const rec = res && typeof res === 'object' ? (res as Record<string, unknown>) : {};
         const stopReason = typeof rec.stopReason === 'string' ? rec.stopReason : '';
         const isCancelled = activeBinding.cancelledByUser || stopReason === 'cancelled';
+        clearTimeout(activeBinding.stallTimer);
+        if (!isCancelled && (!stopReason || stopReason === 'end_turn' || stopReason === 'refusal')) {
+          const failure = activeBinding.checkOutcome?.() ??
+            (stopReason === 'refusal' ? classifyAntigravityFailure('QUOTA_EXHAUSTED') : undefined);
+          if (this.finishNativeFailure(activeBinding, failure)) return;
+        }
 
         // ACP `session/prompt` result `usage` is turn-cumulative across all planner calls in
         // the turn (not single-call context occupancy). Only use it as a last-resort fallback
@@ -3025,6 +3229,7 @@ export class AgyPluginBridge {
           return;
         }
 
+        if (this.finishNativeFailure(activeBinding, activeBinding.checkOutcome?.() ?? classifyAntigravityFailure(msg))) return;
         const classified = classifyRpcError(msg);
         const rpcError = err as { data?: unknown; code?: unknown } | null;
         const rpcData = rpcError?.data ?? { code: rpcError?.code };
@@ -3072,6 +3277,7 @@ export class AgyPluginBridge {
     binding.postSettleHoldTimer = setTimeout(() => {
       binding.postSettleHoldTimer = null;
       if (binding.turnToken !== expectedToken || !binding.inTurn) return;
+      if (this.finishNativeFailure(binding, binding.checkOutcome?.())) return;
       binding.deferredDoneInfo = null;
       binding.runningTools.clear();
       this.completeDeferredTurn(binding);
@@ -3130,6 +3336,7 @@ export class AgyPluginBridge {
     }
     if (this.tabBindings.get(binding.tabSessionId) === binding) {
       this.tabBindings.delete(binding.tabSessionId);
+      this.reapUnusedDaemon(binding.daemonKey);
     }
   }
 
@@ -3141,11 +3348,13 @@ export class AgyPluginBridge {
       errorClass?: AgentErrorClass;
       usageLimitResetAt?: string | null;
       sessionInvalidated?: boolean;
+      broken?: boolean;
       rpcData?: unknown;
     }
   ): void {
     this.clearPostSettleHold(binding);
     this.flushDeltasForTab(binding.tabSessionId);
+    this.clearPrompt(binding);
     binding.inTurn = false;
     binding.activePromptPromise = null;
     binding.activeTurnId = null;
@@ -3158,6 +3367,8 @@ export class AgyPluginBridge {
     binding.receivedUsageThisTurn = false;
     binding.turnHadToolCalls = false;
     binding.runningTools.clear();
+    binding.stream = new ToolStream();
+    binding.patches.clear();
     this.cancelPendingPermissionsForTab(binding.tabSessionId);
     if (outcome.exitCode !== 0 && !outcome.sessionInvalidated) this.scheduleRecovery(binding, outcome);
 
@@ -3175,7 +3386,14 @@ export class AgyPluginBridge {
       phase: 'idle',
     });
 
-    if (outcome.sessionInvalidated) {
+    if (!outcome.exitCode && !binding.cancelledByUser) {
+      this.publishArtifacts(binding);
+      const plan = /<proposed_plan>([\s\S]+?)<\/proposed_plan>/i.exec(binding.turnTextTail)?.[1].trim();
+      if (plan) this.emit({type:'plan_proposed', tabSessionId:binding.tabSessionId, plan});
+    }
+    if (outcome.broken) {
+      this.emit({type:'notice', tabSessionId:binding.tabSessionId, level:'warn', text:'저장된 대화를 복구할 수 없습니다. 새 대화를 시작해 주세요.'});
+    } else if (outcome.sessionInvalidated) {
       this.emit({ type: 'notice', tabSessionId: binding.tabSessionId, level: 'warn',
         text: '대화 연결이 끊어졌습니다. 새 대화로 바꾸지 않고 기존 ID로 재개하도록 유지했습니다.' });
     }
@@ -3183,6 +3401,7 @@ export class AgyPluginBridge {
       type: 'done',
       tabSessionId: binding.tabSessionId,
       exitCode: outcome.exitCode,
+      ...(outcome.broken ? {sessionInvalidated:true} : {}),
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
       ...(outcome.errorClass !== undefined ? { errorClass: outcome.errorClass } : {}),
       ...(outcome.usageLimitResetAt !== undefined
@@ -3202,6 +3421,7 @@ export class AgyPluginBridge {
 
   dispose(): void {
     this.disposed = true;
+    this.unwatchNetwork();
     this.cancelCliLogin();
     this.textCoalescer.dispose();
     this.thinkingCoalescer.dispose();
@@ -3209,6 +3429,7 @@ export class AgyPluginBridge {
       this.killOneShot(id);
     }
     for (const binding of this.tabBindings.values()) {
+      this.clearPrompt(binding);
       this.disposeMaintenance(binding);
       this.clearBindingIdleTimer(binding);
       this.clearPostSettleHold(binding);
@@ -3223,6 +3444,7 @@ export class AgyPluginBridge {
     this.sessionToTab.clear();
     this.evictedBindings.clear();
     this.tabCloseGen.clear();
+    this.pendingQuestions.clear();
     this.pendingPermissions.clear();
   }
 
@@ -3255,6 +3477,8 @@ export class AgyPluginBridge {
     const agyBin = this.resolveBinary();
     const allowedProfileIds = new Set(listAgyAgentProfiles().map((p) => p.id));
     const args = buildAgyAcpArgs(key, allowedProfileIds);
+    const logFile = path.join(os.tmpdir(), 'agy-' + crypto.randomUUID() + '.log');
+    args.push('--app-data-dir', 'antigravity-cli', '--log-file', logFile);
 
     const proc = spawn(agyBin, args, {
       cwd: os.homedir(),
@@ -3277,6 +3501,7 @@ export class AgyPluginBridge {
     const lineage = typeof proc.pid === 'number' ? new AgyProcessLineage(proc.pid) : null;
 
     const daemon: AcpDaemon = {
+      profileMcp: readAntigravityProfileMcpNames(),
       key,
       proc,
       assetRevision: this.assetRevision,
@@ -3313,11 +3538,11 @@ export class AgyPluginBridge {
       daemon.lineageTimer.unref?.();
     }
 
-    proc.stdout?.on('data', (buf: Buffer) => {
-      daemon.lineBuf += buf.toString('utf8');
+    proc.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      daemon.lineBuf += chunk;
       let nl = daemon.lineBuf.indexOf('\n');
       while (nl !== -1) {
-        const line = daemon.lineBuf.slice(0, nl).trim();
+        const line = stripAntigravityAuthStdout(daemon.lineBuf.slice(0, nl).trim());
         daemon.lineBuf = daemon.lineBuf.slice(nl + 1);
         if (line && line.startsWith('{')) {
           try {
@@ -3331,10 +3556,9 @@ export class AgyPluginBridge {
       }
     });
 
-    proc.stderr?.on('data', (buf: Buffer) => {
-      const chunk = buf.toString('utf8');
-      daemon.stderrBuf = (daemon.stderrBuf + chunk).slice(-8192);
-      const urlMatch = chunk.match(/https:\/\/accounts\.google\.com\/o\/oauth2\/auth[^\s]+/);
+    proc.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      daemon.stderrBuf = copyBoundedText((daemon.stderrBuf + chunk).slice(-8192), 8192);
+      const urlMatch = chunk.match(/https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth[^\s]+/);
       if (urlMatch) {
         for (const binding of this.tabBindings.values()) {
           if (binding.daemonKey === key && binding.inTurn) {
@@ -3350,10 +3574,11 @@ export class AgyPluginBridge {
     });
 
     const formatExitReason = (code: number | null, signal: NodeJS.Signals | null): string => {
+      if (diskFullBeforeExit(code, logFile)) return '디스크 공간이 부족해 Antigravity 대화를 저장하지 못했습니다.';
       const tail = daemon.stderrBuf
         .trim()
         .split('\n')
-        .filter((l) => l.trim() && !l.trim().startsWith('warning:'))
+        .filter(l => l.trim() && !l.trim().startsWith('warning:') && !/\/o\/oauth2\//.test(l))
         .slice(-3)
         .join('\n');
       if (tail) return tail;
@@ -3373,6 +3598,7 @@ export class AgyPluginBridge {
         daemon.exitGraceTimer = null;
       }
       const ownsBindings = this.daemons.get(key) === daemon;
+      clearTimeout(daemon.idleTimer);
       if (ownsBindings) this.daemons.delete(key);
 
       void this.cleanupLineage(daemon.lineage);
@@ -3401,6 +3627,7 @@ export class AgyPluginBridge {
     });
     proc.on('close', (code, signal) => {
       handleClose(formatExitReason(code, signal));
+      void fs.promises.unlink(logFile).catch(() => {});
     });
 
     // Workaround ①: lock `fs.writeTextFile: false` so AGY keeps native diff edits.
@@ -3409,16 +3636,20 @@ export class AgyPluginBridge {
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        elicitation: { form: {} },
       },
       clientInfo: { name: 'agy-desk', version: this.appVersion || '0.1.3' },
     })
-      .then((initRes) => {
+      .then(async (initRes) => {
+        const methods = (initRes as {authMethods?: {id: string}[]})?.authMethods;
+        if (Array.isArray(methods)) daemon.authMethods = methods;
         const caps = parseInitializeCapabilities(initRes);
         daemon.agentVersion = caps.agentVersion;
         daemon.supportsPromptSteering = caps.supportsPromptSteering;
         daemon.supportsSystemPromptAppend = caps.supportsSystemPromptAppend;
         daemon.supportsHttpMcp = caps.supportsHttpMcp;
         daemon.supportsSessionClose = caps.supportsSessionClose;
+        await waitForAntigravityProfileMcpServers(daemon.profileMcp, logFile);
         resolveInit();
       })
       .catch((err) => {
@@ -3435,6 +3666,7 @@ export class AgyPluginBridge {
     const daemon = this.daemons.get(key);
     if (!daemon) return;
     this.daemons.delete(key);
+    clearTimeout(daemon.idleTimer);
     daemon.closed = true;
     if (daemon.lineageTimer) {
       clearInterval(daemon.lineageTimer);
@@ -3460,6 +3692,7 @@ export class AgyPluginBridge {
     for (const [tabId, binding] of [...this.tabBindings.entries()]) {
       if (binding.daemonKey !== key) continue;
       const interrupted = binding.inTurn;
+      this.clearPrompt(binding);
       binding.inTurn = false;
       binding.activeTurnId = null;
       binding.inFlightPrompts = 0;
@@ -3564,6 +3797,21 @@ export class AgyPluginBridge {
 
     // 2. Server -> Client Request (e.g., `session/request_permission`)
     if (hasId && method) {
+      if (method === 'elicitation/create') {
+        const params = (msg.params || {}) as Record<string, unknown>;
+        const id = msg.id as number | string;
+        const candidates = [...this.tabBindings.values()].filter(b => b.daemonKey === daemon.key && b.inTurn &&
+          !b.cancelledByUser && !b.isCompacting && (!params.sessionId || b.sessionId === params.sessionId));
+        const form = extractAntigravityElicitationForm(params);
+        if (!form || candidates.length !== 1 || this.hasPendingPermissionForTab(candidates[0].tabSessionId)) {
+          this.sendJsonRpcResponse(daemon, id, { action: 'cancel' });
+        } else {
+          candidates[0].boundary.activity();
+          this.askQuestion(daemon, id, candidates[0], form.questions,
+            answers => answers ? form.respond(answers) : { action: 'cancel' });
+        }
+        return;
+      }
       if (method === 'session/request_permission') {
         this.handlePermissionRequest(
           daemon,
@@ -3605,22 +3853,18 @@ export class AgyPluginBridge {
       this.sendJsonRpcResponse(daemon, rpcId, { outcome: { outcome: 'cancelled' } });
       return;
     }
-    const rawOptions = Array.isArray(params.options) ? params.options : [];
-    const options: PermissionOption[] = rawOptions
-      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object'))
-      .map((o) => ({
-        optionId: String(o.optionId || ''),
-        name: String(o.name || o.optionId || '허용'),
-        kind: typeof o.kind === 'string' ? o.kind : undefined,
-      }))
-      .filter((o) => Boolean(o.optionId));
-
+    if (binding.cancelledByUser || !binding.inTurn) {
+      this.sendJsonRpcResponse(daemon, rpcId, { outcome: { outcome: 'cancelled' } });
+      return;
+    }
+    binding.boundary.activity();
+    const options = antigravityApprovalOptions(params.options);
     const tc =
       params.toolCall && typeof params.toolCall === 'object'
         ? (params.toolCall as Record<string, unknown>)
         : {};
     const toolCallId = String(tc.toolCallId || tc.id || params.toolCallId || '');
-    const toolName = String(tc.name || 'tool');
+    const toolName = String(tc.name || tc.title || 'tool');
     const title = String(tc.title || toolName);
     const rawInputObj = tc.rawInput ?? tc.args;
     const argsSummary = summarizeToolArgs(toolName, title, rawInputObj);
@@ -3642,6 +3886,31 @@ export class AgyPluginBridge {
       adminPolicy,
       argsSummary,
     });
+
+    const request = { toolCall: { toolCallId, title }, options };
+    if (isAntigravityUserInputRequest(request)) {
+      const question = extractAntigravityUserInputQuestion(request);
+      const cancel = { outcome: { outcome: 'cancelled' } };
+      if (!question || decision.action === 'cancel' || this.hasPendingPermissionForTab(binding.tabSessionId)) {
+        this.sendJsonRpcResponse(daemon, rpcId, cancel);
+      } else this.askQuestion(daemon, rpcId, binding, [question],
+        answers => answers && makeAntigravityUserInputResponse(request, answers) || cancel);
+      return;
+    }
+    const input = rawInputObj as Record<string, unknown> | undefined;
+    const command = input?.CommandLine ?? input?.command_line ?? input?.commandLine ?? input?.command;
+    const subject = params.subject as {command?: unknown} | undefined;
+    const allowed = this.getConfig().allowedCommands;
+    if (!binding.readonlyCoordinator && !alwaysAllowBlocked && (binding.mode === 'auto' || binding.mode === 'accept-edits') &&
+        (subject === undefined || subject?.command === command) &&
+        (tc.kind === 'execute' || toolName === 'run_command') && Array.isArray(allowed) &&
+        typeof command === 'string' && command.trim() && allowed.includes(command)) {
+      const once = selectAllowOnceOption(visibleOptions);
+      if (once) {
+        this.sendJsonRpcResponse(daemon, rpcId, { outcome: { outcome: 'selected', optionId: once.optionId } });
+        return;
+      }
+    }
 
     if (decision.action === 'auto_approve' && decision.optionId) {
       this.sendJsonRpcResponse(daemon, rpcId, {
@@ -3691,6 +3960,23 @@ export class AgyPluginBridge {
     });
   }
 
+  private publishArtifacts(b: TabSessionBinding) {
+    for (const file of discoverArtifacts(b.sessionId)) {
+      let mtime: number | undefined;
+      try { mtime = fs.statSync(file).mtimeMs; } catch { continue; }
+      if (!mtime || b.artifacts.get(file) === mtime) continue;
+      b.artifacts.set(file, mtime);
+      this.emit({type:'notice', tabSessionId:b.tabSessionId, level:'info', text:file});
+      if (path.basename(file) === 'implementation_plan.md') {
+        try {
+          if (fs.statSync(file).size > 256 * 1024) continue;
+          const plan = fs.readFileSync(file, 'utf8').trim();
+          if (plan) this.emit({type:'plan_proposed', tabSessionId:b.tabSessionId, plan});
+        } catch { /* Artifact rotated. */ }
+      }
+    }
+  }
+
   private handleSessionUpdate(sessionId: string, update: Record<string, unknown>): void {
     const updateType = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
 
@@ -3717,6 +4003,24 @@ export class AgyPluginBridge {
     const binding = this.tabBindings.get(tabSessionId);
     if (!binding) return;
 
+    if (isAntigravityForwardedChildToolUpdate({sessionId, update})) return;
+    if (updateType === 'config_option_update' && Array.isArray(update.configOptions)) {
+      binding.configOptions = update.configOptions;
+      // An unsolicited change must not hide a different saved choice on the next turn.
+      if (!binding.inTurn) {
+        binding.model = '';
+        binding.acpMode = '';
+      }
+      const models = this.extractAvailableModels(update);
+      if (models) this.recordDiscoveredModels(models);
+      return;
+    }
+    if (binding.inTurn && !binding.isCompacting && !binding.cancelledByUser && binding.checkOutcome) {
+      this.armStallTimer(binding);
+      if (/^(agent_message_chunk|agent_thought_chunk|tool_call|tool_call_update|plan|usage_update)$/.test(updateType)) {
+        binding.boundary.activity();
+      }
+    }
     if (updateType === 'session_info_update') {
       const title = typeof update.title === 'string' ? update.title.trim() : '';
       if (title) {
@@ -3760,8 +4064,28 @@ export class AgyPluginBridge {
     }
     if (binding.cancelledByUser || !binding.inTurn) return;
 
+    if (binding.suppressOutputForCompact) return;
+    const mapped = binding.plans({sessionId, update});
+    if (!mapped) return;
+    if (mapped.update.sessionUpdate === 'plan') {
+      const entries = mapped.update.entries;
+      const steps = Array.isArray(entries) && parseStepsPayload({ steps: entries.map(e => ({
+        title:e?.content, status:e?.status === 'completed' ? 'done' : e?.status,
+      })) });
+      this.flushDeltasForTab(tabSessionId);
+      if (steps) this.emit({type:'steps_update', tabSessionId, steps});
+      const plan = typeof update.markdown === 'string' ? update.markdown :
+        steps && steps.every(s => s.status === 'pending') ? steps.map(s => '- ' + s.title).join('\n') : '';
+      if (plan) this.emit({type:'plan_proposed', tabSessionId, plan});
+      return;
+    }
+    if (updateType === 'tool_call_content_chunk' || updateType === 'terminal_output_chunk') {
+      const chunk = binding.stream.append(update);
+      if (chunk) this.emit({type:'tool_delta', tabSessionId, ...chunk});
+      return;
+    }
+
     if (updateType === 'agent_thought_chunk') {
-      if (binding.suppressOutputForCompact) return;
       const content =
         update.content && typeof update.content === 'object'
           ? (update.content as Record<string, unknown>)
@@ -3780,10 +4104,9 @@ export class AgyPluginBridge {
           : null;
       const text = typeof content?.text === 'string' ? content.text : '';
       if (text) {
-        if (binding.suppressOutputForCompact) return;
         const combined = binding.turnTextTail + text;
         if (combined.length > TURN_TEXT_TAIL_MAX_CHARS) {
-          binding.turnTextTail = combined.slice(-TURN_TEXT_TAIL_MAX_CHARS);
+          binding.turnTextTail = copyBoundedText(combined.slice(-TURN_TEXT_TAIL_MAX_CHARS).replace(/^[\uDC00-\uDFFF]/, ''));
           binding.turnTextTruncated = true;
         } else {
           binding.turnTextTail = combined;
@@ -3791,7 +4114,6 @@ export class AgyPluginBridge {
         this.textCoalescer.append(tabSessionId, 'text', text);
         return;
       }
-      if (binding.suppressOutputForCompact) return;
       if (content?.type === 'image') {
         const uri = typeof content.uri === 'string' ? content.uri.trim() : '';
         const data = typeof content.data === 'string' ? content.data.trim() : '';
@@ -3810,10 +4132,11 @@ export class AgyPluginBridge {
     }
 
     if (updateType === 'tool_call' || updateType === 'tool_call_update') {
-      if (binding.suppressOutputForCompact) return;
       binding.turnHadToolCalls = true;
       const toolId = String(update.toolCallId || `tool-${Date.now()}`);
-      const toolName = String(update.name || 'tool');
+      binding.stream.bind(toolId, update.content);
+      update = normalizeAntigravityToolCall(update);
+      const toolName = String(update.name || binding.runningTools.get(toolId)?.name || 'tool');
       const title = typeof update.title === 'string' ? update.title : undefined;
       const kind = typeof update.kind === 'string' ? update.kind : undefined;
       const status = typeof update.status === 'string' ? update.status : '';
@@ -3831,17 +4154,27 @@ export class AgyPluginBridge {
         return;
       }
 
-      if (toolName === 'update_steps') {
-        const steps = parseStepsPayload(rawArgs);
-        if (steps) {
-          this.flushDeltasForTab(tabSessionId);
-          this.emit({ type: 'steps_update', tabSessionId, steps });
+      if (status === 'pending' && (kind === 'edit' || toolName.endsWith('replace_file_content'))) {
+        const args = rawArgs as Record<string, unknown> | undefined;
+        const file = args?.TargetFile ?? args?.target_file ?? args?.file_path ?? args?.AbsolutePath ?? args?.Path ??
+          (Array.isArray(update.content) && update.content.find(c => c?.type === 'diff')?.path);
+        if (typeof file === 'string' && file && !binding.patches.has(toolId)) {
+          const patch = antigravityEditPatch({path:path.resolve(binding.cwd,file), rawInput:rawArgs,
+            locations:update.locations, readPreEditFile:readAntigravityPreEditFile});
+          if (typeof patch === 'string') binding.patches.set(toolId, patch);
         }
-        return;
+      }
+      if (!binding.childCalls.has(toolId)) {
+        const launches = antigravitySubagentLaunches(rawArgs);
+        if (launches) {
+          binding.childCalls.add(toolId);
+          const {title} = describeAntigravitySubagentLaunches(launches);
+          this.emit({type:'focus_update', tabSessionId, focus:copyBoundedText(title,512)});
+        }
       }
 
       const isTerminalToolUpdate =
-        status === 'completed' || status === 'failed' || update.rawOutput !== undefined;
+        status === 'completed' || status === 'failed' || (!status && update.rawOutput != null);
 
       if (!binding.emittedToolIds.has(toolId)) {
         this.flushDeltasForTab(tabSessionId);
@@ -3849,7 +4182,7 @@ export class AgyPluginBridge {
         if (!isTerminalToolUpdate) {
           binding.runningTools.set(toolId, {
             name: toolName,
-            outlivesTurn: keepsTurnOpen(toolName, rawArgs),
+            outlivesTurn: antigravityToolOutlivesPrompt(update),
           });
         }
         this.emit({
@@ -3869,14 +4202,25 @@ export class AgyPluginBridge {
         const existingTool = binding.runningTools.get(toolId)!;
         binding.runningTools.set(toolId, {
           name: toolName !== 'tool' ? toolName : existingTool.name,
-          outlivesTurn: keepsTurnOpen(toolName !== 'tool' ? toolName : existingTool.name, rawArgs),
+          outlivesTurn: update.kind ? antigravityToolOutlivesPrompt(update) : existingTool.outlivesTurn,
         });
       }
 
       if (isTerminalToolUpdate) {
         binding.runningTools.delete(toolId);
         this.flushDeltasForTab(tabSessionId);
-        const outStr = formatToolOutput(update.rawOutput, update.content);
+        const stream = binding.stream.finish(toolId);
+        const patch = binding.patches.get(toolId);
+        binding.patches.delete(toolId);
+        const output = typeof update.aggregatedOutput === 'string' && update.aggregatedOutput ? update.aggregatedOutput :
+          stream || formatToolOutput(update.rawOutput, update.content);
+        const outStr = patch && status !== 'failed' ? [output, patch].filter(Boolean).join('\n') : output;
+        if (binding.childCalls.delete(toolId)) {
+          for (const child of readAntigravityChildrenAtWork(sessionId, toolId)) {
+            this.emit({type:'notice', tabSessionId, level:'info',
+              text:[child.role, child.sessionId, child.status === 3 ? '단계 완료' : ''].filter(Boolean).join(' · ')});
+          }
+        }
         this.emit({
           type: 'tool_result',
           tabSessionId,
@@ -3903,7 +4247,42 @@ export class AgyPluginBridge {
     }
   }
 
+  private async writeConfig(daemon: AcpDaemon, b: TabSessionBinding, configId: string, value: string) {
+    const prior = b.configOptions;
+    const response = await this.sendRequest(daemon, 'session/set_config_option', {
+      sessionId: b.sessionId, configId, value,
+    }) as {configOptions?: ConfigOption[]};
+    // A newer config_option_update wins over the response to our own write.
+    if (prior === b.configOptions && Array.isArray(response?.configOptions)) b.configOptions = response.configOptions;
+  }
+
+  private async setModel(daemon: AcpDaemon, b: TabSessionBinding, desired: string, effort: string) {
+    const sessionId = b.sessionId;
+    const choices = antigravityModelOptions(b.configOptions);
+    const family = choices.find(o => desired.startsWith(o.value + '-') && /^(low|medium|high|xhigh|max)$/.test(desired.slice(o.value.length + 1)));
+    const model = choices.some(o => o.value === desired) ? desired : family?.value ?? desired;
+    if (choices.length) {
+      try { await this.writeConfig(daemon, b, 'model', model); }
+      catch (err) {
+        if ((err as {code?:number})?.code !== -32601 && !/unsupported|method not found|-32601/i.test(String(err))) throw err;
+        await this.sendRequest(daemon, 'session/set_model', {sessionId, modelId: desired});
+        return;
+      }
+    } else {
+      await this.sendRequest(daemon, 'session/set_model', {sessionId, modelId: desired});
+    }
+    const thought = antigravityThinkingConfig(b.configOptions);
+    const level = desired !== model ? desired.slice(model.length + 1) :
+      /-(low|medium|high|xhigh|max)$/.exec(desired)?.[1] ?? effort;
+    const choice = configChoices(thought).find(o => o.value.toLowerCase() === level?.toLowerCase());
+    if (thought && choice && thought.currentValue !== choice.value) await this.writeConfig(daemon, b, thought.id, choice.value);
+  }
+
   private extractAvailableModels(res: Record<string, unknown>): AgyModelOption[] | null {
+    if (Array.isArray(res.configOptions)) {
+      const models = antigravityModelOptions(res.configOptions).map(o => ({value:o.value, label:o.name || o.value}));
+      if (models.length) return models;
+    }
     const modelsObj =
       res?.models && typeof res.models === 'object'
         ? (res.models as Record<string, unknown>)
@@ -3925,45 +4304,10 @@ export class AgyPluginBridge {
     return out.length > 0 ? out : null;
   }
 
-  private buildPromptBlocks(
-    prompt: string,
-    attachments?: string[]
-  ): Array<Record<string, unknown>> {
-    const blocks: Array<Record<string, unknown>> = [];
-    const nonImageRefs: string[] = [];
-
-    for (const filePath of attachments || []) {
-      if (!filePath) continue;
-      const ext = path.extname(filePath).toLowerCase();
-      const mimeType = IMAGE_MIME_BY_EXT[ext];
-      if (mimeType) {
-        try {
-          const stat = fs.statSync(filePath);
-          if (stat.isFile() && stat.size > 0 && stat.size <= MAX_INLINE_IMAGE_BYTES) {
-            const b64 = fs.readFileSync(filePath).toString('base64');
-            blocks.push({ type: 'image', mimeType, data: b64 });
-            continue;
-          }
-        } catch {
-          // fall back to path reference
-        }
-      }
-      nonImageRefs.push(`[첨부 파일: ${filePath}]`);
-    }
-
-    const finalText =
-      nonImageRefs.length > 0
-        ? prompt
-          ? `${nonImageRefs.join('\n')}\n\n${prompt}`
-          : nonImageRefs.join('\n')
-        : prompt;
-    if (finalText || blocks.length === 0) {
-      blocks.push({ type: 'text', text: finalText || '첨부된 이미지를 확인해 주세요.' });
-    }
-    return blocks;
-  }
-
   private cancelPendingPermissionsForTab(tabSessionId: string): void {
+    for (const [id, pending] of this.pendingQuestions) {
+      if (pending.tabSessionId === tabSessionId) this.cancelQuestion(id);
+    }
     let clearedAny = false;
     for (const [reqId, pending] of [...this.pendingPermissions.entries()]) {
       if (pending.tabSessionId !== tabSessionId) continue;

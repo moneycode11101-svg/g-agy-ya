@@ -24,17 +24,29 @@ export const macosSystemShellHost: HostPluginModule = {
       applyConfig(next);
     });
 
+    let hiddenTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelHiddenTimer = () => clearTimeout(hiddenTimer);
+    ctx.host.onWindowFocus(cancelHiddenTimer);
+
     // Intercept window close on macOS when keepInMenuBar is active (critic #13-4)
     ctx.host.onWindowBeforeClose((ev) => {
       const keepInMenuBar = ctx.config.getKey('keepInMenuBar') !== false;
       if (process.platform === 'darwin' && keepInMenuBar) {
         ev.preventDefault();
         ev.hideWindow();
+        cancelHiddenTimer();
+        hiddenTimer = setTimeout(async () => {
+          const { BrowserWindow, session } = await import('electron');
+          if (BrowserWindow.getAllWindows().some(win => win.isVisible())) return;
+          ctx.bus.publish('kernel:memory-pressure', { reason: 'window-hidden' });
+          await session.fromPartition('persist:agy-desk-browser').clearCache().catch(console.warn);
+        }, 120_000);
       }
     });
 
     // Cleanly disable tray and release power-save lock if plugin is deactivated
     ctx.scope.onDispose(() => {
+      cancelHiddenTimer();
       ctx.host.setTrayEnabled(false);
       if (powerSaveDisposer) {
         void powerSaveDisposer();

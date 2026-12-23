@@ -22,8 +22,8 @@ export const FALLBACK_CODEX_MODELS: CodexModelOption[] = [
     value: 'gpt-6.3-astra',
     label: 'GPT-6.3 Astra',
     isDefault: true,
-    supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-    defaultEffort: 'low',
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+    defaultEffort: 'medium',
   },
   {
     value: 'gpt-6.2-sol',

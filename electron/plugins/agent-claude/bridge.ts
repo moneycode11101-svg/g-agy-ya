@@ -1,3 +1,4 @@
+import { networkWatch } from '../agent-core/networkWatch';
 import { turnContextEvent } from '../agent-core/turnContext';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -78,7 +79,7 @@ export function buildClaudeMcpServersConfig(
 }
 
 const ADAPTER_ID = 'agent-claude';
-export const DEFAULT_CLAUDE_IDLE_TTL_MS = 10 * 60_000;
+export const DEFAULT_CLAUDE_IDLE_TTL_MS = 3 * 60_000;
 const MAX_EVICTED_SESSION_CACHE = 64;
 const CLAUDE_MISSING_SESSION = /No conversation found with session ID|resume_target_not_found|worktree_resume_refused|session_held_by_background/i;
 const CLAUDE_KEEP_SESSION = 'Claude가 이전 대화를 열지 못했습니다. 기존 세션 ID를 유지했습니다. 같은 계정과 작업 폴더에서 다시 시도해 주세요.';
@@ -256,6 +257,7 @@ interface EvictedClaudeSessionState {
 }
 
 interface ClaudeWorkerSession {
+  process?: ChildProcess;
   readonly gen: number;
   readonly tabSessionId: string;
   readonly cwd: string;
@@ -333,6 +335,7 @@ interface ClaudeWorkerSession {
   toolDeltaMap: Map<string, { count: number; deltaTokens: number }>;
   recentTurns: TurnHistoryItem[];
   turnStartedAt: number;
+  backgroundTasks: Set<string>;
   activeBashTails: Map<string, { timer: ReturnType<typeof setInterval>; offset: number; toolId: string }>;
   idleTimer: ReturnType<typeof setTimeout> | null;
   closed: boolean;
@@ -373,7 +376,7 @@ export class ClaudePluginBridge {
     onModelsUpdated?: (models: AgentModelOption[]) => void;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     sdkLoader?: () => Promise<any>;
-    /** Idle worker reclamation timeout in ms (default 10m; 0 disables idle reaping). */
+    /** Idle worker reclamation timeout in ms (default 3m; 0 disables idle reaping). */
     idleTtlMs?: number;
     recoveryDelayMs?: number;
   }) {
@@ -770,6 +773,11 @@ export class ClaudePluginBridge {
     return true;
   }
 
+  getProcessPid(tabSessionId: string): number | null {
+    const child = this.workers.get(tabSessionId)?.process;
+    return child && !child.killed && child.exitCode === null && child.signalCode === null ? child.pid ?? null : null;
+  }
+
   getActiveTurnId(tabSessionId: string): string | null {
     const w = this.workers.get(tabSessionId);
     if (!w || w.closed || !w.inTurn) return null;
@@ -836,26 +844,33 @@ export class ClaudePluginBridge {
     }
   }
 
+  private hasPendingBackgroundWork(w: ClaudeWorkerSession) {
+    return w.closed || w.inTurn || w.backgroundTasks.size > 0 || w.unstartedMessageUuids.size > 0 ||
+      this.dispatching.has(w.tabSessionId) || this.hasPendingInteraction(w.tabSessionId) || w.isCompacting ||
+      !!w.compactAttempt || w.limitResume.scheduledAt !== null ||
+      w.recovery.state === 'waiting' || w.recovery.state === 'compacting';
+  }
+
+  private readonly stopNetworkWatch = networkWatch.subscribe(() => {
+    for (const w of this.workers.values()) {
+      if (!this.hasPendingBackgroundWork(w)) this.closeWorker(w.tabSessionId, { preserveSession: true });
+    }
+  });
+
   private scheduleWorkerIdleReap(worker: ClaudeWorkerSession): void {
     this.clearWorkerIdleTimer(worker);
     if (this.idleTtlMs <= 0 || worker.closed || worker.inTurn) return;
-    // The SDK's native idle compaction runs near the end of its one-hour
-    // cache window. Do not reap an eligible long session after only ten minutes.
-    const keepForNativeIdle = this.idleTtlMs === DEFAULT_CLAUDE_IDLE_TTL_MS &&
-      this.getConfig().idleCompaction !== false && worker.lastMeasuredContext >= 100_000;
-    const ttl = keepForNativeIdle ? 60 * 60_000 : this.idleTtlMs;
     worker.idleTimer = setTimeout(() => {
       worker.idleTimer = null;
       if (worker.closed || worker.inTurn || this.workers.get(worker.tabSessionId) !== worker) {
         return;
       }
-      if (this.dispatching.has(worker.tabSessionId) || this.hasPendingInteraction(worker.tabSessionId) || worker.isCompacting ||
-          worker.limitResume.scheduledAt !== null || worker.recovery.state === 'waiting') {
+      if (this.hasPendingBackgroundWork(worker)) {
         this.scheduleWorkerIdleReap(worker);
         return;
       }
       this.closeWorker(worker.tabSessionId, { preserveSession: true });
-    }, ttl);
+    }, this.idleTtlMs);
     worker.idleTimer.unref?.();
   }
 
@@ -932,6 +947,7 @@ export class ClaudePluginBridge {
   }
 
   async sendPrompt(req: AgentSendPromptRequest): Promise<AgentSendPromptResult> {
+    networkWatch.check();
     const tab = req.tabSessionId;
     if (this.dispatching.has(tab)) {
       if (req.deliveryMode === 'steer' && this.workers.get(tab)?.inTurn) return { ok: false, steerRefused: 'not_steerable' };
@@ -1067,7 +1083,7 @@ export class ClaudePluginBridge {
           return { ok: false, steerRefused: 'turn_conflict' };
         }
         const steerUuid = crypto.randomUUID();
-        const finalText = this.formatPrompt(req);
+        const content = this.formatPrompt(req);
         worker.unstartedMessageUuids.add(steerUuid);
         try {
           worker.inputQueue.push({
@@ -1078,7 +1094,7 @@ export class ClaudePluginBridge {
             priority: 'next',
             message: {
               role: 'user',
-              content: [{ type: 'text', text: finalText }],
+              content,
             },
           });
         } catch (err) {
@@ -1210,11 +1226,13 @@ export class ClaudePluginBridge {
   // Internal turns use the same persistent SDK session, model and permissions,
   // but never pass through the human-input reset of either retry budget.
   private enqueueTurn(
-    worker: ClaudeWorkerSession, finalText: string, turnUuid = crypto.randomUUID(), automatic = true
+    worker: ClaudeWorkerSession, prompt: string | Array<Record<string, unknown>>, turnUuid = crypto.randomUUID(), automatic = true
   ): AgentSendPromptResult {
     // Prepare turn state (always fresh UUID per turn to avoid CLI dedup-skipping)
     this.clearWorkerIdleTimer(worker);
     worker.cancelled = false;
+    const contentBlocks = typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt;
+    const finalText = String(contentBlocks.at(-1)?.text ?? '');
     worker.manualCompact = /^\/compact(?:\s|$)/.test(finalText.trim());
     worker.requestedReset = !automatic && /^\/(?:clear|reset|new)(?:\s|$)/.test(finalText.trim());
     worker.automatic = automatic;
@@ -1253,7 +1271,6 @@ export class ClaudePluginBridge {
     });
 
     // Construct SDKUserMessage content blocks (skill slash commands at start of final text block)
-    const contentBlocks: Array<Record<string, unknown>> = [{ type: 'text', text: finalText }];
     worker.inputQueue.push({
       type: 'user',
       uuid: turnUuid,
@@ -1269,12 +1286,29 @@ export class ClaudePluginBridge {
     return { ok: true, turnId: turnUuid };
   }
 
-  private formatPrompt(req: AgentSendPromptRequest): string {
-    if (req.images && req.images.length > 0) {
-      const refs = req.images.map((img) => `[첨부 파일: ${img}]`).join('\n');
-      return `${refs}\n\n${req.prompt}`;
+  private formatPrompt(req: AgentSendPromptRequest): Array<Record<string, unknown>> {
+    const blocks: Array<Record<string, unknown>> = [];
+    const refs: string[] = [];
+    for (const file of req.images ?? []) {
+      const ext = path.extname(file).slice(1).toLowerCase();
+      if (path.isAbsolute(file) && ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) {
+        try {
+          const stat = fs.statSync(file);
+          if (stat.isFile() && stat.size > 0 && stat.size <= 15 * 1024 * 1024) {
+            blocks.push({ type: 'image', source: {
+              type: 'base64', media_type: 'image/' + (ext === 'jpg' ? 'jpeg' : ext),
+              data: fs.readFileSync(file, 'base64'),
+            } });
+            continue;
+          }
+        } catch {
+          // Preserve the path when the file is unavailable.
+        }
+      }
+      refs.push('[첨부 파일: ' + file + ']');
     }
-    return req.prompt;
+    blocks.push({ type: 'text', text: refs.length ? refs.join('\n') + '\n\n' + req.prompt : req.prompt });
+    return blocks;
   }
 
   private async openWorker(opts: {
@@ -1391,6 +1425,7 @@ export class ClaudePluginBridge {
         : new Map(),
       recentTurns: carry ? [...carry.recentTurns] : [],
       turnStartedAt: 0,
+      backgroundTasks: new Set(),
       activeBashTails: new Map(),
       idleTimer: null,
       closed: false,
@@ -1419,6 +1454,11 @@ export class ClaudePluginBridge {
         cwd: opts.cwd,
         additionalDirectories: validAddDirs,
         pathToClaudeCodeExecutable: claudeBinary,
+        spawnClaudeCodeProcess: ({ command, args, cwd, env, signal }: import('@anthropic-ai/claude-agent-sdk').SpawnOptions) => {
+          const child = spawn(command, args, { cwd, env, signal, stdio: 'pipe' });
+          worker.process = child;
+          return child;
+        },
         env: buildClaudeSpawnEnv({ configDir: cfg.configDir, isResume }),
         includePartialMessages: true,
         thinking: { type: 'adaptive', display: 'summarized' },
@@ -2001,7 +2041,9 @@ export class ClaudePluginBridge {
       return;
     }
 
-    if (subtype === 'task_started') {
+    if (subtype === 'task_started' || subtype === 'task_progress') {
+      if (msg.task_id) worker.backgroundTasks.add(String(msg.task_id));
+      if (subtype === 'task_progress') return;
       const taskType = String(msg.task_type || '');
       const taskId = String(msg.task_id || '');
       const toolUseId = typeof msg.tool_use_id === 'string' ? msg.tool_use_id : '';
@@ -2021,6 +2063,7 @@ export class ClaudePluginBridge {
 
     if (subtype === 'task_notification') {
       const taskId = String(msg.task_id || '');
+      worker.backgroundTasks.delete(taskId);
       const tail = worker.activeBashTails.get(taskId);
       if (tail) {
         clearInterval(tail.timer);
@@ -2743,6 +2786,7 @@ export class ClaudePluginBridge {
   }
 
   dispose(): void {
+    this.stopNetworkWatch();
     this.cancelCliLogin();
     for (const sid of [...this.workers.keys()]) {
       this.closeWorker(sid);

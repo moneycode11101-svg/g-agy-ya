@@ -221,6 +221,7 @@ export class KernelWebviewSecurity {
       webPreferences.nodeIntegrationInSubFrames = false;
       webPreferences.nodeIntegrationInWorker = false;
       webPreferences.contextIsolation = true;
+      webPreferences.backgroundThrottling = true;
       webPreferences.sandbox = true;
       webPreferences.webSecurity = true;
       webPreferences.allowRunningInsecureContent = false;

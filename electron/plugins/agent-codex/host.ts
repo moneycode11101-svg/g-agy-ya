@@ -10,6 +10,7 @@ import {
 import {
   CODEX_BUS,
   CODEX_RPC,
+  parseCodexSession,
   type CodexPluginConfig,
 } from '../../../src/plugins/agent-codex/types';
 import {
@@ -162,12 +163,36 @@ export const agentCodexHostPlugin: HostPluginModule<CodexPluginConfig> = {
     ctx.rpc.handle<{ conversationId: string }>(CODEX_RPC.SESSIONS_LOAD, (payload) =>
       adapterService.loadSession(payload.conversationId)
     );
-    ctx.rpc.handle<{ tabSessionId: string; conversationId: string }>(CODEX_RPC.SESSIONS_WATCH, () => null);
-    ctx.rpc.handle<{ tabSessionId: string }, void>(CODEX_RPC.SESSIONS_UNWATCH, () => {});
+    const setTabViewed = (tab: string, viewed: boolean) => bridge.forTab(tab)?.setTabViewed(tab, viewed);
+    ctx.rpc.handle<{ tabSessionId: string; viewed: boolean }>('agent-codex:setTabViewed', p =>
+      setTabViewed(p.tabSessionId, p.viewed));
+    ctx.rpc.handle<{ tabSessionId: string; conversationId: string }>(CODEX_RPC.SESSIONS_WATCH, p => {
+      setTabViewed(p.tabSessionId, true);
+      return null;
+    });
+    ctx.rpc.handle<{ tabSessionId: string }, void>(CODEX_RPC.SESSIONS_UNWATCH, p => setTabViewed(p.tabSessionId, false));
+
+    type ThreadRequest = { threadId: string; profileId?: string };
+    const target = (p: ThreadRequest) => {
+      const { threadId, profileId } = parseCodexSession(p.threadId);
+      if (!threadId || (profileId && p.profileId && profileId !== p.profileId)) throw new Error('Invalid Codex thread');
+      return { threadId, profile: bridge.resolve(profileId ?? p.profileId) };
+    };
+    ctx.rpc.handle<ThreadRequest & { lastTurnId?: string }>('agent-codex:forkThread', async p => {
+      const { threadId, profile } = target(p);
+      const result = await bridge.read(profile, b => b.forkThread(threadId, p.lastTurnId));
+      return { ...result, conversationId: 'cx1:' + profile.id + ':' + result.thread.id };
+    });
+    ctx.rpc.handle<ThreadRequest & { keptTurnId?: string; numTurns?: number }>('agent-codex:revertThread', p => {
+      const { threadId, profile } = target(p);
+      const boundary = p.keptTurnId ?? p.numTurns;
+      if (boundary == null) throw new Error('Missing Codex revert boundary');
+      return bridge.read(profile, b => b.revertThread(threadId, boundary));
+    });
     ctx.rpc.handle<{ tabSessionId: string }, void>(CODEX_RPC.SESSIONS_CLOSE, (payload) =>
       bridge.closeSession(payload.tabSessionId)
     );
-    ctx.rpc.handle<AgentSendPromptRequest>(CODEX_RPC.PROMPT_SEND, (payload) => adapterService.sendPrompt(payload));
+    ctx.rpc.handle<AgentSendPromptRequest & { serviceTier?: string }>(CODEX_RPC.PROMPT_SEND, (payload) => adapterService.sendPrompt(payload));
     ctx.rpc.handle<{ tabSessionId: string; cancelAutoResumeAt?: number }>(CODEX_RPC.PROMPT_CANCEL, (payload) => {
       if ('cancelAutoResumeAt' in payload) {
         // A stale HUD click must never interrupt a newer turn.

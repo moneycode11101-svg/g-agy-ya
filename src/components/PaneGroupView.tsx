@@ -1,3 +1,4 @@
+import { startTabSweeper } from '../kernel/client/layoutStore';
 import { quickPanes } from '../plugins/pane-launcher/types';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Tab, TabList } from '@astryxdesign/core/TabList';
@@ -74,6 +75,11 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const rightSidebarOpen = useLayoutStore((s) => s.rightSidebarOpen);
   const layout = useLayoutStore((s) => s.layout);
   const groups = useLayoutStore((s) => s.groups);
+  const ownsSweeper = group.id === Object.keys(groups)[0];
+  useEffect(() => ownsSweeper ? startTabSweeper() : undefined, [ownsSweeper]);
+  const frozenTabs = useLayoutStore(s => s.frozenTabs);
+  const freezeTab = useLayoutStore(s => s.freezeTab);
+  const wakeTab = useLayoutStore(s => s.wakeTab);
   const setFocusedGroup = useLayoutStore((s) => s.setFocusedGroup);
   const setActiveTab = useLayoutStore((s) => s.setActiveTab);
   const closeTab = useLayoutStore((s) => s.closeTab);
@@ -260,6 +266,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const openTabContextMenu = (e: React.MouseEvent, tab: PaneTabRecord) => {
     e.preventDefault();
     e.stopPropagation();
+    const policy = paneTypesMap[tab.paneType]?.hibernation?.policy;
     const canMoveToSplit = group.tabs.length > 1;
     const unpinnedOthers = group.tabs.filter((t) => t.id !== tab.id && !t.pinned).length;
     const extraPluginItems = resolveExtraContextMenuItems('tab', tab);
@@ -289,6 +296,15 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
         icon: tab.pinned ? <PinOff size={13} /> : <Pin size={13} />,
         onSelect: () => togglePinTab(group.id, tab.id),
       },
+      ...(policy && policy !== 'never' ? [{
+        type: 'item' as const,
+        label: frozenTabs[tab.id] ? '절전 해제' : '탭 절전 (동결)',
+        onSelect: () => {
+          if (!frozenTabs[tab.id]) return freezeTab(group.id, tab.id, 'manual');
+          wakeTab(group.id, tab.id);
+          setActiveTab(group.id, tab.id);
+        },
+      }] : []),
       { type: 'item', label: '탭 복제', icon: <Copy size={13} />, onSelect: () => duplicateTab(group.id, tab.id) },
       {
         type: 'item',
@@ -593,6 +609,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
                       gap={0}
                       vAlign="center"
                       className="desk-tab"
+                      data-frozen={frozenTabs[tab.id] ? 'true' : undefined}
                       data-pinned={Boolean(tab.pinned)}
                       data-drop={tabDropTargetId === tab.id}
                       data-dormant={!paneDef && tab.paneType !== CORE_EMPTY_PANE_TYPE}
@@ -652,7 +669,9 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
                               )}
                             </HStack>
                           }
-                          endContent={TabBadge && (
+                          endContent={frozenTabs[tab.id] ? (
+                            <span title="절전 중" className="text-[10px] opacity-60">Zz</span>
+                          ) : TabBadge && (
                             <PluginErrorBoundary pluginId={tab.ownerPluginId} slotId="pane.type" compact>
                               <TabBadge tab={tab} active={isActive} tabs={group.tabs} />
                             </PluginErrorBoundary>
@@ -914,7 +933,22 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
           const paneDef = paneTypesMap[tab.paneType];
           const isKeepAlive = paneDef?.keepAlive === 'group';
 
-          if (!isActive && !isKeepAlive) return null;
+          const frozen = frozenTabs[tab.id];
+          if (!isActive && (!isKeepAlive || Boolean(frozen))) return null;
+          if (isActive && frozen) {
+            return (
+              <DormantPanePlaceholder
+                key={tab.id}
+                mode="hibernated"
+                groupId={group.id}
+                tab={tab}
+                frozenReason={frozen.reason}
+                frozenAt={frozen.frozenAt}
+                onWakeTab={() => wakeTab(group.id, tab.id)}
+                onCloseTab={() => void closeTab(group.id, tab.id)}
+              />
+            );
+          }
 
           if (tab.paneType === CORE_EMPTY_PANE_TYPE) {
             return (

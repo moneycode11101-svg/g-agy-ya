@@ -227,7 +227,8 @@ function createTerminalComponent(ctx: DeskClientContext, { Terminal, FitAddon, W
         }
       };
 
-      requestAnimationFrame(() => {
+      let detached = false;
+      const frame = requestAnimationFrame(() => {
         safeFit();
         setExitedCode(null);
         void ctx.rpc
@@ -238,6 +239,7 @@ function createTerminalComponent(ctx: DeskClientContext, { Terminal, FitAddon, W
             rows: term.rows || 24,
           })
           .then((res) => {
+            if (detached) return;
             if (res?.replay) {
               term.write(res.replay);
             } else if (res && !res.ok && res.error) {
@@ -267,8 +269,11 @@ function createTerminalComponent(ctx: DeskClientContext, { Terminal, FitAddon, W
       ro.observe(el);
 
       // Note: intentionally do NOT kill Host PTY on React unmount (supports Client HMR without losing running shell!).
-      // Host PTY is killed strictly in `onTabDispose` when user actually closes the tab.
+      // Closing the tab kills the PTY; detached idle shells may also be reaped.
       return () => {
+        detached = true;
+        cancelAnimationFrame(frame);
+        ctx.rpc.notify('pane-terminal:detach', { terminalId });
         ro.disconnect();
         onDataDisposable.dispose();
         void offTermEvent();
@@ -405,7 +410,8 @@ export const paneTerminalClient: ClientPluginModule = {
       icon: TerminalIcon,
       accentColor: '#22c55e',
       shortcut: '⌘⇧T',
-      keepAlive: 'group',
+      keepAlive: 'never',
+      hibernation: { policy: 'immediate' },
       showInLauncher: true,
       showInOmnibox: true,
       order: 20,

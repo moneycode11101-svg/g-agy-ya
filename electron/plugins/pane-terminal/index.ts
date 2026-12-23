@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +20,8 @@ export interface TerminalBusEvent {
 interface PtyEntry {
   proc: ChildProcessWithoutNullStreams;
   buf: string;
+  attached: boolean;
+  lastActivityAt: number;
   /** Ring buffer of recent terminal output so Client-only HMR re-attaches without blanking screen! */
   replayBuffer: string;
 }
@@ -120,12 +122,51 @@ export const paneTerminalHost: HostPluginModule = {
       }
     };
 
+    const idle = (entry: PtyEntry) => !entry.attached && Date.now() - entry.lastActivityAt >= 15 * 60_000;
+    const reaper = setInterval(() => {
+      const candidates = [...sessions].filter(([, entry]) => idle(entry));
+      if (!candidates.length) return;
+      // Python forks the login shell. Conservatively spare even background
+      // jobs, and never reap if the process tree cannot be verified.
+      execFile('/bin/ps', ['-A', '-o', 'pid=,ppid=,comm='], { timeout: 5000 }, (error, stdout) => {
+        if (error) return;
+        const shellsByPid = new Set<number>();
+        const shellName = path.basename(process.env.SHELL || '/bin/zsh');
+        const children = new Map<number, number[]>();
+        for (const row of stdout.trim().split('\n')) {
+          const fields = row.trim().split(/\s+/);
+          const [pid, parent] = fields.slice(0, 2).map(Number);
+          const command = path.basename(fields.slice(2).join(' ')).replace(/^-/, '');
+          if (command === shellName || command === 'sh') shellsByPid.add(pid);
+          if (!pid || !Number.isInteger(parent)) return;
+          const list = children.get(parent) ?? [];
+          list.push(pid);
+          children.set(parent, list);
+        }
+        for (const [id, entry] of candidates) {
+          const shells = children.get(entry.proc.pid ?? -1);
+          if (shells?.length !== 1 || !shellsByPid.has(shells[0]) || children.has(shells[0])) continue;
+          if (sessions.get(id) === entry && idle(entry)) killPty(id);
+        }
+      });
+    }, 60_000);
+
+    ctx.rpc.onNotify<{ terminalId: string }>('pane-terminal:detach', ({ terminalId }) => {
+      const entry = sessions.get(terminalId);
+      if (entry) {
+        entry.attached = false;
+        entry.lastActivityAt = Date.now();
+      }
+    });
+
     ctx.rpc.handle<
       { terminalId: string; cwd?: string; cols?: number; rows?: number },
       { ok: boolean; error?: string; replay?: string }
     >('pane-terminal:create', ({ terminalId, cwd, cols = 80, rows = 24 }) => {
       const existing = sessions.get(terminalId);
       if (existing) {
+        existing.attached = true;
+        existing.lastActivityAt = Date.now();
         resizePty(terminalId, cols, rows);
         return { ok: true, replay: existing.replayBuffer };
       }
@@ -154,10 +195,11 @@ export const paneTerminalHost: HostPluginModule = {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
-      const entry: PtyEntry = { proc, buf: '', replayBuffer: '' };
+      const entry: PtyEntry = { proc, attached: true, lastActivityAt: Date.now(), buf: '', replayBuffer: '' };
       sessions.set(terminalId, entry);
 
       const appendReplay = (chunk: string) => {
+        entry.lastActivityAt = Date.now();
         entry.replayBuffer += chunk;
         if (entry.replayBuffer.length > MAX_REPLAY_CHARS) {
           entry.replayBuffer = entry.replayBuffer.slice(-MAX_REPLAY_CHARS);
@@ -166,6 +208,7 @@ export const paneTerminalHost: HostPluginModule = {
 
       proc.stdout.setEncoding('utf8');
       proc.stdout.on('data', (chunk: string) => {
+        if (sessions.get(terminalId) !== entry) return;
         entry.buf += chunk;
         let idx = entry.buf.indexOf('\n');
         while (idx !== -1) {
@@ -211,7 +254,7 @@ export const paneTerminalHost: HostPluginModule = {
       });
 
       proc.on('close', (code) => {
-        if (sessions.has(terminalId)) {
+        if (sessions.get(terminalId) === entry) {
           sessions.delete(terminalId);
           ctx.bus.publish<TerminalBusEvent>('terminal:event', {
             type: 'exit',
@@ -227,6 +270,7 @@ export const paneTerminalHost: HostPluginModule = {
     ctx.rpc.onNotify<{ terminalId: string; data: string }>('pane-terminal:write', ({ terminalId, data }) => {
       const entry = sessions.get(terminalId);
       if (!entry || entry.proc.stdin.destroyed) return;
+      entry.lastActivityAt = Date.now();
       const encoded = Buffer.from(data, 'utf8').toString('base64');
       try {
         entry.proc.stdin.write(`${JSON.stringify({ t: 'in', d: encoded })}\n`);
@@ -248,6 +292,7 @@ export const paneTerminalHost: HostPluginModule = {
     });
 
     ctx.scope.onDispose(() => {
+      clearInterval(reaper);
       for (const id of Array.from(sessions.keys())) {
         killPty(id);
       }

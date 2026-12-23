@@ -8,7 +8,7 @@ import { buildAugmentedPath } from '../shared/shellPath';
 
 const HOME = os.homedir();
 export const LIVE_QUOTA_PATH = path.join(HOME, '.gemini', 'antigravity', 'token-band', 'live-quota.json');
-const MIN_REFRESH_GAP_MS = 120_000;
+const MIN_REFRESH_GAP_MS = 300_000;
 
 export function resolveAgyBinary(): string {
   const candidates = [
@@ -109,7 +109,7 @@ function computeResetInSeconds(resetTime: string | null): number | null {
 
 /**
  * Single Source of Truth for `~/.gemini/antigravity/token-band/live-quota.json`
- * and `agy -p=/usage --output-format json` sync (eliminates legacy 3x duplicate parsing).
+ * and `agy usage --json` sync (eliminates legacy 3x duplicate parsing).
  */
 export class AgyQuotaService {
   private cachedSnapshot: AccountQuotaSnapshot | null = null;
@@ -188,9 +188,17 @@ export class AgyQuotaService {
     if (this.disposed) return Promise.resolve(this.getCachedSnapshot());
     const now = Date.now();
     if (this.inFlight) return this.inFlight;
-    if (!force && (now < this.nextAllowedAttemptMs || now - this.lastFetchMs < MIN_REFRESH_GAP_MS)) {
-      return Promise.resolve(this.getCachedSnapshot());
+    if (now - this.lastFetchMs < MIN_REFRESH_GAP_MS) {
+      // Refresh the displayed countdown without unpacking agy. Keep the original sample
+      // timestamp in cachedSnapshot: the recovery engine checks its actual age.
+      const sample = this.getCachedSnapshot();
+      const buckets = sample.buckets.map(bucket => ({
+        ...bucket,
+        resetInSeconds: computeResetInSeconds(bucket.resetTime ?? null),
+      }));
+      return Promise.resolve({ ...sample, buckets, updatedAt: new Date(now).toISOString() });
     }
+    if (!force && now < this.nextAllowedAttemptMs) return Promise.resolve(this.getCachedSnapshot());
     this.lastAttemptMs = now;
     const agyBin = resolveAgyBinary();
     this.inFlight = new Promise<AccountQuotaSnapshot>((resolve) => {
@@ -201,7 +209,7 @@ export class AgyQuotaService {
       };
       execFile(
         agyBin,
-        ['-p=/usage', '--output-format', 'json'],
+        ['usage', '--json'],
         {
           cwd: HOME,
           timeout: 15_000,
@@ -233,7 +241,7 @@ export class AgyQuotaService {
               const gName = g.name || '';
               for (const b of g.buckets || []) {
                 const id = b.id || `${inferGroup('', gName)}-${b.window || 'limit'}`;
-                const resetTime = b.reset_time || null;
+                const resetTime = b.reset_time && Date.parse(b.reset_time) > 0 ? b.reset_time : null;
                 buckets.push({
                   id,
                   group: inferGroup(id, gName),
@@ -296,7 +304,7 @@ export class AgyQuotaService {
       const buckets: QuotaBucket[] = Object.entries(data.quota)
         .filter(([, v]) => v && typeof v === 'object' && !v.disabled)
         .map(([id, v]) => {
-          const resetTime = v.reset_time || null;
+          const resetTime = v.reset_time && Date.parse(v.reset_time) > 0 ? v.reset_time : null;
           return {
             id,
             group: v.group === 'gemini' || v.group === 'claude' ? v.group : inferGroup(id, v.group_name),
@@ -304,7 +312,7 @@ export class AgyQuotaService {
             window: inferWindow(id, v.window),
             remainingFraction: typeof v.remaining_fraction === 'number' ? v.remaining_fraction : null,
             resetInSeconds:
-              typeof v.reset_in_seconds === 'number' ? v.reset_in_seconds : computeResetInSeconds(resetTime),
+              v.reset_time && !resetTime ? null : typeof v.reset_in_seconds === 'number' ? v.reset_in_seconds : computeResetInSeconds(resetTime),
             resetTime,
           };
         });

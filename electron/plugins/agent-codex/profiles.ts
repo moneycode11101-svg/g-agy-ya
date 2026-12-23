@@ -7,7 +7,7 @@ import { parseCodexSession, type CodexPluginConfig, type CodexProfile } from '..
 import type { AgentEvent } from '../../../src/shared/types';
 import type { AgentSendPromptRequest, AgentSendPromptResult } from '../../../src/shared/agentProtocol';
 import { CodexPluginBridge } from './bridge';
-import { isCodexWorkerHome, readCodexAuthMeta, type CodexQuotaService } from './quota';
+import { withProfileProbe, isCodexWorkerHome, readCodexAuthMeta, type CodexQuotaService } from './quota';
 import { resolveCodexHome } from './rpcClient';
 
 type Options = Pick<ConstructorParameters<typeof CodexPluginBridge>[0], 'getConfig' | 'emit' | 'createClient'> & {
@@ -26,11 +26,11 @@ function sessionId(profile: CodexProfile, thread: string) {
 }
 
 export class CodexProfiles {
+  private disposed = false;
   private readonly workersDir: string;
   private readonly bridges = new Map<string, CodexPluginBridge>();
   private readonly tabs = new Map<string, CodexProfile>();
   private readonly history = new Map<string, { limit: number; at: number; result: ReturnType<CodexPluginBridge['listSessions']> }>();
-  private readonly readers = new Map<CodexPluginBridge, number>();
   private login?: { bridge: CodexPluginBridge; tab?: string; home: string };
   private quota?: CodexQuotaService;
 
@@ -118,7 +118,7 @@ export class CodexProfiles {
     return profile && this.bridges.get(profile.id);
   }
 
-  async sendPrompt(req: AgentSendPromptRequest): Promise<AgentSendPromptResult> {
+  async sendPrompt(req: AgentSendPromptRequest & { serviceTier?: string }): Promise<AgentSendPromptResult> {
     try {
       const { threadId, profileId } = parseCodexSession(req.externalSessionId || req.agyConversationId);
       const bound = this.tabs.get(req.tabSessionId);
@@ -149,21 +149,16 @@ export class CodexProfiles {
     const bridge = this.forTab(tab);
     this.tabs.delete(tab);
     await bridge?.closeSession(tab);
-    if (bridge && !this.readers.has(bridge)) bridge.releaseIdleClientIfUnused();
+    bridge?.releaseIdleClientIfUnused();
   }
 
   async read<T>(profile: CodexProfile, fn: (bridge: CodexPluginBridge) => Promise<T>): Promise<T> {
     const bridge = this.instance(profile);
-    this.readers.set(bridge, (this.readers.get(bridge) ?? 0) + 1);
+    const release = bridge.retainClient();
     try {
       return await fn(bridge);
     } finally {
-      const count = this.readers.get(bridge)! - 1;
-      if (count) this.readers.set(bridge, count);
-      else {
-        this.readers.delete(bridge);
-        bridge.releaseIdleClientIfUnused();
-      }
+      release();
     }
   }
 
@@ -171,9 +166,16 @@ export class CodexProfiles {
     const match = this.profiles().find(p => p.homePath === home);
     if (!match) return null;
     const bridge = this.bridges.get(match.id);
-    if (!bridge?.getActiveThreadCount()) return null;
+    if (!bridge) return null;
     const client = bridge.getClient();
-    return client.isAlive ? client : null;
+    if (!client.isAlive) return null;
+    return {
+      get isAlive() { return client.isAlive; },
+      ensureStarted: client.ensureStarted.bind(client),
+      request: client.request.bind(client),
+      dispose: () => {},
+      releaseProbe: bridge.retainClient(),
+    };
   }
 
   async listSessions(limit: number, background = false) {
@@ -182,7 +184,10 @@ export class CodexProfiles {
     const lists = await Promise.all(profiles.map(async profile => {
       let entry = this.history.get(profile.id);
       if (!background || !entry || entry.limit < limit || Date.now() - entry.at > 300_000) {
-        entry = { limit, at: Date.now(), result: this.read(profile, b => b.listSessions(limit)) };
+        entry = {
+          limit, at: Date.now(),
+          result: withProfileProbe(async () => this.disposed ? [] : this.read(profile, b => b.listSessions(limit))),
+        };
         this.history.set(profile.id, entry);
       }
       const items = await entry.result;
@@ -197,7 +202,8 @@ export class CodexProfiles {
   async loadSession(id: string) {
     const { profileId, threadId } = parseCodexSession(id);
     if (!threadId) throw new Error('Codex 대화 ID가 없습니다.');
-    return this.read(this.resolve(profileId), b => b.loadSession(threadId));
+    const loaded = await this.read(this.resolve(profileId), b => b.loadSession(threadId));
+    return loaded.metrics ? { ...loaded, metrics: { ...loaded.metrics, conversationId: id } } : loaded;
   }
 
   async startLogin(tab?: string, newName?: string) {
@@ -264,10 +270,11 @@ export class CodexProfiles {
   }
 
   releaseIdle() {
-    for (const b of this.bridges.values()) if (!this.readers.has(b)) b.releaseIdleClientIfUnused();
+    for (const b of this.bridges.values()) b.releaseIdleClientIfUnused();
   }
 
   dispose() {
+    this.disposed = true;
     for (const b of this.bridges.values()) b.dispose();
     this.bridges.clear();
     this.tabs.clear();

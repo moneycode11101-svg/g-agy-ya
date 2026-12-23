@@ -49,6 +49,7 @@ interface WebviewElement extends HTMLElement {
   goForward: () => void;
   reload: () => void;
   stop: () => void;
+  setAudioMuted(muted: boolean): void;
   getURL: () => string;
   getWebContentsId: () => number;
   getTitle: () => string;
@@ -153,6 +154,16 @@ function createWebviewComponent(ctx: DeskClientContext): React.FC<PaneComponentP
     const splitGroup = useLayoutStore((s) => s.splitGroup);
     const closeTab = useLayoutStore((s) => s.closeTab);
     const webviewRef = useRef<WebviewElement | null>(null);
+    useEffect(() => {
+      const guest = webviewRef.current;
+      if (!guest) return;
+      const syncMute = () => {
+        try { guest.setAudioMuted(!active); } catch { /* not attached yet */ }
+      };
+      guest.addEventListener('dom-ready', syncMute);
+      syncMute();
+      return () => guest.removeEventListener('dom-ready', syncMute);
+    }, [active]);
     const initialUrl = typeof tab.state.url === 'string' && tab.state.url ? tab.state.url : DEFAULT_WEBVIEW_URL;
     const partition =
       typeof tab.state.partition === 'string' && tab.state.partition.startsWith('persist:agy-desk-')
@@ -442,6 +453,7 @@ export const paneWebviewClient: ClientPluginModule = {
       accentColor: '#a855f7',
       shortcut: '⌘T',
       keepAlive: 'group',
+      hibernation: { policy: 'lru', maxWarm: 2, idleMs: 180_000 },
       showInLauncher: true,
       showInOmnibox: true,
       order: 30,

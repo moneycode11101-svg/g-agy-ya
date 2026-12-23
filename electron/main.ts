@@ -1,3 +1,15 @@
+import { enableCompileCache } from 'node:module';
+try {
+  enableCompileCache?.();
+} catch {
+  // Optional on older or locked-down runtimes.
+}
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EPIPE') throw error;
+  });
+}
+
 import { app, BrowserWindow, nativeImage, nativeTheme } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,14 +41,24 @@ if (app.commandLine.hasSwitch('user-data-dir')) {
 
 // Must be registered BEFORE app.whenReady() for privileged `desk-app://` and `desk-plugin://` ESM
 registerKernelProtocolSchemes();
+app.commandLine.appendSwitch('disk-cache-size', '52428800');
+app.commandLine.appendSwitch('media-cache-size', '26214400');
+// Let Chromium fall back to software rendering before lifting its crash limit.
+app.on('child-process-gone', function gpuFallback(_event, details) {
+  if (details.type !== 'GPU') return;
+  void app.getGPUInfo('basic').catch(() => {
+    app.off('child-process-gone', gpuFallback);
+    app.commandLine.appendSwitch('disable-gpu-process-crash-limit');
+  });
+});
 
 let mainWindow: BrowserWindow | null = null;
 let kernel: HostKernelInstance | null = null;
 let isQuitting = false;
 
 function createWindow() {
+  if (isQuitting) return;
   const isDark = nativeTheme.shouldUseDarkColors;
-  app.accessibilitySupportEnabled = true;
 
   mainWindow = new BrowserWindow({
     title: APP_DISPLAY_NAME,
@@ -50,6 +72,7 @@ function createWindow() {
     trafficLightPosition: process.platform === 'darwin' ? { x: 16, y: 15 } : undefined,
     acceptFirstMouse: true,
     webPreferences: {
+      backgroundThrottling: true,
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
@@ -91,26 +114,30 @@ function createWindow() {
   });
 }
 
-app.on('before-quit', () => {
-  isQuitting = true;
-  kernel?.plugins.markQuitting();
-});
-
+const SHUTDOWN_STALL_THRESHOLD_MS = 10_000;
 let disposing = false;
-app.on('will-quit', event => {
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => app.quit());
+}
+app.on('before-quit', event => {
+  isQuitting = true;
   if (!kernel) return;
   event.preventDefault();
   if (disposing) return;
   disposing = true;
-  const exit = () => {
-    if (!kernel) return;
-    kernel = null;
-    setImmediate(() => app.quit());
-  };
-  const deadline = setTimeout(exit, 8000);
+  const deadline = setTimeout(() => app.exit(0), SHUTDOWN_STALL_THRESHOLD_MS);
+  kernel.plugins.markQuitting();
+  for (const window of BrowserWindow.getAllWindows()) {
+    try {
+      if (!window.isDestroyed()) window.destroy();
+    } catch (error) {
+      console.error('Failed to destroy window during shutdown', error);
+    }
+  }
   void kernel.dispose().catch(error => console.error('Kernel shutdown failed', error)).finally(() => {
     clearTimeout(deadline);
-    exit();
+    kernel = null;
+    app.quit();
   });
 });
 
@@ -133,11 +160,7 @@ app.whenReady().then(async () => {
         mainWindow.focus();
       }
     },
-    requestQuit: () => {
-      isQuitting = true;
-      kernel?.plugins.markQuitting();
-      app.quit();
-    },
+    requestQuit: () => app.quit(),
   });
 
   await kernel.boot([...AGENT_HOST_PLUGINS, ...SHELL_HOST_PLUGINS, ...VISUAL_HOST_PLUGINS]);

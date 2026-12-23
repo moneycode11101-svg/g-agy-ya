@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -49,11 +50,44 @@ export interface DiscoveredCodexAccount {
   chatgptAccountId: string | null;
 }
 
+// t3code CodexProvider (MIT, © 2026 T3 Tools Inc.; see steerReceipts.ts).
+const CODEX_STARTUP_WORK_GRACE = 1_500;
+async function waitForStartupWork(pid?: number) {
+  if (!pid || process.platform === 'win32') return;
+  const deadline = Date.now() + CODEX_STARTUP_WORK_GRACE;
+  while (Date.now() < deadline) {
+    const busy = await new Promise<boolean>(resolve => {
+      execFile('pgrep', ['-g', String(pid)], { timeout: Math.max(1, deadline - Date.now()) },
+        (err, stdout) => resolve(!err && stdout.trim().split(/\s+/).some(line => !!line && Number(line) !== pid)));
+    });
+    if (!busy) return;
+    await new Promise(resolve => setTimeout(resolve, Math.min(100, deadline - Date.now())));
+  }
+}
+
 export interface CodexQuotaClientLike {
+  readonly pid?: number;
   readonly isAlive: boolean;
+  releaseProbe?: () => void;
   ensureStarted: () => Promise<unknown>;
   request: <T = unknown>(method: string, params?: unknown, timeoutMs?: number) => Promise<T>;
   dispose: () => void;
+}
+
+// History refresh and quota polling share a process budget even when they overlap.
+let activeProbes = 0;
+const waitingProbes: Array<() => void> = [];
+
+export async function withProfileProbe<T>(run: () => Promise<T>): Promise<T> {
+  if (activeProbes < 2) activeProbes++;
+  else await new Promise<void>(resolve => waitingProbes.push(resolve));
+  try {
+    return await run();
+  } finally {
+    const next = waitingProbes.shift();
+    if (next) next();
+    else activeProbes--;
+  }
 }
 
 function clamp01(n: number): number {
@@ -389,7 +423,7 @@ function isCachedSnapshotCompatible(
 /**
  * Multi-account Codex quota tracker.
  * Automatically discovers `~/.codex-workers/*` accounts (e.g. `acct1`, `acct2`) and probes each
- * account in parallel via `codex app-server` (`account/read` + `account/rateLimits/read`),
+ * account in bounded batches via `codex app-server` (`account/read` + `account/rateLimits/read`),
  * while preserving full single-account compatibility when no worker profiles exist.
  */
 export class CodexQuotaService {
@@ -402,6 +436,7 @@ export class CodexQuotaService {
   private listeners = new Set<(snap: AccountQuotaSnapshot) => void>();
   private inflight: Promise<AccountQuotaSnapshot> | null = null;
   private lastFetchAt = 0;
+  private disposed = false;
   private ephemeralReleaseTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly getClient: () => CodexQuotaClientLike;
@@ -719,8 +754,10 @@ export class CodexQuotaService {
         error: msg,
       };
     } finally {
-      if (!useBridge) {
+      if (useBridge) client.releaseProbe?.();
+      else {
         try {
+          await waitForStartupWork(client.pid);
           client.dispose();
         } catch {
           // ignore probe cleanup errors
@@ -748,14 +785,14 @@ export class CodexQuotaService {
 
       const cliPath = this.getConfig?.().cliPath ? String(this.getConfig().cliPath) : undefined;
       const activeBridgeHome = path.resolve(this.resolveActiveBridgeCodexHome());
-      let spawnedBridgeForProbe = false;
+      let spawnedBridgeForProbe: CodexQuotaClientLike | undefined;
 
       try {
         // Single default account: keep exact legacy bridge client reuse + idle release behavior
         if (!multiMode && discovered.length === 1) {
           const only = discovered[0]!;
           const bridgeClient = this.getClient();
-          spawnedBridgeForProbe = !bridgeClient.isAlive;
+          if (!bridgeClient.isAlive) spawnedBridgeForProbe = bridgeClient;
           const summary = await this.probeAccount(only, false, {
             cliPath,
             reuseBridgeClient: bridgeClient,
@@ -768,7 +805,7 @@ export class CodexQuotaService {
           return this.snapshot;
         }
 
-        // Multi-account mode (e.g. acct1 + acct2): probe every discovered account in parallel.
+        // Multi-account mode (e.g. acct1 + acct2): share the history probe budget.
         // Only reuse bridge client if it is ALREADY alive AND pointing at that exact account home.
         let liveBridgeClient: CodexQuotaClientLike | null = null;
         try {
@@ -781,15 +818,16 @@ export class CodexQuotaService {
         }
 
         const results = await Promise.all(
-          discovered.map((acct) =>
-            this.probeAccount(acct, true, {
+          discovered.map((acct) => withProfileProbe(() => {
+            if (this.disposed) throw new Error('Codex quota service disposed');
+            return this.probeAccount(acct, true, {
               cliPath,
               reuseBridgeClient: this.liveClient?.(acct.homePath) ?? (
-                liveBridgeClient && path.resolve(acct.homePath) === activeBridgeHome
+                liveBridgeClient?.isAlive && path.resolve(acct.homePath) === activeBridgeHome
                   ? liveBridgeClient
                   : null),
-            })
-          )
+            });
+          }))
         );
 
         this.accountOrder = discovered.map((a) => a.id);
@@ -809,10 +847,11 @@ export class CodexQuotaService {
       } finally {
         this.inflight = null;
         if (spawnedBridgeForProbe && this.onEphemeralProbeFinished) {
-          this.ephemeralReleaseTimer = setTimeout(() => {
+          this.ephemeralReleaseTimer = setTimeout(async () => {
             this.ephemeralReleaseTimer = null;
             try {
-              this.onEphemeralProbeFinished?.();
+              await waitForStartupWork(spawnedBridgeForProbe?.pid);
+              if (!this.disposed) this.onEphemeralProbeFinished?.();
             } catch {
               // ignore cleanup errors
             }
@@ -826,6 +865,7 @@ export class CodexQuotaService {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.ephemeralReleaseTimer) {
       clearTimeout(this.ephemeralReleaseTimer);
       this.ephemeralReleaseTimer = null;

@@ -3,6 +3,7 @@ import {
   READONLY_ORCHESTRATOR_AGENT_PROFILE,
 } from '../agent-agy/readonlyOrchestrator';
 import { create } from 'zustand';
+import { useLayoutStore } from '../../kernel/client/layoutStore';
 import {
   agentRpc,
   preservePromptText,
@@ -181,9 +182,13 @@ interface HydrateOptions {
   allowEmpty?: boolean;
 }
 
+export type SlashCommand = { name: string; description: string };
+
 export interface ChatSessionStoreState {
+  evictInactiveSessions: (activeSessionIds: Set<string>, maxWarmInactive?: number) => void;
   keepHistoryBySession: Record<string, boolean>;
-  unflushedTurnBySession: Record<string, ChatMessage>;
+  /** Only retain the ID needed to acknowledge a completed response on disk. */
+  unflushedTurnBySession: Record<string, string>;
   hydratedSourceBySession: Record<string, string>;
   syncRevisionBySession: Record<string, string>;
   syncGenerationBySession: Record<string, number>;
@@ -214,7 +219,8 @@ export interface ChatSessionStoreState {
   availableModels: AgentModelOption[];
   availableModelsByAdapter: Record<string, AgentModelOption[]>;
   runtimeInfoByAdapter: Record<string, AgentRuntimeInfo>;
-  availableCommands: Array<{ name: string; description: string }>;
+  availableCommandsByAdapter: Record<string, SlashCommand[]>;
+  availableCommands: SlashCommand[];
   callbacks: ChatRuntimeBridgeCallbacks | null;
 
   setCallbacks: (cbs: ChatRuntimeBridgeCallbacks | null) => void;
@@ -280,6 +286,40 @@ function resolveAdapterForSession(
   if (override) return override;
   const tab = cbs?.findTabBySessionId(tabSessionId);
   return tab?.state?.adapterId || 'agent-agy';
+}
+
+const noCommands: SlashCommand[] = [];
+const evictedSessions = new Set<string>();
+const lastVisible = new Map<string, number>();
+let activation = 0;
+let unsubscribeLayout: (() => void) | undefined;
+
+function activeChats() {
+  const { groups, focusedGroupId } = useLayoutStore.getState();
+  const visible = new Set<string>();
+  let adapter = 'agent-agy';
+  for (const group of Object.values(groups)) {
+    const tab = group.tabs.find(t => t.id === group.activeTabId);
+    if (tab?.paneType !== 'chat') continue;
+    const state = tab.state as ChatTabState;
+    if (state?.sessionId) visible.add(state.sessionId);
+    if (group.id === focusedGroupId) adapter = state?.adapterId || 'agent-agy';
+  }
+  return { visible, adapter };
+}
+
+function refreshActiveChats() {
+  const { visible, adapter } = activeChats();
+  const store = useChatSessionStore.getState();
+  const availableCommands = store.availableCommandsByAdapter[adapter] ?? noCommands;
+  if (store.availableCommands !== availableCommands) useChatSessionStore.setState({ availableCommands });
+  store.evictInactiveSessions(visible);
+  for (const sid of visible) {
+    if (!evictedSessions.delete(sid)) continue;
+    const state = store.callbacks?.findTabBySessionId(sid)?.state;
+    const external = state?.externalSessionId ?? state?.agyConversationId;
+    if (external) void store.syncSessionFromDisk(sid, state?.adapterId || 'agent-agy', external);
+  }
 }
 
 const pendingSyncAfterTurn = new Set<string>();
@@ -382,10 +422,49 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
   availableModels: FALLBACK_AGY_MODELS,
   availableModelsByAdapter: { ...DEFAULT_FALLBACK_MODELS_BY_ADAPTER },
   runtimeInfoByAdapter: {},
-  availableCommands: [],
+  availableCommandsByAdapter: {},
+  availableCommands: noCommands,
   callbacks: null,
 
-  setCallbacks: (callbacks) => set({ callbacks }),
+  setCallbacks: (callbacks) => {
+    unsubscribeLayout?.();
+    set({ callbacks });
+    unsubscribeLayout = undefined;
+    if (!callbacks) return;
+    refreshActiveChats();
+    unsubscribeLayout = useLayoutStore.subscribe((next, prev) => {
+      if (next.groups !== prev.groups || next.focusedGroupId !== prev.focusedGroupId) refreshActiveChats();
+    });
+  },
+
+  evictInactiveSessions: (activeSessionIds, maxWarmInactive = 3) => {
+    const visible = activeChats().visible;
+    for (const sid of activeSessionIds) visible.add(sid);
+    for (const sid of visible) lastVisible.set(sid, ++activation);
+    set(prev => {
+      const candidates = Object.keys(prev.messagesBySession).reverse().filter(sid =>
+        !visible.has(sid) && !prev.permissionPrompts[sid] && !prev.questionPrompts[sid] &&
+        !prev.authPrompts[sid] && !prev.keepHistoryBySession[sid] && !syncBlocked(prev, sid)
+      );
+      const cold = candidates.sort((a, b) => (lastVisible.get(b) ?? 0) - (lastVisible.get(a) ?? 0))
+        .slice(Math.max(0, maxWarmInactive));
+      if (!cold.length) return prev;
+      const messagesBySession = { ...prev.messagesBySession };
+      const unflushedTurnBySession = { ...prev.unflushedTurnBySession };
+      const hydratedSourceBySession = { ...prev.hydratedSourceBySession };
+      const syncRevisionBySession = { ...prev.syncRevisionBySession };
+      for (const sid of cold) {
+        delete messagesBySession[sid];
+        delete unflushedTurnBySession[sid];
+        delete hydratedSourceBySession[sid];
+        delete syncRevisionBySession[sid];
+        lastVisible.delete(sid);
+        evictedSessions.add(sid);
+        inFlightSyncBySession.delete(sid);
+      }
+      return { messagesBySession, unflushedTurnBySession, hydratedSourceBySession, syncRevisionBySession };
+    });
+  },
   setAdapterAvailable: (adapterAvailable) => set({ adapterAvailable }),
 
   setAvailableAdapters: (adapters) =>
@@ -577,8 +656,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         if (!merged) return prev;
         // An identical answer from an earlier turn is not an acknowledgement.
         if (completed) {
-          const index = old.indexOf(completed);
-          if (!merged.some((m, i) => i >= index && sameContent(completed, m))) return prev;
+          const index = old.findIndex(message => message.id === completed);
+          if (index >= 0 && !merged.some((m, i) => i >= index && sameContent(old[index], m))) return prev;
         }
         // The disk transcript can omit in-memory context and tool metadata.
         // Keep it only for the same response at the same position in this session.
@@ -619,6 +698,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           : replace ? withoutKey(prev.syncRevisionBySession, sid) : prev.syncRevisionBySession,
       };
     });
+    if (get().callbacks) refreshActiveChats();
   },
 
   setSessionMetrics: (tabSessionId, metrics) => {
@@ -1315,9 +1395,9 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
   handleAgentEvent: (ev) => {
     if ('tabSessionId' in ev && ev.tabSessionId?.startsWith('btw-')) return;
     if (ev.type === 'commands_update') {
-      if (ev.commands.length > 0) {
-        set({ availableCommands: ev.commands });
-      }
+      const adapter = ev.adapterId || 'agent-agy';
+      const availableCommandsByAdapter = { ...get().availableCommandsByAdapter, [adapter]: ev.commands };
+      set({ availableCommandsByAdapter, availableCommands: availableCommandsByAdapter[activeChats().adapter] ?? noCommands });
       return;
     }
 
@@ -1760,13 +1840,14 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         const idx = findActiveAssistantIndex(list, ev.toolId);
         if (idx < 0) return prev;
         const target = list[idx];
-        const append = (cur?: string) => ((cur || '') + ev.delta).slice(-2400);
+        const current = target.tools?.find(t => t.id === ev.toolId)?.outputPreview;
+        const outputPreview = ((current || '') + ev.delta).slice(-2400);
         const tools = (target.tools || []).map((t) =>
-          t.id === ev.toolId ? { ...t, outputPreview: append(t.outputPreview) } : t
+          t.id === ev.toolId ? { ...t, outputPreview } : t
         );
         const blocks = (target.blocks || []).map((b) =>
           b.type === 'tool' && b.tool.id === ev.toolId
-            ? { ...b, tool: { ...b.tool, outputPreview: append(b.tool.outputPreview) } }
+            ? { ...b, tool: { ...b.tool, outputPreview } }
             : b
         );
         list[idx] = { ...target, tools, blocks };
@@ -1782,15 +1863,16 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         const idx = findActiveAssistantIndex(list, ev.toolId);
         if (idx < 0) return prev;
         const target = list[idx];
+        const preview = ev.output?.slice(-2400);
         const nextStatus: 'done' | 'error' = ev.isError ? 'error' : 'done';
         const tools = (target.tools || []).map((t) =>
           t.id === ev.toolId || (!ev.toolId && t.status === 'running')
-            ? { ...t, outputPreview: ev.output || t.outputPreview, status: nextStatus, endedAt: now }
+            ? { ...t, outputPreview: preview || t.outputPreview, status: nextStatus, endedAt: now }
             : t
         );
         const blocks = (target.blocks || []).map((b) =>
           b.type === 'tool' && (b.tool.id === ev.toolId || (!ev.toolId && b.tool.status === 'running'))
-            ? { ...b, tool: { ...b.tool, outputPreview: ev.output || b.tool.outputPreview, status: nextStatus, endedAt: now } }
+            ? { ...b, tool: { ...b.tool, outputPreview: preview || b.tool.outputPreview, status: nextStatus, endedAt: now } }
             : b
         );
         list[idx] = { ...target, tools, blocks };
@@ -1860,8 +1942,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         const assistantIndex = findActiveAssistantIndex(prev.messagesBySession[sid] || []);
         const completed = list[assistantIndex] ?? list.at(-1);
         return {
-          unflushedTurnBySession: completed?.text.trim() && !ev.error && !ev.sessionInvalidated
-            ? { ...prev.unflushedTurnBySession, [sid]: completed } : prev.unflushedTurnBySession,
+          unflushedTurnBySession: completed?.role === 'assistant' && completed.text.trim() && !ev.error && ev.exitCode === 0 && !ev.sessionInvalidated
+            ? { ...prev.unflushedTurnBySession, [sid]: completed.id } : withoutKey(prev.unflushedTurnBySession, sid),
           messagesBySession: { ...prev.messagesBySession, [sid]: list },
           runningSessions: { ...prev.runningSessions, [sid]: false },
           activeTurnIdBySession: { ...prev.activeTurnIdBySession, [sid]: null },
@@ -1883,10 +1965,13 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       } else {
         drainPendingSync(sid);
       }
+      if (get().callbacks) refreshActiveChats();
     }
   },
 
   cleanupSession: (tabSessionId) => {
+    lastVisible.delete(tabSessionId);
+    evictedSessions.delete(tabSessionId);
     inFlightSyncBySession.delete(tabSessionId);
     pendingSyncAfterTurn.delete(tabSessionId);
     set((prev) => {
@@ -1932,5 +2017,6 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         errorsBySession,
       };
     });
+    refreshActiveChats();
   },
 }));

@@ -40,7 +40,7 @@ export const AGENT_PI_MANIFEST: PluginManifest = {
   category: 'agent-adapter',
   icon: 'Terminal',
   impactClass: 'instant',
-  defaultEnabled: true,
+  defaultEnabled: false,
   entry: { host: 'builtin:agent-pi/host', client: 'builtin:agent-pi/client' },
   provides: ['agent-adapter:pi', 'agent-adapter'],
   capabilities: ['fs:read', 'process:spawn'],

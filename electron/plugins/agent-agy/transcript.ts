@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { readDatabase, profileRoot } from './sessionFiles';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,7 +19,6 @@ import type {
 
 const HOME = os.homedir();
 const APP_DATA_DIR = path.join(HOME, '.gemini', 'antigravity');
-const APP_DB_PATH = path.join(APP_DATA_DIR, 'conversation_summaries.db');
 const OWN_SESSIONS_PATH = path.join(APP_DATA_DIR, 'agy-desk-sessions.json');
 const BRAIN_ROOTS: Array<{ source: 'app' | 'cli'; root: string }> = [
   { source: 'app', root: path.join(APP_DATA_DIR, 'brain') },
@@ -29,6 +28,10 @@ const STEP_TIMINGS_PATH = path.join(APP_DATA_DIR, 'token-band', 'step-timings.js
 
 interface RawStep {
   step_index?: number;
+  status?: string;
+  error?: string;
+  tool_call_id?: string;
+  exit_code?: number;
   type?: string;
   source?: string;
   content?: string;
@@ -122,7 +125,7 @@ export function formatProjectLabel(
   return normalizedId;
 }
 
-function loadFtsProjectNames(): Map<string, string> {
+function loadFtsProjectNames(file: string): Map<string, string> {
   const map = new Map<string, string>();
   try {
     const sql = `
@@ -135,12 +138,7 @@ function loadFtsProjectNames(): Map<string, string> {
         AND cs.project_id != 'default-cli-project'
       GROUP BY cs.project_id;
     `;
-    const out = execFileSync('sqlite3', ['-readonly', '-json', APP_DB_PATH, sql], {
-      encoding: 'utf8',
-      timeout: 1500,
-    }).trim();
-    if (!out) return map;
-    const rows = JSON.parse(out) as Array<{ project_id?: string; project?: string }>;
+    const rows = (readDatabase(file, db => db.prepare(sql).all()) ?? []) as Array<{ project_id?: string; project?: string }>;
     for (const r of rows) {
       const pid = (r.project_id || '').trim();
       const name = (r.project || '').trim().normalize('NFC');
@@ -831,10 +829,21 @@ export function messagesFromSteps(steps: RawStep[]): ChatMessage[] {
         });
       }
 
+      // Native results follow the planner in call order; prefer an explicit id for parallel calls.
+      const results: RawStep[] = [];
+      for (let k = i + 1; k < steps.length && results.length < (s.tool_calls?.length ?? 0); k++) {
+        const result = steps[k];
+        if (['USER_INPUT', 'PLANNER_RESPONSE', 'SYSTEM_MESSAGE', 'ERROR_MESSAGE'].includes(result.type || '')) break;
+        if (result.type !== 'CHECKPOINT') results.push(result);
+      }
       const tools: ToolCallItem[] = [];
       let latestSteps: ChatStepItem[] | null = null;
       for (let j = 0; j < (s.tool_calls || []).length; j++) {
         const tc = s.tool_calls![j];
+        let index = tc.id ? results.findIndex(r => r.tool_call_id === tc.id) : -1;
+        if (index < 0) index = results.findIndex(r => !r.tool_call_id && r.type?.toLowerCase() === tc.name?.toLowerCase());
+        if (index < 0 && !['update_focus', 'update_steps'].includes(tc.name || '')) index = results.findIndex(r => !r.tool_call_id);
+        const result = index < 0 ? undefined : results.splice(index, 1)[0];
         const name = tc.name || 'tool';
         if (name === 'update_focus') continue;
         if (name === 'update_steps') {
@@ -847,7 +856,8 @@ export function messagesFromSteps(steps: RawStep[]): ChatMessage[] {
           name,
           title: typeof tc.args?.toolSummary === 'string' ? tc.args.toolSummary : undefined,
           argsSummary: summarizeArgs(tc.args),
-          status: 'done',
+          status: result?.error || result?.exit_code || /^(ERROR|FAILED|CANCELLED|CANCELED)$/i.test(result?.status || '') ? 'error' : 'done',
+          outputPreview: result?.error || result?.content?.replace(/^(?:(?:Created At|Completed At):[^\n]*\n)+/, '').trim(),
         };
         tools.push(toolItem);
         stepBlocks.push({ id: `tb-${toolItem.id}`, type: 'tool', tool: toolItem });
@@ -947,7 +957,7 @@ function readTailMetrics(transcriptPath: string): { currentContext: number; mode
   return { currentContext: 0, model: '' };
 }
 
-export function listRecentSessions(limit = 40): SessionSummary[] {
+export function listRecentSessions(limit = 40, geminiDir = path.dirname(profileRoot())): SessionSummary[] {
   const byId = new Map<string, SessionSummary>();
   const sharedProjects = listAntigravityProjects();
   const projectById = new Map(sharedProjects.map((p) => [p.id, p]));
@@ -961,32 +971,29 @@ export function listRecentSessions(limit = 40): SessionSummary[] {
     }
   }
 
-  if (fs.existsSync(APP_DB_PATH)) {
+  for (const source of ['app', 'cli'] as const) {
+    const file = path.join(geminiDir, source === 'cli' ? 'antigravity-cli' : 'antigravity', 'conversation_summaries.db');
+    if (!fs.existsSync(file)) continue;
     try {
-      const sql = `
-        SELECT conversation_id, title, project_id, workspace_uris, last_modified_time
-        FROM conversation_summaries
-        WHERE parent_conversation_id = ''
-          AND nesting_depth = 0
-          AND source != 'CORTEX_TRAJECTORY_SOURCE_CLI'
-          AND title != ''
-          AND killed = 0
-        ORDER BY last_modified_time DESC
-        LIMIT ${Math.max(1, Math.min(100, limit))};
-      `;
-      const out = execFileSync('sqlite3', ['-readonly', '-json', APP_DB_PATH, sql], {
-        encoding: 'utf8',
-        timeout: 2500,
-      }).trim();
-      const rows = out
-        ? (JSON.parse(out) as Array<{
+      const rows = (readDatabase(file, db => {
+        const fields = new Set(db.prepare('PRAGMA table_info(conversation_summaries)').all().map(row => row.name));
+        const filters = ["title != ''"];
+        if (fields.has('parent_conversation_id')) filters.push("coalesce(parent_conversation_id, '') = ''");
+        if (fields.has('nesting_depth')) filters.push('nesting_depth = 0');
+        if (fields.has('killed')) filters.push('killed = 0');
+        if (source === 'app' && fields.has('source')) filters.push("source != 'CORTEX_TRAJECTORY_SOURCE_CLI'");
+        return db.prepare(`SELECT conversation_id, title, last_modified_time,
+          ${fields.has('project_id') ? 'project_id' : 'NULL AS project_id'},
+          ${fields.has('workspace_uris') ? 'workspace_uris' : 'NULL AS workspace_uris'}
+          FROM conversation_summaries WHERE ${filters.join(' AND ')}
+          ORDER BY last_modified_time DESC LIMIT ?`).all(Math.max(1, Math.min(100, limit)));
+      }) ?? []) as Array<{
             conversation_id: string;
             title: string;
             project_id: string;
             workspace_uris?: string;
             last_modified_time: string;
-          }>)
-        : [];
+          }>;
 
       const hasUnresolvedCustomProject = rows.some((r) => {
         const pid = (r.project_id || '').trim();
@@ -998,7 +1005,7 @@ export function listRecentSessions(limit = 40): SessionSummary[] {
         );
       });
       const ftsProjectNames = hasUnresolvedCustomProject
-        ? loadFtsProjectNames()
+        ? loadFtsProjectNames(file)
         : new Map<string, string>();
       const cwdByProjectId = new Map<string, string>();
       for (const r of rows) {
@@ -1028,24 +1035,25 @@ export function listRecentSessions(limit = 40): SessionSummary[] {
         });
         byId.set(r.conversation_id, {
           conversationId: r.conversation_id,
-          source: 'app',
+          source,
           title: r.title.normalize('NFC'),
           projectId: pid || 'outside-of-project',
           projectLabel,
-          cwd: pid === 'default-cli-project' ? undefined : extractedCwd,
+          cwd: source === 'app' && pid === 'default-cli-project' ? undefined : extractedCwd,
           updatedAt: Number.isNaN(ts) ? Date.now() : ts,
           currentContext: tail.currentContext,
           model: tail.model,
         });
       }
     } catch {
-      // sqlite3 unavailable or db busy
+      // Ignore an incompatible summary database.
     }
   }
 
-  if (fs.existsSync(OWN_SESSIONS_PATH)) {
+  const ownFile = path.join(geminiDir, 'antigravity', 'agy-desk-sessions.json');
+  if (fs.existsSync(ownFile)) {
     try {
-      const own = JSON.parse(fs.readFileSync(OWN_SESSIONS_PATH, 'utf8')) as Array<{
+      const own = JSON.parse(fs.readFileSync(ownFile, 'utf8')) as Array<{
         conversationId: string;
         title: string;
         cwd?: string;

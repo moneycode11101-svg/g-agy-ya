@@ -32,10 +32,10 @@ export const CORE_ORCHESTRATOR_SCHEMA: readonly ConfigFieldSchema[] = [
     group: '기본 협업 설정',
     type: 'enum',
     widget: 'segmented',
-    defaultValue: 'efficiency',
+    defaultValue: 'solo',
     options: [
-      { value: 'solo', label: '단독' },
-      { value: 'efficiency', label: '효율 (기본)' },
+      { value: 'solo', label: '단독 (기본)' },
+      { value: 'efficiency', label: '효율' },
       { value: 'performance', label: '성능' },
     ],
     keywords: ['모드', '단독', '효율', '성능', 'solo', 'efficiency', 'performance'],

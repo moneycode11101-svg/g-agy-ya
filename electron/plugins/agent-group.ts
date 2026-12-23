@@ -59,37 +59,45 @@ interface MentionFileEntry {
   isDir: boolean;
 }
 
-function listWorkspaceFilesForMention(cwd: string, query = '', limit = 30): MentionFileEntry[] {
-  const root = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
-  const isHomeRoot = path.resolve(root) === path.resolve(os.homedir());
-  const maxDepth = isHomeRoot ? 2 : 4;
+export async function listWorkspaceFilesForMention(
+  cwd: string, query = '', limit = 30, addDirs: string[] = []
+): Promise<MentionFileEntry[]> {
+  const roots = [...new Set([cwd || os.homedir(), ...addDirs].filter(dir => typeof dir === 'string' && dir)
+    .map(dir => path.resolve(dir)))].slice(0, 16);
   const maxScan = 500;
   const q = query.trim().toLowerCase();
 
   const collected: MentionFileEntry[] = [];
-  const queue: Array<{ dir: string; rel: string; depth: number }> = [{ dir: root, rel: '', depth: 0 }];
+  const perRoot = Math.ceil(maxScan / roots.length);
+  // Breadth-first, one outstanding read per request; never follow directory symlinks.
+  const queue = roots.map(dir => ({
+    dir, rel: '', depth: 0, budget: { remaining: perRoot }, maxDepth: dir === os.homedir() ? 2 : 4,
+  }));
+  const dotfiles = new Set(['.env', '.gitignore', '.github', '.claude', '.codex']);
 
   while (queue.length > 0 && collected.length < maxScan) {
     const cur = queue.shift()!;
+    if (!cur.budget.remaining) continue;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(cur.dir, { withFileTypes: true });
+      entries = await fs.promises.readdir(cur.dir, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const ent of entries) {
-      if (collected.length >= maxScan) break;
+      if (!cur.budget.remaining || collected.length >= maxScan) break;
       const name = ent.name;
-      if (name.startsWith('.') && name !== '.env' && name !== '.gitignore') continue;
+      if (name.startsWith('.') && !dotfiles.has(name)) continue;
       if (ent.isDirectory() && MENTION_SKIP_DIRS.has(name)) continue;
 
       const relPath = cur.rel ? `${cur.rel}/${name}` : name;
       const fullPath = path.join(cur.dir, name);
       const isDir = ent.isDirectory();
 
+      cur.budget.remaining--;
       collected.push({ name, relPath, fullPath, isDir });
-      if (isDir && cur.depth + 1 < maxDepth) {
-        queue.push({ dir: fullPath, rel: relPath, depth: cur.depth + 1 });
+      if (isDir && cur.depth + 1 < cur.maxDepth) {
+        queue.push({ ...cur, dir: fullPath, rel: relPath, depth: cur.depth + 1 });
       }
     }
   }
@@ -222,13 +230,14 @@ async function resolveRemoteLinkTitle(rawUrl: string): Promise<{ url: string; ti
 const paneChatHostPlugin: HostPluginModule = {
   activate(ctx: DeskHostContext) {
     ctx.rpc.handle<void, string | null>('pane-chat:pickDirectory', () => ctx.host.pickDirectory());
-    ctx.rpc.handle<{ cwd?: string; query?: string; limit?: number } | undefined, MentionFileEntry[]>(
+    ctx.rpc.handle<{ cwd?: string; query?: string; limit?: number; addDirs?: string[] } | undefined, MentionFileEntry[]>(
       'pane-chat:listFiles',
       (payload) =>
         listWorkspaceFilesForMention(
           payload?.cwd || os.homedir(),
           payload?.query || '',
-          payload?.limit ?? 24
+          payload?.limit ?? 24,
+          Array.isArray(payload?.addDirs) ? payload.addDirs : []
         )
     );
     ctx.rpc.handle<void, string[]>('pane-chat:pickFiles', async () => {

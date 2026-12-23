@@ -720,6 +720,9 @@ export interface PaneComponentProps<TState extends Record<string, unknown> = Rec
   readonly updateTabMeta: (patch: Partial<Pick<PaneTabRecord, 'title' | 'color' | 'pinned'>>) => void;
 }
 
+export type FrozenTabReason = 'startup-lazy' | 'lru' | 'idle' | 'pressure' | 'manual';
+export type FrozenTabRecord = { reason: FrozenTabReason; frozenAt: number };
+
 export interface PaneTypeDefinition<TState extends Record<string, unknown> = Record<string, unknown>> {
   readonly type: string;
   readonly ownerPluginId?: string;
@@ -728,6 +731,7 @@ export interface PaneTypeDefinition<TState extends Record<string, unknown> = Rec
   readonly icon: React.ComponentType<{ size?: number }>;
   readonly accentColor?: string;
   readonly shortcut?: string;
+  readonly hibernation?: { policy: 'immediate' | 'lru' | 'never'; maxWarm?: number; idleMs?: number };
   readonly keepAlive?: 'never' | 'group';
   readonly showInLauncher?: boolean;
   readonly showInOmnibox?: boolean;

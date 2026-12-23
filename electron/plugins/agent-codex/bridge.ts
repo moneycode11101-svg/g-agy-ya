@@ -1,3 +1,9 @@
+// CodexAdapter and ProviderSessionManager ports: t3code MIT, © 2026 T3 Tools Inc.; see steerReceipts.ts.
+import { networkWatch } from '../agent-core/networkWatch';
+import { CodexSteerReceipts, codexSkillMentionText, mentionsCodexSkill, SKILL_MENTION_PATTERN, truncateOnCodePoints } from './steerReceipts';
+import { buildFileChangeArtifacts, codexFileChangePatch, type RawFileChange } from './fileChangePatch';
+import { describeMcpElicitation, toMcpElicitationResponse } from './mcpElicitation';
+import { forkCodexThread, revertCodexThread } from './threadRevert';
 import { threadPrompt } from './localPrompt';
 import { turnContextEvent } from '../agent-core/turnContext';
 import { type ChildProcess, spawn } from 'node:child_process';
@@ -73,7 +79,11 @@ function providerRetryAt(error?: Record<string, unknown>, prior?: number): numbe
 }
 
 const ADAPTER_ID = 'agent-codex';
-export const DEFAULT_CODEX_IDLE_TTL_MS = 10 * 60_000;
+export const DEFAULT_CODEX_IDLE_TTL_MS = 2 * 60_000;
+export const VIEWED_CODEX_IDLE_TTL_MS = 8 * 60_000;
+type CodexPrompt = AgentSendPromptRequest & { serviceTier?: string };
+type CatalogModel = AgentModelOption & { serviceTiers?: unknown[]; defaultServiceTier?: string };
+type Usage = Partial<TokenBaseline> & { last?: Partial<TokenBaseline>; total?: Partial<TokenBaseline>; modelContextWindow?: number };
 const MAX_EVICTED_THREAD_CACHE = 64;
 const CODEX_AUTH_RE = /authentication required|not logged in|please log in|sign in|unauthorized|missing.*token|auth.*expired/i;
 const CODEX_AUTH_METHODS = [
@@ -127,8 +137,7 @@ export function buildCodexThreadConfig(
 
 /**
  * Recognizes Codex `mcpServer/elicitation/request` payloads targeting agy-desk's own
- * internal orchestrator MCP server so `plan` mode can delegate cleanly while external
- * MCP servers remain safely cancelled.
+ * internal orchestrator MCP server so `plan` mode can delegate cleanly.
  */
 export function isInternalOrchestratorElicitation(
   params: Record<string, unknown>,
@@ -257,39 +266,6 @@ function mapChatModeToCodexPolicies(mode: ChatMode, cwd: string, addDirs?: strin
   }
 }
 
-interface RawFileChange {
-  path?: string;
-  diff?: string;
-  kind?: { type?: string; move_path?: string | null };
-}
-
-/**
- * Ported from t3code `CodexAdapterV2.ts:184-210`:
- * For `add` and `delete` fileChanges, Codex sends raw file content rather than unified diff.
- */
-function formatFileChangesPreview(changes: RawFileChange[]): string {
-  const chunks: string[] = [];
-  for (const ch of changes) {
-    const filePath = ch.path || 'unknown';
-    const kindType = ch.kind?.type || 'update';
-    const raw = ch.diff || '';
-    if (kindType === 'add' && raw && !raw.startsWith('---') && !raw.startsWith('diff --git')) {
-      const lines = raw.split('\n');
-      chunks.push(
-        `diff --git a/${filePath} b/${filePath}\n--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}`
-      );
-    } else if (kindType === 'delete' && raw && !raw.startsWith('---') && !raw.startsWith('diff --git')) {
-      const lines = raw.split('\n');
-      chunks.push(
-        `diff --git a/${filePath} b/${filePath}\n--- a/${filePath}\n+++ /dev/null\n@@ -1,${lines.length} +0,0 @@\n${lines.map((l) => `-${l}`).join('\n')}`
-      );
-    } else {
-      chunks.push(raw ? `${filePath} (${kindType})\n${raw}` : `${filePath} (${kindType})`);
-    }
-  }
-  return safeTruncateUtf16(chunks.join('\n\n'), 1500);
-}
-
 interface TokenBaseline {
   inputTokens: number;
   cachedInputTokens: number;
@@ -298,6 +274,10 @@ interface TokenBaseline {
 }
 
 interface CodexAutomaticTurns {
+  children: Map<string, { active: boolean; turnId?: string }>;
+  commands: Map<string, { threadId: string; processId?: string }>;
+  reasoning: Map<string, string>;
+  idleSince?: number;
   idle: IdleCompactionScheduler;
   recovery: ContextRecovery;
   limit: LimitAutoResumeEngine;
@@ -394,11 +374,26 @@ export class CodexPluginBridge {
   private cachedSummarySetting: string | null = null;
   private cachedDefaultModel: string | null = null;
   private cachedVersion: string | null = null;
-  private cachedModels: { items: AgentModelOption[]; fetchedAt: number } | null = null;
+  private readonly modelWindows = new Map<string, number>();
+
+  private contextWindowFor(model: string): number {
+    if (model === 'default') {
+      model = this.cachedDefaultModel || this.cachedModels?.items.find(item => item.isDefault)?.value || model;
+    }
+    if (!this.modelWindows.has(model)) this.readModelsCacheFallback();
+    return this.modelWindows.get(model) ?? (model === 'gpt-6.3-astra' ? 272_000 : 400_000);
+  }
+
+  private cachedModels: { items: CatalogModel[]; fetchedAt: number; spawn?: number } | null = null;
   private activeLoginProc: ChildProcess | null = null;
   private activeLoginPromise: Promise<{ ok: boolean; error?: string }> | null = null;
 
   private readonly tabToThread = new Map<string, ActiveThreadState>();
+  private readonly pendingChildTurns = new Map<string, string>();
+  private readonly childThreadToParentTab = new Map<string, string>();
+  private readonly viewedTabIds = new Set<string>();
+  private readonly receipts = new CodexSteerReceipts();
+  private readonly skillNames = new Map<string, Set<string>>();
   private readonly threadToTab = new Map<string, string>();
   private readonly evictedThreads = new Map<string, EvictedCodexThreadState>();
   private readonly resumeTargets = new Map<string, { threadId: string; cwd: string; profile: string }>();
@@ -415,7 +410,7 @@ export class CodexPluginBridge {
     profileValid?: () => boolean;
     emit: (ev: AgentEvent) => void;
     createClient?: (factoryOpts: CodexRpcClientFactoryOpts) => CodexAppServerClient;
-    /** Idle thread reclamation timeout in ms (default 10m; 0 disables idle reaping). */
+    /** Idle thread reclamation timeout in ms (default 2m unviewed / 8m viewed; 0 disables idle reaping). */
     idleTtlMs?: number;
     /** Test-only timer overrides. Never affect a provider's quota reset time. */
     idleCompactionDelayMs?: number;
@@ -553,6 +548,16 @@ export class CodexPluginBridge {
     return true;
   }
 
+  private clientReaders = 0;
+
+  retainClient(): () => void {
+    this.clientReaders++;
+    return () => {
+      this.clientReaders--;
+      this.releaseIdleClientIfUnused();
+    };
+  }
+
   getClient(): CodexAppServerClient {
     const cfg = this.getConfig();
     const key = `${cfg.cliPath || ''}\0${cfg.codexHome || ''}`;
@@ -576,7 +581,11 @@ export class CodexPluginBridge {
       this.client = null;
       previousClient.dispose();
     }
+    this.pendingChildTurns.clear();
+    this.skillNames.clear();
+    if (this.clientConfigKey !== key) this.cachedModels = null;
     this.nativeCompactThreshold = undefined;
+    if (this.clientConfigKey !== key) this.modelWindows.clear();
     this.clientConfigKey = key;
     this.cachedSummarySetting = null;
     this.cachedDefaultModel = null;
@@ -633,14 +642,23 @@ export class CodexPluginBridge {
     return this.cachedVersion;
   }
 
-  async listModels(force = false): Promise<AgentModelOption[]> {
-    if (!force && this.cachedModels && Date.now() - this.cachedModels.fetchedAt < 300_000) {
+  async listModels(force = false): Promise<CatalogModel[]> {
+    if (!force && this.cachedModels && (!this.client?.spawnedAtMs || this.client.spawnedAtMs === this.cachedModels.spawn) && Date.now() - this.cachedModels.fetchedAt < 300_000) {
       return this.cachedModels.items;
     }
     try {
       const client = this.getClient();
       await client.ensureStarted();
-      const collected: AgentModelOption[] = [];
+      const spawn = client.spawnedAtMs;
+      const cache = path.join(resolveCodexHome(this.getConfig().codexHome), 'models_cache.json');
+      while (spawn && Date.now() - spawn < 3_000) {
+        try {
+          const data = JSON.parse(await fs.promises.readFile(cache, 'utf8'));
+          if (Date.parse(data.fetched_at) >= spawn) break;
+        } catch { /* Refresh may not have created the file yet. */ }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      const collected: CatalogModel[] = [];
       const seen = new Set<string>();
       let cursor: string | undefined;
 
@@ -653,11 +671,17 @@ export class CodexPluginBridge {
           data?: Array<{
             id?: string;
             slug?: string;
+            model?: string;
+            contextWindow?: number;
+            context_window?: number;
             displayName?: string;
             name?: string;
             description?: string;
             hidden?: boolean;
             isDefault?: boolean;
+            serviceTiers?: unknown[];
+            additionalSpeedTiers?: string[];
+            defaultServiceTier?: string;
             supportedReasoningEfforts?: Array<string | { effort?: string; reasoningEffort?: string }>;
             defaultReasoningEffort?: string;
           }>;
@@ -666,9 +690,11 @@ export class CodexPluginBridge {
 
         for (const m of resp?.data || []) {
           if (m.hidden === true) continue;
-          const val = String(m.slug || m.id || '').trim();
+          const val = String(m.slug || m.id || m.model || '').trim();
           if (!val || val === 'default' || seen.has(val)) continue;
           seen.add(val);
+          const window = m.contextWindow ?? m.context_window;
+          if (window && Number.isSafeInteger(window) && window > 0) this.modelWindows.set(val, window);
           const efforts = Array.isArray(m.supportedReasoningEfforts)
             ? m.supportedReasoningEfforts
                 .map((e) => (typeof e === 'string' ? e : String(e?.reasoningEffort || e?.effort || '')))
@@ -682,6 +708,8 @@ export class CodexPluginBridge {
             description: m.description || undefined,
             ...(m.isDefault ? { isDefault: true } : {}),
             supportedEfforts: efforts && efforts.length > 0 ? efforts : undefined,
+            serviceTiers: m.serviceTiers?.length ? m.serviceTiers : m.additionalSpeedTiers,
+            defaultServiceTier: m.defaultServiceTier,
             defaultEffort: m.defaultReasoningEffort || undefined,
           });
         }
@@ -690,7 +718,7 @@ export class CodexPluginBridge {
       }
 
       if (collected.length > 0) {
-        this.cachedModels = { items: collected, fetchedAt: Date.now() };
+        this.cachedModels = { items: collected, spawn, fetchedAt: Date.now() };
         return collected;
       }
     } catch {
@@ -704,18 +732,22 @@ export class CodexPluginBridge {
     return FALLBACK_CODEX_MODELS;
   }
 
-  private readModelsCacheFallback(): AgentModelOption[] {
-    const out: AgentModelOption[] = [];
+  private readModelsCacheFallback(): CatalogModel[] {
+    const out: CatalogModel[] = [];
     try {
       const cachePath = path.join(resolveCodexHome(this.getConfig().codexHome), 'models_cache.json');
       if (!fs.existsSync(cachePath)) return out;
       const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as {
         models?: Array<{
           slug?: string;
+          context_window?: number;
           display_name?: string;
           visibility?: string;
           priority?: number;
           default_reasoning_level?: string;
+          service_tiers?: unknown[];
+          additional_speed_tiers?: string[];
+          default_service_tier?: string;
           supported_reasoning_levels?: Array<string | { effort?: string; reasoningEffort?: string }>;
         }>;
       };
@@ -728,6 +760,10 @@ export class CodexPluginBridge {
         const slug = String(m.slug || '').trim();
         if (!slug || slug === 'default' || seen.has(slug)) continue;
         seen.add(slug);
+        const window = m.context_window;
+        if (window && Number.isSafeInteger(window) && window > 0 && !this.modelWindows.has(slug)) {
+          this.modelWindows.set(slug, window);
+        }
         const efforts = Array.isArray(m.supported_reasoning_levels)
           ? m.supported_reasoning_levels
               .map((e) => (typeof e === 'string' ? e : String(e?.reasoningEffort || e?.effort || '')))
@@ -739,6 +775,8 @@ export class CodexPluginBridge {
           label: String(m.display_name || slug),
           ...(out.length === 0 ? { isDefault: true } : {}),
           supportedEfforts: efforts && efforts.length > 0 ? efforts : undefined,
+          serviceTiers: m.service_tiers?.length ? m.service_tiers : m.additional_speed_tiers,
+          defaultServiceTier: m.default_service_tier,
           defaultEffort: m.default_reasoning_level || undefined,
         });
       }
@@ -809,12 +847,15 @@ export class CodexPluginBridge {
         { threadId, includeTurns: true },
         15_000
       )) as {
+        tokenUsage?: Usage;
         thread?: {
           id?: string;
           model?: string;
           path?: string;
+          tokenUsage?: Usage;
           turns?: Array<{
             id?: string;
+            tokenUsage?: Usage;
             startedAt?: number;
             items?: Array<Record<string, unknown>>;
           }>;
@@ -840,8 +881,13 @@ export class CodexPluginBridge {
               .join('\n');
             directive = recordedDirective(rawText);
             const txt = stripInjectedSystemMessages(rawText);
-            if (txt) {
+            const images = content.flatMap(c => {
+              const source = c.type === 'localImage' ? c.path : c.type === 'image' ? c.url ?? c.fileId : undefined;
+              return typeof source === 'string' && source ? [source] : [];
+            });
+            if (txt || images.length) {
               messages.push({
+                ...(images.length ? { images } : {}),
                 id: String(item.id || `u-${messages.length}`),
                 role: 'user',
                 text: txt,
@@ -852,14 +898,14 @@ export class CodexPluginBridge {
             assistantText = assistantText ? `${assistantText}\n\n${item.text}` : item.text;
             blocks.push({ id: String(item.id || `tx-${blocks.length}`), type: 'text', text: item.text });
           } else if (iType === 'reasoning') {
-            const sum = Array.isArray(item.summary) ? item.summary.join('\n') : '';
-            const cont = Array.isArray(item.content) ? item.content.join('\n') : '';
+            const sum = Array.isArray(item.summary) ? item.summary.join('\n\n') : '';
+            const cont = Array.isArray(item.content) ? item.content.join('\n\n') : '';
             const txt = (sum || cont).trim();
             if (txt) {
               thinkingText += txt;
               blocks.push({ id: String(item.id || `th-${blocks.length}`), type: 'thinking', text: txt, startedAt: ts, endedAt: ts });
             }
-          } else if (iType === 'commandExecution' || iType === 'fileChange' || iType === 'mcpToolCall' || iType === 'webSearch') {
+          } else if (iType === 'commandExecution' || iType === 'fileChange' || iType === 'mcpToolCall' || iType === 'webSearch' || iType === 'imageView' || iType === 'imageGeneration' || iType === 'collabAgentToolCall' || iType === 'subAgentActivity') {
             const tc = this.buildToolCallItem(item, 'done');
             tools.push(tc);
             blocks.push({ id: `tb-${tc.id}`, type: 'tool', tool: tc });
@@ -884,7 +930,30 @@ export class CodexPluginBridge {
         const systemPrompt = await threadPrompt(resolveCodexHome(this.getConfig().codexHome), threadId, resp.thread?.path);
         if (systemPrompt || directive) last.turnContext = { fromTranscript: true, systemPrompt, directive, append: '', servers: [] };
       }
-      return { messages: messages.slice(-80), metrics: null };
+      const turns = resp.thread?.turns ?? [];
+      const usage = resp.tokenUsage ?? resp.thread?.tokenUsage ?? [...turns].reverse().find(t => t.tokenUsage)?.tokenUsage;
+      const model = resp.thread?.model || this.cachedDefaultModel || 'default';
+      let metrics = this.getStateByThread(threadId)?.auto.metrics ?? null;
+      if (usage) {
+        const total = usage.total ?? usage;
+        const call = usage.last ?? total;
+        const input = call.inputTokens ?? 0;
+        const cached = call.cachedInputTokens ?? 0;
+        const output = call.outputTokens ?? 0;
+        const used = call.totalTokens ?? input + output;
+        const win = usage.modelContextWindow || this.contextWindowFor(model);
+        metrics = {
+          conversationId: threadId, model, invocations: turns.length,
+          currentContext: used, contextWindow: win, usedPct: 100 * used / win,
+          lastCacheRead: cached, lastInputTokens: Math.max(0, input - cached),
+          lastCacheHitPct: input ? 100 * cached / input : 0, lastCallAt: last?.createdAt ?? null,
+          lastTurnTokens: Math.max(0, used - cached), lastTurnCalls: 1, lastTurnOutput: output, tokPerSec: null,
+          sessionCumulative: total.totalTokens ?? (total.inputTokens ?? 0) + (total.outputTokens ?? 0),
+          overallCacheHitPct: total.inputTokens ? 100 * (total.cachedInputTokens ?? 0) / total.inputTokens : 0,
+          toolDeltas: [], recentTurns: [], quotaBuckets: [], quotaUpdatedAt: null,
+        };
+      }
+      return { messages: messages.slice(-80), metrics };
     } catch {
       return { messages: [], metrics: null };
     }
@@ -926,6 +995,7 @@ export class CodexPluginBridge {
     const state: ActiveThreadState = {
       ...base,
       auto: {
+        children: new Map(), commands: new Map(), reasoning: new Map(),
         retiredTurns: new Set(),
         idle: new IdleCompactionScheduler({
           delayMs: this.idleCompactionDelayMs,
@@ -951,7 +1021,7 @@ export class CodexPluginBridge {
 
   private canAutomate(state: ActiveThreadState): boolean {
     const cfg = this.getConfig();
-    return this.tabToThread.get(state.tabSessionId) === state && this.threadToTab.get(state.threadId) === state.tabSessionId &&
+    return !this.resuming.has(state.threadId) && this.tabToThread.get(state.tabSessionId) === state && this.threadToTab.get(state.threadId) === state.tabSessionId &&
       !!state.auto.params && !!this.client?.isAlive &&
       this.clientConfigKey === `${cfg.cliPath || ''}\0${cfg.codexHome || ''}` &&
       !state.auto.disposed && !state.auto.writerUnconfirmed && !state.auto.compact && !state.interrupting && !state.activeTurnId &&
@@ -1037,7 +1107,7 @@ export class CodexPluginBridge {
     // user's images or prompt, change profiles or create a new thread to bypass a limit.
     if (signal.aborted || !this.canAutomate(state) || !this.client) return;
     this.clearThreadIdleTimer(state);
-    const params = { ...state.auto.params, input: [{ type: 'text', text: message }] };
+    const params = { ...state.auto.params, input: [{ type: 'text', text: truncateOnCodePoints(message, message.length) }] };
     try {
       await this.startTurn(state, this.client, params);
     } catch (error) {
@@ -1051,8 +1121,19 @@ export class CodexPluginBridge {
     }
   }
 
+  private warnUndelivered(state: ActiveThreadState, threadId: string) {
+    const dropped = this.receipts.drain(threadId);
+    if (dropped.length) this.emit({ type: 'notice', adapterId: ADAPTER_ID, tabSessionId: state.tabSessionId,
+      level: 'warn', text: '추가 메시지 ' + dropped.length + '건의 전달을 확인하지 못했습니다. 다시 보내 주세요.' });
+  }
+
   private disposeAutomation(state: ActiveThreadState): void {
     const auto = state.auto;
+    this.warnUndelivered(state, state.threadId);
+    for (const id of auto.children.keys()) {
+      this.warnUndelivered(state, id);
+      this.childThreadToParentTab.delete(id);
+    }
     auto.disposed = true;
     auto.idle.dispose();
     auto.recovery.dispose();
@@ -1155,31 +1236,55 @@ export class CodexPluginBridge {
     }
   }
 
+  private hasPendingBackgroundWork(state: ActiveThreadState): boolean {
+    const { recovery, limit, compact, children, commands, writerUnconfirmed } = state.auto;
+    return !!(state.activeTurnId || state.pendingTurnStart || state.turnStarted || state.isCompacting ||
+      state.interrupting || writerUnconfirmed || compact || commands.size || [...children.values()].some(c => c.active) ||
+      this.dispatching.has(state.tabSessionId) || this.resuming.has(state.threadId) ||
+      this.hasPendingInteraction(state.tabSessionId) || limit.scheduledAt != null ||
+      recovery.state === 'waiting' || recovery.state === 'compacting');
+  }
+
+  private releaseIdle(state: ActiveThreadState) {
+    if (this.hasPendingBackgroundWork(state)) return false;
+    void this.closeSession(state.tabSessionId, { preserveSession: true }).then(() => this.releaseIdleClientIfUnused());
+    return true;
+  }
+
+  private readonly stopNetworkWatch = networkWatch.subscribe(() => {
+    if (!this.tabToThread.size) return;
+    for (const state of this.tabToThread.values()) this.releaseIdle(state);
+    // On a send-time check, do not reuse the stale process while unsubscribe is in flight.
+    this.releaseIdleClientIfUnused();
+  });
+
+  setTabViewed(tab: string, viewed: boolean) {
+    if (viewed) this.viewedTabIds.add(tab);
+    else this.viewedTabIds.delete(tab);
+    const state = this.tabToThread.get(tab);
+    if (state?.idleTimer) this.scheduleThreadIdleReap(state);
+  }
+
   private scheduleThreadIdleReap(state: ActiveThreadState): void {
     this.clearThreadIdleTimer(state);
-    if (this.idleTtlMs <= 0 || state.auto.writerUnconfirmed || state.activeTurnId || state.pendingTurnStart || state.turnStarted) {
-      return;
-    }
+    if (this.idleTtlMs <= 0 || state.activeTurnId || state.pendingTurnStart || state.turnStarted) return;
+    const ttl = this.idleTtlMs === DEFAULT_CODEX_IDLE_TTL_MS && this.viewedTabIds.has(state.tabSessionId)
+      ? VIEWED_CODEX_IDLE_TTL_MS : this.idleTtlMs;
+    state.auto.idleSince ??= Date.now();
     state.idleTimer = setTimeout(() => {
       state.idleTimer = null;
       if (this.tabToThread.get(state.tabSessionId) !== state) return;
-      if (state.activeTurnId || state.pendingTurnStart || state.turnStarted || state.isCompacting) {
-        return;
-      }
-      // The default 10m reap must not silently erase the 54m idle job or a reset timer.
-      const { idle, recovery, limit, compact } = state.auto;
-      if (this.dispatching.has(state.tabSessionId) || this.hasPendingInteraction(state.tabSessionId) || compact || idle.scheduledAt != null ||
-          limit.scheduledAt != null || recovery.state === 'waiting' || recovery.state === 'compacting') {
+      if (!this.releaseIdle(state)) {
+        state.auto.idleSince = undefined;
         this.scheduleThreadIdleReap(state);
-        return;
       }
-      void this.closeSession(state.tabSessionId, { preserveSession: true });
-    }, this.idleTtlMs);
+    }, Math.max(1, state.auto.idleSince + ttl - Date.now()));
     state.idleTimer.unref?.();
   }
 
   async closeSession(tabSessionId: string, opts?: { preserveSession?: boolean }): Promise<void> {
     if (!opts?.preserveSession) {
+      this.viewedTabIds.delete(tabSessionId);
       this.dispatching.delete(tabSessionId);
       this.resumeTargets.delete(tabSessionId);
       this.evictedThreads.delete(tabSessionId);
@@ -1255,7 +1360,56 @@ export class CodexPluginBridge {
     }
   }
 
-  async sendPrompt(req: AgentSendPromptRequest): Promise<AgentSendPromptResult> {
+  async forkThread(threadId: string, lastTurnId?: string) {
+    const client = this.getClient();
+    await client.ensureStarted();
+    return forkCodexThread(client, threadId, lastTurnId);
+  }
+
+  async revertThread(threadId: string, boundary: string | number) {
+    const state = this.getStateByThread(threadId);
+    if (this.resuming.has(threadId) || (state && (state.threadId !== threadId || state.activeTurnId ||
+        state.pendingTurnStart || state.auto.compact || state.auto.writerUnconfirmed || this.dispatching.has(state.tabSessionId)))) {
+      throw new Error('Cannot revert an active Codex thread');
+    }
+    this.resuming.add(threadId);
+    try {
+      const client = this.getClient();
+      await client.ensureStarted();
+      if (state && (state.auto.disposed || state.activeTurnId || state.auto.compact)) throw new Error('Codex thread changed during revert');
+      const children = state ? [...state.auto.children].map(([id, child]) => ({
+        threadId: id, turnId: child.turnId, active: child.active,
+        processIds: [...state.auto.commands.values()].flatMap(c => c.threadId === id && c.processId ? [c.processId] : []),
+      })) : [];
+      if (state) {
+        state.auto.idle.cancel();
+        state.auto.limit.cancel();
+        state.auto.recovery.cancel();
+        this.clearPendingInteractionsForTab(state.tabSessionId);
+      }
+      const result = await revertCodexThread(client, threadId, boundary, children, () => {
+        for (const [tab, evicted] of this.evictedThreads) {
+          if (evicted.threadId === threadId) this.evictedThreads.delete(tab);
+        }
+        if (!state) return;
+        state.tokenBaseline = null;
+        state.auto.metrics = undefined;
+        state.invocations = state.sessionCumulative = state.totalInputForCache = state.totalCacheRead = state.lastContextUsed = 0;
+        state.toolDeltaMap.clear();
+        state.recentTurns = [];
+        for (const id of state.auto.children.keys()) this.childThreadToParentTab.delete(id);
+        state.auto.children.clear();
+        for (const [id, cmd] of state.auto.commands) if (cmd.threadId !== threadId) state.auto.commands.delete(id);
+      });
+      return result;
+    } finally {
+      this.resuming.delete(threadId);
+    }
+  }
+
+  async sendPrompt(req: CodexPrompt): Promise<AgentSendPromptResult> {
+    networkWatch.check();
+    this.setTabViewed(req.tabSessionId, true);
     const tab = req.tabSessionId;
     if (this.dispatching.has(tab)) return { ok: false, error: 'Codex에서 이전 요청을 전송 중입니다.' };
     const ticket = Symbol();
@@ -1267,7 +1421,7 @@ export class CodexPluginBridge {
     }
   }
 
-  private async dispatchPrompt(req: AgentSendPromptRequest, ticket: symbol): Promise<AgentSendPromptResult> {
+  private async dispatchPrompt(req: CodexPrompt, ticket: symbol): Promise<AgentSendPromptResult> {
     const cfg = this.getConfig();
     const profile = `${cfg.cliPath || ''}\0${cfg.codexHome || ''}`;
     const remembered = this.resumeTargets.get(req.tabSessionId);
@@ -1279,6 +1433,7 @@ export class CodexPluginBridge {
     const current = () => this.dispatching.get(req.tabSessionId) === ticket && this.profileValid();
     // Cancel before the first await: the reset deadline may already be queued.
     const previous = this.tabToThread.get(req.tabSessionId);
+    if (previous && this.resuming.has(previous.threadId)) return { ok: false, steerRefused: 'turn_conflict' };
     if (previous) {
       const auto = previous.auto;
       if (previous.interrupting || auto.writerUnconfirmed) {
@@ -1325,7 +1480,9 @@ export class CodexPluginBridge {
       });
     }
     const effectiveModel = req.model && req.model !== 'default' ? req.model : cfg.defaultModel || 'default';
-    const effectiveEffort = req.effort && req.effort !== 'default' ? req.effort : cfg.defaultEffort || 'xhigh';
+    const tier = typeof req.serviceTier === 'string' ? req.serviceTier.trim().toLowerCase() : undefined;
+    const serviceTier = tier === 'standard' ? 'default' : tier;
+    const effectiveEffort = req.effort || cfg.defaultEffort || 'default';
     const effectiveMode: ChatMode = req.mode || cfg.localPermission || 'auto';
     const policies = mapChatModeToCodexPolicies(effectiveMode, cwd, req.addDirs);
 
@@ -1359,10 +1516,6 @@ export class CodexPluginBridge {
       if (state?.interrupting || state?.auto.compact || state?.auto.writerUnconfirmed) {
         return { ok: false, error: '이전 Codex 요청이 끝난 뒤 다시 시도해 주세요.' };
       }
-      if (state) {
-        this.clearThreadIdleTimer(state);
-      }
-
       // Steer active turn with strict `turnStarted` + `expectedTurnId` preconditions
       if (state && (state.activeTurnId || state.pendingTurnStart) && !state.interrupting) {
         if (req.deliveryMode === 'follow_up') {
@@ -1375,15 +1528,39 @@ export class CodexPluginBridge {
           return { ok: false, steerRefused: 'turn_conflict' };
         }
         const expectedTurnId = req.expectedTurnId || state.activeTurnId;
+        if (req.prompt.search(SKILL_MENTION_PATTERN) !== -1) {
+          let names = this.skillNames.get(cwd);
+          if (!names) {
+            try {
+              const response = await client.request<{ data: { skills: { name: string; enabled: boolean }[] }[] }>(
+                'skills/list', { cwds: [cwd] }, 5000);
+              names = new Set(response.data.flatMap(entry => entry.skills.filter(s => s.enabled).map(s => s.name)));
+              if (this.skillNames.size >= 16) this.skillNames.delete(this.skillNames.keys().next().value!);
+              this.skillNames.set(cwd, names);
+            } catch { /* Treat unknown mentions as ordinary text. */ }
+          }
+          if (names && mentionsCodexSkill(req.prompt, names)) {
+            // The shared UI queues any truthy steerRefused; its legacy type only lists two reasons.
+            return { ok: false, steerRefused: 'skill_requires_turn_start' as AgentSteerRefusalReason };
+          }
+        }
+        const stillActive = () => current() && state?.activeTurnId === expectedTurnId && !state.interrupting && !state.auto.disposed;
+        if (!stillActive()) return { ok: false, steerRefused: 'turn_conflict' };
+        if (serviceTier) {
+          await client.request('thread/settings/update', { threadId: state.threadId, serviceTier });
+          if (!stillActive()) return { ok: false, steerRefused: 'turn_conflict' };
+        }
         const input = this.buildUserInput(req);
+        const clientUserMessageId = this.receipts.begin(state.threadId);
         try {
           const steerRes = (await client.request(
             'turn/steer',
-            { threadId: state.threadId, expectedTurnId, input },
+            { threadId: state.threadId, expectedTurnId, input, clientUserMessageId },
             30_000
           )) as { turnId?: string } | undefined;
           return { ok: true, steered: true, turnId: steerRes?.turnId || expectedTurnId };
         } catch (steerErr) {
+          this.receipts.remove(state.threadId, clientUserMessageId);
           const refusal = classifyCodexSteerRefusal(steerErr);
           if (refusal) {
             return { ok: false, steerRefused: refusal };
@@ -1401,6 +1578,7 @@ export class CodexPluginBridge {
       }
 
       const mcpConfigKey = JSON.stringify({
+        effectiveEffort, writableRoots: policies.sandboxPolicy.writableRoots,
         mcpServers: req.mcpServers || [],
         systemPromptAppend: req.systemPromptAppend || '',
       });
@@ -1413,15 +1591,27 @@ export class CodexPluginBridge {
       ) {
         const shouldClearDeveloperInstructions =
           Boolean(state && state.mcpConfigKey !== mcpConfigKey) && !req.systemPromptAppend?.trim();
+        const version = client.serverInfo?.userAgent?.match(/(\d+)\.(\d+)\.\d+/);
+        const supportsThreshold = !version || Number(version[1]) > 0 || Number(version[2]) >= 163;
+        const writableRoots = policies.sandboxPolicy.writableRoots;
         const threadParams: Record<string, unknown> = {
           cwd,
-          config: buildCodexThreadConfig(req.mcpServers),
+          ...(writableRoots ? { writableRoots } : {}),
+          config: {
+            ...buildCodexThreadConfig(req.mcpServers),
+            ...(effectiveEffort !== 'default' ? { model_reasoning_effort: effectiveEffort } : {}),
+            ...(writableRoots ? { 'sandbox_workspace_write.writable_roots': writableRoots } : {}),
+            ...(supportsThreshold ? {
+              'features.async_compaction': { enabled: true, model_async_compact_threshold_percent: 85 },
+              suppress_unstable_features_warning: true,
+            } : {}),
+          },
           approvalPolicy: policies.approvalPolicy,
           approvalsReviewer: policies.approvalsReviewer,
           sandbox: policies.sandbox,
           ...(effectiveModel && effectiveModel !== 'default' ? { model: effectiveModel } : {}),
           ...(req.systemPromptAppend?.trim()
-            ? { developerInstructions: req.systemPromptAppend }
+            ? { developerInstructions: truncateOnCodePoints(req.systemPromptAppend, req.systemPromptAppend.length) }
             : shouldClearDeveloperInstructions
               ? { developerInstructions: '' }
               : {}),
@@ -1512,7 +1702,8 @@ export class CodexPluginBridge {
             sessionCumulative: carryover?.sessionCumulative ?? 0,
             totalInputForCache: carryover?.totalInputForCache ?? 0,
             totalCacheRead: carryover?.totalCacheRead ?? 0,
-            contextWindow: carryover?.contextWindow ?? 400_000,
+            contextWindow: carryover && carryover.model === resolvedModel
+              ? carryover.contextWindow : this.contextWindowFor(resolvedModel),
             lastContextUsed: carryover?.lastContextUsed ?? 0,
             pendingToolNames: [],
             toolDeltaMap: carryover
@@ -1543,7 +1734,10 @@ export class CodexPluginBridge {
           state.sessionAllowance.clear();
           state.mode = effectiveMode;
         }
-        if (effectiveModel !== 'default') state.model = effectiveModel;
+        if (effectiveModel !== 'default' && effectiveModel !== state.model) {
+          state.model = effectiveModel;
+          state.contextWindow = this.contextWindowFor(effectiveModel);
+        }
       }
 
       const input = this.buildUserInput(req);
@@ -1562,6 +1756,7 @@ export class CodexPluginBridge {
         sandboxPolicy: policies.sandboxPolicy,
         summary: this.cachedSummarySetting || 'auto',
         ...(turnModel ? { model: turnModel } : {}),
+        ...(serviceTier ? { serviceTier } : {}),
         ...(effectiveEffort && effectiveEffort !== 'default' ? { effort: effectiveEffort } : {}),
         // Always explicitly set collaborationMode when model is resolved so plan mode doesn't leak into subsequent turns
         ...(turnModel
@@ -1614,6 +1809,8 @@ export class CodexPluginBridge {
     if (this.tabToThread.get(state.tabSessionId) !== state || state.auto.disposed || state.interrupting ||
         state.activeTurnId || state.pendingTurnStart || state.auto.compact || state.auto.writerUnconfirmed ||
         this.client !== client) return { ok: false, error: 'Codex 요청을 시작할 수 없습니다. 현재 대화를 확인해 주세요.' };
+    this.clearThreadIdleTimer(state);
+    state.auto.idleSince = undefined;
     state.auto.overflow = false;
     state.auto.retryAtMs = undefined;
     // Register pendingTurnStart BEFORE turn/start RPC to eliminate turn/started arrival race!
@@ -1720,7 +1917,7 @@ export class CodexPluginBridge {
         }
       }
     }
-    out.push({ type: 'text', text: req.prompt });
+    out.push({ type: 'text', text: codexSkillMentionText(truncateOnCodePoints(req.prompt, req.prompt.length)) });
     return out;
   }
 
@@ -1733,12 +1930,56 @@ export class CodexPluginBridge {
 
   private getStateByThread(threadId: unknown): ActiveThreadState | null {
     if (typeof threadId !== 'string' || !threadId) return null;
-    const tabId = this.threadToTab.get(threadId);
+    const tabId = this.threadToTab.get(threadId) ?? this.childThreadToParentTab.get(threadId);
     if (!tabId) return null;
     return this.tabToThread.get(tabId) || null;
   }
 
+  private registerChild(state: ActiveThreadState, item: Record<string, unknown>) {
+    const activity = item.type === 'subAgentActivity';
+    const ids = activity ? [item.agentThreadId] : item.receiverThreadIds;
+    if (!Array.isArray(ids)) return;
+    const statuses = item.agentsStates as Record<string, { status?: string }> | undefined;
+    for (const id of ids) {
+      if (typeof id !== 'string' || !id || this.threadToTab.has(id)) continue;
+      const existing = state.auto.children.get(id);
+      if (!existing && !activity && item.tool !== 'spawnAgent') continue;
+      const kind = activity ? item.kind : statuses?.[id]?.status ??
+        (item.tool === 'closeAgent' || item.status === 'failed' ? 'completed' : 'running');
+      const active = !['completed', 'interrupted', 'failed', 'errored', 'shutdown', 'notFound'].includes(String(kind));
+      const turnId = active ? String(item.agentTurnId || existing?.turnId || this.pendingChildTurns.get(id) || '') || undefined : undefined;
+      this.pendingChildTurns.delete(id);
+      this.childThreadToParentTab.set(id, state.tabSessionId);
+      state.auto.children.set(id, { active, turnId });
+    }
+  }
+
+  private completeReasoning(state: ActiveThreadState, key: string, item: Record<string, unknown>) {
+    const parts = state.auto.reasoning;
+    const prefix = key + ':' + item.id + ':';
+    for (const stream of ['summary', 'content'] as const) {
+      const full = item[stream];
+      if (!Array.isArray(full)) continue;
+      for (const [index, text] of full.entries()) {
+        if (typeof text !== 'string' || !text) continue;
+        const id = prefix + stream[0] + ':' + index;
+        const previous = parts.get(id) ?? '';
+        if (text.startsWith(previous)) {
+          const separator = !previous && [...parts.keys()].some(k => k.startsWith(prefix)) ? '\n\n' : '';
+          this.thinkingCoalescer.complete(key, id, separator + text.slice(previous.length));
+        }
+        parts.set(id, text);
+      }
+    }
+    this.thinkingCoalescer.flushTurn(key);
+    for (const id of parts.keys()) if (id.startsWith(prefix)) parts.delete(id);
+  }
+
   private handleNotification(method: string, params: Record<string, unknown>): void {
+    if (method === 'skills/changed') {
+      this.skillNames.clear();
+      return;
+    }
     if (method === 'account/rateLimits/updated') {
       const rl = params.rateLimits as Record<string, unknown> | undefined;
       if (rl) {
@@ -1758,6 +1999,13 @@ export class CodexPluginBridge {
 
     if (method === 'thread/closed') {
       const tid = typeof params.threadId === 'string' ? params.threadId : '';
+      this.pendingChildTurns.delete(tid);
+      const parent = this.getStateByThread(tid);
+      if (parent?.auto.children.delete(tid)) {
+        this.warnUndelivered(parent, tid);
+        this.childThreadToParentTab.delete(tid);
+        for (const [id, command] of parent.auto.commands) if (command.threadId === tid) parent.auto.commands.delete(id);
+      }
       const waiters = this.closedThreadWaiters.get(tid);
       if (waiters) {
         this.closedThreadWaiters.delete(tid);
@@ -1786,19 +2034,71 @@ export class CodexPluginBridge {
     }
 
     const state = this.getStateByThread(params.threadId);
-    if (!state) return;
+    const eventId = (params.turn as { id?: string } | undefined)?.id || params.turnId;
+    if (!state) {
+      // turn/started can race the parent spawn item. Retain only bounded IDs, never payloads.
+      if (typeof params.threadId !== 'string' || typeof eventId !== 'string') return;
+      if (method === 'turn/started') {
+        if (this.pendingChildTurns.size >= 64) this.pendingChildTurns.delete(this.pendingChildTurns.keys().next().value!);
+        this.pendingChildTurns.set(params.threadId, eventId);
+      } else if (method === 'turn/completed') this.pendingChildTurns.delete(params.threadId);
+      return;
+    }
 
     const auto = state.auto;
-    const eventId = (params.turn as { id?: string } | undefined)?.id || params.turnId;
-    if (auto.writerUnconfirmed || (typeof eventId === 'string' && auto.retiredTurns.has(eventId))) return;
-    if (auto.compact) {
+    const nativeId = String(params.threadId);
+    const child = auto.children.get(nativeId);
+    const rawItem = params.item as Record<string, unknown> | undefined;
+    const lifecycle = method === 'item/started' || method === 'item/completed';
+    const agentActivity = lifecycle && (rawItem?.type === 'subAgentActivity' || rawItem?.type === 'collabAgentToolCall');
+    const lateItem = agentActivity || (lifecycle && (rawItem?.delivery === 'async' ||
+      (method === 'item/completed' && auto.commands.has(String(rawItem?.id)))));
+    if (child) {
+      if (method === 'turn/started') {
+        child.active = true;
+        child.turnId = String(eventId || '') || undefined;
+        return;
+      }
+      if (method === 'turn/completed') {
+        if (!child.turnId || eventId === child.turnId) {
+          this.warnUndelivered(state, nativeId);
+          child.active = false;
+          child.turnId = undefined;
+        }
+        const key = state.tabSessionId + '::' + eventId;
+        for (const id of auto.reasoning.keys()) if (id.startsWith(key + ':')) auto.reasoning.delete(id);
+        this.textCoalescer.flushTurn(key);
+        this.thinkingCoalescer.flushTurn(key);
+        return;
+      }
+      if (method === 'thread/status/changed') {
+        const status = (params.status as { type?: string })?.type ?? params.status;
+        if (status === 'idle' || status === 'notLoaded' || status === 'systemError') {
+          child.active = false;
+          child.turnId = undefined;
+        } else if (status === 'active') child.active = true;
+        return;
+      }
+      if (!method.startsWith('item/') && method !== 'model/rerouted') return;
+      if (rawItem?.type === 'contextCompaction') return;
+      if (typeof eventId === 'string' && child.active) child.turnId ??= eventId;
+    }
+    if (method === 'model/rerouted') {
+      this.emit({ type: 'notice', adapterId: ADAPTER_ID, tabSessionId: state.tabSessionId, level: 'info',
+        text: 'Codex 모델 변경: ' + String(params.fromModel || state.model) + ' → ' + String(params.toModel || '') });
+      return;
+    }
+    if (agentActivity) this.registerChild(state, rawItem!);
+    if (lifecycle && rawItem) this.receipts.record(nativeId, method, rawItem);
+    if (!child && !lateItem && (auto.writerUnconfirmed || (typeof eventId === 'string' && auto.retiredTurns.has(eventId)))) return;
+    if (!child && !lateItem && auto.compact) {
       auto.compact.handle(method, params);
       if (method === 'thread/tokenUsage/updated' && auto.compact.id && eventId === auto.compact.id) {
         this.handleTokenUsageUpdate(state, params);
       }
       return;
     }
-    if (eventId && state.activeTurnId && eventId !== state.activeTurnId) return;
+    if (!child && !lateItem && eventId && state.activeTurnId && eventId !== state.activeTurnId) return;
 
     if (method === 'thread/status/changed') {
       const statusVal = params.status;
@@ -1822,7 +2122,7 @@ export class CodexPluginBridge {
       return;
     }
 
-    if (!state.activeTurnId && method !== 'turn/started') return;
+    if (!child && !lateItem && !state.activeTurnId && method !== 'turn/started') return;
     const turnId = String(params.turnId || state.activeTurnId || 'turn');
     const turnKey = `${state.tabSessionId}::${turnId}`;
 
@@ -1852,7 +2152,10 @@ export class CodexPluginBridge {
     if (method === 'item/agentMessage/delta') {
       const delta = typeof params.delta === 'string' ? params.delta : '';
       const itemId = String(params.itemId || 'msg');
-      if (delta) this.textCoalescer.append(turnKey, itemId, delta);
+      if (delta) {
+        state.emittedFinalTexts.add(itemId);
+        this.textCoalescer.append(turnKey, itemId, delta);
+      }
       return;
     }
 
@@ -1860,7 +2163,14 @@ export class CodexPluginBridge {
       const delta = typeof params.delta === 'string' ? params.delta : '';
       const idx = params.summaryIndex ?? params.contentIndex ?? 0;
       const itemId = `${String(params.itemId || 'r')}:${method.includes('summary') ? 's' : 'c'}:${String(idx)}`;
-      if (delta) this.thinkingCoalescer.append(turnKey, itemId, delta);
+      if (delta) {
+        const prefix = turnKey + ':' + String(params.itemId || 'r') + ':';
+        const id = turnKey + ':' + itemId;
+        const previous = auto.reasoning.get(id) ?? '';
+        const separator = !previous && [...auto.reasoning.keys()].some(k => k.startsWith(prefix)) ? '\n\n' : '';
+        auto.reasoning.set(id, previous + delta);
+        this.thinkingCoalescer.append(turnKey, id, separator + delta);
+      }
       return;
     }
 
@@ -1908,6 +2218,9 @@ export class CodexPluginBridge {
       const iType = String(item.type || '');
       const itemId = String(item.id || `item-${Date.now()}`);
 
+      if (iType === 'commandExecution') {
+        auto.commands.set(itemId, { threadId: nativeId, processId: item.processId == null ? undefined : String(item.processId) });
+      }
       if (iType === 'fileChange' && Array.isArray(item.changes)) {
         state.fileChangeCache.set(itemId, item.changes as RawFileChange[]);
       }
@@ -1917,11 +2230,12 @@ export class CodexPluginBridge {
         iType === 'fileChange' ||
         iType === 'mcpToolCall' ||
         iType === 'dynamicToolCall' ||
+        iType === 'imageView' || iType === 'imageGeneration' || agentActivity ||
         iType === 'webSearch'
       ) {
         this.textCoalescer.flushTurn(turnKey);
         this.thinkingCoalescer.flushTurn(turnKey);
-        state.activeToolIds.add(itemId);
+        if (!child) state.activeToolIds.add(itemId);
         this.emit({
           type: 'tool_use',
           adapterId: ADAPTER_ID,
@@ -1971,8 +2285,45 @@ export class CodexPluginBridge {
         return;
       }
 
+      if (iType === 'reasoning') {
+        this.completeReasoning(state, turnKey, item);
+        return;
+      }
+
       if (iType === 'agentMessage') {
-        this.textCoalescer.complete(turnKey, itemId);
+        const text = !state.emittedFinalTexts.delete(itemId) && typeof item.text === 'string' ? item.text : '';
+        this.textCoalescer.complete(turnKey, itemId, text);
+        if (item.delivery === 'async' && Array.isArray(item.questions) && item.questions.length) {
+          const questions: QuestionItem[] = item.questions.map((q, i) => ({
+            id: String(i), header: '질문', question: String(q.title || q.question || ''),
+            options: Array.isArray(q.options) ? q.options.map((label: string) => ({ label })) : undefined,
+          }));
+          const requestId = 'codex-async-' + itemId;
+          const tabSessionId = state.tabSessionId;
+          this.pendingQuestions.set(requestId, { tabSessionId, resolve: answers => {
+            this.emit({ type: 'question_cleared', adapterId: ADAPTER_ID, tabSessionId, requestId });
+            if (!answers || auto.disposed) return;
+            const message = questions.map(q => q.question + ': ' + (answers[q.id] ?? '')).join('\n');
+            const warn = () => this.emit({ type: 'notice', adapterId: ADAPTER_ID, tabSessionId,
+              level: 'warn', text: '답변을 전달하지 못했습니다. 채팅으로 다시 보내 주세요.' });
+            if (child) {
+              if (!child.turnId || !child.active || !this.client?.isAlive) return warn();
+              const clientUserMessageId = this.receipts.begin(nativeId);
+              void this.client.request('turn/steer', { threadId: nativeId, expectedTurnId: child.turnId,
+                clientUserMessageId, input: [{ type: 'text', text: truncateOnCodePoints(message, message.length) }] })
+                .catch(() => { this.receipts.remove(nativeId, clientUserMessageId); warn(); });
+              return;
+            }
+            if (state.activeTurnId) {
+              void this.sendPrompt({ tabSessionId, cwd: state.cwd, agyConversationId: state.threadId, model: state.model,
+                mode: state.mode, effort: 'default', prompt: message, deliveryMode: 'steer',
+                expectedTurnId: state.activeTurnId }).then(result => { if (!result.ok) warn(); }, warn);
+            } else if (this.canAutomate(state)) {
+              void this.continueTurn(state, message, new AbortController().signal).catch(warn);
+            } else warn();
+          } });
+          this.emit({ type: 'question_request', adapterId: ADAPTER_ID, tabSessionId, request: { requestId, questions } });
+        }
         return;
       }
 
@@ -1991,9 +2342,11 @@ export class CodexPluginBridge {
         iType === 'fileChange' ||
         iType === 'mcpToolCall' ||
         iType === 'dynamicToolCall' ||
+        iType === 'imageView' || iType === 'imageGeneration' || agentActivity ||
         iType === 'webSearch'
       ) {
-        state.activeToolIds.delete(itemId);
+        if (iType === 'commandExecution') auto.commands.delete(itemId);
+        if (!child) state.activeToolIds.delete(itemId);
         const toolLabel =
           iType === 'commandExecution'
             ? 'Bash'
@@ -2002,18 +2355,21 @@ export class CodexPluginBridge {
               : iType === 'webSearch'
                 ? 'WebSearch'
                 : String(item.tool || item.name || iType);
-        state.pendingToolNames.push(toolLabel);
+        if (!child && state.activeTurnId) state.pendingToolNames.push(toolLabel);
         const status = String(item.status || 'completed');
-        const isError = status === 'failed' || status === 'declined' || Boolean(item.error);
+        const isError = status === 'failed' || status === 'declined' || Boolean(item.error || item.failure);
         let output = '';
         if (iType === 'commandExecution') {
           const exitCode = typeof item.exitCode === 'number' ? `[exit ${item.exitCode}]\n` : '';
           output = `${exitCode}${String(item.aggregatedOutput || '')}`.trim();
         } else if (iType === 'fileChange') {
-          const chs = Array.isArray(item.changes)
+          const chs = Array.isArray(item.changes) && item.changes.length
             ? (item.changes as RawFileChange[])
             : state.fileChangeCache.get(itemId) || [];
-          output = formatFileChangesPreview(chs);
+          output = codexFileChangePatch(chs);
+          state.fileChangeCache.delete(itemId);
+        } else if (agentActivity || iType === 'imageView' || iType === 'imageGeneration') {
+          output = String(item.savedPath || item.path || item.failure || item.kind || item.status || '');
         } else if (iType === 'mcpToolCall') {
           const res = item.result as Record<string, unknown> | undefined;
           const err = item.error as Record<string, unknown> | undefined;
@@ -2032,7 +2388,7 @@ export class CodexPluginBridge {
           adapterId: ADAPTER_ID,
           tabSessionId: state.tabSessionId,
           toolId: itemId,
-          output: safeTruncateUtf16(output, 1500),
+          output: iType === 'fileChange' ? output : truncateOnCodePoints(output, 1500),
           isError,
         });
       }
@@ -2062,7 +2418,6 @@ export class CodexPluginBridge {
           focus: `재시도 중: ${safeTruncateUtf16(errMsg, 60)}`,
         });
       } else {
-        if (eventId && state.activeTurnId && eventId !== state.activeTurnId) return;
         state.latestErrorText = errMsg;
         auto.overflow = isCodexOverflow(errObj);
         auto.retryAtMs = providerRetryAt(errObj, auto.retryAtMs);
@@ -2087,6 +2442,8 @@ export class CodexPluginBridge {
       const codexErrInfo = errObj?.codexErrorInfo;
       if (!state.activeTurnId || eventId !== state.activeTurnId) return;
       const completedTurnId = state.activeTurnId;
+      this.warnUndelivered(state, state.threadId);
+      for (const id of auto.reasoning.keys()) if (id.startsWith(turnKey + ':')) auto.reasoning.delete(id);
 
       this.textCoalescer.flushTurn(turnKey);
       this.thinkingCoalescer.flushTurn(turnKey);
@@ -2292,12 +2649,13 @@ export class CodexPluginBridge {
     }
     if (iType === 'fileChange') {
       const chs = Array.isArray(item.changes) ? (item.changes as RawFileChange[]) : [];
-      const summary = chs.map((c) => path.basename(String(c.path || 'file'))).join(', ') || '파일 편집';
+      const { summary, patch } = buildFileChangeArtifacts(chs);
       return {
         id,
         name: 'Edit',
         kind: 'edit',
-        argsSummary: safeTruncateUtf16(summary, 80),
+        argsSummary: truncateOnCodePoints(summary || '파일 편집', 240),
+        outputPreview: patch,
         status,
         startedAt: Date.now(),
       };
@@ -2326,7 +2684,8 @@ export class CodexPluginBridge {
       id,
       name: String(item.tool || iType),
       kind: 'other',
-      argsSummary: safeTruncateUtf16(JSON.stringify(item.arguments || {}), 72),
+      argsSummary: truncateOnCodePoints(String(item.path || item.savedPath || item.agentPath || item.prompt || item.kind ||
+        JSON.stringify(item.arguments || {})), 160),
       status,
       startedAt: Date.now(),
     };
@@ -2340,20 +2699,18 @@ export class CodexPluginBridge {
   ): Promise<unknown> {
     const state = this.getStateByThread(params.threadId || params.conversationId);
 
-    // 1. MCP Elicitation: auto-accept internal agy-desk-orchestrator MCP requests so plan mode can delegate safely
-    // (monotonic permission ceiling is enforced server-side by OrchestratorCoreService).
-    // For external MCP servers, return `"cancel"` (NEVER `"decline"` — prevents permanent site block!).
-    if (method === 'mcpServer/elicitation/request') {
-      if (isInternalOrchestratorElicitation(params)) {
+    const elicitation = method === 'mcpServer/elicitation/request';
+    if (elicitation) {
+      if (params.mode === 'url') return { action: 'cancel' };
+      if (isInternalOrchestratorElicitation(params) && !params.requestedSchema && params.mode == null) {
         return { action: 'accept', content: {} };
       }
-      return { action: 'cancel' };
+      if (!state) return { action: 'cancel' };
     }
 
-    // 2. Interactive User Input Questions (`item/tool/requestUserInput`)
-    if (method === 'item/tool/requestUserInput' && state) {
+    if ((elicitation || method === 'item/tool/requestUserInput') && state) {
       const rawQs = Array.isArray(params.questions) ? (params.questions as Array<Record<string, unknown>>) : [];
-      const questions: QuestionItem[] = rawQs.map((q, idx) => ({
+      const questions: QuestionItem[] = elicitation ? describeMcpElicitation(params) : rawQs.map((q, idx) => ({
         id: String(q.id || `q-${idx}`),
         header: String(q.header || `질문 ${idx + 1}`),
         question: String(q.question || ''),
@@ -2365,7 +2722,15 @@ export class CodexPluginBridge {
             }))
           : undefined,
       }));
+      if (elicitation && !questions.length) return { action: 'cancel' };
       const requestId = `codex-q-${String(reqId)}`;
+      const pending = this.awaitWithAbort<Record<string, string | string[]>>(
+        (resolve) => this.pendingQuestions.set(requestId, { tabSessionId: state.tabSessionId, resolve }),
+        () => {
+          this.pendingQuestions.delete(requestId);
+        },
+        signal
+      );
       this.emit({
         type: 'question_request',
         adapterId: ADAPTER_ID,
@@ -2373,16 +2738,10 @@ export class CodexPluginBridge {
         request: { requestId, questions },
       });
 
-      const answers = await this.awaitWithAbort<Record<string, string | string[]>>(
-        (resolve) => this.pendingQuestions.set(requestId, { tabSessionId: state.tabSessionId, resolve }),
-        () => {
-          this.pendingQuestions.delete(requestId);
-          this.emit({ type: 'question_cleared', adapterId: ADAPTER_ID, tabSessionId: state.tabSessionId, requestId });
-        },
-        signal
-      );
+      const answers = await pending;
       this.emit({ type: 'question_cleared', adapterId: ADAPTER_ID, tabSessionId: state.tabSessionId, requestId });
 
+      if (elicitation) return toMcpElicitationResponse(params, answers);
       const formatted: Record<string, { answers: string[] }> = {};
       if (answers) {
         for (const [k, v] of Object.entries(answers)) {
@@ -2401,6 +2760,9 @@ export class CodexPluginBridge {
         method === 'execCommandApproval' ||
         method === 'applyPatchApproval')
     ) {
+      const network = params.networkApprovalContext as { protocol?: string; host?: string } | undefined;
+      const amendments = params.proposedNetworkPolicyAmendments as { host?: string; protocol?: string }[] | undefined;
+      const networkApproval = !!network || !!amendments?.length;
       let toolName = 'Codex';
       let summary = '';
       let rawInput: string | undefined;
@@ -2408,9 +2770,11 @@ export class CodexPluginBridge {
       if (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval') {
         toolName = 'Bash';
         const cmd = Array.isArray(params.command) ? params.command.join(' ') : String(params.command || '');
-        summary = cmd || String(params.reason || '명령 실행 승인');
+        const targets = network ? [network] : Array.isArray(amendments) ? amendments : [];
+        const net = targets.map(t => ['network', t.protocol, t.host].filter(Boolean).join(' ')).join(', ');
+        summary = [net, cmd || String(params.reason || '명령 실행 승인')].filter(Boolean).join(' · ');
         rawInput = safeTruncateUtf16(
-          [cmd ? `$ ${cmd}` : '', params.cwd ? `cwd: ${String(params.cwd)}` : '', params.reason ? `사유: ${String(params.reason)}` : '']
+          [net, cmd ? `$ ${cmd}` : '', params.cwd ? `cwd: ${String(params.cwd)}` : '', params.reason ? `사유: ${String(params.reason)}` : '']
             .filter(Boolean)
             .join('\n'),
           1200
@@ -2420,7 +2784,7 @@ export class CodexPluginBridge {
         const cachedChanges = state.fileChangeCache.get(String(params.itemId || '')) || [];
         const fileList = cachedChanges.map((c) => c.path).filter(Boolean).join(', ');
         summary = fileList || String(params.grantRoot || params.reason || '파일 변경 승인');
-        rawInput = cachedChanges.length > 0 ? formatFileChangesPreview(cachedChanges) : undefined;
+        rawInput = cachedChanges.length > 0 ? codexFileChangePatch(cachedChanges) : undefined;
       } else {
         toolName = 'Permissions';
         summary = String(params.reason || '추가 권한 요청');
@@ -2436,7 +2800,7 @@ export class CodexPluginBridge {
       }
 
       // Auto-accept in turbo mode (unless network allowlist approval or admin-blocked rule)
-      if (state.mode === 'turbo' && !params.networkApprovalContext && !alwaysAllowBlocked) {
+      if (state.mode === 'turbo' && !networkApproval && !alwaysAllowBlocked) {
         if (method === 'item/permissions/requestApproval') {
           return { permissions: params.permissions || {}, scope: 'turn' };
         }
@@ -2447,7 +2811,7 @@ export class CodexPluginBridge {
       }
 
       // Check session-level allowance maintained by adapter (only when not blocked by admin policy)
-      if (!alwaysAllowBlocked && state.sessionAllowance.has(allowKey)) {
+      if (!networkApproval && !alwaysAllowBlocked && state.sessionAllowance.has(allowKey)) {
         if (method === 'item/permissions/requestApproval') {
           return { permissions: params.permissions || {}, scope: 'session' };
         }
@@ -2467,7 +2831,7 @@ export class CodexPluginBridge {
         rawInput,
         options: [
           { optionId: 'accept', name: '허용', kind: 'allow_once' },
-          ...(alwaysAllowBlocked
+          ...(alwaysAllowBlocked || networkApproval
             ? []
             : [{ optionId: 'acceptForSession', name: '이 세션에서 항상 허용', kind: 'allow_always' }]),
           { optionId: 'decline', name: '거절', kind: 'reject_once' },
@@ -2492,7 +2856,7 @@ export class CodexPluginBridge {
       );
       this.emit({ type: 'permission_cleared', adapterId: ADAPTER_ID, tabSessionId: state.tabSessionId, requestId });
 
-      const decision = alwaysAllowBlocked && rawDecision === 'acceptForSession' ? 'accept' : rawDecision;
+      const decision = (alwaysAllowBlocked || networkApproval) && rawDecision === 'acceptForSession' ? 'accept' : rawDecision;
       if (decision === 'acceptForSession' && !alwaysAllowBlocked) {
         state.sessionAllowance.add(allowKey);
       }
@@ -2547,6 +2911,7 @@ export class CodexPluginBridge {
    * when no Codex threads or interactive prompts are active, preventing idle RAM buildup.
    */
   releaseIdleClientIfUnused(): boolean {
+    if (this.clientReaders) return false;
     if (!this.client || !this.client.isAlive) return false;
     if (
       this.tabToThread.size > 0 || this.dispatching.size > 0 || this.resuming.size > 0 ||
@@ -2562,6 +2927,8 @@ export class CodexPluginBridge {
   }
 
   dispose(): void {
+    this.stopNetworkWatch();
+    this.viewedTabIds.clear();
     this.cancelCliLogin();
     for (const state of this.tabToThread.values()) {
       this.clearThreadIdleTimer(state);
