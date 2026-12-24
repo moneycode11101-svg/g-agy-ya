@@ -16,6 +16,7 @@ import {
   type DeliveryDecision,
 } from '../src/plugins/pane-chat/deliveryMatrix.ts';
 import type { AgentDeliveryMode, AgentTargetRuntimeState } from '../src/shared/agentProtocol.ts';
+import { appendSteeredUserMessage, useChatSessionStore } from '../src/plugins/pane-chat/chatStore.ts';
 
 test('15-cell delivery matrix truth table (5 states x 3 modes) with steering-capable adapter', () => {
   const cases: ReadonlyArray<{
@@ -312,4 +313,87 @@ test('chatStore.ts has zero hardcoded "agy CLI" auth strings and wires deliveryM
     source.includes('ev.sessionInvalidated === true'),
     'chatStore.ts must clear externalSessionId/agyConversationId on sessionInvalidated'
   );
+});
+
+test('appendSteeredUserMessage seals active assistant and post-steer deltas render below steered user bubble', () => {
+  const preTool = {
+    id: 'tool-pre-1',
+    name: 'invoke_subagent',
+    input: {},
+    status: 'running' as const,
+    startedAt: 1000,
+  };
+  const initial = [
+    { id: 'u1', role: 'user' as const, text: 'start', createdAt: 900 },
+    {
+      id: 'a1',
+      role: 'assistant' as const,
+      text: 'working on it',
+      tools: [preTool],
+      blocks: [
+        { id: 'tx1', type: 'text' as const, text: 'working on it' },
+        { id: 'tb-tool-pre-1', type: 'tool' as const, tool: preTool },
+      ],
+      createdAt: 950,
+      streaming: true,
+    },
+  ];
+  const steer1 = {
+    id: 'u2',
+    role: 'user' as const,
+    text: 'focus on CLI wiring',
+    createdAt: 1100,
+    steered: true,
+  };
+
+  const afterSteer1 = appendSteeredUserMessage(initial, steer1, 1100);
+  assert.equal(afterSteer1.length, 3);
+  assert.equal(afterSteer1[1].id, 'a1');
+  assert.equal(afterSteer1[1].streaming, false);
+  assert.equal(afterSteer1[2].id, 'u2');
+
+  const sid = 'sess-steer-order-test';
+  useChatSessionStore.getState().cleanupSession(sid);
+  useChatSessionStore.setState((prev) => ({
+    messagesBySession: { ...prev.messagesBySession, [sid]: afterSteer1 },
+    runningSessions: { ...prev.runningSessions, [sid]: true },
+  }));
+
+  useChatSessionStore.getState().handleAgentEvent({
+    type: 'text_delta',
+    tabSessionId: sid,
+    delta: 'got it, auditing CLI wiring',
+  });
+  useChatSessionStore.getState().handleAgentEvent({
+    type: 'tool_result',
+    tabSessionId: sid,
+    toolId: 'tool-pre-1',
+    output: 'subagent done',
+  });
+
+  const msgs = useChatSessionStore.getState().messagesBySession[sid] || [];
+  assert.equal(msgs.length, 4);
+  assert.deepEqual(
+    msgs.map((m) => [m.role, m.text]),
+    [
+      ['user', 'start'],
+      ['assistant', 'working on it'],
+      ['user', 'focus on CLI wiring'],
+      ['assistant', 'got it, auditing CLI wiring'],
+    ]
+  );
+  assert.equal(msgs[1].tools?.[0]?.status, 'done');
+  assert.equal(msgs[3].streaming, true);
+
+  const emptyList = [
+    { id: 'u1', role: 'user' as const, text: 'hi', createdAt: 100 },
+    { id: 'a-empty', role: 'assistant' as const, text: '', tools: [], blocks: [], createdAt: 110, streaming: true },
+  ];
+  const afterEmptySteer = appendSteeredUserMessage(emptyList, steer1, 120);
+  assert.deepEqual(
+    afterEmptySteer.map((m) => m.id),
+    ['u1', 'u2']
+  );
+
+  useChatSessionStore.getState().cleanupSession(sid);
 });

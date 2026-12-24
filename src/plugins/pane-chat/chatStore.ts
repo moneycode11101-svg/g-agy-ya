@@ -65,6 +65,44 @@ function closeOpenThinkingBlocks(blocks: ChatBlock[], now: number): ChatBlock[] 
 }
 
 /**
+ * Seals any in-flight streaming assistant message before appending a mid-turn
+ * steered user message so subsequent assistant deltas create a fresh reply
+ * below the steered bubble instead of piling up above it.
+ */
+export function appendSteeredUserMessage(
+  list: ChatMessage[],
+  steerUserMsg: ChatMessage,
+  now: number
+): ChatMessage[] {
+  const next: ChatMessage[] = [];
+  for (const msg of list) {
+    if (msg.role === 'assistant' && msg.streaming) {
+      const hasContent = Boolean(
+        msg.text.trim() ||
+        msg.thinking?.trim() ||
+        msg.focus?.trim() ||
+        (msg.tools && msg.tools.length > 0) ||
+        (msg.blocks && msg.blocks.length > 0)
+      );
+      if (!hasContent) {
+        continue;
+      }
+      next.push({
+        ...msg,
+        streaming: false,
+        focus: undefined,
+        endedAt: msg.endedAt ?? now,
+        blocks: msg.blocks ? closeOpenThinkingBlocks(msg.blocks, now) : msg.blocks,
+      });
+      continue;
+    }
+    next.push(msg);
+  }
+  next.push(steerUserMsg);
+  return next;
+}
+
+/**
  * Locates the active streaming assistant message even when a mid-turn steered
  * user message has been appended after it in the timeline.
  */
@@ -836,7 +874,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             set((prev) => ({
               messagesBySession: {
                 ...prev.messagesBySession,
-                [sid]: [...(prev.messagesBySession[sid] || []), steerUserMsg],
+                [sid]: appendSteeredUserMessage(prev.messagesBySession[sid] || [], steerUserMsg, now),
               },
               activeTurnIdBySession: outcome.turnId
                 ? { ...prev.activeTurnIdBySession, [sid]: outcome.turnId }
