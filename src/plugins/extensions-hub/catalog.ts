@@ -6,6 +6,7 @@ import {
   Globe,
   Languages,
   Minimize2,
+  MousePointerClick,
   Network,
   PieChart,
   Sparkles,
@@ -47,6 +48,7 @@ export type BuiltinCapabilityId =
   | 'korean-pack'
   | 'auto-compact'
   | 'multi-model-orch'
+  | 'hand-v2-control'
   | 'notify-feedback'
   | 'pi-media';
 
@@ -151,6 +153,16 @@ export const BUILTIN_CAPABILITIES: readonly BuiltinCapabilityDef[] = [
     pluginId: 'agent-orchestrator',
     configKey: 'enabled',
     configDefault: true,
+  },
+  {
+    id: 'hand-v2-control',
+    label: 'hand-v2 로컬 화면 제어',
+    description: '로컬 hand-v2 데몬으로 창을 조회하고 실행 전 승인이 필요한 화면 제어 명령을 검토합니다.',
+    category: '시스템',
+    icon: MousePointerClick,
+    color: '#0284c7',
+    backingKind: 'plugin',
+    pluginId: BUILTIN_PLUGIN_IDS.HAND_V2_CONTROL,
   },
   {
     id: 'notify-feedback',

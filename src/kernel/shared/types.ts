@@ -24,6 +24,7 @@ export const BUILTIN_PLUGIN_IDS = {
   RUNTIME_CONTEXT_INSPECTOR: 'runtime-context-inspector',
   PLUGIN_STUDIO: 'plugin-studio',
   THEME_APPEARANCE: 'theme-appearance',
+  HAND_V2_CONTROL: 'hand-v2-control',
   NOTIFY_FEEDBACK: 'notify-feedback',
   MACOS_SYSTEM_SHELL: 'macos-system-shell',
   SHORTCUTS_PALETTE: 'shortcuts-palette',
