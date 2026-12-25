@@ -1,3 +1,8 @@
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { PassThrough } from 'node:stream';
+import { EventEmitter } from 'node:events';
+import { paneTerminalHost } from '../electron/plugins/pane-terminal';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -106,9 +111,38 @@ test('history and quota probes share two slots', async () => {
   assert.equal(peak, 2);
 });
 
-test('Pi releases idle open tabs without interrupting an approval, then stops the runner', t => {
+test('Pi keeps open tabs until last close and expires catalog-only runners', t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100 });
   const bridge = new PiBridge({} as any, () => {}, async () => {}) as any;
+  const sent: string[] = [];
+  const runner = { profile: { id: 'p' }, ready: true, steering: new Map(),
+    child: { send: (msg: any) => sent.push(msg.tab), kill: () => sent.push('kill') } };
+  bridge.runners.set('p', runner);
+  const idle = { profileId: 'p', conversationId: 'saved', opened: true, lastActiveAt: Date.now() };
+  bridge.tabs.set('first', idle);
+  bridge.tabs.set('last', { ...idle });
+  bridge.scheduleIdle(runner);
+  t.mock.timers.tick(86_400_000);
+  assert.deepEqual(sent, []);
+  bridge.close('first');
+  assert.deepEqual(sent, ['first']);
+  bridge.close('last');
+  assert.deepEqual(sent, ['first', 'last', 'kill']);
+  assert.equal(bridge.runners.size, 0);
+
+  const catalog = { ...runner, stopWhenIdle: false };
+  bridge.runners.set('p', catalog);
+  bridge.scheduleIdle(catalog);
+  t.mock.timers.tick(1_799_999);
+  assert.equal(bridge.runners.size, 1);
+  t.mock.timers.tick(1);
+  assert.equal(bridge.runners.size, 0);
+  assert.equal(sent.at(-1), 'kill');
+});
+
+test('Pi releases idle open tabs without interrupting an approval, then stops the runner', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100 });
+  const bridge = new PiBridge({} as any, () => {}, async () => {}, undefined, undefined, undefined, 900_000) as any;
   const sent: string[] = [];
   const runner = { profile: { id: 'p' }, ready: true, steering: new Map(),
     child: { send: (msg: any) => sent.push(msg.tab), kill: () => sent.push('kill') } };
@@ -141,10 +175,10 @@ test('Claude embeds local raster data and retains unsupported path references', 
   } finally { stat.mock.restore(); read.mock.restore(); }
 });
 
-test('agent idle defaults follow the 2 GB budget', () => {
-  assert.equal(DEFAULT_CLAUDE_IDLE_TTL_MS, 900_000);
-  assert.equal(DEFAULT_CODEX_IDLE_TTL_MS, 600_000);
-  assert.equal(VIEWED_CODEX_IDLE_TTL_MS, 1_200_000);
+test('open workers and threads do not expire by default', () => {
+  assert.equal(DEFAULT_CLAUDE_IDLE_TTL_MS, 0);
+  assert.equal(DEFAULT_CODEX_IDLE_TTL_MS, 0);
+  assert.equal(VIEWED_CODEX_IDLE_TTL_MS, 0);
 });
 
 test('chat LRU keeps visible, active, queued and attention tabs plus ten recent inactive tabs', () => {
@@ -203,4 +237,64 @@ test('reactivating an evicted tab immediately reloads its transcript', async () 
   } finally {
     store.getState().setCallbacks(null);
   }
+});
+
+test('terminal reaps broken pipes, finalizes confirmed exits once and ignores stale closes', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const prior = Object.getOwnPropertyDescriptor(globalThis, '__dirname');
+  Object.defineProperty(globalThis, '__dirname', { configurable: true, value: process.cwd() });
+  const helper = () => Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: null as number | null, signalCode: null, killed: false, kill: t.mock.fn(),
+  });
+  const procs: ReturnType<typeof helper>[] = [];
+  const spawn = t.mock.method(childProcess, 'spawn', () => {
+    const proc = helper();
+    procs.push(proc);
+    return proc;
+  });
+  syncBuiltinESMExports();
+  const exits: any[] = [];
+  let create!: (request: { terminalId: string }) => { ok: boolean };
+  let dispose!: () => void;
+  t.after(() => {
+    dispose?.();
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+    if (prior) Object.defineProperty(globalThis, '__dirname', prior);
+    else Reflect.deleteProperty(globalThis, '__dirname');
+  });
+  paneTerminalHost.activate({
+    rpc: { onNotify() {}, handle(id: string, fn: typeof create) {
+      if (id === 'pane-terminal:create') create = fn;
+    } },
+    scope: { onDispose(fn: () => void) { dispose = fn; } },
+    bus: { publish(_: string, event: unknown) { exits.push(event); } },
+  } as never);
+  const attach = () => assert.equal(create({ terminalId: 'tab' }).ok, true);
+  attach();
+  procs[0].stdin.emit('error', Error('EPIPE'));
+  procs[0].stdin.destroy();
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(procs[0].kill.mock.calls[0].arguments, ['SIGTERM']);
+  attach();
+  procs[1].stdin.destroy();
+  attach();
+  assert.equal(procs[1].kill.mock.callCount(), 1);
+  procs[1].emit('close', 0);
+  procs[2].killed = true;
+  t.mock.timers.tick(60_000);
+  attach();
+  assert.equal(procs.length, 3);
+  assert.equal(exits.length, 0);
+  procs[2].exitCode = 7;
+  t.mock.timers.tick(60_000);
+  assert.equal(exits.length, 1);
+  assert.equal(exits[0].code, 7);
+  assert.equal(exits[0].exitCode, 7);
+  procs[2].emit('close', 7);
+  attach();
+  procs[3].emit('error', Error('spawn failed'));
+  procs[3].emit('close', -1);
+  assert.deepEqual(exits.map(e => [e.type, e.terminalId, e.code]), [['exit', 'tab', 7], ['exit', 'tab', -1]]);
 });

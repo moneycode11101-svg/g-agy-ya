@@ -66,7 +66,7 @@ function fetchImageThumbnail(filePath: string, maxSize: number): Promise<string 
   const bridge = getDeskKernelBridge();
   if (!bridge) return Promise.resolve(null);
 
-  stopPressureListener ??= bridge.bus.subscribe('kernel:memory-pressure', clearThumbnailCache);
+  stopPressureListener ??= bridge.bus.subscribe('kernel:os-memory-critical', clearThumbnailCache);
   const cache = thumbnailCache;
   const req = bridge.rpc
     .invoke<string | null>('pane-chat:getImageThumbnail', { filePath, maxSize })

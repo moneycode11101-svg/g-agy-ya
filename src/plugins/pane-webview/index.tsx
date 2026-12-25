@@ -454,7 +454,7 @@ export const paneWebviewClient: ClientPluginModule = {
       accentColor: '#a855f7',
       shortcut: '⌘T',
       keepAlive: 'group',
-      hibernation: { policy: 'lru', maxWarm: 4, idleMs: 900_000 },
+      hibernation: { policy: 'manual' },
       showInLauncher: true,
       showInOmnibox: true,
       order: 30,

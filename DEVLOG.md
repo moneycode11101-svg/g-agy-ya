@@ -27,3 +27,33 @@
   - Sprint 2: `pi-harness-lab`에서 `oppi v2` 4종 + `toolGate`의 회귀 9문제 + 독립(held-out) 실측(퇴행 1건이라도 나오면 기각) 및 `/Applications/제제이야.app` 단독 30분 Cutover 실측.
   - Sprint 3: Wave 3 `t3code` UI/UX 이식 + 실패 신호 기반 동적 승격(`Switchyard`)·독립 반박 리뷰어 + 실전 바운티 파일럿.
 - **근거**　[`PROJECT_MAP.md`](PROJECT_MAP.md), [`tests/claude-codex-2gb-parity.test.ts`](tests/claude-codex-2gb-parity.test.ts), [`tests/shadow-checkpoints.test.ts`](tests/shadow-checkpoints.test.ts), [`tests/harness-gate-oppi-traj.test.ts`](tests/harness-gate-oppi-traj.test.ts), [`scripts/verify-engines.mjs`](scripts/verify-engines.mjs), [`scripts/traj-report.mjs`](scripts/traj-report.mjs).
+
+---
+
+## 2026-12-25 · 메모리·생명주기 정책 전면 개편: 고정 예산·강제 개입 제거, macOS 실측 기반 누수·부팅 스파이크·재렌더 근본 개선
+
+- **목적**　임의의 2 GB 숫자에 맞추려 둔 고정 RSS 워치독·창 숨김 강제 동결·자동 세션 만료가 실제 macOS 물리 메모리(`phys_footprint`)를 1.7×~3.5× 과대 계상하는 `workingSetSize`/`RSS`에 의존해 사용자 경험과 작업 연속성을 훼손하는 문제를 실측으로 규명하고, 성능·반응속도·연속성 최우선 구조로 전환했다.
+- **변화**
+  - **1순위 · 고정 예산 및 강제 개입 전면 제거 + OS 임계 압박 비파괴 대응**:
+    - `electron/kernel/index.ts`: `workingSetSize` RSS 워치독(`1,800 MB`)과 강제 HTTP 캐시 삭제를 제거하고, macOS `/usr/sbin/sysctl -n kern.memorystatus_vm_pressure_level`을 60초(배터리 120초, 절전/잠금 시 중단) 주기로 읽어 OS 임계 압박(`level >= 4`, 120초 쿨다운)일 때만 비파괴 `kernel:os-memory-critical` 이벤트를 발행하도록 교체.
+    - `electron/plugins/macos-system-shell/index.ts`: 메뉴바 숨김 120초 뒤 강제 `kernel:memory-pressure` 발행 및 브라우저 캐시 삭제 제거.
+    - `src/kernel/shared/types.ts`, `src/plugins/pane-webview/index.tsx`, `src/kernel/client/layoutStore.ts`: 웹뷰에 `'manual'` 절전 정책 도입(`startup-lazy`·수동 `탭 절전`·`keepAlive: 'group'`은 유지하되 시간/LRU/압박 자동 동결은 영구 제외), `startTabSweeper()`의 압박 이벤트 구독 제거, `restoreLayoutSnapshot()` 시 제거된 탭의 `onTabDispose` 호출 보강.
+    - `src/plugins/pane-chat/chatStore.ts`, `client.tsx`, `AttachmentThumbnail.tsx`: `refreshActiveChats()`의 자동 `evictInactiveSessions()` 제거(열린 채팅 전원 유지), 썸네일 캐시(160개/48 MiB 상한 유지)는 `kernel:os-memory-critical`에서만 비우도록 전환.
+    - `electron/plugins/agent-{agy,claude,codex,pi}/bridge.ts`, `electron/plugins/pane-terminal/index.ts`: 4대 엔진 기본 유휴 TTL을 `0`으로 변경(명시적 TTL 옵션·AGY 30분 활성 턴 정지 감지 `ANTIGRAVITY_IDLE_TIMEOUT_MS`·Pi 마지막 탭 종료 시 러너 회수·조회 전용 러너 30분 정리는 유지)하고, 터미널의 살아있는 15분 유휴 셸 강제 종료를 제거해 확정 종료(`exitCode`/`signalCode`) 및 깨진 파이프(`stdin.destroyed`)만 정리하도록 일원화.
+  - **2순위 · 실측 확인된 중복 기동·객체 누수·CPU 낭비 개선**:
+    - `electron/plugins/agent-agy/host.ts`, `bridge.ts`: 공유 `startupGate`(8초 상한·dispose 안전) + 단발성 프로브 직렬화 큐(`serializeProbe`) 도입 및 ACP `initialize` 응답의 `agentVersion` 캐싱 + 비동기 중복 제거(`detectVersionAsync`/`inFlightModels`)로 부팅 시 `agy(acp)`·`agy(usage)`·`agy(models)`·`agy --version` 동시 폭주 해소.
+    - `electron/plugins/agent-agy/bridge.ts`, `processLineage.ts`: `evictedBindings`(64개 LRU)와 취소 안전 `tabCloseGen`(256개 상한, `openingTabs` 진행 중 키 퇴거 금지) 적용, `processLineage`의 죽은 PGID/SID 정리 시 미해결(`unresolved`) 자손의 마지막 PGID/SID 보존.
+    - `src/plugins/pane-chat/client.tsx`, `chatStore.ts`: 위임 워커 옵저버(`delegatedObserver`) 탭 종료 시 워커·승인은 보존하되 렌더러 트랜스크립트 상태를 정리하고 미관측 `orch-child-*` 트랜스크립트 재생성을 차단; `activePromptTokens` 무누수 토큰으로 종료 후 지연 RPC 응답의 세션 재생성 차단.
+    - `src/plugins/pane-chat/AssistantTurnView.tsx`: 500ms `setInterval(setNow)` 전체 턴 재렌더를 제거하고 스트리밍 중 DOM `textContent`만 1초 주기로 직접 갱신하는 `ElapsedTicker` 도입.
+- **검증**
+  - **독립 읽기 전용 교차 감사(`r2-mem-policy-audit`)**: Critical 0 · High 3(부팅 직렬화 렌더러/포커스 우회, `tabCloseGen` 퇴거로 인한 취소 무효화 가능성, 위임 옵저버 렌더러 상태 미정리) · Medium 4(종료 후 지연 RPC 재생성, 미해결 자손 계보, 스냅샷 복원 탭 미정리, 터미널 깨진 파이프 처리) · Low 3 전량 수정 및 회귀 테스트 26건 추가.
+  - **빌드 & 전수 테스트**: `npx tsc --noEmit` (`0 errors`), `npm run build` PASS, `npm test` **588 / 588 통과** (`0 fail`, 63 suites), `node scripts/verify-engines.mjs` 4/4 PASS.
+  - **실측 전/후 비교 (macOS `footprint --swapped` + `vmmap --summary`, 격리 `--user-data-dir`)**:
+    - 부팅 `t=6s`: 개선 전 `519.6 MB phys_fp` → 개선 후 `397.0 MB phys_fp` (**−122.6 MB**). 단발성 프로브 직렬화 반영 후 `0~16s` 추적에서 `agy(acp)` → `agy(usage)` → `agy(models)` 순차 실행 확인(`max_concurrent_agy=2`, 단발성 겹침 **0건**, `agy --version` 미호출).
+    - 5분 실제 GUI 장시간 운용: `t=120s` `304.0 MB` → `t=180s` `304.0 MB` → `t=240s` `304.0 MB` → `t=300s` **`302.0 MB phys_fp`** (`RSS 668.2 MB`, `RSS/fp 2.21×`, `macOS_pressure=1`, 3분간 유휴 CPU 누적 `0.36초 ≈ 0.2%`, 누수 징후 0건).
+    - 4대 엔진 + 제제이야 GUI + 터미널 동시 상주(90초 유지, 14프로세스): `t+10s` `568.9 MB` → `t+45s` `560.9 MB` → `t+90s` **`571.9 MB phys_fp`** (`RSS 1,139.0 MB`, `RSS/fp 1.99×`; 내장 `agy(acp) 81 MB` · `codex app-server 30 MB` · `claude stream-json 75 MB` · `pi-worker SDK 107 MB` · `pty_helper+zsh 12 MB`), 강제 만료 0건, 정상 종료 후 잔류 프로세스 **0건**(`14 → 0`).
+  - **이전 판단에서 달라진 점**: Sprint 1의 "2 GB 현실 예산(1,800 MB RSS 워치독 + 10~20분 유휴 TTL)" 판단을 폐기하고, 실측 근거에 따라 "고정 예산·자동 만료 폐기 + OS 임계 압박 비파괴 대응 + 생명주기·누수 정밀 관리"로 정책을 확정했다.
+- **남은 과제**
+  - 일상 다일(multi-day) 실사용 및 다수 무거운 SPA 웹뷰 장기 유지 시 `phys_footprint` 추이 관찰.
+  - Sprint 2 `pi-harness-lab` 회귀 9문제 + held-out A/B 실측.
+- **근거**　[`PROJECT_MAP.md`](PROJECT_MAP.md), [`electron/kernel/index.ts`](electron/kernel/index.ts), [`electron/plugins/agent-agy/host.ts`](electron/plugins/agent-agy/host.ts), [`electron/plugins/agent-agy/bridge.ts`](electron/plugins/agent-agy/bridge.ts), [`electron/plugins/agent-agy/processLineage.ts`](electron/plugins/agent-agy/processLineage.ts), [`electron/plugins/pane-terminal/index.ts`](electron/plugins/pane-terminal/index.ts), [`src/plugins/pane-chat/AssistantTurnView.tsx`](src/plugins/pane-chat/AssistantTurnView.tsx), [`tests/claude-codex-2gb-parity.test.ts`](tests/claude-codex-2gb-parity.test.ts), [`tests/backend-leaks-and-defaults.test.ts`](tests/backend-leaks-and-defaults.test.ts), [`tests/pane-hibernation-memory.test.ts`](tests/pane-hibernation-memory.test.ts), [`tests/ux-continuity-lifecycle.test.ts`](tests/ux-continuity-lifecycle.test.ts).

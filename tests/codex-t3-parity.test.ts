@@ -15,7 +15,7 @@ import type { AgentEvent } from '../src/shared/types';
 const prompt = { tabSessionId: 'tab', cwd: process.cwd(), agyConversationId: null, prompt: 'hello',
   model: 'gpt-6.3-astra', effort: 'ultra', mode: 'turbo' as const };
 
-function setup(t: TestContext) {
+function setup(t: TestContext, idleTtlMs?: number) {
   const events: AgentEvent[] = [];
   const calls: { method: string; params: any }[] = [];
   let callbacks!: CodexRpcClientFactoryOpts;
@@ -26,6 +26,7 @@ function setup(t: TestContext) {
     'skills/list': { data: [{ skills: [{ name: 'review', enabled: true }, { name: 'ignored', enabled: false }] }] },
   };
   const bridge = new CodexPluginBridge({
+    idleTtlMs,
     getConfig: () => ({ defaultModel: 'default', defaultEffort: 'default', localPermission: 'auto', codexHome: '', cliPath: '' }),
     emit: e => events.push(e),
     createClient: opts => {
@@ -207,17 +208,31 @@ test('fingerprint is stable, ignores loopback and emits once per change', () => 
   assert.equal(count, 1);
 });
 
-test('viewed and unviewed idle budgets respect active child and background command', async t => {
-  assert.equal(DEFAULT_CLAUDE_IDLE_TTL_MS, 900_000);
-  assert.equal(DEFAULT_CODEX_IDLE_TTL_MS, 600_000);
-  assert.equal(VIEWED_CODEX_IDLE_TTL_MS, 1_200_000);
+test('default TTLs keep viewed and background threads open', async t => {
+  assert.equal(DEFAULT_CLAUDE_IDLE_TTL_MS, 0);
+  assert.equal(DEFAULT_CODEX_IDLE_TTL_MS, 0);
+  assert.equal(VIEWED_CODEX_IDLE_TTL_MS, 0);
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
-  const { bridge, item, finish } = setup(t);
+  const { bridge, finish } = setup(t);
   await bridge.sendPrompt(prompt);
   finish();
-  t.mock.timers.tick(600_000);
+  for (const viewed of [true, false]) {
+    bridge.setTabViewed('tab', viewed);
+    t.mock.timers.tick(86_400_000);
+    assert.equal(bridge.getActiveThreadCount(), 1);
+  }
+});
+
+test('explicit idle TTL respects active child and background command', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  const { bridge, item, finish } = setup(t, 600_000);
+  await bridge.sendPrompt(prompt);
+  finish();
+  t.mock.timers.tick(599_999);
   assert.equal(bridge.getActiveThreadCount(), 1);
   item({ type: 'collabAgentToolCall', tool: 'spawnAgent', receiverThreadIds: ['child'], id: 'spawn' });
+  t.mock.timers.tick(1);
+  assert.equal(bridge.getActiveThreadCount(), 1);
   item({ type: 'commandExecution', id: 'cmd', processId: 'p' }, 'child', 'item/started');
   bridge.setTabViewed('tab', false);
   t.mock.timers.tick(600_000);
@@ -290,9 +305,9 @@ test('no-op revert is safe to retry and repeated cursors cannot cause an infinit
   assert.ok(!calls.some(c => c.method === 'thread/revert'));
 });
 
-test('viewed thread expires at twenty minutes', async t => {
+test('viewed thread expires at an explicit twenty-minute TTL', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 2000 });
-  const { bridge, finish } = setup(t);
+  const { bridge, finish } = setup(t, 1_200_000);
   await bridge.sendPrompt(prompt);
   finish();
   t.mock.timers.tick(1_199_999);

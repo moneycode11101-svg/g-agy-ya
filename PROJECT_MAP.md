@@ -1,10 +1,10 @@
 # 제제이야 (`g-agy-ya`) · 4대 모델 무결점 통합 & 자체 하네스 강화 기술 지도
 
-**목표**　Antigravity(Gemini)·Codex(GPT)·Claude Code·Pi 4대 엔진을 제제이야 단일 앱(2 GB 현실 예산)에서 100% 이상 없이 운용하고, 그 위에 공용 메타-하네스(결정론 사전 게이트 · `oppi v2` 무충돌 배관 · SQLite 실패 관측 루프 · 동적 승격)를 얹어 자체 하네스(`agent-pi`)와 4대 순정 엔진 모두의 실전 통과율·안정성·비용 효율을 동시 강화한다.
+**목표**　Antigravity(Gemini)·Codex(GPT)·Claude Code·Pi 4대 엔진을 제제이야 단일 앱에서 **성능·반응속도·작업 연속성 최우선 원칙**으로 100% 이상 없이 운용하고, 그 위에 공용 메타-하네스(결정론 사전 게이트 · `oppi v2` 무충돌 배관 · SQLite 실패 관측 루프 · 동적 승격)를 얹어 자체 하네스(`agent-pi`)와 4대 순정 엔진 모두의 실전 통과율·안정성·비용 효율을 동시 강화한다.
 
-**적용 기술**　Electron 36 + `node:sqlite` (`DatabaseSync`), ACP JSON-RPC (`agy acp`), Codex App-Server JSON-RPC, Claude Agent SDK, Pi SDK 1.10 (`load_tools` 지연 로딩 · `resultPages` · `run_job` · `streamRecovery`), Shadow Git Checkpoint (scratch index), Deterministic Pre-Execution Tool Gate (`omp` PR `#20216` 패턴), `oppi v2` 배관 4종, SQLite 실패 궤적 관측기 (`traj-analyser` / `metaharness` 경량판), `pi-harness-lab` 오프라인 재생·held-out 교차 검산.
+**적용 기술**　Electron 36 + `node:sqlite` (`DatabaseSync`), ACP JSON-RPC (`agy acp`), Codex App-Server JSON-RPC, Claude Agent SDK, Pi SDK 1.10 (`load_tools` 지연 로딩 · `resultPages` · `run_job` · `streamRecovery`), macOS 커널 압박 관측(`kern.memorystatus_vm_pressure_level` 비파괴 신호) · DOM 직접 경과 타이머(`ElapsedTicker`), Shadow Git Checkpoint (scratch index), Deterministic Pre-Execution Tool Gate (`omp` PR `#20216` 패턴), `oppi v2` 배관 4종, SQLite 실패 궤적 관측기 (`traj-analyser` / `metaharness` 경량판), `pi-harness-lab` 오프라인 재생·held-out 교차 검산.
 
-**현재 상태**　Sprint 1 구현·검증 완료 — 4대 모델 2 GB 현실 예산 · `<webview>` `inert`/안정 ID 정렬 · `agent-claude` effort 해제 재기동 · Shadow Git Checkpoint · 결정론 `toolGate` · `oppi v2` 배관 4종 · 4엔진 공용 SQLite 실패 관측기 통합 완료.
+**현재 상태**　Sprint 1 + 메모리·생명주기 정책 전면 개편 완료 — 고정 메모리 예산·RSS 강제 개입·자동 만료 전면 제거, macOS 임계 압박 비파괴 대응, `agy` 부팅 직렬화·Map 누수/종료 생명주기 보완·500ms 재렌더 제거, 독립 교차 감사(H3/M4/L3) 반영 및 5분 GUI·4대 엔진 동시 실측 완료.
 
 ---
 
@@ -22,7 +22,7 @@
 
 ```mermaid
 flowchart TB
-  User["사용자 (제제이야 단일 앱 · 2 GB 예산)"] --> UI["Pane Shell<br/>DormantPane · Webview inert/안정정렬 · Chat · Diff"]
+  User["사용자 (제제이야 단일 앱 · UX/연속성 최우선)"] --> UI["Pane Shell<br/>startup-lazy · Webview 수동절전/inert · Chat · Diff"]
   UI --> Core["공용 메타-하네스 레이어 (electron/plugins/agent-core/)"]
 
   subgraph Core["공용 메타-하네스 (제2 하네스 층)"]
@@ -51,13 +51,13 @@ flowchart TB
 
 | 세부 기능 | 적용 기술 | 구현 위치 | 상태 |
 |---|---|---|---|
-| **AGY (`agent-agy`) CLI 패리티** | `t3code` MIT 이식: `elicitation/create`(`ask_question`), `configOptions`/`thought_level`, `editLocation` diff 합성, `node:sqlite` CLI+App DB·`turnOutcome`·`sessionFiles`·`childWork`, `agy usage --json` | [`electron/plugins/agent-agy/`](electron/plugins/agent-agy/bridge.ts) (`acpProtocol.ts`, `acpConfig.ts`, `editLocation.ts`, `turnOutcome.ts`, `sessionFiles.ts`, `childWork.ts`, `transcript.ts`, `quota.ts`) | 완료 (`050edfd` · 단위+라이브 검증 PASS) |
-| **Codex (`agent-codex`) CLI 패리티** | `t3code` MIT 이식: `optOut` `turn/diff/updated` 유지 + `fileChangePatch`, `model_reasoning_effort` 재개 전달, `CodexSteerReceipts`+`$skill` 가드, `thread/fork`·`revert`, `subAgentActivity`+자식 라우팅, `mcpElicitation`(`url`=`cancel`), 10분/20분 유휴 TTL | [`electron/plugins/agent-codex/`](electron/plugins/agent-codex/bridge.ts) (`rpcClient.ts`, `steerReceipts.ts`, `threadRevert.ts`, `mcpElicitation.ts`, `fileChangePatch.ts`, `quota.ts`) | 완료 (`050edfd` + Sprint 1 2 GB TTL 완화) |
-| **Claude (`agent-claude`) 패리티** | Claude Agent SDK / CLI: `AskUserQuestion`, live model/effort 전환, **effort→`default` 해제 시 안전 resume 재기동**(`t3code` `ClaudeAdapter.ts:2707`), 15분 유휴 TTL, `networkWatch` | [`electron/plugins/agent-claude/bridge.ts`](electron/plugins/agent-claude/bridge.ts), [`models.ts`](electron/plugins/agent-claude/models.ts) | 완료 (Sprint 1) |
-| **2 GB 현실 메모리 예산 & `<webview>` 안정화** | RSS 워치독 `1,800 MB` + `powerMonitor` 적응형 폴링, Chromium 기본 캐시 관리, 웹뷰 warm 4개/15분 + `invisible`+`inert`+안정 ID 정렬, 채팅 LRU 10, 썸네일 48 MB, 터미널 64 KB replay + dead PTY 정리 | [`electron/main.ts`](electron/main.ts), [`electron/kernel/index.ts`](electron/kernel/index.ts), [`src/components/PaneGroupView.tsx`](src/components/PaneGroupView.tsx), [`src/plugins/pane-webview/index.tsx`](src/plugins/pane-webview/index.tsx), [`src/plugins/pane-chat/chatStore.ts`](src/plugins/pane-chat/chatStore.ts), [`AttachmentThumbnail.tsx`](src/plugins/pane-chat/AttachmentThumbnail.tsx), [`electron/plugins/pane-terminal/index.ts`](electron/plugins/pane-terminal/index.ts) | 완료 (Sprint 1) |
+| **AGY (`agent-agy`) CLI 패리티 & 부팅 직렬화** | `t3code` MIT 이식 + **공유 부팅 게이트(`startupGate`)·단발 프로브 직렬 큐(`agy acp` → `usage` → `models`)** · ACP `initialize` 버전 캐싱 · 기본 유휴 TTL `0`(활성 턴 30분 정지 감지 유지) · `evictedBindings`(64 LRU)/`tabCloseGen`(취소 안전 256) · 미해결 자손 계보 보호 | [`electron/plugins/agent-agy/`](electron/plugins/agent-agy/bridge.ts) (`host.ts`, `acpProtocol.ts`, `acpConfig.ts`, `editLocation.ts`, `turnOutcome.ts`, `sessionFiles.ts`, `childWork.ts`, `processLineage.ts`, `transcript.ts`, `quota.ts`) | 완료 (단위+라이브+부팅 직렬화 실측 PASS) |
+| **Codex (`agent-codex`) CLI 패리티** | `t3code` MIT 이식: `optOut` `turn/diff/updated` 유지 + `fileChangePatch`, `model_reasoning_effort` 재개 전달, `CodexSteerReceipts`+`$skill` 가드, `thread/fork`·`revert`, `subAgentActivity`+자식 라우팅, `mcpElicitation`(`url`=`cancel`), **열린 세션 기본 자동 만료 비활성화(`TTL=0`)** | [`electron/plugins/agent-codex/`](electron/plugins/agent-codex/bridge.ts) (`rpcClient.ts`, `steerReceipts.ts`, `threadRevert.ts`, `mcpElicitation.ts`, `fileChangePatch.ts`, `quota.ts`) | 완료 |
+| **Claude (`agent-claude`) 패리티** | Claude Agent SDK / CLI: `AskUserQuestion`, live model/effort 전환, **effort→`default` 해제 시 안전 resume 재기동**(`t3code` `ClaudeAdapter.ts:2707`), **열린 세션 기본 자동 만료 비활성화(`TTL=0`)**, `networkWatch` | [`electron/plugins/agent-claude/bridge.ts`](electron/plugins/agent-claude/bridge.ts), [`models.ts`](electron/plugins/agent-claude/models.ts) | 완료 |
+| **UX·작업 연속성 최우선 메모리·생명주기 정책** | 고정 RSS 예산·창 숨김 강제 동결·자동 만료 전면 제거; **macOS `sysctl kern.memorystatus_vm_pressure_level >= 4` 비파괴 신호(`kernel:os-memory-critical`)**로 썸네일 캐시만 정리; 웹뷰 `policy: 'manual'`(`startup-lazy`·수동 절전·`invisible`+`inert` 유지); 열린 채팅 자동 퇴출 제거 + 위임 옵저버·지연 RPC·스냅샷 복원 정리 가드; 터미널 죽은 PTY·깨진 파이프만 정리; `ElapsedTicker` DOM 직접 갱신(500ms 전체 재렌더 제거) | [`electron/kernel/index.ts`](electron/kernel/index.ts), [`electron/plugins/macos-system-shell/index.ts`](electron/plugins/macos-system-shell/index.ts), [`src/kernel/client/layoutStore.ts`](src/kernel/client/layoutStore.ts), [`src/plugins/pane-webview/index.tsx`](src/plugins/pane-webview/index.tsx), [`src/plugins/pane-chat/client.tsx`](src/plugins/pane-chat/client.tsx), [`chatStore.ts`](src/plugins/pane-chat/chatStore.ts), [`AttachmentThumbnail.tsx`](src/plugins/pane-chat/AttachmentThumbnail.tsx), [`AssistantTurnView.tsx`](src/plugins/pane-chat/AssistantTurnView.tsx), [`electron/plugins/pane-terminal/index.ts`](electron/plugins/pane-terminal/index.ts) | 완료 (교차 감사·5분 GUI·4엔진 동시 실측 PASS) |
 | **Shadow Git Checkpoint 백엔드** | `t3code` MIT 이식: `<gitCommonDir>/agy-checkpoint-indexes/` 전용 scratch index(심링크·비정규 파일 방어), `resolveCleanHead`, 커밋 객체 타입 강제 검증(`^{commit}`), untracked `5,000`파일/`256 MiB` 가드(staged 신규 파일 보존), `diffCheckpoints`, `listAuthoredPaths`, 비동기 워크트리 삭제/`Previous worktree` 조회 | [`electron/plugins/pane-git-diff/checkpoints.ts`](electron/plugins/pane-git-diff/checkpoints.ts), [`worktrees.ts`](electron/plugins/pane-git-diff/worktrees.ts), [`index.ts`](electron/plugins/pane-git-diff/index.ts) | 완료 (Sprint 1) |
 | **4대 엔진 라이브 헬스체크** | 설치된 `agy` / `codex` / `claude` / `pi` 바이너리·인증·SDK·툴 팩토리 비파괴 점검 | [`scripts/verify-engines.mjs`](scripts/verify-engines.mjs) | 완료 (Sprint 1) |
-| **Wave 3 앱급 UI/UX (후속)** | `@pierre/diffs` (`highlights` WASM, 2워커·24 MB), `tickTextContent`(500ms `setInterval` 제거), `TimelineWorkGroup`, 컴포저 1트리거 2열 팝오버, 3선택 워크트리 UI, 1,500ms 타이핑 가드, `threadStatus` + Dock 배지 | `src/plugins/pane-chat/`, `src/plugins/pane-git-diff/`, `src/plugins/sidebar-workspace/` | 대기 (Sprint 2~3) |
+| **Wave 3 앱급 UI/UX (후속)** | `@pierre/diffs` (`highlights` WASM, 2워커·24 MB), `TimelineWorkGroup`, 컴포저 1트리거 2열 팝오버, 3선택 워크트리 UI, 1,500ms 타이핑 가드, `threadStatus` + Dock 배지 *(DOM 경과 타이머 `ElapsedTicker`는 선행 반영 완료)* | `src/plugins/pane-chat/`, `src/plugins/pane-git-diff/`, `src/plugins/sidebar-workspace/` | 대기 (Sprint 2~3) |
 
 #### Track B · 자체 하네스(`agent-pi`) + 공용 메타-하네스 강화
 
@@ -83,7 +83,7 @@ flowchart TB
 
 ### 후행 과제 — Downstream
 
-1. **실전 4앱 퇴역 Cutover**: 타 데스크톱 앱 종료 후 제제이야 단독 30분 운용 실측(합산 RSS ≤ 2 GB, 4대 엔진 실사용 체감 검증).
+1. **실전 4앱 퇴역 Cutover & 다일(multi-day) 장기 실사용 검증**: 타 데스크톱 앱 종료 후 제제이야 단독 일상 운용에서 다일 경과 시 `phys_footprint` 안정성과 체감 반응성 검증.
 2. **`pi-harness-lab` A/B 실측 검증**: Sprint 1의 `oppi v2` 배관 4종 + `toolGate`를 회귀 9문제 + 새 독립 문제에서 순정 Codex CLI / 기존 Pi와 비교 실측 (통과율 격차 해소 + 토큰 우위 유지 확인).
 3. **Wave 3 앱급 UI/UX (`t3code`)**: `@pierre/diffs`(2워커·24 MB), `tickTextContent`, 컴포저 2열 팝오버, 3선택 워크트리 UI, 1,500ms 타이핑 가드, `threadStatus` + Dock 배지.
 4. **멀티프로바이더 Pi & 실전 바운티/아레나 파일럿**:
@@ -99,17 +99,18 @@ flowchart TB
 - [x] **Sprint 1-B**: Shadow Git Checkpoint 백엔드 (`pane-git-diff/checkpoints.ts`) + 비동기 워크트리 삭제/`Previous worktree` 탐색
 - [x] **Sprint 1-C**: 결정론 사전 게이트(`agent-core/toolGate.mjs`) + `agent-pi` `oppi v2` 배관 4종(`oppiPlumbing.mjs`) + 4엔진 공용 SQLite 실패 관측기(`trajectoryStore.ts` + `trajectoryObserver.ts` + `traj-report.mjs`)
 - [x] **Sprint 1-D**: 독립 읽기 전용 교차 감사(High 8건 + Medium 5건) 전면 수정 + `tsc` · `npm run build` · 전수 테스트 · `verify-engines.mjs` 검증
-- [ ] **Sprint 2**: `pi-harness-lab` A/B 실측(회귀 9문제 + held-out) 및 제제이야 단독 30분 실전 Cutover
+- [x] **메모리·생명주기 정책 전면 개편**: macOS `phys_footprint` 정밀 실측 → 고정 RSS 예산·자동 만료·창 숨김 강제 동결 전면 제거 + macOS 임계 압박 비파괴 대응 + `agy` 부팅 프로브 직렬화·Map 누수/종료 생명주기 보완·`ElapsedTicker` DOM 갱신 + 독립 교차 감사(H3/M4/L3) 수정 + 5분 GUI·4대 엔진 동시 실측
+- [ ] **Sprint 2**: `pi-harness-lab` A/B 실측(회귀 9문제 + held-out) 및 제제이야 단독 다일 실전 Cutover
 - [ ] **Sprint 3**: Wave 3 `t3code` UI/UX 이식 + 동적 승격(`Switchyard`)/독립 반박자 + 실전 파일럿
 
 ---
 
 ### 검증 및 근거 — Evidence
 
-- **Sprint 1 단위·통합 검증**: `npx tsc --noEmit`, `npm run build`, `npm test`, `node scripts/verify-engines.mjs`, `node scripts/traj-report.mjs` 실행 기록은 [`DEVLOG.md`](DEVLOG.md) 참조.
+- **단위·통합·실측 검증**: `npx tsc --noEmit`, `npm run build`, `npm test` (**588/588 PASS**), `node scripts/verify-engines.mjs`, `node scripts/traj-report.mjs`, macOS `phys_footprint`/`vmmap` 기반 5분 GUI 장시간 운용 및 4대 엔진 동시 상주 실측 기록은 [`DEVLOG.md`](DEVLOG.md) 참조.
 - **미확인 / 다음 검증 대상**:
   - `oppi v2` 4종 적용 후 실제 GPT-6.3-Astra TB-2.1 9문제 + held-out 통과율·비용 변화는 Sprint 2 실측 전까지 미확정.
-  - 웹뷰 탭 재정렬 시 Electron Guest 프로세스 무파괴 및 30분 단독 운용 합산 RSS는 GUI 실측 필요.
+  - 5분 제어 운용(`302 MB phys_fp` 안정)과 기존 18.5시간 상주 실측(`430.6 MB phys_fp`)을 확인했으나, 수일 이상 연속 운용 및 무거운 멀티 SPA 웹뷰 장시간 누적은 일상 실사용에서 추가 관찰 필요.
   - 외부 CLI 구독 결제·권한 상태는 `verify-engines.mjs`의 로컬 바이너리/설정 검사와 별개로 실제 API 턴 실행 시 확인 필요.
 
 ---
@@ -132,8 +133,9 @@ flowchart TB
 1. **Pi 폐기·백지 재작성 대신 「`agent-pi` 강화 + `agent-core` 공용 메타-하네스 분리」 채택**
    - *이유*: 기존 실측상 Pi는 통과 구간에서 토큰 −13~17.8%·캐시 99.5% 우위와 `load_tools`/`run_job`/`resultPages`/`streamRecovery` 자산을 보유. 약점은 고난도 9문제의 배관·검증 격차(−7.1%p). 반면 `oh-my-pi`를 통째 이식하면 31툴 풀탑재로 토큰 급증·평균 통과율 하락. 따라서 **Pi 코어에 `oppi v2` 알맹이 4종만 선별 이식**하고, **결정론 Gate(`omp` PR `#20216`)와 실패 관측기(`traj-analyser`)는 `agent-core/`로 분리**해 Pi와 순정 3대 엔진 모두가 공유하는 제2 메타-하네스 층으로 키운다.
    - *재검토 조건*: Sprint 2 held-out 실측에서 `agent-pi`가 `oppi v2` + `toolGate` 적용 후에도 순정 CLI 대비 통과율 격차가 4%p 이상 남거나, 멀티프로바이더 확장 시 Pi SDK 제약이 발목을 잡으면 독립 메타-하네스 런타임 분리를 재검토한다.
-2. **메모리 목표 `600~800 MB` → `2 GB` 현실 예산으로 상향**
-   - *이유*: 600 MB에 맞추려 750 MB 워치독·웹뷰 3분 동결·채팅 LRU 3·Claude 3분 회수를 걸면 타 4앱 대비 이미 2~3 GB 절약되는 상황에서 실사용 반응성이 깨짐.
+2. **임의의 고정 메모리 예산(600 MB / 2 GB) 폐기 → 「성능·반응속도·작업 연속성 최우선 + 실측 기반 누수·중복 제거」로 전환**
+   - *이유*: macOS `footprint`/`vmmap` 정밀 실측 결과, Electron `workingSetSize`/단순 `RSS` 합산은 공유 `Electron Framework __TEXT`를 프로세스마다 중복 계상해 실제 물리 메모리(`phys_footprint`)를 1.7×~3.5× 과대 계상하고 있었다(예: 제제이야 GUI + 4대 엔진 + 터미널 동시 상주 시 합산 `RSS 1,139 MB`이나 실제 `phys_footprint 571.9 MB`, 기존 18.5시간 실사용 앱 `430.6 MB`). 임의 숫자에 맞춘 RSS 워치독·창 숨김 강제 동결·자동 세션 만료는 체감 연속성만 해치므로 전면 제거하고, ① macOS OS 임계 압박(`level >= 4`) 비파괴 신호(썸네일 캐시만 정리), ② `startup-lazy`·수동 절전·명시적 종료 생명주기·죽은 프로세스 정리, ③ 실제 확인된 `agy` 부팅 중복 스파이크·Map 누수·500ms 재렌더 제거에 집중한다.
+   - *재검토 조건*: 실제 일상 다일 운용에서 macOS 메모리 압박(`level >= 2`)이 제제이야 단일 원인으로 반복 발생하거나 특정 컴포넌트의 `phys_footprint`가 비정상적으로 단조 증가할 때만 실측 근거를 바탕으로 해당 지점을 pin-point 최적화한다.
 3. **고정 역할극 대신 「동일 어댑터 계약 + 결정론 게이트 + 실패 관측 기반 점진 진화」 채택**
    - *이유*: 프론티어 모델도 1~3% 코딩 편법이 잔존하고 단일 벤치 과최적화 시 타 모델 토큰 폭증 위험이 큼. 따라서 **안전·검증 바닥(1) → 배관 교정(2) → 관측 루프(3) → 동적 승격·실전 투입(4)** 순서를 엄격히 지킨다.
 4. **프로젝트 로컬 규칙의 `command:` 실행 원천 차단 + 전역 게이트 신뢰 경계 고정**

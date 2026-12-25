@@ -573,7 +573,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
       // Stable ties favor later-created tabs.
       for (const tab of candidates.reverse().sort((a, b) => recent(b) - recent(a))) {
         const policy = defs[tab.paneType]?.hibernation;
-        if (!policy || policy.policy === 'never') continue;
+        if (!policy || policy.policy === 'never' || policy.policy === 'manual') continue;
         const count = counts.get(tab.paneType) ?? 0;
         let reason: FrozenTabReason;
         if (opts?.forcePressure) reason = 'pressure';
@@ -706,6 +706,8 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
     restoreLayoutSnapshot: () => {
       const snap = get().savedLayoutSnapshot;
       if (!snap) return;
+      const restoredIds = new Set(Object.values(snap.groups).flatMap(group => group.tabs.map(tab => tab.id)));
+      const removed = Object.values(get().groups).flatMap(group => group.tabs.filter(tab => !restoredIds.has(tab.id)));
       setWorkspace({
         layout: snap.layout,
         groups: snap.groups,
@@ -715,6 +717,7 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
         savedLayoutSnapshot: null,
       });
       persist();
+      for (const tab of removed) void runTabDispose(tab);
     },
 
     resetLayout: async () => {
@@ -1056,11 +1059,5 @@ export const useLayoutStore = create<LayoutStoreState>((set, get) => {
 
 export function startTabSweeper() {
   const timer = setInterval(() => useLayoutStore.getState().sweepIdleTabs(), 60_000);
-  const unsubscribe = getDeskKernelBridge()?.bus?.subscribe('kernel:memory-pressure', () => {
-    useLayoutStore.getState().sweepIdleTabs(Date.now(), { forcePressure: true });
-  });
-  return () => {
-    clearInterval(timer);
-    unsubscribe?.();
-  };
+  return () => clearInterval(timer);
 }

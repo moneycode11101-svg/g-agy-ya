@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -31,12 +31,34 @@ import { InlineHtmlEmbed } from '../pane-artifact/InteractiveHtmlFrame';
 import { parseAgentEmbedSegments } from '../pane-artifact/interactiveHtml';
 import { isArtifactPreviewablePath, openLocalArtifactInPane, parseLineRange } from '../pane-artifact/openArtifact';
 
-function formatElapsedKo(ms: number): string {
+export function formatElapsedKo(ms: number): string {
+  if (ms < 1000) return '';
   const sec = Math.max(1, Math.round(ms / 1000));
   if (sec < 60) return `${sec}초`;
   const min = Math.floor(sec / 60);
   const rem = sec % 60;
   return rem > 0 ? `${min}분 ${rem}초` : `${min}분`;
+}
+
+// Only mounted while streaming. Keep clock ticks out of React's render path.
+function ElapsedTicker({ startedAt, prefix = '', className }: {
+  startedAt: number;
+  prefix?: string;
+  className?: string;
+}) {
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const span = ref.current;
+    if (!span) return;
+    const tick = () => {
+      const elapsed = formatElapsedKo(Date.now() - startedAt);
+      span.textContent = elapsed ? prefix + elapsed : '';
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [startedAt, prefix]);
+  return <span ref={ref} className={className} />;
 }
 
 function getToolPresentation(tool: ToolCallItem): {
@@ -93,31 +115,12 @@ const ThinkingBlockView: React.FC<{
 }> = ({ block, isTurnStreaming, defaultOpen = false }) => {
   const isActive = isTurnStreaming && !block.endedAt;
   const [open, setOpen] = useState(defaultOpen);
-  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     setOpen(defaultOpen);
   }, [defaultOpen]);
 
-  useEffect(() => {
-    if (!isActive) return;
-    const timer = setInterval(() => setNow(Date.now()), 500);
-    return () => clearInterval(timer);
-  }, [isActive]);
-
-  const durMs = isActive
-    ? Math.max(0, now - block.startedAt)
-    : block.endedAt && block.endedAt > block.startedAt
-      ? block.endedAt - block.startedAt
-      : 0;
-
-  const label = isActive
-    ? durMs >= 1000
-      ? `생각 중… ${formatElapsedKo(durMs)}`
-      : '생각 중…'
-    : durMs >= 1000
-      ? `사고 과정 · ${formatElapsedKo(durMs)}`
-      : '사고 과정';
+  const elapsed = formatElapsedKo((block.endedAt ?? block.startedAt) - block.startedAt);
 
   return (
     <div className="text-[12.5px]">
@@ -132,7 +135,11 @@ const ThinkingBlockView: React.FC<{
         ) : (
           <Sparkles size={12} className="shrink-0 opacity-75" />
         )}
-        <span className={isActive ? 'font-medium' : undefined}>{label}</span>
+        {isActive ? (
+          <span className="font-medium">생각 중…<ElapsedTicker startedAt={block.startedAt} prefix=" " /></span>
+        ) : (
+          <span>{elapsed ? `사고 과정 · ${elapsed}` : '사고 과정'}</span>
+        )}
         {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
       </button>
       {open && block.text && (
@@ -353,18 +360,11 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
   const blocks = useMemo(() => normalizeMessageBlocks(message), [message]);
   const [workExpanded, setWorkExpanded] = useState(transcriptView !== 'normal');
   const [copied, setCopied] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
   const [lightbox, setLightbox] = useState<{ src: string; alt?: string; localPath?: string } | null>(null);
 
   useEffect(() => {
     setWorkExpanded(transcriptView !== 'normal');
   }, [transcriptView]);
-
-  useEffect(() => {
-    if (!message.streaming) return;
-    const timer = setInterval(() => setNow(Date.now()), 500);
-    return () => clearInterval(timer);
-  }, [message.streaming]);
 
   // Separate final answer text from work steps while keeping replies visible even when an MCP App appears at turn end
   const { workBlocks, finalTextBlock, trailingBlocks } = useMemo(
@@ -499,18 +499,14 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
     () => workBlocks.some((b) => b.type === 'thinking'),
     [workBlocks]
   );
-  const elapsedMs = message.streaming
-    ? Math.max(0, now - message.createdAt)
-    : message.endedAt && message.endedAt > message.createdAt
-      ? message.endedAt - message.createdAt
-      : 0;
+  const elapsed = formatElapsedKo((message.endedAt ?? message.createdAt) - message.createdAt);
 
   if (!message.streaming && workBlocks.length === 0 && !finalTextBlock && trailingBlocks.length === 0) {
     return null;
   }
 
   const workSummaryLabel = (() => {
-    const durPart = elapsedMs >= 1000 ? ` · ${formatElapsedKo(elapsedMs)}` : '';
+    const durPart = elapsed ? ` · ${elapsed}` : '';
     if (toolCount > 0) {
       return `작업 과정${durPart} · 도구 ${toolCount}개`;
     }
@@ -600,9 +596,7 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
             >
               <Loader2 size={13} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
               <span>{message.focus || (workBlocks.length > 0 ? '작업 진행 중…' : '생각 중…')}</span>
-              {elapsedMs >= 1000 && (
-                <span className="tabular-nums opacity-75">{formatElapsedKo(elapsedMs)}</span>
-              )}
+              <ElapsedTicker startedAt={message.createdAt} className="tabular-nums opacity-75 empty:hidden" />
             </div>
           )}
         </div>
@@ -693,8 +687,8 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
             <span>{copied ? '복사됨' : '복사'}</span>
           </button>
           {message.createdAt > 0 && <span>{fmtAgo(message.createdAt)}</span>}
-          {elapsedMs >= 1000 && (
-            <span className="tabular-nums opacity-75">· {formatElapsedKo(elapsedMs)}</span>
+          {elapsed && (
+            <span className="tabular-nums opacity-75">· {elapsed}</span>
           )}
         </div>
       )}

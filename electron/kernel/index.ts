@@ -1,4 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, powerMonitor, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor, shell } from 'electron';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -137,52 +138,52 @@ export function createHostKernel(opts: {
     disposers.push(attachTrajectoryObserver(bus));
   }
 
-  const configuredMB = Number(process.env.AGY_DESK_RSS_LIMIT_MB);
-  const limitMB = Number.isFinite(configuredMB) && configuredMB > 0 ? configuredMB : 1800;
-  let lastPressure = 0;
-  const checkMemory = () => {
-    const now = Date.now();
-    if (now - lastPressure < 60_000) return;
-    const rssMB = app.getAppMetrics().reduce((sum, metric) => sum + metric.memory.workingSetSize, 0) / 1024;
-    if (rssMB <= limitMB) return;
-    lastPressure = now;
-    void session.fromPartition('persist:agy-desk-browser').clearCache().catch(console.warn);
-    // The isolated renderer has no Electron APIs. Evict its HTTP cache here;
-    // the bus listener releases renderer-owned resources.
-    void opts.getMainWindow()?.webContents.session.clearCache().catch(console.warn);
-    bus.publish('kernel:memory-pressure', { reason: 'rss', rssMB, limitMB });
-  };
+  if (process.platform === 'darwin') {
+    let disposed = false;
+    let lastPressure = -Infinity;
+    const checkMemory = () => {
+      execFile('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], { timeout: 2000 }, (err, stdout) => {
+        if (err || disposed || suspended || locked) return;
+        const level = Number(stdout);
+        const now = Date.now();
+        if (!Number.isFinite(level) || level < 4 || now - lastPressure < 120_000) return;
+        lastPressure = now;
+        bus.publish('kernel:os-memory-critical', { reason: 'os-critical', level });
+      });
+    };
 
-  let watchdog: ReturnType<typeof setInterval> | undefined;
-  let onBattery = powerMonitor?.isOnBatteryPower?.() ?? false;
-  let suspended = false;
-  let locked = false;
-  const scheduleWatchdog = () => {
-    clearInterval(watchdog);
-    watchdog = suspended || locked ? undefined : setInterval(checkMemory, onBattery ? 120_000 : 30_000);
-  };
-  const battery = () => { onBattery = true; scheduleWatchdog(); };
-  const ac = () => { onBattery = false; scheduleWatchdog(); };
-  const suspend = () => { suspended = true; scheduleWatchdog(); };
-  const resume = () => { suspended = false; scheduleWatchdog(); };
-  const lock = () => { locked = true; scheduleWatchdog(); };
-  const unlock = () => { locked = false; scheduleWatchdog(); };
-  powerMonitor?.on('on-battery', battery);
-  powerMonitor?.on('on-ac', ac);
-  powerMonitor?.on('suspend', suspend);
-  powerMonitor?.on('resume', resume);
-  powerMonitor?.on('lock-screen', lock);
-  powerMonitor?.on('unlock-screen', unlock);
-  scheduleWatchdog();
-  disposers.push(() => {
-    clearInterval(watchdog);
-    powerMonitor?.removeListener('on-battery', battery);
-    powerMonitor?.removeListener('on-ac', ac);
-    powerMonitor?.removeListener('suspend', suspend);
-    powerMonitor?.removeListener('resume', resume);
-    powerMonitor?.removeListener('lock-screen', lock);
-    powerMonitor?.removeListener('unlock-screen', unlock);
-  });
+    let watchdog: ReturnType<typeof setInterval> | undefined;
+    let onBattery = powerMonitor?.isOnBatteryPower?.() ?? false;
+    let suspended = false;
+    let locked = false;
+    const scheduleWatchdog = () => {
+      clearInterval(watchdog);
+      watchdog = suspended || locked ? undefined : setInterval(checkMemory, onBattery ? 120_000 : 60_000);
+    };
+    const battery = () => { onBattery = true; scheduleWatchdog(); };
+    const ac = () => { onBattery = false; scheduleWatchdog(); };
+    const suspend = () => { suspended = true; scheduleWatchdog(); };
+    const resume = () => { suspended = false; scheduleWatchdog(); };
+    const lock = () => { locked = true; scheduleWatchdog(); };
+    const unlock = () => { locked = false; scheduleWatchdog(); };
+    powerMonitor?.on('on-battery', battery);
+    powerMonitor?.on('on-ac', ac);
+    powerMonitor?.on('suspend', suspend);
+    powerMonitor?.on('resume', resume);
+    powerMonitor?.on('lock-screen', lock);
+    powerMonitor?.on('unlock-screen', unlock);
+    scheduleWatchdog();
+    disposers.push(() => {
+      disposed = true;
+      clearInterval(watchdog);
+      powerMonitor?.removeListener('on-battery', battery);
+      powerMonitor?.removeListener('on-ac', ac);
+      powerMonitor?.removeListener('suspend', suspend);
+      powerMonitor?.removeListener('resume', resume);
+      powerMonitor?.removeListener('lock-screen', lock);
+      powerMonitor?.removeListener('unlock-screen', unlock);
+    });
+  }
 
   // Chat uses agent:event. Sidebar's AGY compatibility subscription uses
   // the same onDone callback as agent:event. Keep standalone provider events

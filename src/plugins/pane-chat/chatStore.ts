@@ -312,8 +312,9 @@ export interface ChatSessionStoreState {
   appendLocalNotice: (tabSessionId: string, text: string) => void;
   attachStartedSession: (tabSessionId: string) => void;
   handleAgyEvent: (ev: AgentEvent) => void;
-  handleAgentEvent: (ev: AgentEvent) => void;
-  cleanupSession: (tabSessionId: string) => void;
+  handleAgentEvent: (ev: AgentEvent | { type: 'permission_resolved'; tabSessionId: string; requestId?: string }
+    | { type: 'question_resolved'; tabSessionId: string; requestId?: string }) => void;
+  cleanupSession: (tabSessionId: string, opts?: { preserveApprovals?: boolean }) => void;
 }
 
 function resolveAdapterForSession(
@@ -351,7 +352,6 @@ function refreshActiveChats() {
   const store = useChatSessionStore.getState();
   const availableCommands = store.availableCommandsByAdapter[adapter] ?? noCommands;
   if (store.availableCommands !== availableCommands) useChatSessionStore.setState({ availableCommands });
-  store.evictInactiveSessions(visible);
   for (const sid of visible) {
     if (!evictedSessions.delete(sid)) continue;
     const state = store.callbacks?.findTabBySessionId(sid)?.state;
@@ -362,6 +362,25 @@ function refreshActiveChats() {
 
 const pendingSyncAfterTurn = new Set<string>();
 const inFlightSyncBySession = new Map<string, { source: string; promise: Promise<void> }>();
+
+const activePromptTokens = new Map<string, Set<symbol>>();
+
+function beginPromptToken(sid: string): symbol {
+  const token = Symbol();
+  const tokens = activePromptTokens.get(sid) ?? new Set<symbol>();
+  tokens.add(token);
+  activePromptTokens.set(sid, tokens);
+  return token;
+}
+
+function isPromptTokenAlive(sid: string, token: symbol): boolean {
+  return activePromptTokens.get(sid)?.has(token) === true;
+}
+
+function endPromptToken(sid: string, token: symbol): void {
+  const tokens = activePromptTokens.get(sid);
+  if (tokens?.delete(token) && !tokens.size) activePromptTokens.delete(sid);
+}
 
 function syncBlocked(state: ChatSessionStoreState, sid: string): boolean {
   return Boolean(state.runningSessions[sid] || state.compactingSessions[sid] ||
@@ -849,6 +868,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           steered: true,
         };
 
+        const promptToken = beginPromptToken(sid);
         try {
           const res = await cbs.invokeRpc<AgentSendPromptResult>(agentRpc(adapterId, 'prompt.send'), {
             tabSessionId: sid,
@@ -869,6 +889,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             expectedTurnId: decision.expectedTurnId ?? activeTurnId,
           });
 
+          if (!isPromptTokenAlive(sid, promptToken)) return;
           const outcome = resolveSteerRpcOutcome(res);
           if (outcome.action === 'steered_in_flight') {
             set((prev) => ({
@@ -943,6 +964,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
           }));
           return;
         } catch (err) {
+          if (!isPromptTokenAlive(sid, promptToken)) return;
           enqueue();
           set((prev) => ({
             errorsBySession: {
@@ -954,6 +976,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
             },
           }));
           return;
+        } finally {
+          endPromptToken(sid, promptToken);
         }
       }
     }
@@ -992,6 +1016,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       errorsBySession: { ...prev.errorsBySession, [sid]: '' },
     }));
 
+    const promptToken = beginPromptToken(sid);
     try {
       const convId = state.externalSessionId ?? state.agyConversationId ?? null;
       const res = await cbs.invokeRpc<AgentSendPromptResult>(
@@ -1015,6 +1040,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         }
       );
 
+      if (!isPromptTokenAlive(sid, promptToken)) return;
       if (res?.ok && res.turnId) {
         set((prev) => {
           if (!prev.runningSessions[sid] || prev.activeTurnIdBySession[sid]) return prev;
@@ -1082,6 +1108,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         });
       }
     } catch (err) {
+      if (!isPromptTokenAlive(sid, promptToken)) return;
       set((prev) => {
         const list = (prev.messagesBySession[sid] || []).map((m) =>
           m.streaming ? { ...m, streaming: false, endedAt: Date.now() } : m
@@ -1098,6 +1125,8 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
         };
       });
     } finally {
+      if (!isPromptTokenAlive(sid, promptToken)) return;
+      endPromptToken(sid, promptToken);
       drainPendingSync(sid);
     }
   },
@@ -1465,6 +1494,12 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
 
     const sid = ev.tabSessionId;
 
+    // Workers without an observer retain approvals, not a live transcript.
+    if (sid.startsWith('orch-child-') && cbs && !cbs.findTabBySessionId(sid) &&
+        ev.type !== 'permission_request' && ev.type !== 'permission_cleared' && ev.type !== 'permission_resolved' &&
+        ev.type !== 'question_request' && ev.type !== 'question_cleared' && ev.type !== 'question_resolved' &&
+        ev.type !== 'auth_required') return;
+
     if (ev.type === 'turn_context') {
       set(prev => {
         const list = prev.messagesBySession[sid] || [];
@@ -1596,7 +1631,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       return;
     }
 
-    if (ev.type === 'permission_cleared') {
+    if (ev.type === 'permission_cleared' || ev.type === 'permission_resolved') {
       set((prev) => {
         if (!prev.permissionPrompts[sid]) return prev;
         if (ev.requestId && prev.permissionPrompts[sid].requestId !== ev.requestId) return prev;
@@ -1617,7 +1652,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       return;
     }
 
-    if (ev.type === 'question_cleared') {
+    if (ev.type === 'question_cleared' || ev.type === 'question_resolved') {
       set((prev) => {
         if (!prev.questionPrompts[sid]) return prev;
         if (ev.requestId && prev.questionPrompts[sid].requestId !== ev.requestId) return prev;
@@ -2007,11 +2042,12 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     }
   },
 
-  cleanupSession: (tabSessionId) => {
+  cleanupSession: (tabSessionId, opts) => {
     lastVisible.delete(tabSessionId);
     evictedSessions.delete(tabSessionId);
     inFlightSyncBySession.delete(tabSessionId);
     pendingSyncAfterTurn.delete(tabSessionId);
+    activePromptTokens.delete(tabSessionId);
     set((prev) => {
       const messagesBySession = { ...prev.messagesBySession };
       const metricsBySession = { ...prev.metricsBySession };
@@ -2030,9 +2066,11 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
       delete activeTurnIdBySession[tabSessionId];
       delete compactingSessions[tabSessionId];
       delete queuedPromptsBySession[tabSessionId];
-      delete authPrompts[tabSessionId];
-      delete permissionPrompts[tabSessionId];
-      delete questionPrompts[tabSessionId];
+      if (!opts?.preserveApprovals) {
+        delete authPrompts[tabSessionId];
+        delete permissionPrompts[tabSessionId];
+        delete questionPrompts[tabSessionId];
+      }
       delete noticesBySession[tabSessionId];
       delete errorsBySession[tabSessionId];
       return {

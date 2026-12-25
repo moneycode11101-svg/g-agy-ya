@@ -22,6 +22,11 @@ afterEach(() => {
 });
 
 test('hydrate freezes background tabs in each group; manual freeze preserves state until wake', async t => {
+  t.after(useSlotRegistry.getState().registerPaneType('pane-webview', {
+    type: 'webview', label: 'web', icon: () => null, Component: () => null,
+    createDefaultState: () => ({ title: 'web', state: {} }),
+    hibernation: { policy: 'manual' },
+  }));
   const workspace = {
     schemaVersion: 4, layout: { type: 'leaf', groupId: 'g' }, focusedGroupId: 'g',
     groups: { g: group('g', 'a', 'b'), h: group('h', 'c', 'pin') },
@@ -48,6 +53,31 @@ test('hydrate freezes background tabs in each group; manual freeze preserves sta
   assert.ok(!state().frozenTabs.b);
   assert.equal(state().groups.g.tabs[1].state, original);
   assert.deepEqual(original, workspace.groups.g.tabs[1].state);
+});
+
+test('manual webviews ignore idle and pressure sweeps; single and batch closes forget metadata', async t => {
+  t.after(useSlotRegistry.getState().registerPaneType('pane-webview', {
+    type: 'webview', label: 'web', icon: () => null, Component: () => null,
+    createDefaultState: () => ({ title: 'web', state: {} }),
+    hibernation: { policy: 'manual', maxWarm: 0, idleMs: 1 },
+  }));
+  store.setState({
+    groups: { g: group('g', 'a', 'b', 'c', 'd') },
+    lastActiveAtByTabId: { a: 1, b: 1, c: 1, d: 1 },
+  });
+  state().sweepIdleTabs(1_000_000);
+  assert.deepEqual(state().frozenTabs, {});
+  state().sweepIdleTabs(1_000_001, { forcePressure: true });
+  assert.deepEqual(state().frozenTabs, {});
+
+  for (const id of ['b', 'c', 'd']) state().freezeTab('g', id, 'manual');
+  assert.equal(state().frozenTabs.b.reason, 'manual');
+  await state().closeTab('g', 'b');
+  assert.deepEqual(Object.keys(state().frozenTabs), ['c', 'd']);
+  assert.deepEqual(Object.keys(state().lastActiveAtByTabId), ['a', 'c', 'd']);
+  await state().closeOtherTabs('g', 'a');
+  assert.deepEqual(state().frozenTabs, {});
+  assert.deepEqual(Object.keys(state().lastActiveAtByTabId), ['a']);
 });
 
 test('LRU spans groups; idle and forced pressure protect visible and pinned tabs', t => {
@@ -86,6 +116,22 @@ test('convert disposes original before replacement and forgets runtime metadata'
   assert.equal(dispose.mock.callCount(), 1);
   assert.ok(!state().frozenTabs.a);
   assert.ok(state().lastActiveAtByTabId[state().groups.g.activeTabId]);
+});
+
+test('restoring a snapshot disposes only tabs absent from the saved layout', t => {
+  const disposed: string[] = [];
+  t.after(useSlotRegistry.getState().registerPaneType('pane-webview', {
+    type: 'webview', label: 'web', icon: () => null, Component: () => null,
+    createDefaultState: () => ({ title: 'web', state: {} }),
+    onTabDispose: tab => { disposed.push(tab.id); },
+  }));
+  store.setState({ focusedGroupId: 'g', groups: { g: group('g', 'a', 'b') } });
+  state().saveLayoutSnapshot();
+  const added = state().openTab('webview');
+  assert.ok(added);
+  state().restoreLayoutSnapshot();
+  assert.deepEqual(disposed, [added]);
+  assert.deepEqual(state().groups.g.tabs.map(tab => tab.id), ['a', 'b']);
 });
 
 test('thumbnail cache defaults to 160 entries and 48 MiB', () => {

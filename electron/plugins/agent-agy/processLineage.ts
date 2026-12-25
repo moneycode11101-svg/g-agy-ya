@@ -200,12 +200,21 @@ export async function readCurrentStarts(pids: readonly number[]): Promise<Map<nu
 export class AgyProcessLineage {
   readonly rootPid: number;
   private readonly members = new Map<number, number>();
+  private readonly memberMeta = new Map<number, { pgid: number | null; sid: number | null }>();
   private readonly groups = new Map<number, number>();
   private readonly sessions = new Map<number, number>();
   private rootStartedMs: number | null = null;
 
   constructor(rootPid: number) {
     this.rootPid = rootPid;
+  }
+
+  clear(): void {
+    this.members.clear();
+    this.memberMeta.clear();
+    this.groups.clear();
+    this.sessions.clear();
+    this.rootStartedMs = null;
   }
 
   /**
@@ -230,6 +239,7 @@ export class AgyProcessLineage {
 
     const record = (entry: LineageEntry) => {
       this.members.set(entry.pid, entry.startedMs);
+      this.memberMeta.set(entry.pid, { pgid: entry.pgid, sid: entry.sid ?? null });
       if (entry.pgid === entry.pid) {
         this.groups.set(entry.pid, entry.startedMs);
       }
@@ -256,6 +266,7 @@ export class AgyProcessLineage {
         const current = byPid.get(id);
         if (current && current.startedMs !== startedMs) {
           table.delete(id);
+          if (table === this.members) this.memberMeta.delete(id);
         }
       }
     }
@@ -298,17 +309,33 @@ export class AgyProcessLineage {
           unresolved.push(pid);
         } else {
           this.members.delete(pid);
+          this.memberMeta.delete(pid);
         }
         continue;
       }
       if (entry.startedMs !== startedMs || entry.zombie) {
         this.members.delete(pid);
+        this.memberMeta.delete(pid);
         continue;
       }
       record(entry);
       live.push(entry);
     }
 
+    // Reparented children may still share a departed leader's group or session.
+    const liveGroups = new Set(live.map(entry => entry.pgid));
+    const liveSessions = new Set(live.map(entry => entry.sid));
+    for (const pid of unresolved) {
+      const meta = this.memberMeta.get(pid);
+      if (meta?.pgid != null) liveGroups.add(meta.pgid);
+      if (meta?.sid != null) liveSessions.add(meta.sid);
+    }
+    for (const id of this.groups.keys()) {
+      if (!this.members.has(id) && !unknown.has(id) && !liveGroups.has(id)) this.groups.delete(id);
+    }
+    for (const id of this.sessions.keys()) {
+      if (!this.members.has(id) && !unknown.has(id) && !liveSessions.has(id)) this.sessions.delete(id);
+    }
     return { live, unresolved };
   }
 

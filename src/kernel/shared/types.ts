@@ -732,7 +732,8 @@ export interface PaneTypeDefinition<TState extends Record<string, unknown> = Rec
   readonly icon: React.ComponentType<{ size?: number }>;
   readonly accentColor?: string;
   readonly shortcut?: string;
-  readonly hibernation?: { policy: 'immediate' | 'lru' | 'never'; maxWarm?: number; idleMs?: number };
+  /** 'manual' supports explicit freezing and startup-lazy, but never automatic sweeps. */
+  readonly hibernation?: { policy: 'immediate' | 'lru' | 'manual' | 'never'; maxWarm?: number; idleMs?: number };
   readonly keepAlive?: 'never' | 'group';
   readonly showInLauncher?: boolean;
   readonly showInOmnibox?: boolean;

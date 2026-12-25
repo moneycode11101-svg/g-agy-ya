@@ -79,7 +79,7 @@ export function buildClaudeMcpServersConfig(
 }
 
 const ADAPTER_ID = 'agent-claude';
-export const DEFAULT_CLAUDE_IDLE_TTL_MS = 15 * 60_000;
+export const DEFAULT_CLAUDE_IDLE_TTL_MS = 0;
 const MAX_EVICTED_SESSION_CACHE = 64;
 const CLAUDE_MISSING_SESSION = /No conversation found with session ID|resume_target_not_found|worktree_resume_refused|session_held_by_background/i;
 const CLAUDE_KEEP_SESSION = 'Claude가 이전 대화를 열지 못했습니다. 기존 세션 ID를 유지했습니다. 같은 계정과 작업 폴더에서 다시 시도해 주세요.';
@@ -376,7 +376,7 @@ export class ClaudePluginBridge {
     onModelsUpdated?: (models: AgentModelOption[]) => void;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     sdkLoader?: () => Promise<any>;
-    /** Idle worker reclamation timeout in ms (default 3m; 0 disables idle reaping). */
+    /** Idle worker reclamation timeout in ms (default 0; disabled unless explicitly configured). */
     idleTtlMs?: number;
     recoveryDelayMs?: number;
   }) {

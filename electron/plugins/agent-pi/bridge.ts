@@ -77,6 +77,8 @@ function directory(input: string) {
   return fs.realpathSync(input);
 }
 
+export const DEFAULT_PI_IDLE_TTL_MS = 0;
+
 export class PiBridge {
   private readonly runners = new Map<string, Runner>();
   private readonly catalogs = new Map<string, { at: number; items: PiModel[] }>();
@@ -99,6 +101,7 @@ export class PiBridge {
     private readonly launch: Launch = launchPi,
     private readonly power?: Electron.PowerSaveBlocker,
     foreground?: (sid: string) => boolean,
+    private readonly idleTtlMs = DEFAULT_PI_IDLE_TTL_MS,
   ) {
     this.events = new PiEventCoalescer(publish, foreground);
     this.login = new PiLogin(accounts, open, launch);
@@ -202,12 +205,13 @@ export class PiBridge {
     let busy = false;
     for (const [sid, tab] of this.tabs) {
       if (tab.profileId !== runner.profile.id || tab.released) continue;
+      if (this.idleTtlMs <= 0) return; // An open tab keeps its profile runner alive.
       // Pending approvals belong to the active turn.
       if (tab.active) {
         busy = true;
         continue;
       }
-      const remaining = tab.lastActiveAt + 15 * 60_000 - now;
+      const remaining = tab.lastActiveAt + this.idleTtlMs - now;
       if (remaining > 0) {
         next = Math.min(next, remaining);
         continue;

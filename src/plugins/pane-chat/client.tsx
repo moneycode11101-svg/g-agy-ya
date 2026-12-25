@@ -473,14 +473,17 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         const sid = tab.state?.sessionId;
         if (!sid) return;
         const adapterId = tab.state?.adapterId || 'agent-agy';
+        // Invalidate prompt callbacks before waiting for any host cleanup.
+        chatDrafts.delete(sid);
+        const observer = tab.state?.delegatedObserver === true;
+        useChatSessionStore.getState().cleanupSession(sid, { preserveApprovals: observer });
         try {
           await ctx.rpc.invoke(agentRpc(adapterId, 'sessions.unwatch'), { tabSessionId: sid });
         } catch {
           // A failed watcher cleanup must not prevent process termination.
         }
         // The orchestrator owns the worker and any pending approvals.
-        if (tab.state?.delegatedObserver === true) return;
-        chatDrafts.delete(sid);
+        if (observer) return;
         try {
           await ctx.rpc.invoke(agentRpc(adapterId, 'sessions.close'), { tabSessionId: sid }).catch(async () => {
             await ctx.rpc.invoke(agentRpc(adapterId, 'prompt.cancel'), { tabSessionId: sid });
@@ -493,7 +496,6 @@ export const paneChatClientPlugin: ClientPluginModule<PaneChatConfig> = {
         } catch {
           // ignore if orchestrator disabled
         }
-        useChatSessionStore.getState().cleanupSession(sid);
       },
       TabIcon: ChatTabIcon,
       TabBadge: ChatTabBadge,

@@ -269,7 +269,7 @@ function createTerminalComponent(ctx: DeskClientContext, { Terminal, FitAddon, W
       ro.observe(el);
 
       // Note: intentionally do NOT kill Host PTY on React unmount (supports Client HMR without losing running shell!).
-      // Closing the tab kills the PTY; detached idle shells may also be reaped.
+      // Detached shells keep running until they exit or the tab is explicitly closed.
       return () => {
         detached = true;
         cancelAnimationFrame(frame);

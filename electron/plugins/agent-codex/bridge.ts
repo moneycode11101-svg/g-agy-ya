@@ -79,8 +79,8 @@ function providerRetryAt(error?: Record<string, unknown>, prior?: number): numbe
 }
 
 const ADAPTER_ID = 'agent-codex';
-export const DEFAULT_CODEX_IDLE_TTL_MS = 10 * 60_000;
-export const VIEWED_CODEX_IDLE_TTL_MS = 20 * 60_000;
+export const DEFAULT_CODEX_IDLE_TTL_MS = 0;
+export const VIEWED_CODEX_IDLE_TTL_MS = 0;
 type CodexPrompt = AgentSendPromptRequest & { serviceTier?: string };
 type CatalogModel = AgentModelOption & { serviceTiers?: unknown[]; defaultServiceTier?: string };
 type Usage = Partial<TokenBaseline> & { last?: Partial<TokenBaseline>; total?: Partial<TokenBaseline>; modelContextWindow?: number };
@@ -1268,7 +1268,7 @@ export class CodexPluginBridge {
   private scheduleThreadIdleReap(state: ActiveThreadState): void {
     this.clearThreadIdleTimer(state);
     if (this.idleTtlMs <= 0 || state.activeTurnId || state.pendingTurnStart || state.turnStarted) return;
-    const ttl = this.idleTtlMs === DEFAULT_CODEX_IDLE_TTL_MS && this.viewedTabIds.has(state.tabSessionId)
+    const ttl = VIEWED_CODEX_IDLE_TTL_MS > 0 && this.idleTtlMs === DEFAULT_CODEX_IDLE_TTL_MS && this.viewedTabIds.has(state.tabSessionId)
       ? VIEWED_CODEX_IDLE_TTL_MS : this.idleTtlMs;
     state.auto.idleSince ??= Date.now();
     state.idleTimer = setTimeout(() => {

@@ -81,10 +81,62 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
         ctx.bus.publish(AGENT_BUS.EVENT, tagged);
         if (ev.type === 'done' && !ev.error) {
           // Respect the 5 minute throttle and failure backoff instead of forcing `agy usage --json` on every single turn.
-          void quota.fetchLiveQuota(false);
+          void fetchQuotaAfterStartup(false);
         }
       },
     });
+
+    let disposed = false;
+    let startupTimer: ReturnType<typeof setTimeout> | undefined;
+    let releaseStartup!: () => void;
+    const startupGate = Promise.race([
+      bridge.warmup(),
+      new Promise<void>(resolve => {
+        releaseStartup = resolve;
+        startupTimer = setTimeout(resolve, 8_000);
+      }),
+    ]).finally(() => clearTimeout(startupTimer));
+    ctx.scope.onDispose(() => {
+      disposed = true;
+      clearTimeout(startupTimer);
+      releaseStartup();
+    }, 'agent-agy:startup-gate');
+
+    let probeChain: Promise<unknown> = startupGate;
+    function serializeProbe<T>(run: () => Promise<T>, fallback: () => T): Promise<T> {
+      const next = probeChain.then(
+        () => (disposed ? fallback() : run()),
+        () => (disposed ? fallback() : run())
+      );
+      probeChain = next.then(() => undefined, () => undefined);
+      return next;
+    }
+
+    async function fetchQuotaAfterStartup(force: boolean) {
+      if (force) return quota.fetchLiveQuota(true);
+      return serializeProbe(() => quota.fetchLiveQuota(false), () => quota.getCachedSnapshot());
+    }
+
+    async function runtimeVersion(): Promise<string> {
+      const cached = bridge.getCachedVersion();
+      if (cached !== null) return cached;
+      // Reserve time for the probe within the orchestrator's 3s deadline.
+      const deadline = Date.now() + 2_800;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([startupGate, new Promise<void>(resolve => {
+          timer = setTimeout(resolve, 2_000);
+        })]);
+        clearTimeout(timer);
+        const version = bridge.getCachedVersion();
+        if (version !== null || disposed) return version ?? '미설치';
+        return await Promise.race([bridge.detectVersionAsync(), new Promise<string>(resolve => {
+          timer = setTimeout(() => resolve(bridge.getCachedVersion() ?? 'unknown'), deadline - Date.now());
+        })]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
     ctx.scope.onDispose(ctx.config.onChange(() => bridge.onConfigChanged()), 'agent-agy:compaction-config');
 
@@ -117,7 +169,7 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
       'agent-agy:quota-sub'
     );
     ctx.host.onWindowFocus(() => {
-      void quota.fetchLiveQuota(false);
+      void fetchQuotaAfterStartup(false);
     });
 
     // Register Layer 2 RuntimeAssetProvider with Host Kernel Introspection Hub
@@ -214,18 +266,21 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
       listSessions: (limit = 40) => listRecentSessions(limit),
       loadSession: (conversationId) => loadTranscriptMessagesWithMeta(conversationId, quota.getCachedSnapshot()),
       getQuota: async (force = false) => {
-        if (force) return quota.fetchLiveQuota(true);
+        if (force) return fetchQuotaAfterStartup(true);
         const cached = quota.getCachedSnapshot();
         if (cached.buckets.length > 0) {
-          void quota.fetchLiveQuota(false);
+          void fetchQuotaAfterStartup(false);
           return cached;
         }
-        return quota.fetchLiveQuota(false);
+        return fetchQuotaAfterStartup(false);
       },
-      listModels: (force = false) => bridge.listModels(force),
-      getRuntimeInfo: () => {
+      listModels: async (force = false) => {
+        if (force) return bridge.listModels(true);
+        return serializeProbe(() => bridge.listModels(false), () => []);
+      },
+      getRuntimeInfo: async () => {
+        const ver = await runtimeVersion();
         const meta = quota.getAccountMeta();
-        const ver = bridge.detectVersion();
         return {
           appVersion: ctx.host.appVersion,
           cliVersion: ver,
@@ -305,7 +360,7 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
       adapterService.getQuota(Boolean(payload?.force))
     );
     ctx.rpc.handle<{ force?: boolean } | undefined>(AGY_RPC.MODELS_LIST, (payload) =>
-      bridge.listModels(Boolean(payload?.force))
+      adapterService.listModels(Boolean(payload?.force))
     );
     ctx.rpc.handle<void>(AGY_RPC.RUNTIME_INFO, () => adapterService.getRuntimeInfo());
     ctx.rpc.handle<AssetRead>('agent-agy:assets.read', async request =>
@@ -363,8 +418,6 @@ export const agentAgyHostPlugin: HostPluginModule<AgyPluginConfig> = {
       return res;
     });
 
-    // Non-blocking initial quota refresh + ACP daemon warmup
-    void quota.fetchLiveQuota(false);
-    bridge.warmup();
+    void fetchQuotaAfterStartup(false);
   },
 };

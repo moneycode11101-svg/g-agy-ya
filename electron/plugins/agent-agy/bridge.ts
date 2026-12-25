@@ -98,7 +98,9 @@ const AUTH_REQUIRED_RE = /authentication required|not logged in|please sign in|u
 export const AGY_PROMPT_STEERING_MIN_VERSION = [1, 5, 4] as const;
 export const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
 export const POST_SETTLE_HOLD_MS = ANTIGRAVITY_IDLE_TIMEOUT_MS;
-export const DEFAULT_AGY_IDLE_TTL_MS = ANTIGRAVITY_IDLE_TIMEOUT_MS;
+export const DEFAULT_AGY_IDLE_TTL_MS = 0;
+const MAX_EVICTED_BINDING_CACHE = 64;
+const MAX_TAB_CLOSE_GEN = 256;
 export const ONE_SHOT_TIMEOUT_MS = 300_000;
 const TURN_TEXT_TAIL_MAX_CHARS = 4096;
 const EXIT_GRACE_MS = 250;
@@ -111,6 +113,12 @@ export const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3;
 export const DEFAULT_AUTO_COMPACT_TIMEOUT_MS = 90_000;
 
 export const WITHHELD_AGY_COMMANDS = new Set<string>(['logout']);
+
+function setBounded<T>(map: Map<string, T>, key: string, value: T, limit: number): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > limit) map.delete(map.keys().next().value!);
+}
 
 const DEFAULT_ACP_AUTH_METHODS: Array<{ id: string; label: string; description?: string }> = [
   {
@@ -1053,6 +1061,8 @@ export class AgyPluginBridge {
   private readonly thinkingCoalescer: TextDeltaCoalescer;
   private assetRevision = 0;
   private cachedVersion: string | null = null;
+  private inFlightVersion: Promise<string> | null = null;
+  private inFlightModels: Promise<AgyModelOption[]> | null = null;
   private cachedModels: { items: AgyModelOption[]; fetchedAt: number } | null = null;
   private cachedCommands: Array<{ name: string; description: string }> = [];
   private activeAuthLogin: {
@@ -1076,7 +1086,7 @@ export class AgyPluginBridge {
     ) => SessionMetrics | null;
     persistSideEffects?: boolean;
     appVersion?: string;
-    /** Idle ACP session reclamation timeout in ms (default 10m; 0 disables idle reaping). */
+    /** Idle ACP session reclamation timeout in ms (default 0; disabled unless explicitly configured). */
     idleTtlMs?: number;
     /** Safety timeout for automatic `/compact` requests in ms (default 90s). */
     autoCompactTimeoutMs?: number;
@@ -1143,9 +1153,9 @@ export class AgyPluginBridge {
   }
 
   /** Pre-warm the default ACP daemon silently so the first prompt has near-zero startup lag */
-  warmup(): void {
+  async warmup(): Promise<void> {
     if (this.disposed) return;
-    void this.ensureDaemon(buildAgyDaemonKey(false)).catch(() => {
+    await this.ensureDaemon(buildAgyDaemonKey(false)).catch(() => {
       // ignore if agy CLI is unavailable or not yet authenticated
     });
   }
@@ -1193,11 +1203,13 @@ export class AgyPluginBridge {
   }
 
   private saveEvictedBinding(binding: TabSessionBinding): void {
-    if (!binding.sessionId || this.evictedBindings.has(binding.tabSessionId)) return;
-    this.evictedBindings.set(binding.tabSessionId, {
+    if (!binding.sessionId) return;
+    // Refresh recency without replacing a newer resume target selected by sendPrompt.
+    const selected = this.evictedBindings.get(binding.tabSessionId);
+    setBounded(this.evictedBindings, binding.tabSessionId, selected ?? {
       sessionId: binding.sessionId,
       cwd: binding.cwd,
-    });
+    }, MAX_EVICTED_BINDING_CACHE);
   }
 
   private maintenancePending(binding: TabSessionBinding): boolean {
@@ -1267,12 +1279,23 @@ export class AgyPluginBridge {
     }
   }
 
+  private bumpTabCloseGen(tabSessionId: string): void {
+    const next = (this.tabCloseGen.get(tabSessionId) ?? 0) + 1;
+    this.tabCloseGen.delete(tabSessionId);
+    this.tabCloseGen.set(tabSessionId, next);
+    // An opening prompt still needs its generation to detect cancellation.
+    for (const key of this.tabCloseGen.keys()) {
+      if (this.tabCloseGen.size <= MAX_TAB_CLOSE_GEN) break;
+      if (!this.openingTabs.has(key)) this.tabCloseGen.delete(key);
+    }
+  }
+
   async closeSession(
     tabSessionId: string,
     opts?: { keepWatcher?: boolean; preserveSession?: boolean; keepSandboxDaemon?: boolean }
   ): Promise<void> {
     if (!opts?.preserveSession) {
-      this.tabCloseGen.set(tabSessionId, (this.tabCloseGen.get(tabSessionId) ?? 0) + 1);
+      this.bumpTabCloseGen(tabSessionId);
       this.evictedBindings.delete(tabSessionId);
     }
     this.killOneShot(tabSessionId);
@@ -1371,6 +1394,26 @@ export class AgyPluginBridge {
     }
   }
 
+  getCachedVersion(): string | null {
+    return this.cachedVersion;
+  }
+
+  detectVersionAsync(): Promise<string> {
+    if (this.cachedVersion !== null) return Promise.resolve(this.cachedVersion);
+    if (this.inFlightVersion) return this.inFlightVersion;
+    this.inFlightVersion = new Promise<string>((resolve) => {
+      execFile(this.resolveBinary(), ['--version'], {
+        encoding: 'utf8',
+        timeout: 2000,
+        env: buildAgySpawnEnv(),
+      }, (err, stdout) => resolve(err ? '미설치' : stdout.trim()));
+    }).catch(() => '미설치').then(version => {
+      // ACP may have initialized while the probe was running.
+      return this.cachedVersion ??= version;
+    }).finally(() => { this.inFlightVersion = null; });
+    return this.inFlightVersion;
+  }
+
   detectVersion(): string {
     if (this.cachedVersion !== null) return this.cachedVersion;
     try {
@@ -1390,6 +1433,7 @@ export class AgyPluginBridge {
   }
 
   private listBackendModels(force: boolean): Promise<AgyModelOption[]> {
+    if (!force && this.inFlightModels) return this.inFlightModels;
     if (
       !force &&
       this.cachedModels &&
@@ -1398,7 +1442,7 @@ export class AgyPluginBridge {
     ) {
       return Promise.resolve(this.cachedModels.items);
     }
-    return new Promise((resolve) => {
+    const pending = new Promise<AgyModelOption[]>((resolve) => {
       execFile(
         this.resolveBinary(),
         ['models'],
@@ -1436,7 +1480,11 @@ export class AgyPluginBridge {
           resolve(items);
         }
       );
+    }).finally(() => {
+      if (this.inFlightModels === pending) this.inFlightModels = null;
     });
+    this.inFlightModels = pending;
+    return pending;
   }
 
   private recordDiscoveredModels(items: AgyModelOption[]): void {
@@ -1512,7 +1560,7 @@ export class AgyPluginBridge {
 
     const binding = this.tabBindings.get(tabSessionId);
     if (this.openingTabs.has(tabSessionId) && !binding?.inTurn) {
-      this.tabCloseGen.set(tabSessionId, (this.tabCloseGen.get(tabSessionId) ?? 0) + 1);
+      this.bumpTabCloseGen(tabSessionId);
     }
     if (!binding) return;
     const maintenance = binding.maintenance;
@@ -1722,7 +1770,10 @@ export class AgyPluginBridge {
     // Keep the selected ID even if another tab already owns its in-flight resume.
     if (target && !this.openingTabs.has(tab) && !this.tabBindings.get(tab)?.inTurn &&
         target !== known?.sessionId && req.deliveryMode !== 'steer') {
-      this.evictedBindings.set(tab, { sessionId: target, cwd: req.cwd || known?.cwd || os.homedir() });
+      setBounded(this.evictedBindings, tab, {
+        sessionId: target,
+        cwd: req.cwd || known?.cwd || os.homedir(),
+      }, MAX_EVICTED_BINDING_CACHE);
     }
     if (this.openingTabs.has(tab) || (target && [...this.openingTabs.values()].includes(target))) {
       return this.refusePrompt(tab, '이 대화의 이전 요청을 연결 중입니다. 잠시 후 다시 보내 주세요.');
@@ -3645,6 +3696,9 @@ export class AgyPluginBridge {
         if (Array.isArray(methods)) daemon.authMethods = methods;
         const caps = parseInitializeCapabilities(initRes);
         daemon.agentVersion = caps.agentVersion;
+        if (caps.agentVersion && (!this.cachedVersion || this.cachedVersion === '미설치')) {
+          this.cachedVersion = caps.agentVersion;
+        }
         daemon.supportsPromptSteering = caps.supportsPromptSteering;
         daemon.supportsSystemPromptAppend = caps.supportsSystemPromptAppend;
         daemon.supportsHttpMcp = caps.supportsHttpMcp;
