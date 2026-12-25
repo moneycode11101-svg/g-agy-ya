@@ -17,17 +17,18 @@ export function worktreePath(root: string, slug: string): string {
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const { stdout } = await runFile('git', [
+  const running = runFile('git', [
     '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false',
     ...args,
   ], {
-    cwd, encoding: 'utf8', env: {
+    cwd, shell: false, encoding: 'utf8', env: {
       ...env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1',
       GIT_ALLOW_PROTOCOL: '', GIT_LFS_SKIP_SMUDGE: '1',
     },
     maxBuffer: 4 * 1024 * 1024, timeout: 120000,
   });
-  return stdout;
+  running.child.stdin?.end();
+  return (await running).stdout;
 }
 
 async function repository(cwd: string) {
@@ -64,10 +65,32 @@ async function requirePrimary(root: string) {
   await requireDirectory(path.join(root, scope), true);
 }
 
-async function entries(root: string) {
+async function worktreeFields(root: string) {
   const data = await git(root, 'worktree', 'list', '--porcelain', '-z');
-  return data.split('\0\0').filter(Boolean).map((block) => {
-    const fields = block.split('\0');
+  return data.split('\0\0').filter(Boolean).map(block => block.split('\0'));
+}
+
+export async function listDetailedWorktrees(cwd: string) {
+  return (await worktreeFields(cwd)).map((fields, i) => ({
+    path: fields[0].slice('worktree '.length),
+    head: fields.find(f => f.startsWith('HEAD '))?.slice(5) ?? '',
+    branch: fields.find(f => f.startsWith('branch '))?.slice(7).replace(/^refs\/heads\//, '') ?? '',
+    isMain: i === 0,
+    isDetached: fields.includes('detached'),
+    isBare: fields.includes('bare'),
+  }));
+}
+
+export async function assertCheckoutIdle(cwd: string): Promise<{ idle: boolean; busyReason?: string }> {
+  const dir = (await git(cwd, 'rev-parse', '--absolute-git-dir')).replace(/\r?\n$/, '');
+  for (const marker of ['MERGE_HEAD', 'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'index.lock']) {
+    if (await statOrMissing(path.join(dir, marker))) return { idle: false, busyReason: marker };
+  }
+  return { idle: true };
+}
+
+async function entries(root: string) {
+  return (await worktreeFields(root)).map(fields => {
     const file = fields[0].slice('worktree '.length);
     const branch = fields.find((f) => f.startsWith('branch refs/heads/'))?.slice('branch refs/heads/'.length) || '';
     const name = path.basename(file);
@@ -158,4 +181,13 @@ export async function removeWorktree(cwd: string, slug: string): Promise<void> {
   await requirePrimary(root);
   if (!(await isOwned(root, target))) throw new Error('워크트리 소유 정보가 변경되었습니다.');
   await git(root, 'worktree', 'remove', '--', target);
+}
+
+export async function removeWorktreeAsync(repoDir: string, targetPath: string, opts?: { force?: boolean }) {
+  const root = await repository(repoDir);
+  const slug = path.basename(targetPath);
+  if (opts?.force || worktreePath(root, slug) !== targetPath) throw new Error('안전한 앱 워크트리 정리만 허용합니다.');
+  const state = await assertCheckoutIdle(targetPath);
+  if (!state.idle) throw new Error('워크트리 작업 중: ' + state.busyReason);
+  await removeWorktree(root, slug);
 }

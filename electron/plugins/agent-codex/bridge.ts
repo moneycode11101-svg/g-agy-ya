@@ -79,8 +79,8 @@ function providerRetryAt(error?: Record<string, unknown>, prior?: number): numbe
 }
 
 const ADAPTER_ID = 'agent-codex';
-export const DEFAULT_CODEX_IDLE_TTL_MS = 2 * 60_000;
-export const VIEWED_CODEX_IDLE_TTL_MS = 8 * 60_000;
+export const DEFAULT_CODEX_IDLE_TTL_MS = 10 * 60_000;
+export const VIEWED_CODEX_IDLE_TTL_MS = 20 * 60_000;
 type CodexPrompt = AgentSendPromptRequest & { serviceTier?: string };
 type CatalogModel = AgentModelOption & { serviceTiers?: unknown[]; defaultServiceTier?: string };
 type Usage = Partial<TokenBaseline> & { last?: Partial<TokenBaseline>; total?: Partial<TokenBaseline>; modelContextWindow?: number };

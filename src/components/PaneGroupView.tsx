@@ -127,6 +127,8 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
   const stripRef = useRef<HTMLElement>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
+  // Moving a mounted webview in the DOM destroys its guest. Only reorder headers.
+  const bodyTabs = useMemo(() => [...group.tabs].sort((a, b) => a.id.localeCompare(b.id)), [group.tabs]);
   const activeTab = group.tabs.find((t) => t.id === group.activeTabId) || group.tabs[0];
   const activeTabIndex = group.tabs.findIndex((t) => t.id === activeTab?.id);
   const unpinnedCount = group.tabs.filter((tab) => !tab.pinned).length;
@@ -928,7 +930,7 @@ export const PaneGroupView: React.FC<PaneGroupViewProps> = ({ group, focused, to
         onDrop={handleBodyDrop}
         className="flex-1 min-h-0 flex flex-col relative"
       >
-        {group.tabs.map((tab) => {
+        {bodyTabs.map((tab) => {
           const isActive = tab.id === activeTab?.id;
           const paneDef = paneTypesMap[tab.paneType];
           const isKeepAlive = paneDef?.keepAlive === 'group';

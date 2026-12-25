@@ -1,8 +1,16 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { BrowserWindow, dialog } from 'electron';
-import { createWorktree, listWorktrees, removeWorktree, worktreePath } from './worktrees';
+import {
+  captureCheckpoint, deleteScopeCheckpoints, diffCheckpoints, inspectUntrackedBudget,
+  listAuthoredPaths, listScopeCheckpoints,
+} from './checkpoints';
+import {
+  assertCheckoutIdle, createWorktree, listDetailedWorktrees, listWorktrees,
+  removeWorktree, removeWorktreeAsync, worktreePath,
+} from './worktrees';
 import {
   BUILTIN_PLUGIN_IDS,
   type BuiltinPluginPackage,
@@ -65,9 +73,11 @@ export const paneGitDiffManifest: PluginManifest = {
   },
 };
 
-function runGitDiffSnapshot(cwd: string, diffBase: 'working' | 'head', filePath?: string): Promise<GitDiffSnapshot> {
+async function runGitDiffSnapshot(cwd: string, diffBase: 'working' | 'head', filePath?: string): Promise<GitDiffSnapshot> {
+  const dir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+  const skipUntracked = await inspectUntrackedBudget(dir, { stopOnExceeded: true })
+    .then(result => result.exceeded, () => true);
   return new Promise((resolve) => {
-    const dir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
     execFile('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: dir }, (branchErr, branchOut) => {
       if (branchErr) {
         resolve({
@@ -81,7 +91,7 @@ function runGitDiffSnapshot(cwd: string, diffBase: 'working' | 'head', filePath?
         return;
       }
       const branch = branchOut.trim();
-      execFile('git', ['-c', 'core.quotePath=false', 'status', '--short', '--no-renames'], { cwd: dir }, (_stErr, statusOut) => {
+      execFile('git', ['--no-optional-locks', '-c', 'core.quotePath=false', 'status', '--short', '--no-renames', ...(skipUntracked ? ['-uno'] : [])], { cwd: dir }, (_stErr, statusOut) => {
         const files: GitDiffFile[] = (statusOut || '')
           .split('\n')
           .map((l) => l.trimEnd())
@@ -116,12 +126,13 @@ function requester(id: number) {
   return win;
 }
 
-async function changeTree({ cwd, slug }: TreeRequest, callerId: number, remove: boolean) {
+async function changeTree({ cwd, slug }: TreeRequest, callerId: number, remove: boolean, targetPath?: string) {
   const win = requester(callerId);
   worktreePath(cwd, slug);
   if (!(await fs.promises.lstat(cwd)).isDirectory()) throw new Error('실제 저장소 폴더를 선택해 주세요.');
   const root = await fs.promises.realpath(cwd);
   const target = worktreePath(root, slug);
+  if (targetPath !== undefined && targetPath !== target) throw new Error('워크트리 경로가 일치하지 않습니다.');
   const { response } = await dialog.showMessageBox(win, {
     type: remove ? 'warning' : 'question',
     message: remove ? '격리 워크트리 폴더를 정리할까요?' : '현재 HEAD에서 새 워크트리를 만들까요?',
@@ -129,11 +140,28 @@ async function changeTree({ cwd, slug }: TreeRequest, callerId: number, remove: 
     buttons: ['취소', remove ? '폴더 삭제' : '생성'], defaultId: 0, cancelId: 0,
   });
   if (response !== 1 || win.isDestroyed() || await fs.promises.realpath(cwd) !== root) throw new Error('워크트리 변경을 취소했습니다.');
+  if (targetPath) return removeWorktreeAsync(root, targetPath);
   return remove ? removeWorktree(root, slug) : createWorktree(root, slug);
 }
 
 export const paneGitDiffHost: HostPluginModule = {
   activate(ctx) {
+    type ScopeRequest = { cwd: string; scopeId: string };
+    function register<T, R>(channel: string, handler: (req: T) => Promise<R>) {
+      ctx.rpc.handle<T, R>(channel, (req, caller) => {
+        requester(caller.webContentsId);
+        return handler(req);
+      });
+    }
+    register('pane-git-diff:checkpoint:capture', captureCheckpoint);
+    register('pane-git-diff:checkpoint:diff', diffCheckpoints);
+    register('pane-git-diff:checkpoint:authored', listAuthoredPaths);
+    register('pane-git-diff:checkpoint:list', ({ cwd, scopeId }: ScopeRequest) => listScopeCheckpoints(cwd, scopeId));
+    register('pane-git-diff:checkpoint:delete', ({ cwd, scopeId }: ScopeRequest) => deleteScopeCheckpoints(cwd, scopeId));
+    register('pane-git-diff:worktree:list-detailed', ({ cwd }: { cwd: string }) => listDetailedWorktrees(cwd));
+    register('pane-git-diff:worktree:assert-idle', ({ cwd }: { cwd: string }) => assertCheckoutIdle(cwd));
+    ctx.rpc.handle('pane-git-diff:worktree:remove-async', ({ cwd, targetPath }: { cwd: string; targetPath: string }, caller) =>
+      changeTree({ cwd, slug: path.basename(targetPath) }, caller.webContentsId, true, targetPath));
     ctx.rpc.handle('pane-git-diff:worktree-list', ({ cwd }: { cwd: string }, caller) => {
       requester(caller.webContentsId);
       return listWorktrees(cwd);

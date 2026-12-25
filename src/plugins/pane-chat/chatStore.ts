@@ -475,7 +475,7 @@ export const useChatSessionStore = create<ChatSessionStoreState>((set, get) => (
     });
   },
 
-  evictInactiveSessions: (activeSessionIds, maxWarmInactive = 3) => {
+  evictInactiveSessions: (activeSessionIds, maxWarmInactive = 10) => {
     const visible = activeChats().visible;
     for (const sid of activeSessionIds) visible.add(sid);
     for (const sid of visible) lastVisible.set(sid, ++activation);

@@ -127,7 +127,7 @@ export const paneWebviewClientManifest: PluginManifest = {
   name: '내장 웹뷰 (브라우저)',
   version: '1.0.0',
   apiVersion: '^1.0.0',
-  description: 'Chromium <webview> 기반 내장 브라우저 패인(비활성 탭 size-0 로그인·상태 보존)',
+  description: 'Chromium <webview> 기반 내장 브라우저 패인(비활성 탭 invisible+inert 로그인·상태 보존)',
   layer: 'app',
   category: 'pane',
   icon: 'Globe',
@@ -292,8 +292,9 @@ function createWebviewComponent(ctx: DeskClientContext): React.FC<PaneComponentP
         className={
           active
             ? 'flex-1 min-h-0 flex flex-col @container'
-            : 'pointer-events-none absolute size-0 overflow-hidden opacity-0'
+            : 'pointer-events-none invisible absolute inset-0'
         }
+        inert={!active}
         aria-hidden={!active}
         onContextMenu={handleContextMenu}
       >
@@ -453,7 +454,7 @@ export const paneWebviewClient: ClientPluginModule = {
       accentColor: '#a855f7',
       shortcut: '⌘T',
       keepAlive: 'group',
-      hibernation: { policy: 'lru', maxWarm: 2, idleMs: 180_000 },
+      hibernation: { policy: 'lru', maxWarm: 4, idleMs: 900_000 },
       showInLauncher: true,
       showInOmnibox: true,
       order: 30,

@@ -15,6 +15,8 @@ export class ThumbnailCache {
   private entries = new Map<string, string | null>();
   private bytes = 0;
 
+  constructor(private readonly maxEntries = 160, private readonly maxBytes = 48 * 1024 * 1024) {}
+
   has(key: string) { return this.entries.has(key); }
 
   get(key: string) {
@@ -34,9 +36,8 @@ export class ThumbnailCache {
   set(key: string, value: string | null) {
     this.remove(key);
     const bytes = 2 * (key.length + (value?.length ?? 0));
-    const budget = 16 * 1024 * 1024;
-    if (bytes > budget) return;
-    while (this.entries.size >= 80 || this.bytes + bytes > budget) {
+    if (this.maxEntries <= 0 || bytes > this.maxBytes) return;
+    while (this.entries.size >= this.maxEntries || this.bytes + bytes > this.maxBytes) {
       this.remove(this.entries.keys().next().value!);
     }
     this.entries.set(key, value);

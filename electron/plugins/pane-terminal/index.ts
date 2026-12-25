@@ -26,7 +26,7 @@ interface PtyEntry {
   replayBuffer: string;
 }
 
-const MAX_REPLAY_CHARS = 32_000;
+const MAX_REPLAY_CHARS = 64_000;
 
 export const paneTerminalConfigSchema: readonly ConfigFieldSchema[] = [
   {
@@ -124,6 +124,9 @@ export const paneTerminalHost: HostPluginModule = {
 
     const idle = (entry: PtyEntry) => !entry.attached && Date.now() - entry.lastActivityAt >= 15 * 60_000;
     const reaper = setInterval(() => {
+      for (const [id, { proc }] of sessions) {
+        if (proc.exitCode !== null || proc.killed) sessions.delete(id);
+      }
       const candidates = [...sessions].filter(([, entry]) => idle(entry));
       if (!candidates.length) return;
       // Python forks the login shell. Conservatively spare even background
@@ -164,7 +167,9 @@ export const paneTerminalHost: HostPluginModule = {
       { ok: boolean; error?: string; replay?: string }
     >('pane-terminal:create', ({ terminalId, cwd, cols = 80, rows = 24 }) => {
       const existing = sessions.get(terminalId);
-      if (existing) {
+      if (existing && (existing.proc.exitCode !== null || existing.proc.killed || existing.proc.stdin.destroyed)) {
+        sessions.delete(terminalId);
+      } else if (existing) {
         existing.attached = true;
         existing.lastActivityAt = Date.now();
         resizePty(terminalId, cols, rows);

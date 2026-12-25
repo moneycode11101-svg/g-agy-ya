@@ -1,3 +1,4 @@
+import { collapseCarriageReturns } from './oppiPlumbing.mjs';
 import { isAbsolute } from 'node:path';
 
 // Keep the SDK transcript as the only copy on disk. Tag new results at execution
@@ -61,11 +62,17 @@ function boundary(text, pos) {
 }
 
 export function previewResult(text, id) {
+  const originalLength = text.length;
+  text = collapseCarriageReturns(text);
+  if (text.length <= edge * 2) {
+    return '[Progress collapsed. Original: manage_context action="page", ids=["' + id + '"].]\n' + text;
+  }
   const start = boundary(text, edge);
   const end = boundary(text, text.length - edge);
-  return '[Preview of ' + text.length + ' characters. For omitted evidence use manage_context ' +
+  return '[Preview of ' + originalLength + ' characters. For omitted evidence use manage_context ' +
     'action="page", ids=["' + id + '"], with a literal query or offset.]\n' +
-    text.slice(0, start) + '\n[… omitted ' + start + '–' + (end - 1) + ' …]\n' + text.slice(end);
+    text.slice(0, start) + (originalLength === text.length
+      ? '\n[… omitted ' + start + '–' + (end - 1) + ' …]\n' : '\n[… omitted …]\n') + text.slice(end);
 }
 
 export function pageResult(text, offset = 0, query = '') {
@@ -135,7 +142,7 @@ export function logSummary() {
       tail = window.slice(boundary(window, window.length - pageSize));
     },
     render(id, partial = false) {
-      if (total <= pageSize) return head;
+      if (total <= pageSize) return collapseCarriageReturns(head);
       const end = boundary(tail, tail.length - 1000);
       if (!cause) {
         const match = tail.search(diagnostic);
@@ -148,7 +155,9 @@ export function logSummary() {
         }
       }
       const gap = total - tail.length + end - cause.end;
-      const body = cause.text + (gap > 0 ? '\n[… omitted …]\n' + tail.slice(end) : tail.slice(end - gap));
+      const excerpt = cause.text + (gap > 0 ? '\n[… omitted …]\n' + tail.slice(end) : tail.slice(end - gap));
+      // Preserve verbatim CRLF diagnostic excerpts when there are no overwrites.
+      const body = id && !/\r(?!\n)/.test(excerpt) ? excerpt : collapseCarriageReturns(excerpt);
       const note = partial ? 'captured excerpt preserved; earlier output was truncated by shell' : 'full log preserved';
       return id ? '[Error summary of ' + total + ' chars (' + note + '). Use manage_context action="page", ids=["' +
         id + '"], query="..." for ' + (partial ? 'captured excerpt' : 'full log') + '.]\n' + body : body;
@@ -158,6 +167,15 @@ export function logSummary() {
 
 export function previewErrorResult(text, id, { partial = false } = {}) {
   const summary = logSummary();
+  // Collapse before selecting diagnostics so overwritten lines cannot become the cause.
+  if (/\r(?!\n)/.test(text)) {
+    const compact = collapseCarriageReturns(text);
+    if (compact.length <= pageSize) {
+      return '[Progress collapsed. ' + (partial ? 'Captured excerpt' : 'Full log') +
+        ': manage_context action="page", ids=["' + id + '"].]\n' + compact;
+    }
+    text = compact;
+  }
   summary.append(text);
   return summary.render(id, partial);
 }

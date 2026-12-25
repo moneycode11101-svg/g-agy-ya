@@ -41,8 +41,6 @@ if (app.commandLine.hasSwitch('user-data-dir')) {
 
 // Must be registered BEFORE app.whenReady() for privileged `desk-app://` and `desk-plugin://` ESM
 registerKernelProtocolSchemes();
-app.commandLine.appendSwitch('disk-cache-size', '52428800');
-app.commandLine.appendSwitch('media-cache-size', '26214400');
 // Let Chromium fall back to software rendering before lifting its crash limit.
 app.on('child-process-gone', function gpuFallback(_event, details) {
   if (details.type !== 'GPU') return;

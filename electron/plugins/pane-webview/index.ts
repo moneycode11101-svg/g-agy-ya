@@ -59,7 +59,7 @@ export const paneWebviewManifest: PluginManifest = {
   name: '내장 웹뷰 (브라우저)',
   version: '1.0.0',
   apiVersion: '^1.0.0',
-  description: 'Chromium <webview> 기반 내장 브라우저 패인(비활성 탭 size-0 로그인·상태 보존)',
+  description: 'Chromium <webview> 기반 내장 브라우저 패인(비활성 탭 invisible+inert 로그인·상태 보존)',
   layer: 'app',
   category: 'pane',
   icon: 'Globe',

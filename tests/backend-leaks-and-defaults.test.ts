@@ -6,10 +6,10 @@ import test from 'node:test';
 import { AgyPluginBridge, DEFAULT_AUTO_COMPACT_THRESHOLD_K, resolveModelWithEffort } from '../electron/plugins/agent-agy/bridge';
 import { parseAgyDaemonKey } from '../electron/plugins/agent-agy/agentProfiles';
 import { resolveCodexBinary } from '../electron/plugins/agent-codex/rpcClient';
-import { CodexPluginBridge } from '../electron/plugins/agent-codex/bridge';
+import { CodexPluginBridge, DEFAULT_CODEX_IDLE_TTL_MS, VIEWED_CODEX_IDLE_TTL_MS } from '../electron/plugins/agent-codex/bridge';
 import { withProfileProbe } from '../electron/plugins/agent-codex/quota';
 import { PiBridge } from '../electron/plugins/agent-pi/bridge';
-import { ClaudePluginBridge } from '../electron/plugins/agent-claude/bridge';
+import { ClaudePluginBridge, DEFAULT_CLAUDE_IDLE_TTL_MS } from '../electron/plugins/agent-claude/bridge';
 import { useChatSessionStore } from '../src/plugins/pane-chat/chatStore';
 import { AGENT_AGY_MANIFEST } from '../src/plugins/agent-agy/manifest';
 import { AGENT_CODEX_MANIFEST } from '../src/plugins/agent-codex/manifest';
@@ -141,16 +141,22 @@ test('Claude embeds local raster data and retains unsupported path references', 
   } finally { stat.mock.restore(); read.mock.restore(); }
 });
 
-test('chat LRU keeps visible, active, queued and attention tabs plus three recent inactive tabs', () => {
+test('agent idle defaults follow the 2 GB budget', () => {
+  assert.equal(DEFAULT_CLAUDE_IDLE_TTL_MS, 900_000);
+  assert.equal(DEFAULT_CODEX_IDLE_TTL_MS, 600_000);
+  assert.equal(VIEWED_CODEX_IDLE_TTL_MS, 1_200_000);
+});
+
+test('chat LRU keeps visible, active, queued and attention tabs plus ten recent inactive tabs', () => {
   const store = useChatSessionStore;
-  const ids = ['active', 'run', 'permission', 'question', 'queue', 'old', 'a', 'b', 'c', 'd'];
+  const ids = ['active', 'run', 'permission', 'question', 'queue', 'old', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k'];
   const messages = Object.fromEntries(ids.map(sid => [sid, [{ id: sid, text: sid, turnContext: {} }]]));
   store.setState({ messagesBySession: messages, runningSessions: { run: true }, permissionPrompts: { permission: {} },
     questionPrompts: { question: {} }, queuedPromptsBySession: { queue: [{}] },
     unflushedTurnBySession: { old: 'old' } } as any);
-  store.getState().evictInactiveSessions(new Set(['active', 'a']), 10);
+  store.getState().evictInactiveSessions(new Set(['active', 'a']), 11);
   store.getState().evictInactiveSessions(new Set(['active']));
-  assert.deepEqual(Object.keys(store.getState().messagesBySession), [...ids.slice(0, 5), 'a', 'c', 'd']);
+  assert.deepEqual(Object.keys(store.getState().messagesBySession), [...ids.slice(0, 5), 'a', ...ids.slice(8)]);
   assert.equal(store.getState().unflushedTurnBySession.old, undefined);
 });
 

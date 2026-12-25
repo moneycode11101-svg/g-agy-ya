@@ -1,3 +1,4 @@
+import { collapseCarriageReturns } from './oppiPlumbing.mjs';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -14,8 +15,11 @@ const repeatable = new Set(['read', 'ls', 'find', 'grep', 'bash']);
 
 // The first full result stays in place. State exact old and new values and
 // re-anchor on the next edit instead of asking the model to apply patch chains.
-function changedLines(before, after, name, sparse) {
-  if (before.includes('\r') || after.includes('\r')) return;
+export function changedLines(before, after, name, sparse) {
+  if (name === 'bash') {
+    before = collapseCarriageReturns(before);
+    after = collapseCarriageReturns(after);
+  } else if (before.includes('\r') || after.includes('\r')) return;
   const old = before.split('\n');
   const lines = after.split('\n');
   if (old.length !== lines.length) return;
@@ -384,14 +388,36 @@ export function jobTools(cwd, env = process.env) {
       const timer = setTimeout(() => job.stop('timed_out'), seconds * 1000);
       const write = chunk => {
         for (let offset = 0; offset < chunk.length;) {
-          const count = fs.writeSync(fd, chunk, offset, chunk.length - offset);
+          const count = fs.writeSync(fd, chunk, offset, chunk.length - offset, written);
           offset += count;
           written += count;
         }
       };
+      // Compact in bytes before enforcing the disk limit. A CR at a pipe
+      // boundary may still be the first half of CRLF in the next chunk.
+      let lineStart = 0, pendingCR = false;
+      const compact = chunk => {
+        if (!pendingCR && !chunk.includes(13)) {
+          const newline = chunk.lastIndexOf(10);
+          if (newline >= 0) lineStart = written + newline + 1;
+          return chunk;
+        }
+        let size = 0;
+        for (const byte of chunk) {
+          if (pendingCR && byte !== 10) {
+            if (lineStart < written) written = lineStart;
+            size = lineStart - written;
+          }
+          pendingCR = byte === 13;
+          if (!pendingCR) chunk[size++] = byte;
+          if (byte === 10) lineStart = written + size;
+        }
+        return chunk.subarray(0, size);
+      };
       const capture = chunk => {
         if (job.logTruncated || failure) return;
         try {
+          chunk = compact(chunk);
           const remaining = logLimit - written;
           if (chunk.length <= remaining) return write(chunk);
           write(chunk.subarray(0, remaining));
@@ -422,6 +448,8 @@ export function jobTools(cwd, env = process.env) {
           job.elapsedMs = Date.now() - started;
           job.exitCode = code;
           try {
+            if (pendingCR && !job.logTruncated) written = lineStart;
+            fs.ftruncateSync(fd, written);
             const output = logSummary();
             const buffer = Buffer.alloc(65536);
             const decoder = new TextDecoder();

@@ -208,24 +208,24 @@ test('fingerprint is stable, ignores loopback and emits once per change', () => 
 });
 
 test('viewed and unviewed idle budgets respect active child and background command', async t => {
-  assert.equal(DEFAULT_CLAUDE_IDLE_TTL_MS, 180_000);
-  assert.equal(DEFAULT_CODEX_IDLE_TTL_MS, 120_000);
-  assert.equal(VIEWED_CODEX_IDLE_TTL_MS, 480_000);
+  assert.equal(DEFAULT_CLAUDE_IDLE_TTL_MS, 900_000);
+  assert.equal(DEFAULT_CODEX_IDLE_TTL_MS, 600_000);
+  assert.equal(VIEWED_CODEX_IDLE_TTL_MS, 1_200_000);
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
   const { bridge, item, finish } = setup(t);
   await bridge.sendPrompt(prompt);
   finish();
-  t.mock.timers.tick(120_000);
+  t.mock.timers.tick(600_000);
   assert.equal(bridge.getActiveThreadCount(), 1);
   item({ type: 'collabAgentToolCall', tool: 'spawnAgent', receiverThreadIds: ['child'], id: 'spawn' });
   item({ type: 'commandExecution', id: 'cmd', processId: 'p' }, 'child', 'item/started');
   bridge.setTabViewed('tab', false);
-  t.mock.timers.tick(120_000);
+  t.mock.timers.tick(600_000);
   item({ type: 'subAgentActivity', kind: 'completed', agentThreadId: 'child', id: 'end' });
-  t.mock.timers.tick(120_000);
+  t.mock.timers.tick(600_000);
   assert.equal(bridge.getActiveThreadCount(), 1);
   item({ type: 'commandExecution', id: 'cmd' }, 'child');
-  t.mock.timers.tick(120_000);
+  t.mock.timers.tick(600_000);
   assert.equal(bridge.getActiveThreadCount(), 0);
 });
 
@@ -290,12 +290,12 @@ test('no-op revert is safe to retry and repeated cursors cannot cause an infinit
   assert.ok(!calls.some(c => c.method === 'thread/revert'));
 });
 
-test('viewed thread expires at eight minutes', async t => {
+test('viewed thread expires at twenty minutes', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 2000 });
   const { bridge, finish } = setup(t);
   await bridge.sendPrompt(prompt);
   finish();
-  t.mock.timers.tick(479_999);
+  t.mock.timers.tick(1_199_999);
   assert.equal(bridge.getActiveThreadCount(), 1);
   t.mock.timers.tick(1);
   assert.equal(bridge.getActiveThreadCount(), 0);

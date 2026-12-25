@@ -79,7 +79,7 @@ export function buildClaudeMcpServersConfig(
 }
 
 const ADAPTER_ID = 'agent-claude';
-export const DEFAULT_CLAUDE_IDLE_TTL_MS = 3 * 60_000;
+export const DEFAULT_CLAUDE_IDLE_TTL_MS = 15 * 60_000;
 const MAX_EVICTED_SESSION_CACHE = 64;
 const CLAUDE_MISSING_SESSION = /No conversation found with session ID|resume_target_not_found|worktree_resume_refused|session_held_by_background/i;
 const CLAUDE_KEEP_SESSION = 'Claude가 이전 대화를 열지 못했습니다. 기존 세션 ID를 유지했습니다. 같은 계정과 작업 폴더에서 다시 시도해 주세요.';
@@ -1061,8 +1061,12 @@ export class ClaudePluginBridge {
     }
     const sessionMatches =
       !requestedSessionId || !worker || worker.sessionId === requestedSessionId;
+    // A live effortLevel: null does not restore the CLI user's default.
+    const clearingEffort = Boolean(worker?.effort && worker.effort !== 'default') &&
+      (!effectiveEffort || effectiveEffort === 'default');
     const canReuse =
       worker &&
+      !clearingEffort &&
       !worker.closed &&
       worker.configKey === configKey &&
       sessionMatches;

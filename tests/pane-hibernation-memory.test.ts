@@ -88,8 +88,24 @@ test('convert disposes original before replacement and forgets runtime metadata'
   assert.ok(state().lastActiveAtByTabId[state().groups.g.activeTabId]);
 });
 
-test('thumbnail cache evicts least recently read by count and estimated bytes', () => {
+test('thumbnail cache defaults to 160 entries and 48 MiB', () => {
   const cache = new ThumbnailCache();
+  for (let i = 0; i < 160; i++) cache.set(String(i), null);
+  assert.ok(cache.has('0'));
+  cache.set('160', null);
+  assert.ok(!cache.has('0') && cache.has('1'));
+
+  const full = 'x'.repeat(24 * 1024 * 1024 - 1);
+  cache.set('a', full);
+  assert.ok(cache.has('a') && !cache.has('160'));
+  cache.set('ab', full);
+  assert.ok(!cache.has('ab') && cache.has('a'));
+  cache.set('b', null);
+  assert.ok(!cache.has('a') && cache.has('b'));
+});
+
+test('thumbnail cache evicts least recently read by custom count and estimated bytes', () => {
+  const cache = new ThumbnailCache(80, 16 * 1024 * 1024);
   for (let i = 0; i < 80; i++) cache.set(String(i), 'data:');
   cache.get('0');
   cache.set('80', null);

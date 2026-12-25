@@ -1,3 +1,5 @@
+import { evaluateToolGate, loadGlobalToolGates } from '../agent-core/toolGate.mjs';
+import { withBashDefaultTimeout, withFileFeedback } from './oppiPlumbing.mjs';
 import { createPiMcpRuntime } from './mcpProxy.mjs';
 import { applyPatchShellInput, evaluatePiToolPolicy } from './approvalPolicy.mjs';
 import { discoverProjectContextFiles } from './contextDiscovery.mjs';
@@ -204,6 +206,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
     transport: 'auto', cacheWarming: 'streaming', retry: { enabled: false, maxRetries: 1, baseDelayMs: 800 },
   });
   const roots = [cwd, ...addDirs];
+  const { rules } = loadGlobalToolGates({ projectDir: cwd });
   const audio = modelId === 'gpt-6.3-astra';
   const log = (kind, data) => {
     const customType = 'desk.pi.' + kind;
@@ -286,7 +289,11 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         if (notify) reportContext();
       };
       if (groups.shell && sdk.createBashToolDefinition) {
-        pi.registerTool(withLineSelection(sdk.createBashToolDefinition(cwd)));
+        pi.registerTool(withBashDefaultTimeout(withLineSelection(sdk.createBashToolDefinition(cwd))));
+      }
+      for (const [name, create] of [['edit', sdk.createEditToolDefinition], ['read', sdk.createReadToolDefinition],
+        ['write', sdk.createWriteToolDefinition]]) {
+        if (create && tools.includes(name)) pi.registerTool(withFileFeedback(create(cwd), cwd));
       }
       pi.registerTool({ ...router, prepareLoadout: deferred.prepareLoadout, async execute(_id, input) {
         if (!Array.isArray(input.groups) || !input.groups.length || input.groups.some(key => !Object.hasOwn(groups, key))) {
@@ -390,6 +397,10 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
       });
       pi.on('tool_call', async event => {
         if (!active.has(event.toolName)) return { block: true, reason: 'Load the tool first.' };
+        const gate = await evaluateToolGate({ toolName: event.toolName, toolCallId: event.toolCallId,
+          input: event.input, cwd, adapter: 'pi', rules, allowedScopeRoots: options.allowedScopeRoots ?? roots });
+        if (!gate.allow) return { block: true, reason: 'Blocked by ' + gate.ruleId + ': ' + gate.reason };
+        if (gate.warning) emit({ type: 'notice', level: 'warn', text: gate.warning });
         if (event.toolName === 'wait_jobs' && jobs) return;
         if (event.toolName === 'run_job' && !jobs) return { block: true, reason: 'Shell unavailable.' };
         if (!['bash', 'run_job'].includes(event.toolName) &&
