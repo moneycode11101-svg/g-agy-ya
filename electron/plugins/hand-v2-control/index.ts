@@ -1,5 +1,6 @@
 import type { BuiltinPluginPackage, HostPluginModule } from '../../../src/kernel/shared/types';
 import { handV2ControlManifest } from '../../../src/plugins/hand-v2-control/manifest';
+import type { ContinuousRunStartRequest } from '../../../src/plugins/hand-v2-control/protocol';
 import type { ExecOptions } from './bridge';
 
 export const handV2ControlHost: HostPluginModule = {
@@ -11,6 +12,13 @@ export const handV2ControlHost: HostPluginModule = {
         bridge.on(type, (event) => ctx.bus.publish('hand-v2:event', { ...event, type }));
       }
       bridge.on('confirmation-required', (pending) => ctx.bus.publish('hand-v2:confirmation-required', pending));
+      bridge.on('continuous-update', (snapshot) => ctx.bus.publish('hand-v2:continuous-update', snapshot));
+      bridge.on('continuous-approval-required', (approval) =>
+        ctx.bus.publish('hand-v2:confirmation-required', approval)
+      );
+      bridge.on('continuous-preempted', (preemption) =>
+        ctx.bus.publish('hand-v2:event', { ...preemption, type: 'preempted' })
+      );
       return bridge;
     }
 
@@ -20,8 +28,10 @@ export const handV2ControlHost: HostPluginModule = {
       bridge.dispose();
       bridge = createBridge();
       ctx.bus.publish('hand-v2:event', { type: 'reset' });
+      ctx.bus.publish('hand-v2:continuous-update', bridge.getContinuousSnapshot());
     });
 
+    // Legacy hand-v2 UDS daemon RPCs (100% preserved)
     ctx.rpc.handle('hand-v2:status', () => bridge.getStatus());
     ctx.rpc.handle('hand-v2:doctor', () => bridge.doctor());
     ctx.rpc.handle('hand-v2:windows', () => bridge.windows());
@@ -38,6 +48,30 @@ export const handV2ControlHost: HostPluginModule = {
         ctx.bus.publish('hand-v2:event', { type: 'decision', pendingId });
       }
     });
+
+    // hand-v3 Continuous Autonomous Control RPCs
+    ctx.rpc.handle('hand-v2:continuous-status', () => bridge.getContinuousSnapshot());
+    ctx.rpc.handle<ContinuousRunStartRequest>('hand-v2:continuous-start', (req) => bridge.startRun(req));
+    ctx.rpc.handle<{ text: string; source?: 'text' | 'voice' }>('hand-v2:continuous-steer', ({ text, source }) =>
+      bridge.steer(text, source === 'voice' ? 'voice' : 'text')
+    );
+    ctx.rpc.handle('hand-v2:continuous-pause', () => bridge.pause());
+    ctx.rpc.handle('hand-v2:continuous-resume', () => bridge.resume());
+    ctx.rpc.handle<{ reason?: string }>('hand-v2:continuous-stop', (payload) => bridge.stop(payload?.reason));
+    ctx.rpc.handle<{ reason?: string }>('hand-v2:continuous-emergency-stop', (payload) =>
+      bridge.emergencyStop(payload?.reason)
+    );
+    ctx.rpc.handle<{ approvalId: string; approved: boolean; reason?: string }>(
+      'hand-v2:continuous-approve',
+      async ({ approvalId, approved, reason }) => {
+        try {
+          return await bridge.resolveApproval(approvalId, approved === true, reason);
+        } finally {
+          ctx.bus.publish('hand-v2:event', { type: 'decision', pendingId: approvalId });
+        }
+      }
+    );
+    ctx.rpc.handle('hand-v2:dismiss-preemption', () => bridge.dismissPreemption());
   },
 };
 

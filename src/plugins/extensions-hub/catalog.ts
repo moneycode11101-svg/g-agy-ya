@@ -156,8 +156,8 @@ export const BUILTIN_CAPABILITIES: readonly BuiltinCapabilityDef[] = [
   },
   {
     id: 'hand-v2-control',
-    label: 'hand-v2 로컬 화면 제어',
-    description: '로컬 hand-v2 데몬으로 창을 조회하고 실행 전 승인이 필요한 화면 제어 명령을 검토합니다.',
+    label: 'hand-v2 로컬 화면 제어 · v3 HUD',
+    description: '로컬 hand-v2 데몬 제어와 hand-v3 연속 자율 실행 HUD, 실시간 스티어링, 위험 작업 1회 승인 카드를 제공합니다.',
     category: '시스템',
     icon: MousePointerClick,
     color: '#0284c7',
