@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { ensureJagyaDirs } from '../shared/jagyaPaths.mjs';
 import { BrowserWindow, dialog } from 'electron';
 import {
   captureCheckpoint, deleteScopeCheckpoints, diffCheckpoints, inspectUntrackedBudget,
@@ -74,7 +74,7 @@ export const paneGitDiffManifest: PluginManifest = {
 };
 
 async function runGitDiffSnapshot(cwd: string, diffBase: 'working' | 'head', filePath?: string): Promise<GitDiffSnapshot> {
-  const dir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+  const dir = cwd && fs.existsSync(cwd) ? cwd : ensureJagyaDirs().scratchDir;
   const skipUntracked = await inspectUntrackedBudget(dir, { stopOnExceeded: true })
     .then(result => result.exceeded, () => true);
   return new Promise((resolve) => {

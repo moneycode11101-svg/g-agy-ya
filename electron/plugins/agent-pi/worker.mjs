@@ -1,3 +1,4 @@
+import { getJagyaPaths } from '../shared/jagyaPaths.mjs';
 import { evaluateToolGate, loadGlobalToolGates } from '../agent-core/toolGate.mjs';
 import { withBashDefaultTimeout, withFileFeedback } from './oppiPlumbing.mjs';
 import { createPiMcpRuntime } from './mcpProxy.mjs';
@@ -64,13 +65,51 @@ function within(root, target) {
   return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 }
 
+function pathVariants(file) {
+  const logical = path.resolve(file);
+  const paths = new Set([logical]);
+  // A new file can still be under a symlinked parent.
+  let parent = logical;
+  while (true) {
+    try {
+      paths.add(path.resolve(fs.realpathSync(parent), path.relative(parent, logical)));
+      break;
+    } catch {
+      if (path.dirname(parent) === parent) break;
+      parent = path.dirname(parent);
+    }
+  }
+  // On POSIX a backslash can also be a literal filename character.
+  const variants = new Set();
+  for (const p of paths) {
+    variants.add(p.toLowerCase());
+    variants.add(p.replace(/\\/g, '/').toLowerCase());
+  }
+  return [...variants];
+}
+
 function reserved(file, recursive = false) {
   const home = os.homedir();
-  const relative = path.relative(home, file).toLowerCase();
-  if (/^\.(?:codex(?:-[^/]+)?|pi\/agent|gemini\/antigravity\/plugin-data\/agent-pi)(?:\/|$)/.test(relative)) return true;
-  if (recursive && (within(file, home) || within(file, path.join(home, '.pi', 'agent')) ||
-      within(file, path.join(home, '.gemini', 'antigravity', 'plugin-data', 'agent-pi')))) return true;
-  return false;
+  const targets = pathVariants(file);
+  const roots = [
+    getJagyaPaths({ homeDir: home }).userdataDir,
+    getJagyaPaths().userdataDir,
+    path.join(home, '.pi', 'agent'),
+    path.join(home, '.gemini', 'antigravity', 'plugin-data', 'agent-pi'),
+    path.join(home, '.codex'),
+  ];
+  for (const target of targets) {
+    const relative = path.relative(home.toLowerCase(), target).replace(/\\/g, '/').toLowerCase();
+    if (/^\.codex[^/]*(?:\/|$)/.test(relative)) return true;
+  }
+  // Discover named Codex profiles too: each may link to a different external tree.
+  try {
+    for (const name of fs.readdirSync(home)) {
+      if (name.toLowerCase().startsWith('.codex')) roots.push(path.join(home, name));
+    }
+  } catch { /* still enforce the known roots */ }
+  return roots.some(root => pathVariants(root).some(dir => targets.some(target =>
+    within(dir, target) || (recursive && within(target, dir)))));
 }
 
 function canonicalDir(dir) {

@@ -1,8 +1,45 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { getJagyaPaths } from './jagyaMigration';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 let cachedToolchainPaths: readonly string[] | null = null;
+
+let cachedBinDir: string | undefined;
+let shellCache: { file: string; entries: string[] } | undefined;
+
+export function loadShellEnvironmentCache(): readonly string[] {
+  const file = getJagyaPaths().shellEnvCachePath;
+  if (shellCache?.file === file) return shellCache.entries;
+  let entries: string[] = [];
+  try {
+    const { PATH } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (typeof PATH === 'string') entries = PATH.split(path.delimiter);
+  } catch {
+    // Missing or invalid cache: use discovered paths until the next refresh.
+  }
+  shellCache = { file, entries };
+  return entries;
+}
+
+export async function refreshShellEnvironmentCacheAsync(): Promise<void> {
+  const shell = process.env.SHELL;
+  if (!shell) return;
+  const file = getJagyaPaths().shellEnvCachePath;
+  const { stdout } = await promisify(execFile)(shell, ['-lc', 'printf %s "$PATH"'], {
+    timeout: 3000,
+    killSignal: 'SIGKILL',
+  });
+  const PATH = stdout.trim().split(/\r?\n/).at(-1);
+  if (!PATH) return;
+  await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = file + '.tmp.' + process.pid;
+  await fs.promises.writeFile(tmp, JSON.stringify({ PATH }), { mode: 0o600 });
+  await fs.promises.rename(tmp, file);
+  shellCache = { file, entries: PATH.split(path.delimiter) };
+}
 
 function compareSemverDirDesc(a: string, b: string): number {
   const pa = a.replace(/^v/i, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
@@ -59,7 +96,9 @@ function resolveNvmBinDir(home: string): string | null {
  * homebrew, ~/.local/bin) via fast pure-fs checks so GUI-launched Electron child CLIs never
  * fail with `command not found: npm / node / cargo`.
  */
-export function discoverUserToolchainPaths(home: string = os.homedir()): readonly string[] {
+export function discoverUserToolchainPaths(homeDir?: string): readonly string[] {
+  const home = homeDir ?? os.homedir();
+  const { binDir } = getJagyaPaths({ homeDir });
   const candidates: Array<string | null> = [
     path.join(home, '.local', 'bin'),
     resolveNvmBinDir(home),
@@ -76,8 +115,8 @@ export function discoverUserToolchainPaths(home: string = os.homedir()): readonl
     '/bin',
   ];
 
-  const existing: string[] = [];
-  const seen = new Set<string>();
+  const existing: string[] = [binDir];
+  const seen = new Set<string>(existing);
   for (const dir of candidates) {
     if (!dir || seen.has(dir)) continue;
     try {
@@ -97,20 +136,23 @@ export function discoverUserToolchainPaths(home: string = os.homedir()): readonl
  * with `existingPath` (defaulting to `process.env.PATH`).
  */
 export function buildAugmentedPath(existingPath: string = process.env.PATH || ''): string {
-  if (!cachedToolchainPaths) {
+  const { binDir } = getJagyaPaths();
+  if (!cachedToolchainPaths || cachedBinDir !== binDir) {
+    cachedBinDir = binDir;
     cachedToolchainPaths = discoverUserToolchainPaths();
   }
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const entry of [...cachedToolchainPaths, ...existingPath.split(':')]) {
+  for (const entry of [...cachedToolchainPaths, ...loadShellEnvironmentCache(), ...existingPath.split(path.delimiter)]) {
     const trimmed = entry.trim();
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
     out.push(trimmed);
   }
-  return out.join(':');
+  return out.join(path.delimiter);
 }
 
 export function resetCachedToolchainPathsForTest(): void {
   cachedToolchainPaths = null;
+  shellCache = undefined;
 }

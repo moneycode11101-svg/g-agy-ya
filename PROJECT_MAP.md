@@ -4,7 +4,7 @@
 
 **적용 기술**　Electron 36 + `node:sqlite` (`DatabaseSync`), ACP JSON-RPC (`agy acp`), Codex App-Server JSON-RPC, Claude Agent SDK, Pi SDK 1.10 (`load_tools` 지연 로딩 · `resultPages` · `run_job` · `streamRecovery`), macOS 커널 압박 관측(`kern.memorystatus_vm_pressure_level` 비파괴 신호) · DOM 직접 경과 타이머(`ElapsedTicker`), Shadow Git Checkpoint (scratch index), Deterministic Pre-Execution Tool Gate (`omp` PR `#20216` 패턴), `oppi v2` 배관 4종, SQLite 실패 궤적 관측기 (`traj-analyser` / `metaharness` 경량판), `pi-harness-lab` 오프라인 재생·held-out 교차 검산.
 
-**현재 상태**　Sprint 1 + 메모리·생명주기 정책 전면 개편 완료 — 고정 메모리 예산·RSS 강제 개입·자동 만료 전면 제거, macOS 임계 압박 비파괴 대응, `agy` 부팅 직렬화·Map 누수/종료 생명주기 보완·500ms 재렌더 제거, 독립 교차 감사(H3/M4/L3) 반영 및 5분 GUI·4대 엔진 동시 실측 완료.
+**현재 상태**　Sprint 1 + 메모리·생명주기 정책 전면 개편 + **`~/.jagya` (`JAGYA_HOME`) 독립 루트·1회 무손실 이관·scratch 기본 cwd·셸 환경 캐시/`bin/rg` 전환 완료** — 613/613 전수 테스트·빌드·독립 교차 감사(P1 6건·P2 4건 전량 수정) 통과.
 
 ---
 
@@ -55,6 +55,7 @@ flowchart TB
 | **Codex (`agent-codex`) CLI 패리티** | `t3code` MIT 이식: `optOut` `turn/diff/updated` 유지 + `fileChangePatch`, `model_reasoning_effort` 재개 전달, `CodexSteerReceipts`+`$skill` 가드, `thread/fork`·`revert`, `subAgentActivity`+자식 라우팅, `mcpElicitation`(`url`=`cancel`), **열린 세션 기본 자동 만료 비활성화(`TTL=0`)** | [`electron/plugins/agent-codex/`](electron/plugins/agent-codex/bridge.ts) (`rpcClient.ts`, `steerReceipts.ts`, `threadRevert.ts`, `mcpElicitation.ts`, `fileChangePatch.ts`, `quota.ts`) | 완료 |
 | **Claude (`agent-claude`) 패리티** | Claude Agent SDK / CLI: `AskUserQuestion`, live model/effort 전환, **effort→`default` 해제 시 안전 resume 재기동**(`t3code` `ClaudeAdapter.ts:2707`), **열린 세션 기본 자동 만료 비활성화(`TTL=0`)**, `networkWatch` | [`electron/plugins/agent-claude/bridge.ts`](electron/plugins/agent-claude/bridge.ts), [`models.ts`](electron/plugins/agent-claude/models.ts) | 완료 |
 | **UX·작업 연속성 최우선 메모리·생명주기 정책** | 고정 RSS 예산·창 숨김 강제 동결·자동 만료 전면 제거; **macOS `sysctl kern.memorystatus_vm_pressure_level >= 4` 비파괴 신호(`kernel:os-memory-critical`)**로 썸네일 캐시만 정리; 웹뷰 `policy: 'manual'`(`startup-lazy`·수동 절전·`invisible`+`inert` 유지); 열린 채팅 자동 퇴출 제거 + 위임 옵저버·지연 RPC·스냅샷 복원 정리 가드; 터미널 죽은 PTY·깨진 파이프만 정리; `ElapsedTicker` DOM 직접 갱신(500ms 전체 재렌더 제거) | [`electron/kernel/index.ts`](electron/kernel/index.ts), [`electron/plugins/macos-system-shell/index.ts`](electron/plugins/macos-system-shell/index.ts), [`src/kernel/client/layoutStore.ts`](src/kernel/client/layoutStore.ts), [`src/plugins/pane-webview/index.tsx`](src/plugins/pane-webview/index.tsx), [`src/plugins/pane-chat/client.tsx`](src/plugins/pane-chat/client.tsx), [`chatStore.ts`](src/plugins/pane-chat/chatStore.ts), [`AttachmentThumbnail.tsx`](src/plugins/pane-chat/AttachmentThumbnail.tsx), [`AssistantTurnView.tsx`](src/plugins/pane-chat/AssistantTurnView.tsx), [`electron/plugins/pane-terminal/index.ts`](electron/plugins/pane-terminal/index.ts) | 완료 (교차 감사·5분 GUI·4엔진 동시 실측 PASS) |
+| **`~/.jagya` (`JAGYA_HOME`) 독립 루트 & 무손실 이관** | T3 Code 5분할(`userdata/`·`caches/`·`scratch/`·`worktrees/`·`bin/`) 단일 경로 모듈 + 부팅 최우선 1회 무손실 이관(`VACUUM INTO` SQLite WAL 일관 스냅샷 · 심링크 이탈/자기참조 차단 · Pi 레거시 `.vault` 루트 ID 호환) + 미지정 채팅/터미널/Git/Codex/런처 기본 cwd를 홈(`~`) 대신 `~/.jagya/scratch`로 격리 + `shell-environment-cache.json` & `~/.jagya/bin/rg` 자동 연결(깨진 링크 자가 복구) | [`electron/plugins/shared/jagyaPaths.mjs`](electron/plugins/shared/jagyaPaths.mjs), [`jagyaMigration.ts`](electron/plugins/shared/jagyaMigration.ts), [`shellPath.ts`](electron/plugins/shared/shellPath.ts), [`electron/main.ts`](electron/main.ts), [`electron/kernel/`](electron/kernel/configStore.ts), [`agent-pi/accounts.ts`](electron/plugins/agent-pi/accounts.ts), [`pane-launcher/index.tsx`](src/plugins/pane-launcher/index.tsx) | 완료 (교차 감사 P1 6·P2 4 전량 수정, 613/613 PASS) |
 | **Shadow Git Checkpoint 백엔드** | `t3code` MIT 이식: `<gitCommonDir>/agy-checkpoint-indexes/` 전용 scratch index(심링크·비정규 파일 방어), `resolveCleanHead`, 커밋 객체 타입 강제 검증(`^{commit}`), untracked `5,000`파일/`256 MiB` 가드(staged 신규 파일 보존), `diffCheckpoints`, `listAuthoredPaths`, 비동기 워크트리 삭제/`Previous worktree` 조회 | [`electron/plugins/pane-git-diff/checkpoints.ts`](electron/plugins/pane-git-diff/checkpoints.ts), [`worktrees.ts`](electron/plugins/pane-git-diff/worktrees.ts), [`index.ts`](electron/plugins/pane-git-diff/index.ts) | 완료 (Sprint 1) |
 | **4대 엔진 라이브 헬스체크** | 설치된 `agy` / `codex` / `claude` / `pi` 바이너리·인증·SDK·툴 팩토리 비파괴 점검 | [`scripts/verify-engines.mjs`](scripts/verify-engines.mjs) | 완료 (Sprint 1) |
 | **Wave 3 앱급 UI/UX (후속)** | `@pierre/diffs` (`highlights` WASM, 2워커·24 MB), `TimelineWorkGroup`, 컴포저 1트리거 2열 팝오버, 3선택 워크트리 UI, 1,500ms 타이핑 가드, `threadStatus` + Dock 배지 *(DOM 경과 타이머 `ElapsedTicker`는 선행 반영 완료)* | `src/plugins/pane-chat/`, `src/plugins/pane-git-diff/`, `src/plugins/sidebar-workspace/` | 대기 (Sprint 2~3) |
@@ -100,6 +101,7 @@ flowchart TB
 - [x] **Sprint 1-C**: 결정론 사전 게이트(`agent-core/toolGate.mjs`) + `agent-pi` `oppi v2` 배관 4종(`oppiPlumbing.mjs`) + 4엔진 공용 SQLite 실패 관측기(`trajectoryStore.ts` + `trajectoryObserver.ts` + `traj-report.mjs`)
 - [x] **Sprint 1-D**: 독립 읽기 전용 교차 감사(High 8건 + Medium 5건) 전면 수정 + `tsc` · `npm run build` · 전수 테스트 · `verify-engines.mjs` 검증
 - [x] **메모리·생명주기 정책 전면 개편**: macOS `phys_footprint` 정밀 실측 → 고정 RSS 예산·자동 만료·창 숨김 강제 동결 전면 제거 + macOS 임계 압박 비파괴 대응 + `agy` 부팅 프로브 직렬화·Map 누수/종료 생명주기 보완·`ElapsedTicker` DOM 갱신 + 독립 교차 감사(H3/M4/L3) 수정 + 5분 GUI·4대 엔진 동시 실측
+- [x] **`~/.jagya` (`JAGYA_HOME`) 독립 루트 전환**: 흩어진 `.gemini/antigravity/agy-desk*` 11종 + Electron `userData`를 T3 Code식 5분할(`userdata/`·`caches/`·`scratch/`·`worktrees/`·`bin/`)로 통합, 1회 무손실 이관(`VACUUM INTO` WAL 스냅샷 · Pi `.vault` 호환 · 심링크/자기참조 차단), 홈(`~`) 기본 cwd 추방(`~/.jagya/scratch`), `shell-environment-cache.json` + `~/.jagya/bin/rg` 자동 주입, 독립 감사 P1 6·P2 4 전량 수정 및 613/613 검증
 - [ ] **Sprint 2**: `pi-harness-lab` A/B 실측(회귀 9문제 + held-out) 및 제제이야 단독 다일 실전 Cutover
 - [ ] **Sprint 3**: Wave 3 `t3code` UI/UX 이식 + 동적 승격(`Switchyard`)/독립 반박자 + 실전 파일럿
 
@@ -107,7 +109,7 @@ flowchart TB
 
 ### 검증 및 근거 — Evidence
 
-- **단위·통합·실측 검증**: `npx tsc --noEmit`, `npm run build`, `npm test` (**588/588 PASS**), `node scripts/verify-engines.mjs`, `node scripts/traj-report.mjs`, macOS `phys_footprint`/`vmmap` 기반 5분 GUI 장시간 운용 및 4대 엔진 동시 상주 실측 기록은 [`DEVLOG.md`](DEVLOG.md) 참조.
+- **단위·통합·실측 검증**: `npx tsc --noEmit`, `npm run build`, `npm test` (**613/613 PASS**), `node scripts/verify-engines.mjs`, `node scripts/traj-report.mjs`, macOS `phys_footprint`/`vmmap` 기반 5분 GUI 장시간 운용 및 4대 엔진 동시 상주 실측 기록은 [`DEVLOG.md`](DEVLOG.md) 참조.
 - **미확인 / 다음 검증 대상**:
   - `oppi v2` 4종 적용 후 실제 GPT-6.3-Astra TB-2.1 9문제 + held-out 통과율·비용 변화는 Sprint 2 실측 전까지 미확정.
   - 5분 제어 운용(`302 MB phys_fp` 안정)과 기존 18.5시간 상주 실측(`430.6 MB phys_fp`)을 확인했으나, 수일 이상 연속 운용 및 무거운 멀티 SPA 웹뷰 장시간 누적은 일상 실사용에서 추가 관찰 필요.
@@ -119,7 +121,8 @@ flowchart TB
 
 | 기술 자산 | 역할 | 의존성 | 재사용 가능 영역 |
 |---|---|---|---|
-| [`electron/plugins/agent-core/toolGate.mjs`](electron/plugins/agent-core/toolGate.mjs) | 툴 실행 직전 토큰 0원 결정론 차단(`command:` + DLP + Scope) | Node 22+ `child_process`, 전역 규칙 폴더(`~/.gemini/antigravity/harness-gates/`) | `agent-pi` 적용 완료 · `agent-agy`/`codex`/`claude` 승인 훅 및 바운티 실행기 후보 |
+| [`electron/plugins/agent-core/toolGate.mjs`](electron/plugins/agent-core/toolGate.mjs) | 툴 실행 직전 토큰 0원 결정론 차단(`command:` + DLP + Scope) | Node 22+ `child_process`, 전역 규칙 폴더(`~/.jagya/userdata/gates/`) | `agent-pi` 적용 완료 · `agent-agy`/`codex`/`claude` 승인 훅 및 바운티 실행기 후보 |
+| [`electron/plugins/shared/jagyaPaths.mjs`](electron/plugins/shared/jagyaPaths.mjs) + [`jagyaMigration.ts`](electron/plugins/shared/jagyaMigration.ts) | `JAGYA_HOME`(`~/.jagya`) 단일 경로 계약 · 1회 무손실 이관(`VACUUM INTO` WAL 스냅샷 · 심링크/자기참조 차단) · `bin/rg` 자동 연결 | 순수 Node 22+ (`node:sqlite`, `node:fs`) | 제제이야 전체 코어·플러그인·테스트·E2E 프로필 격리 |
 | [`electron/plugins/agent-pi/oppiPlumbing.mjs`](electron/plugins/agent-pi/oppiPlumbing.mjs) | `edit` `compactDiff`/`closestMatch`, `\r` 압축, `bash` 300s 타임아웃, `read`/`write` 메타 | 순수 ESM, 외부 패키지 0개 | `agent-pi` 적용 완료 · 자체 제2 하네스 CLI 코어 후보 |
 | [`electron/plugins/agent-core/trajectoryStore.ts`](electron/plugins/agent-core/trajectoryStore.ts) | 4대 엔진 공통 실패 궤적 SQLite 수집·민감정보 마스킹·3분류 분석 | Electron 36 / Node 22+ 내장 `node:sqlite` | 제제이야 전체 엔진 적용 완료 · `pi-harness-lab`/바운티 환류 루프 |
 | [`electron/plugins/pane-git-diff/checkpoints.ts`](electron/plugins/pane-git-diff/checkpoints.ts) | 작업 트리 비오염 턴별 Shadow Git Checkpoint·Diff | `git` CLI, `<gitCommonDir>/agy-checkpoint-indexes/` | 4대 엔진 공통 턴 Diff · 롤백 · 바운티 PoC 격리 검증 |

@@ -1313,16 +1313,22 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const locked = !!externalSessionId || isRunning || queuedPrompts.length > 0 || messages.length > 0;
   const starting = !locked && adapterAvailable && !errorText;
   const totalGroups = Object.keys(groups).length;
-  const homeDirNormalized = (window.deskKernel?.env.homeDir || '').replace(/[\\/]+$/, '');
-  const cwdNormalized = (state.cwd || '').replace(/[\\/]+$/, '');
-  const cwdBaseName = cwdNormalized.split(/[\\/]/).filter(Boolean).pop() || '/';
+  const env: { homeDir: string; scratchDir?: string } | undefined = window.deskKernel?.env;
+  const normalizeDir = (dir?: string) => (dir || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const homeDirNormalized = normalizeDir(env?.homeDir);
+  const scratchDir = normalizeDir(env?.scratchDir);
+  const cwdNormalized = normalizeDir(state.cwd);
+  const cwdBaseName = cwdNormalized.split('/').pop() || '/';
   const isHomeCwd = Boolean(homeDirNormalized && cwdNormalized === homeDirNormalized);
-  const workspaceChipLabel =
-    state.projectLabel && (isHomeCwd || state.projectLabel === 'CLI Project')
-      ? state.projectLabel
-      : cwdBaseName;
-  const workspaceChipTitle =
-    state.projectLabel && state.projectLabel !== cwdBaseName
+  const isScratchCwd = scratchDir && (cwdNormalized === scratchDir || cwdNormalized.startsWith(scratchDir + '/'));
+  const workspaceChipLabel = isScratchCwd
+    ? '임시 작업공간'
+    : isHomeCwd
+      ? state.projectLabel || '홈 폴더'
+      : state.projectLabel === 'CLI Project' ? state.projectLabel : cwdBaseName;
+  const workspaceChipTitle = isScratchCwd
+    ? '임시 작업공간 (scratch)'
+    : state.projectLabel && state.projectLabel !== cwdBaseName
       ? `${state.projectLabel} · ${state.cwd}`
       : state.cwd;
 
@@ -2160,7 +2166,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   className="px-2.5 py-1 flex items-center justify-between text-[10.5px] font-semibold"
                   style={{ color: 'var(--muted)' }}
                 >
-                  <span>@ 파일 · 폴더 멘션 ({state.cwd.split('/').pop() || '/'})</span>
+                  <span>@ 파일 · 폴더 멘션 ({isScratchCwd ? workspaceChipLabel : cwdBaseName})</span>
                   <span>↑↓ 선택 · Tab/Enter 삽입 · Esc 닫기</span>
                 </div>
                 {mentionItems.slice(0, 12).map((entry, idx) => {
@@ -2470,7 +2476,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                           <span>작업 폴더 변경</span>
                         </span>
                         <span className="text-[11px] font-mono truncate max-w-[90px]" style={{ color: 'var(--accent)' }}>
-                          {isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
+                          {workspaceChipLabel}
                         </span>
                       </button>
                       <button
@@ -2524,7 +2530,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                       <div className="px-2.5 py-1 text-[11px] font-semibold text-[var(--muted)]">엔진 · 계정</div>
                       <div className="px-1 [&_.identity-folder]:hidden [&_.identity-divider]:hidden">
                         {adapterAvailable && <ChatIdentity adapters={availableAdapters} adapterId={adapterId} profileId={profileId}
-                          accounts={accounts} folder={isHomeCwd && !state.projectLabel ? '홈 폴더' : workspaceChipLabel}
+                          accounts={accounts} folder={workspaceChipLabel}
                           path={workspaceChipTitle} locked={locked} legacy={!!externalSessionId && !profileId && isCodex}
                           switchAdapter={handleSwitchAdapter} selectProfile={id => {
                             if (!locked && id !== profileId) updateState({

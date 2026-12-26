@@ -563,6 +563,8 @@ export interface DeskKernelBridge {
   readonly env: {
     readonly platform: string;
     readonly homeDir: string;
+    readonly jagyaHome?: string;
+    readonly scratchDir?: string;
     readonly appVersion: string;
     readonly kernelApiVersion: string;
     readonly safeMode: boolean;

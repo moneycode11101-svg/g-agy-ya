@@ -65,14 +65,7 @@ import { decideDelivery } from '../src/plugins/pane-chat/deliveryMatrix';
 // ============================================================================
 
 function resolveBuiltStdioBridgePath(): string {
-  const candidates = [
-    path.resolve(process.cwd(), 'dist-electron/mcp-stdio-bridge.cjs'),
-    path.resolve('/Users/lee/.gemini/antigravity/scratch/agy-desk/dist-electron/mcp-stdio-bridge.cjs'),
-  ];
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
-  }
-  return candidates[0];
+  return path.resolve(process.cwd(), 'dist-electron/mcp-stdio-bridge.cjs');
 }
 
 function sleep(ms: number): Promise<void> {

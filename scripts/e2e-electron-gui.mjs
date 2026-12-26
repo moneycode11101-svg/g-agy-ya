@@ -13,6 +13,7 @@
  *   node scripts/e2e-electron-gui.mjs [--skip-build] [--screenshot-dir <dir>]
  */
 
+import { getJagyaPaths } from '../electron/plugins/shared/jagyaPaths.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -30,14 +31,7 @@ const screenshotDirIdx = args.indexOf('--screenshot-dir');
 const SCREENSHOT_DIR =
   screenshotDirIdx >= 0 && args[screenshotDirIdx + 1]
     ? path.resolve(args[screenshotDirIdx + 1])
-    : '/Users/lee/.gemini/antigravity/brain/22ce8098-2673-4274-955e-379224989086';
-
-const USER_DATA_DIR = '/tmp/agy-desk-e2e-profile';
-const ANTIGRAVITY_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
-const BACKUP_TARGET_FILES = [
-  path.join(ANTIGRAVITY_DIR, 'agy-desk-plugins.json'),
-  path.join(ANTIGRAVITY_DIR, 'agy-desk-workspace.json'),
-];
+    : path.join(getJagyaPaths().cachesDir, 'e2e-screenshots');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -348,6 +342,12 @@ async function main() {
     execFileSync('npm', ['run', 'build'], { cwd: PROJECT_ROOT, stdio: 'inherit' });
   }
 
+  const cdpPort = await getFreePort();
+  const USER_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-desk-e2e-profile-'));
+  // Default to an ephemeral Jagya profile; an explicit JAGYA_HOME can supply a fixture.
+  const jagya = getJagyaPaths({ jagyaHome: process.env.JAGYA_HOME?.trim() || path.join(USER_DATA_DIR, '.jagya') });
+  const BACKUP_TARGET_FILES = [jagya.pluginsConfigPath, jagya.workspaceBackupPath];
+
   // Backup user config files so E2E mutations (plugin toggle, theme, pendingMessageMode, tabs) leave zero trace
   const configBackups = new Map();
   for (const filePath of BACKUP_TARGET_FILES) {
@@ -358,10 +358,6 @@ async function main() {
     }
   }
 
-  fs.rmSync(USER_DATA_DIR, { recursive: true, force: true });
-  fs.mkdirSync(USER_DATA_DIR, { recursive: true });
-
-  const cdpPort = await getFreePort();
   const electronBin = path.join(PROJECT_ROOT, 'node_modules', '.bin', 'electron');
 
   const mainStdout = [];
@@ -371,7 +367,7 @@ async function main() {
   const mainLeakWarnings = [];
   const mainDeprecationWarnings = [];
 
-  const spawnEnv = { ...process.env };
+  const spawnEnv = { ...process.env, JAGYA_HOME: jagya.root };
   delete spawnEnv.ELECTRON_RUN_AS_NODE;
 
   console.log(`[E2E] Launching Electron with --user-data-dir=${USER_DATA_DIR} --remote-debugging-port=${cdpPort}`);
@@ -1299,7 +1295,7 @@ async function main() {
         fs.unlinkSync(filePath);
       }
     }
-    console.log('[E2E] Cleanup complete: Electron exited, /tmp/agy-desk-e2e-profile removed, user configs restored.');
+    console.log('[E2E] Cleanup complete: Electron exited, temporary profile removed, user configs restored.');
   }
 
   const allPassed = results.length > 0 && results.every((r) => r.pass);

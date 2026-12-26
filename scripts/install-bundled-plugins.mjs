@@ -1,3 +1,4 @@
+import { getJagyaPaths } from '../electron/plugins/shared/jagyaPaths.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +13,7 @@ const EXECUTABLE_REL_PATHS = ['bin/run-node.sh', 'cli/statusline.sh'];
 const force = process.argv.includes('--force');
 const homeDir = process.env.AGY_DESK_HOME || os.homedir();
 const destRoot = path.join(homeDir, '.gemini', 'config', 'plugins');
-const markerPath = path.join(homeDir, '.gemini', 'antigravity', 'agy-desk-bundled-plugins.json');
+const markerPath = getJagyaPaths({ homeDir: process.env.AGY_DESK_HOME }).bundledPluginsMarkerPath;
 
 function copyDirClean(srcDir, destDir) {
   fs.mkdirSync(destDir, { recursive: true });

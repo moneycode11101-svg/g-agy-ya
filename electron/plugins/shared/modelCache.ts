@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import os from 'node:os';
+import { getJagyaPaths } from './jagyaPaths.mjs';
 import path from 'node:path';
 import type { AgentModelOption } from '../../../src/shared/agentProtocol';
 
@@ -13,20 +13,20 @@ interface ModelsCacheFile {
   adapters: Record<string, PersistedAdapterModelsEntry>;
 }
 
-export const UNIFIED_MODELS_CACHE_PATH = path.join(
-  os.homedir(),
-  '.gemini',
-  'antigravity',
-  'agy-desk',
-  'models-cache.json'
-);
+export function getModelCachePath(): string {
+  return getJagyaPaths().modelCachePath;
+}
+
+// Compatibility snapshot; resolve the current profile through getModelCachePath().
+export const UNIFIED_MODELS_CACHE_PATH = getModelCachePath();
 
 function readCacheFile(): ModelsCacheFile {
   try {
-    if (!fs.existsSync(UNIFIED_MODELS_CACHE_PATH)) {
+    const cachePath = getModelCachePath();
+    if (!fs.existsSync(cachePath)) {
       return { version: 1, adapters: {} };
     }
-    const raw = fs.readFileSync(UNIFIED_MODELS_CACHE_PATH, 'utf8');
+    const raw = fs.readFileSync(cachePath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<ModelsCacheFile>;
     if (parsed && typeof parsed === 'object' && parsed.adapters && typeof parsed.adapters === 'object') {
       return { version: 1, adapters: parsed.adapters };
@@ -39,10 +39,11 @@ function readCacheFile(): ModelsCacheFile {
 
 function writeCacheFile(file: ModelsCacheFile): void {
   try {
-    fs.mkdirSync(path.dirname(UNIFIED_MODELS_CACHE_PATH), { recursive: true });
-    const tmp = `${UNIFIED_MODELS_CACHE_PATH}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 6)}`;
+    const cachePath = getModelCachePath();
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    const tmp = `${cachePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 6)}`;
     fs.writeFileSync(tmp, JSON.stringify(file, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, UNIFIED_MODELS_CACHE_PATH);
+    fs.renameSync(tmp, cachePath);
   } catch {
     // non-fatal
   }

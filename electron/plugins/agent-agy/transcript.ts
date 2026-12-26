@@ -1,3 +1,4 @@
+import { getJagyaPaths } from '../shared/jagyaMigration';
 import { readDatabase, profileRoot } from './sessionFiles';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,7 +20,10 @@ import type {
 
 const HOME = os.homedir();
 const APP_DATA_DIR = path.join(HOME, '.gemini', 'antigravity');
-const OWN_SESSIONS_PATH = path.join(APP_DATA_DIR, 'agy-desk-sessions.json');
+function sessionsForRead(sessionsPath: string, appDir: string): string {
+  return fs.existsSync(sessionsPath) ? sessionsPath : path.join(appDir, 'agy-desk-sessions.json');
+}
+
 const BRAIN_ROOTS: Array<{ source: 'app' | 'cli'; root: string }> = [
   { source: 'app', root: path.join(APP_DATA_DIR, 'brain') },
   { source: 'cli', root: path.join(HOME, '.gemini', 'antigravity-cli', 'brain') },
@@ -160,8 +164,10 @@ export function registerOwnSession(entry: {
 }): void {
   try {
     let list: Array<{ conversationId: string; title: string; cwd?: string; updatedAt: number }> = [];
-    if (fs.existsSync(OWN_SESSIONS_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(OWN_SESSIONS_PATH, 'utf8'));
+    const { sessionsPath } = getJagyaPaths();
+    const ownFile = sessionsForRead(sessionsPath, APP_DATA_DIR);
+    if (fs.existsSync(ownFile)) {
+      const parsed = JSON.parse(fs.readFileSync(ownFile, 'utf8'));
       if (Array.isArray(parsed)) list = parsed;
     }
     const idx = list.findIndex((x) => x.conversationId === entry.conversationId);
@@ -190,10 +196,10 @@ export function registerOwnSession(entry: {
         updatedAt: now,
       });
     }
-    fs.mkdirSync(path.dirname(OWN_SESSIONS_PATH), { recursive: true });
-    const tmp = `${OWN_SESSIONS_PATH}.tmp.${process.pid}`;
+    fs.mkdirSync(path.dirname(sessionsPath), { recursive: true });
+    const tmp = `${sessionsPath}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify(list.slice(0, 100), null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, OWN_SESSIONS_PATH);
+    fs.renameSync(tmp, sessionsPath);
   } catch {
     // non-fatal
   }
@@ -957,7 +963,8 @@ function readTailMetrics(transcriptPath: string): { currentContext: number; mode
   return { currentContext: 0, model: '' };
 }
 
-export function listRecentSessions(limit = 40, geminiDir = path.dirname(profileRoot())): SessionSummary[] {
+export function listRecentSessions(limit = 40, explicitGeminiDir?: string): SessionSummary[] {
+  const geminiDir = explicitGeminiDir ?? path.dirname(profileRoot());
   const byId = new Map<string, SessionSummary>();
   const sharedProjects = listAntigravityProjects();
   const projectById = new Map(sharedProjects.map((p) => [p.id, p]));
@@ -1050,7 +1057,8 @@ export function listRecentSessions(limit = 40, geminiDir = path.dirname(profileR
     }
   }
 
-  const ownFile = path.join(geminiDir, 'antigravity', 'agy-desk-sessions.json');
+  const homeDir = explicitGeminiDir ? path.dirname(explicitGeminiDir) : undefined;
+  const ownFile = sessionsForRead(getJagyaPaths({ homeDir }).sessionsPath, path.join(geminiDir, 'antigravity'));
   if (fs.existsSync(ownFile)) {
     try {
       const own = JSON.parse(fs.readFileSync(ownFile, 'utf8')) as Array<{

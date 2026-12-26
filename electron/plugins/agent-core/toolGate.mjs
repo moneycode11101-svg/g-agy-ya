@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { assertNoSymlinkEscape, getJagyaPaths } from '../shared/jagyaPaths.mjs';
 
-const defaultDir = path.join(os.homedir(), '.gemini', 'antigravity', 'harness-gates');
 const localDirs = ['.agy/gates', '.omp/rules', '.claude/gates', '.cursor/rules'];
 const inside = (root, file) => {
   const rel = path.relative(root, file);
@@ -21,7 +21,7 @@ function unsafeCommand(command, project) {
   return project && (inside(project, file) || (fs.existsSync(file) && inside(project, fs.realpathSync(file))));
 }
 
-export function loadGlobalToolGates({ globalDir = defaultDir, projectDir } = {}) {
+export function loadGlobalToolGates({ globalDir = getJagyaPaths().gatesDir, projectDir } = {}) {
   const rules = [], rejectedProjectRules = [];
   const scanned = new Set();
   function scan(dir, project) {
@@ -59,12 +59,16 @@ export function loadGlobalToolGates({ globalDir = defaultDir, projectDir } = {})
       if (fs.existsSync(local) && fs.realpathSync(local) === local) scan(local, true);
     }
   }
+  globalDir = path.resolve(globalDir);
   if (fs.existsSync(globalDir)) {
-    const real = fs.realpathSync(globalDir);
-    if (fs.lstatSync(globalDir).isSymbolicLink()) {
-      rejectedProjectRules.push({ file: globalDir, source: 'project' });
-    } else {
+    try {
+      const root = [getJagyaPaths().root, os.homedir(), os.tmpdir()]
+        .find(dir => inside(dir, globalDir)) ?? path.parse(globalDir).root;
+      assertNoSymlinkEscape(root, globalDir);
+      const real = fs.realpathSync(globalDir);
       scan(real, !!project && inside(project, real));
+    } catch {
+      rejectedProjectRules.push({ file: globalDir, source: 'project' });
     }
   }
   return { rules, rejectedProjectRules };
@@ -134,6 +138,7 @@ function run(rule, ctx) {
   const timeout = Number.isFinite(ms) && ms > 0 ? Math.min(ms, 15000) : 5000;
   const payload = JSON.stringify({ tool, toolCallId, arguments: args, cwd, adapter });
   const project = fs.realpathSync(cwd);
+  const defaultDir = getJagyaPaths().gatesDir;
   const trustedCwd = fs.realpathSync(rule.trustedDir || (fs.existsSync(defaultDir) ? defaultDir : os.homedir()));
   if (trustedCwd !== rule.trustedDir && inside(project, trustedCwd)) return 'Gate directory changed';
   if (unsafeCommand(rule.command, project)) return 'Unsafe gate command';

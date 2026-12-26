@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ensureJagyaDirs } from '../shared/jagyaPaths.mjs';
 import {
   BUILTIN_PLUGIN_IDS,
   type BuiltinPluginPackage,
@@ -163,7 +164,7 @@ export const paneTerminalHost: HostPluginModule = {
         return { ok: false, error: `PTY helper not found: ${helperPath}` };
       }
 
-      const validCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+      const validCwd = cwd && fs.existsSync(cwd) ? cwd : ensureJagyaDirs().scratchDir;
       const env: NodeJS.ProcessEnv = {
         ...process.env,
         PATH: [

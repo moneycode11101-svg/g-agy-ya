@@ -19,6 +19,8 @@ import {
   registerKernelProtocolSchemes,
   type HostKernelInstance,
 } from './kernel';
+import { bootstrapJagyaHome } from './plugins/shared/jagyaMigration';
+import { refreshShellEnvironmentCacheAsync } from './plugins/shared/shellPath';
 import { AGENT_HOST_PLUGINS } from './plugins/agent-group';
 import { SHELL_HOST_PLUGINS } from './plugins/shell-group';
 import { VISUAL_HOST_PLUGINS } from './plugins/visual-group';
@@ -30,13 +32,15 @@ const DIST_DIR = path.join(__dirname, '../dist');
 // Preserve existing workspace userData & webview partition regardless of macOS .app bundle name,
 // while honoring an explicit `--user-data-dir` CLI override for profile isolation / E2E runs.
 app.setName(APP_DISPLAY_NAME);
+const legacyAppDataDir = path.join(app.getPath('appData'), 'agy-desk');
+const jagyaPaths = bootstrapJagyaHome({ legacyAppDataDir });
 if (app.commandLine.hasSwitch('user-data-dir')) {
   const customUserData = app.commandLine.getSwitchValue('user-data-dir');
   if (customUserData) {
     app.setPath('userData', path.resolve(customUserData));
   }
 } else {
-  app.setPath('userData', path.join(app.getPath('appData'), 'agy-desk'));
+  app.setPath('userData', jagyaPaths.electronUserDataDir);
 }
 
 // Must be registered BEFORE app.whenReady() for privileged `desk-app://` and `desk-plugin://` ESM
@@ -140,6 +144,7 @@ app.on('before-quit', event => {
 });
 
 app.whenReady().then(async () => {
+  void refreshShellEnvironmentCacheAsync().catch(() => {});
   if (process.platform === 'darwin' && fs.existsSync(ICON_PNG_PATH)) {
     const dockImg = nativeImage.createFromPath(ICON_PNG_PATH);
     if (!dockImg.isEmpty()) {

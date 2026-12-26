@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import os from 'node:os';
+import { getJagyaPaths } from '../plugins/shared/jagyaMigration';
 import path from 'node:path';
 import {
   BUILTIN_PLUGIN_IDS,
@@ -12,11 +12,6 @@ import {
   type SlotKind,
   type SlotLayoutOverride,
 } from '../../src/kernel/shared/types';
-
-const HOME = os.homedir();
-const DEFAULT_CONFIG_DIR = path.join(HOME, '.gemini', 'antigravity');
-const DEFAULT_PLUGINS_CONFIG_PATH = path.join(DEFAULT_CONFIG_DIR, 'agy-desk-plugins.json');
-const LEGACY_SETTINGS_PATH = path.join(DEFAULT_CONFIG_DIR, 'agy-desk-settings.json');
 
 function createEmptyDocument(): PluginsConfigDocument {
   return {
@@ -138,7 +133,7 @@ export function extractSchemaDefaults(schema?: readonly ConfigFieldSchema[]): Re
 }
 
 /**
- * Declarative plugin configuration store backed by `~/.gemini/antigravity/agy-desk-plugins.json`.
+ * Declarative plugin configuration store backed by `~/.jagya/userdata/plugins.json`.
  * Guarantees serialized write queue + atomic tmp->rename persistence (critic #12-6)
  * so rapid slider/color-picker updates can never overwrite each other out of order.
  */
@@ -160,8 +155,9 @@ export class KernelConfigStore {
   private schemaRegistry = new Map<string, readonly ConfigFieldSchema[]>();
 
   constructor(opts?: { configFilePath?: string; legacySettingsPath?: string }) {
-    this.configFilePath = opts?.configFilePath || DEFAULT_PLUGINS_CONFIG_PATH;
-    this.legacySettingsPath = opts?.legacySettingsPath || LEGACY_SETTINGS_PATH;
+    const paths = getJagyaPaths();
+    this.configFilePath = opts?.configFilePath || paths.pluginsConfigPath;
+    this.legacySettingsPath = opts?.legacySettingsPath || paths.legacySettingsPath;
     this.doc = this.loadFromDiskOrMigrate();
   }
 

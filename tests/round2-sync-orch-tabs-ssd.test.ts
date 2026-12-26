@@ -20,10 +20,12 @@ import { createTaskLogMonitor, evaluateTaskLogSample } from '../electron/plugins
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-round2-'));
 const savedEnv = {
   HOME: process.env.HOME,
+  JAGYA_HOME: process.env.JAGYA_HOME,
   USERPROFILE: process.env.USERPROFILE,
   NVM_DIR: process.env.NVM_DIR,
 };
 process.env.HOME = home;
+delete process.env.JAGYA_HOME;
 process.env.USERPROFILE = home;
 process.env.NVM_DIR = path.join(home, '.nvm');
 after(() => {
@@ -37,6 +39,7 @@ assert.equal(os.homedir(), home);
 const agy = await import('../electron/plugins/agent-agy/transcript');
 const claude = await import('../electron/plugins/agent-claude/transcript');
 const models = await import('../electron/plugins/shared/modelCache');
+const quotaCache = await import('../electron/plugins/shared/quotaCache');
 const quota = await import('../electron/plugins/agent-agy/quota');
 
 describe('P1 layout', () => {
@@ -216,7 +219,22 @@ function markMtime(file: string) {
 }
 
 describe('P4 transcripts and session titles', () => {
-  const sessions = path.join(home, '.gemini', 'antigravity', 'agy-desk-sessions.json');
+  const sessions = path.join(home, '.jagya', 'userdata', 'sessions.json');
+
+  it('reads legacy sessions only until the explicit home has a Jagya session file', () => {
+    const fixture = path.join(home, 'explicit');
+    const geminiDir = path.join(fixture, '.gemini');
+    const legacy = path.join(geminiDir, 'antigravity', 'agy-desk-sessions.json');
+    const current = path.join(fixture, '.jagya', 'userdata', 'sessions.json');
+    const ids = () => agy.listRecentSessions(40, geminiDir).map(s => s.conversationId);
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    fs.writeFileSync(legacy, JSON.stringify([{ conversationId: 'legacy' }]));
+    assert.deepEqual(ids(), ['legacy']);
+    fs.mkdirSync(path.dirname(current), { recursive: true });
+    fs.writeFileSync(current, JSON.stringify([{ conversationId: 'current' }]));
+    assert.deepEqual(ids(), ['current']);
+  });
+
   const latest = () => JSON.parse(fs.readFileSync(sessions, 'utf8'))[0];
 
   function transcript(id: string, source: 'app' | 'cli', offset: number, step: number, mtime: number) {
@@ -343,6 +361,25 @@ describe('P4 task log health', () => {
 });
 
 describe('P4 cache writes and quota retries', () => {
+  it('keeps cache reads and writes scoped to the current JAGYA_HOME after import', () => {
+    const root = path.join(home, 'custom-profile');
+    const list = [{ value: 'custom', label: 'Custom' }];
+    const buckets = [{ id: 'custom', remainingFraction: 1, resetInSeconds: null, resetTime: null }];
+    process.env.JAGYA_HOME = root;
+    try {
+      models.saveCachedAdapterModels('custom', list);
+      quotaCache.saveCachedAdapterQuota('custom', { buckets, updatedAt: null });
+      assert.ok(fs.existsSync(path.join(root, 'caches', 'models.json')));
+      assert.ok(fs.existsSync(path.join(root, 'caches', 'quota.json')));
+      assert.deepEqual(models.loadCachedAdapterModels('custom'), list);
+      assert.deepEqual(quotaCache.loadCachedAdapterQuota('custom')?.snapshot.buckets, buckets);
+    } finally {
+      delete process.env.JAGYA_HOME;
+    }
+    assert.equal(models.loadCachedAdapterModels('custom'), null);
+    assert.equal(quotaCache.loadCachedAdapterQuota('custom'), null);
+  });
+
   it('does not rewrite identical model lists', () => {
     const list = [{ value: 'test-model', label: 'Test' }];
     models.saveCachedAdapterModels('test', list);

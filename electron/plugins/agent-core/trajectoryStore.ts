@@ -1,9 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import { getJagyaPaths } from '../shared/jagyaPaths.mjs';
 
-export const defaultDbPath = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin-data', 'agent-core', 'trajectories.sqlite');
+export function getDefaultDbPath(): string {
+  return getJagyaPaths().trajectoriesDbPath;
+}
+
+// Compatibility snapshot; resolve the current profile through getDefaultDbPath().
+export const defaultDbPath = getDefaultDbPath();
 export type FailureClass = 'plumbing' | 'behavior' | 'unknown';
 
 export function classifyFailure({ toolName = '', errorText = '', gateBlocked }: {
@@ -38,8 +43,8 @@ export function sanitizeTrajectoryText(text: string): string {
 export class TrajectoryStore {
   private db: DatabaseSync;
 
-  constructor(dbPath: string | {dbPath?: string} = defaultDbPath) {
-    const file = typeof dbPath === 'string' ? dbPath : dbPath.dbPath ?? defaultDbPath;
+  constructor(dbPath: string | {dbPath?: string} = getDefaultDbPath()) {
+    const file = typeof dbPath === 'string' ? dbPath : dbPath.dbPath ?? getDefaultDbPath();
     if (file !== ':memory:') mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
     try {

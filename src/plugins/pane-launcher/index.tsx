@@ -19,6 +19,12 @@ export interface LauncherTabState extends Record<string, unknown> {
 
 export { paneLauncherManifest };
 
+export function launcherPaneInit(type: string, state: LauncherTabState, init?: Record<string, unknown>) {
+  const cwd = typeof state.cwd === 'string' && state.cwd ? state.cwd : undefined;
+  // Chat owns its default cwd. Other panes retain the launcher's home fallback.
+  return { cwd: type === 'chat' ? cwd : cwd || window.deskKernel?.env.homeDir || '/', ...init };
+}
+
 function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponentProps<LauncherTabState>> {
   return function DynamicLauncherPane({ groupId, tab, updateState, updateTabMeta }) {
     const convertTab = useLayoutStore((s) => s.convertTab);
@@ -43,10 +49,12 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
         .filter((p) => p.type !== 'launcher' && p.showInLauncher !== false);
     }, [getEntries, paneSlotEntries]);
 
-    const cwd = typeof tab.state.cwd === 'string' && tab.state.cwd ? tab.state.cwd : window.deskKernel?.env.homeDir || '/';
+    const displayCwd = tab.state.cwd || window.deskKernel?.env.homeDir || '/';
+    const openPane = (type: string, init?: Record<string, unknown>) =>
+      convertTab(groupId, tab.id, type, launcherPaneInit(type, tab.state, init));
     useEffect(() => {
-      if (tab.title === '새 창 선택') updateTabMeta({ title: projectTitle(cwd) });
-    }, [tab.title, cwd, updateTabMeta]);
+      if (tab.title === '새 창 선택') updateTabMeta({ title: projectTitle(displayCwd) });
+    }, [tab.title, displayCwd, updateTabMeta]);
     const totalGroups = Object.keys(groups).length;
     const q = omnibox.trim();
     const qLower = q.toLowerCase();
@@ -76,11 +84,11 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
       if (!q) return;
       if (omniboxMatches.length > 0) {
         const best = omniboxMatches[0];
-        convertTab(groupId, tab.id, best.pane.type, { cwd, ...best.init });
+        openPane(best.pane.type, best.init);
         return;
       }
       if (filteredPanes.length > 0) {
-        convertTab(groupId, tab.id, filteredPanes[0].type, { cwd });
+        openPane(filteredPanes[0].type);
         return;
       }
       // Fallback: if webview plugin exists, open search/url in webview
@@ -99,7 +107,7 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
             type: 'item' as const,
             label: `${p.label} 열기`,
             icon: <Icon size={13} />,
-            onSelect: () => convertTab(groupId, tab.id, p.type, { cwd }),
+            onSelect: () => openPane(p.type),
           };
         }),
         { type: 'separator' },
@@ -167,7 +175,7 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
                   <button
                     key={`${m.pane.type}:${m.label}`}
                     type="button"
-                    onClick={() => convertTab(groupId, tab.id, m.pane.type, { cwd, ...m.init })}
+                    onClick={() => openPane(m.pane.type, m.init)}
                     className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-[12.5px] cursor-pointer hover:bg-[var(--surface)]"
                     style={{ borderColor: 'var(--border)', color: 'var(--fg)' }}
                   >
@@ -189,7 +197,7 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
               const Icon = pane.icon;
               return (
                 <button key={pane.type} type="button" title={pane.description}
-                  onClick={() => convertTab(groupId, tab.id, pane.type, { cwd })}
+                  onClick={() => openPane(pane.type)}
                   className="flex min-w-0 w-full items-center gap-2 px-2.5 py-2 rounded-lg text-left text-[13px] cursor-pointer hover:bg-[var(--surface)] focus-visible:bg-[var(--surface)]">
                   <span className="shrink-0 text-[var(--muted)]"><Icon size={15} /></span>
                   <span className="truncate">{pane.label}</span>
@@ -198,7 +206,7 @@ function createLauncherComponent(ctx: DeskClientContext): React.FC<PaneComponent
               );
             })}
           </div>
-          {!q && <ProjectOverview key={cwd} ctx={ctx} cwd={cwd} choose={async () => {
+          {!q && <ProjectOverview key={displayCwd} ctx={ctx} cwd={displayCwd} choose={async () => {
             const dir = await ctx.rpc.invoke<string | null>('kernel:dialog:pick-dir').catch(() => null);
             if (!dir) return;
             updateState({ cwd: dir });
@@ -234,7 +242,7 @@ export const paneLauncherClient: ClientPluginModule = {
       createDefaultState: (init) => ({
         title: projectTitle(init?.cwd),
         state: {
-          cwd: typeof init?.cwd === 'string' ? init.cwd : window.deskKernel?.env.homeDir || '/',
+          cwd: typeof init?.cwd === 'string' ? init.cwd : undefined,
         },
       }),
       Component: createLauncherComponent(ctx),

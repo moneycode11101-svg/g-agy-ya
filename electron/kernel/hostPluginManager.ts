@@ -1,3 +1,4 @@
+import { getJagyaPaths } from '../plugins/shared/jagyaMigration';
 import {
   app,
   BrowserWindow,
@@ -45,8 +46,6 @@ import { KernelRpcRouter } from './rpcRouter';
 import { KernelWebviewSecurity } from './webviewSecurity';
 
 const HOME = os.homedir();
-const DATA_ROOT = path.join(HOME, '.gemini', 'antigravity', 'plugin-data');
-const SENTINEL_PATH = path.join(HOME, '.gemini', 'antigravity', 'agy-desk-boot-sentinel.json');
 
 interface BootSentinel {
   consecutiveFailedBoots: number;
@@ -118,6 +117,7 @@ export interface HostPluginManagerDeps {
  * and Compile-Before-Swap local hot reload.
  */
 export class HostPluginManager {
+  private readonly paths = getJagyaPaths();
   readonly bootMode: BootMode;
   readonly safeModeContext?: {
     reason: 'boot-crash-loop' | 'cli-flag' | 'env-var' | 'manual';
@@ -830,7 +830,7 @@ export class HostPluginManager {
       onChange: (cb) => scope.onDispose(this.deps.config.onPluginConfigChange(pluginId, cb), `config:watch:${pluginId}`),
     };
 
-    const dataDir = path.join(DATA_ROOT, pluginId);
+    const dataDir = path.join(this.paths.pluginDataDir, pluginId);
 
     return {
       pluginId,
@@ -1207,8 +1207,8 @@ export class HostPluginManager {
   private readAndBumpSentinel(): BootSentinel {
     try {
       let prev: BootSentinel = { consecutiveFailedBoots: 0, lastBootAt: 0, suspectedPluginId: null };
-      if (fs.existsSync(SENTINEL_PATH)) {
-        const parsed = JSON.parse(fs.readFileSync(SENTINEL_PATH, 'utf8')) as Partial<BootSentinel>;
+      if (fs.existsSync(this.paths.bootSentinelPath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.paths.bootSentinelPath, 'utf8')) as Partial<BootSentinel>;
         // Only count crash loops within the last 5 minutes
         if (parsed.lastBootAt && Date.now() - parsed.lastBootAt < 300_000) {
           prev = {
@@ -1223,8 +1223,8 @@ export class HostPluginManager {
         lastBootAt: Date.now(),
         suspectedPluginId: prev.suspectedPluginId,
       };
-      fs.mkdirSync(path.dirname(SENTINEL_PATH), { recursive: true });
-      fs.writeFileSync(SENTINEL_PATH, JSON.stringify(next, null, 2), 'utf8');
+      fs.mkdirSync(path.dirname(this.paths.bootSentinelPath), { recursive: true });
+      fs.writeFileSync(this.paths.bootSentinelPath, JSON.stringify(next, null, 2), 'utf8');
       return prev;
     } catch {
       return { consecutiveFailedBoots: 0, lastBootAt: Date.now(), suspectedPluginId: null };
@@ -1233,10 +1233,10 @@ export class HostPluginManager {
 
   private markSentinelSuspect(pluginId: string | null): void {
     try {
-      if (!fs.existsSync(SENTINEL_PATH)) return;
-      const cur = JSON.parse(fs.readFileSync(SENTINEL_PATH, 'utf8')) as BootSentinel;
+      if (!fs.existsSync(this.paths.bootSentinelPath)) return;
+      const cur = JSON.parse(fs.readFileSync(this.paths.bootSentinelPath, 'utf8')) as BootSentinel;
       cur.suspectedPluginId = pluginId;
-      fs.writeFileSync(SENTINEL_PATH, JSON.stringify(cur, null, 2), 'utf8');
+      fs.writeFileSync(this.paths.bootSentinelPath, JSON.stringify(cur, null, 2), 'utf8');
     } catch {
       // ignore
     }
@@ -1244,8 +1244,8 @@ export class HostPluginManager {
 
   private clearBootSentinel(): void {
     try {
-      if (fs.existsSync(SENTINEL_PATH)) {
-        fs.unlinkSync(SENTINEL_PATH);
+      if (fs.existsSync(this.paths.bootSentinelPath)) {
+        fs.unlinkSync(this.paths.bootSentinelPath);
       }
     } catch {
       // ignore

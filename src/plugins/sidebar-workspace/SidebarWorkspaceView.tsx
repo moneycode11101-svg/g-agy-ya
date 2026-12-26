@@ -785,9 +785,11 @@ export const SidebarWorkspaceView: React.FC<SidebarWorkspaceViewProps> = ({ ctx 
                       const paneChatCfg = usePluginConfigStore.getState().configsByPlugin[
                         BUILTIN_PLUGIN_IDS.PANE_CHAT
                       ] as { defaultCwd?: string } | undefined;
+                      const env: { homeDir: string; scratchDir?: string } | undefined = window.deskKernel?.env;
                       const defaultFallbackCwd =
                         (typeof paneChatCfg?.defaultCwd === 'string' && paneChatCfg.defaultCwd.trim()) ||
-                        window.deskKernel?.env.homeDir ||
+                        env?.scratchDir ||
+                        env?.homeDir ||
                         '/';
                       const effectiveCwd = targetCwd || defaultFallbackCwd;
                       const init: Record<string, unknown> = {

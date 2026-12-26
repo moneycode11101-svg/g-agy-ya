@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { validProfileName, type ChatProfile } from '../../../src/shared/chatProfiles';
 
@@ -30,12 +31,17 @@ export function requireRegularFile(file: string) {
   return file;
 }
 
-function accountKey(root: string, credential: Subscription) {
+function accountKeys(root: string, credential: Subscription) {
   if (credential?.type !== 'oauth' || !Number.isFinite(credential.expires) ||
       ![credential.accountId, credential.refresh, credential.access].every(s => typeof s === 'string' && s.trim())) {
     throw new Error('ChatGPT 구독 로그인을 확인해 주세요.');
   }
-  return createHash('sha256').update(JSON.stringify([root, credential.accountId])).digest('hex').slice(0, 24);
+  // The first key is for new accounts. Migrated vaults and sessions retain the old key.
+  const legacy = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin-data', 'agent-pi');
+  const roots = new Set([root, legacy]);
+  try { roots.add(fs.realpathSync(legacy)); } catch { /* migration may have removed the old directory */ }
+  return [...roots].map(dir =>
+    createHash('sha256').update(JSON.stringify([dir, credential.accountId])).digest('hex').slice(0, 24));
 }
 
 export class PiAccounts {
@@ -85,7 +91,7 @@ export class PiAccounts {
     const file = requireRegularFile(path.join(root, profile.label + '.' + id + '.vault'));
     try {
       const data: { label: string; credential: Subscription } = JSON.parse(this.storage.decryptString(fs.readFileSync(file)));
-      if (data.label === profile.label && accountKey(root, data.credential) === id) return data.credential;
+      if (data.label === profile.label && accountKeys(root, data.credential).includes(id)) return data.credential;
     } catch {}
     throw new Error('이 Pi 프로필의 키체인이나 로그인 정보가 변경되었습니다.');
   }
@@ -93,9 +99,10 @@ export class PiAccounts {
   save(label: string, credential: Subscription, existing?: string) {
     this.validateLogin(label, existing);
     const root = privateDirectory(this.root);
-    const id = accountKey(root, credential);
-    if (existing !== undefined && existing !== id) throw new Error('원래 계정으로 로그인해 주세요. 기존 연결을 유지합니다.');
-    if (existing === undefined && this.list().some(p => p.id === id)) {
+    const keys = accountKeys(root, credential);
+    const id = existing ?? keys[0];
+    if (existing !== undefined && !keys.includes(existing)) throw new Error('원래 계정으로 로그인해 주세요. 기존 연결을 유지합니다.');
+    if (existing === undefined && this.list().some(p => keys.includes(p.id))) {
       throw new Error('이미 다른 이름으로 연결한 ChatGPT 계정입니다.');
     }
     const file = path.join(root, label + '.' + id + '.vault');

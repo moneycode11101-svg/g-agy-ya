@@ -1,3 +1,4 @@
+import { ensureJagyaDirs, getJagyaPaths } from './shared/jagyaMigration';
 import { BrowserWindow, dialog, nativeImage } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -62,7 +63,7 @@ interface MentionFileEntry {
 export async function listWorkspaceFilesForMention(
   cwd: string, query = '', limit = 30, addDirs: string[] = []
 ): Promise<MentionFileEntry[]> {
-  const roots = [...new Set([cwd || os.homedir(), ...addDirs].filter(dir => typeof dir === 'string' && dir)
+  const roots = [...new Set([cwd || ensureJagyaDirs().scratchDir, ...addDirs].filter(dir => typeof dir === 'string' && dir)
     .map(dir => path.resolve(dir)))].slice(0, 16);
   const maxScan = 500;
   const q = query.trim().toLowerCase();
@@ -234,7 +235,7 @@ const paneChatHostPlugin: HostPluginModule = {
       'pane-chat:listFiles',
       (payload) =>
         listWorkspaceFilesForMention(
-          payload?.cwd || os.homedir(),
+          payload?.cwd || ensureJagyaDirs().scratchDir,
           payload?.query || '',
           payload?.limit ?? 24,
           Array.isArray(payload?.addDirs) ? payload.addDirs : []
@@ -257,7 +258,7 @@ const paneChatHostPlugin: HostPluginModule = {
         const comma = dataUrl.indexOf(',');
         if (comma === -1) return null;
         const buf = Buffer.from(dataUrl.slice(comma + 1), 'base64');
-        const dir = path.join(os.homedir(), '.gemini', 'antigravity', 'agy-desk-paste');
+        const dir = getJagyaPaths().pasteCacheDir;
         fs.mkdirSync(dir, { recursive: true });
         const safeExt = (ext || 'png').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'png';
         const suffix = Math.random().toString(36).slice(2, 6);

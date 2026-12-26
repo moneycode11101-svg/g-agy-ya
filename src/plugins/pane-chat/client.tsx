@@ -93,8 +93,9 @@ const SessionContext = React.lazy(() => import('./SessionContext'));
 
 function getDefaultCwd(ctx: DeskClientContext<PaneChatConfig>): string {
   const configured = ctx.config.get().defaultCwd;
-  if (configured) return configured;
-  return window.deskKernel?.env.homeDir || '/';
+  if (typeof configured === 'string' && configured.trim()) return configured.trim();
+  const env: { homeDir: string; scratchDir?: string } | undefined = window.deskKernel?.env;
+  return env?.scratchDir || env?.homeDir || '/';
 }
 
 function getAdapterDefaults(adapterId: string): {

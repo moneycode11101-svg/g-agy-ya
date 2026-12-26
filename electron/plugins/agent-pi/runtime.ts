@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveJagyaHome } from '../shared/jagyaPaths.mjs';
 import { buildAugmentedPath } from '../shared/shellPath';
 
 function executable(search: string[], name: string) {
@@ -53,6 +54,7 @@ export function workerEnv(searchPath: string, agentDir: string) {
   const env: NodeJS.ProcessEnv = {
     PATH: searchPath.split(path.delimiter).filter(dir => path.isAbsolute(dir)).join(path.delimiter),
     HOME: os.homedir(),
+    JAGYA_HOME: resolveJagyaHome(),
     PI_CODING_AGENT_DIR: agentDir,
     PI_SKIP_VERSION_CHECK: '1',
   };

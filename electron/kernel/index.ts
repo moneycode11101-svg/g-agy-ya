@@ -1,3 +1,4 @@
+import { ensureJagyaDirs, getJagyaPaths } from '../plugins/shared/jagyaMigration';
 import { app, BrowserWindow, dialog, ipcMain, powerMonitor, shell } from 'electron';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
@@ -56,8 +57,6 @@ export const KERNEL_IPC = {
   INTROSPECTION_DELTA: 'kernel:introspection:delta',
   INTROSPECTION_COMMAND: 'kernel:introspection:command',
 } as const;
-
-const WORKSPACE_BACKUP_PATH = path.join(os.homedir(), '.gemini', 'antigravity', 'agy-desk-workspace.json');
 
 export interface HostKernelInstance {
   readonly bus: KernelEventBus;
@@ -119,9 +118,12 @@ export function createHostKernel(opts: {
 
   ipcMain.removeAllListeners(KERNEL_IPC.ENV_SYNC);
   ipcMain.on(KERNEL_IPC.ENV_SYNC, (ev) => {
+    const paths = ensureJagyaDirs();
     ev.returnValue = {
       platform: process.platform,
       homeDir: os.homedir(),
+      jagyaHome: paths.root,
+      scratchDir: paths.scratchDir,
       appVersion: app.getVersion(),
       kernelApiVersion: KERNEL_API_VERSION,
       safeMode: plugins.bootMode === 'safe-mode',
@@ -325,8 +327,9 @@ export function createHostKernel(opts: {
     }),
     rpc.handle<void, PersistedLayoutWorkspace | null>('kernel', 'kernel:workspace:load', async () => {
       try {
-        if (!fs.existsSync(WORKSPACE_BACKUP_PATH)) return null;
-        const parsed = JSON.parse(fs.readFileSync(WORKSPACE_BACKUP_PATH, 'utf8')) as PersistedLayoutWorkspace;
+        const { workspaceBackupPath } = getJagyaPaths();
+        if (!fs.existsSync(workspaceBackupPath)) return null;
+        const parsed = JSON.parse(fs.readFileSync(workspaceBackupPath, 'utf8')) as PersistedLayoutWorkspace;
         return parsed && parsed.schemaVersion === 4 ? parsed : null;
       } catch {
         return null;
@@ -337,10 +340,11 @@ export function createHostKernel(opts: {
         if (!workspace || workspace.schemaVersion !== 4) return;
         const serialized = JSON.stringify(workspace, null, 2) + '\n';
         if (serialized === lastSuccessfulWorkspaceJson) return;
-        fs.mkdirSync(path.dirname(WORKSPACE_BACKUP_PATH), { recursive: true });
-        const tmp = `${WORKSPACE_BACKUP_PATH}.tmp.${process.pid}`;
+        const { workspaceBackupPath } = getJagyaPaths();
+        fs.mkdirSync(path.dirname(workspaceBackupPath), { recursive: true });
+        const tmp = `${workspaceBackupPath}.tmp.${process.pid}`;
         fs.writeFileSync(tmp, serialized, 'utf8');
-        fs.renameSync(tmp, WORKSPACE_BACKUP_PATH);
+        fs.renameSync(tmp, workspaceBackupPath);
         lastSuccessfulWorkspaceJson = serialized;
       } catch {
         // non-fatal backup write failure

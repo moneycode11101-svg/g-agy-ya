@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import os from 'node:os';
+import { getJagyaPaths } from './jagyaPaths.mjs';
 import path from 'node:path';
 import type { AccountQuotaSnapshot } from '../../../src/shared/types';
 
@@ -15,20 +15,20 @@ interface QuotaCacheFile {
   adapters: Record<string, PersistedAdapterQuotaEntry>;
 }
 
-export const UNIFIED_QUOTA_CACHE_PATH = path.join(
-  os.homedir(),
-  '.gemini',
-  'antigravity',
-  'agy-desk',
-  'quota-cache.json'
-);
+export function getQuotaCachePath(): string {
+  return getJagyaPaths().quotaCachePath;
+}
+
+// Compatibility snapshot; resolve the current profile through getQuotaCachePath().
+export const UNIFIED_QUOTA_CACHE_PATH = getQuotaCachePath();
 
 function readCacheFile(): QuotaCacheFile {
   try {
-    if (!fs.existsSync(UNIFIED_QUOTA_CACHE_PATH)) {
+    const cachePath = getQuotaCachePath();
+    if (!fs.existsSync(cachePath)) {
       return { version: 1, adapters: {} };
     }
-    const raw = fs.readFileSync(UNIFIED_QUOTA_CACHE_PATH, 'utf8');
+    const raw = fs.readFileSync(cachePath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<QuotaCacheFile>;
     if (parsed && typeof parsed === 'object' && parsed.adapters && typeof parsed.adapters === 'object') {
       return { version: 1, adapters: parsed.adapters };
@@ -41,10 +41,11 @@ function readCacheFile(): QuotaCacheFile {
 
 function writeCacheFile(file: QuotaCacheFile): void {
   try {
-    fs.mkdirSync(path.dirname(UNIFIED_QUOTA_CACHE_PATH), { recursive: true });
-    const tmp = `${UNIFIED_QUOTA_CACHE_PATH}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 6)}`;
+    const cachePath = getQuotaCachePath();
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    const tmp = `${cachePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 6)}`;
     fs.writeFileSync(tmp, JSON.stringify(file, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, UNIFIED_QUOTA_CACHE_PATH);
+    fs.renameSync(tmp, cachePath);
   } catch {
     // non-fatal
   }

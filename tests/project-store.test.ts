@@ -22,7 +22,7 @@ function withTempWorkspace(fn: (root: string, projectsDir: string) => void): voi
   }
 }
 
-describe('Shared Antigravity project store (~/.gemini/config/projects)', () => {
+describe('Jagya project store (~/.jagya/userdata/projects)', () => {
   it('creates a new project with a brand-new folder on disk using Antigravity schema', () => {
     withTempWorkspace((root, projectsDir) => {
       const created = createAntigravityProject(

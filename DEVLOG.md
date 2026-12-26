@@ -4,6 +4,31 @@
 
 ---
 
+## 2026-12-26 · `~/.jagya` (`JAGYA_HOME`) 독립 루트 전환: `.gemini` 기생 탈피 · 1회 무손실 이관 · `scratch` 기본 cwd · `bin/rg` & 셸 환경 캐시
+
+- **목적**　제제이야 자체 설정·캐시·DB·게이트가 `~/.gemini/antigravity/` 11곳과 `Application Support/agy-desk`에 흩어져 반중력 전역 환경과 경계가 흐려지고, 미지정 새 채팅이 홈(`~`)에서 열려 에이전트가 홈 전체를 과탐색하며, `agy` CLI에 `rg`가 빠져 검색 효율이 떨어지는 구조적 문제를 T3 Code(`~/.t3`) 5분할 아키텍처로 근본 해결했다.
+- **변화**
+  - **단일 경로 계약 & 1회 무손실 이관 (`electron/plugins/shared/jagyaPaths.{mjs,d.ts,d.mts}`, `jagyaMigration.ts`, `electron/main.ts`)**:
+    - `JAGYA_HOME`(기본 `~/.jagya`) 아래 `userdata/`, `caches/`, `scratch/`, `worktrees/`, `bin/` 5분할 구조 도입.
+    - 첫 실행 시 `~/.gemini/antigravity/agy-desk*`, `plugin-data/`, `harness-gates/`, `~/.gemini/config/projects/`, Electron `appData/agy-desk`를 **덮어쓰기 금지·원본 보존** 원칙으로 1회 복사 이관 후 `.migrated-v1.json` 원자적 기록(`VACUUM INTO` 기반 SQLite WAL 일관 스냅샷, 상위 심링크 이탈·자기참조 중첩 이관 차단, Linux 사용자 지정 `XDG_CONFIG_HOME` `app.getPath('appData')` 명시 전달).
+  - **전역 코어·캐시·하네스·스크립트 경로 전환**:
+    - 커널(`configStore.ts`, `kernel/index.ts`, `hostPluginManager.ts`), 캐시(`quotaCache.ts`, `modelCache.ts`), 메타하네스(`trajectoryStore.ts`, `toolGate.mjs`, `agent-pi/worker.mjs`), AGY 부가 파일(`transcript.ts`, `bundledPlugins.ts`, `agent-group.ts`), 스크립트(`install-bundled-plugins.mjs`, `e2e-electron-gui.mjs`)를 모두 동적 `getJagyaPaths()` getter로 전환. 외부 공식 경로(`~/.gemini/antigravity-cli/brain`, `live-quota.json`, `~/.gemini/config/plugins`, `~/.claude`, `~/.codex`)는 그대로 보존.
+    - `agent-pi/accounts.ts`: 이관된 기존 Pi `.vault` 계정이 레거시 루트(`~/.gemini/antigravity/plugin-data/agent-pi`) 해시 ID로도 정상 복호화·검증되고 재로그인 시 기존 프로필 ID를 유지하도록 호환 계층 추가.
+    - `agent-pi/runtime.ts`, `worker.mjs`: 부모의 절대 `JAGYA_HOME`을 워커 환경에 전달하고, `reserved()`가 보호 루트와 대상의 논리·canonical 경로 및 Windows 구분자까지 일관 차단.
+  - **홈(`~`) 기본 cwd 추방 → `~/.jagya/scratch/`**:
+    - `ENV_SYNC`로 `jagyaHome`·`scratchDir`를 렌더러에 노출(`src/kernel/shared/types.ts`, `electron/kernel/index.ts`), 미지정 새 채팅·런처·터미널·Git·Codex의 기본 폴백을 `os.homedir()`에서 `~/.jagya/scratch/`로 변경하고 `ChatPaneView`에 `임시 작업공간` 표시 추가.
+  - **로그인 셸 환경 캐시 & `~/.jagya/bin/rg` 자동 주입 (`shellPath.ts`, `jagyaMigration.ts`)**:
+    - `~/.jagya/bin`을 `discoverUserToolchainPaths()` 최우선에 배치하고, 기존 설치된 `rg`를 `~/.jagya/bin/rg`로 자동 연결(깨진 심링크만 안전 교체)하며 T3식 `shell-environment-cache.json` 비동기 갱신·로드 추가.
+- **검증**
+  - **독립 읽기 전용 교차 감사(`r1-jagya-audit`)**: P0 0건 · P1 6건(Pi `.vault` 루트 ID 무효화, SQLite WAL 복사 중단 누락, Pi 워커 `JAGYA_HOME` 누락, 심링크 민감경로 우회, 상위 심링크 외부 쓰기/게이트 탈출, 중첩 `JAGYA_HOME` 자기참조 재귀) · P2 4건(깨진 `rg` 링크 미복구, import 시점 정적 경로 상수, 런처 `homeDir` 주입 우회, Linux `XDG_CONFIG_HOME` 이관 누락) 전량 수정 및 회귀 테스트 추가.
+  - `npx tsc --noEmit`: 통과 (`0 errors`).
+  - `npm run build` (`build:electron` + `build:web`): 통과.
+  - `npm test`: **613 / 613 통과** (`0 fail`, 63 suites; 신규 `tests/jagya-home.test.ts`, `tests/jagya-scratch-cwd.test.ts` + Pi/세션 회귀 테스트 포함).
+  - 미확인: 현재 실행 중인 기존 `/Applications/제제이야.app`을 종료 후 새 빌드로 재기동해 실제 `~/.jagya/` 첫 이관 부팅을 수행하는 단계는 사용자 재실행 시 자동 확인.
+- **근거**　[`PROJECT_MAP.md`](PROJECT_MAP.md), [`electron/plugins/shared/jagyaPaths.mjs`](electron/plugins/shared/jagyaPaths.mjs), [`electron/plugins/shared/jagyaMigration.ts`](electron/plugins/shared/jagyaMigration.ts), [`electron/plugins/shared/shellPath.ts`](electron/plugins/shared/shellPath.ts), [`tests/jagya-home.test.ts`](tests/jagya-home.test.ts), [`tests/jagya-scratch-cwd.test.ts`](tests/jagya-scratch-cwd.test.ts).
+
+---
+
 ## 2026-12-25 · Sprint 1: 4대 모델 무결점 기반(2 GB 현실 예산 · Shadow Git Checkpoint · Claude 패리티) + 자체 하네스 강화(결정론 Gate · `oppi v2` 배관 · 4엔진 실패 관측기) 통합 착수
 
 - **목적**　여러 연구·실험으로 흩어져 있던 제제이야 단일 개발환경 전환, 탑랭커 하네스·바운티 패턴(`omp` `gate: before` · `oppi v2` · `traj-analyser`), `pi-harness-lab` 실측 결과를 하나의 통합 아키텍처로 묶어 착수했다. 목표는 ① AGY·Codex·Claude·Pi 4대 모델을 제제이야에서 100% 이상 없이 운용하는 기반 마감과 ② 자체 하네스(`agent-pi`) 및 4대 엔진 공용 메타-하네스 계층 구축이다.

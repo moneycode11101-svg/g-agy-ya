@@ -8,8 +8,13 @@ import type {
   UpdateWorkspaceProjectInput,
   WorkspaceProjectRecord,
 } from '../../../src/plugins/sidebar-workspace/types';
+import { getJagyaPaths } from './jagyaPaths.mjs';
 
-export const DEFAULT_PROJECTS_DIR = path.join(os.homedir(), '.gemini', 'config', 'projects');
+export function getDefaultProjectsDir(): string {
+  return getJagyaPaths().projectsDir;
+}
+
+export const DEFAULT_PROJECTS_DIR = getDefaultProjectsDir();
 
 const RESERVED_PROJECT_IDS = new Set(['default-cli-project', 'outside-of-project']);
 const SAFE_PROJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -169,7 +174,7 @@ function parseProjectFile(filePath: string): WorkspaceProjectRecord | null {
   }
 }
 
-export function listAntigravityProjects(projectsDir: string = DEFAULT_PROJECTS_DIR): WorkspaceProjectRecord[] {
+export function listAntigravityProjects(projectsDir: string = getDefaultProjectsDir()): WorkspaceProjectRecord[] {
   if (!fs.existsSync(projectsDir)) return [];
   let entries: string[] = [];
   try {
@@ -267,7 +272,7 @@ function normalizeProjectNameKey(name: string): string {
 
 export function createAntigravityProject(
   input: CreateWorkspaceProjectInput,
-  projectsDir: string = DEFAULT_PROJECTS_DIR
+  projectsDir: string = getDefaultProjectsDir()
 ): WorkspaceProjectRecord {
   const initialFolders: string[] = [];
   if (input.createNewFolder) {
@@ -327,7 +332,7 @@ export function createAntigravityProject(
 
 export function updateAntigravityProject(
   input: UpdateWorkspaceProjectInput,
-  projectsDir: string = DEFAULT_PROJECTS_DIR
+  projectsDir: string = getDefaultProjectsDir()
 ): WorkspaceProjectRecord {
   const id = (input.id || '').trim();
   if (!id || RESERVED_PROJECT_IDS.has(id) || !SAFE_PROJECT_ID_RE.test(id)) {
@@ -418,7 +423,7 @@ export function updateAntigravityProject(
 
 export function deleteAntigravityProject(
   id: string,
-  projectsDir: string = DEFAULT_PROJECTS_DIR
+  projectsDir: string = getDefaultProjectsDir()
 ): boolean {
   const cleanId = (id || '').trim();
   if (!cleanId || RESERVED_PROJECT_IDS.has(cleanId) || !SAFE_PROJECT_ID_RE.test(cleanId)) {
@@ -432,7 +437,7 @@ export function deleteAntigravityProject(
 
 export function watchAntigravityProjects(
   onChange: (projects: WorkspaceProjectRecord[]) => void,
-  projectsDir: string = DEFAULT_PROJECTS_DIR
+  projectsDir: string = getDefaultProjectsDir()
 ): () => void {
   let watcher: fs.FSWatcher | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;

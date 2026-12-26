@@ -10,6 +10,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ensureJagyaDirs } from '../shared/jagyaPaths.mjs';
 import type {
   AgentErrorClass,
   AgentEvent,
@@ -1457,7 +1458,7 @@ export class CodexPluginBridge {
       }
     }
     const cwdExists = Boolean(req.cwd && fs.existsSync(req.cwd));
-    const cwd = cwdExists ? req.cwd : os.homedir();
+    const cwd = cwdExists ? req.cwd : ensureJagyaDirs().scratchDir;
     if (!cwdExists && req.cwd && explicitId && !previous?.activeTurnId && !previous?.pendingTurnStart &&
         req.deliveryMode !== 'steer' && remembered?.threadId !== explicitId) {
       this.resumeTargets.set(req.tabSessionId, { threadId: explicitId, cwd: req.cwd, profile });
@@ -1476,7 +1477,7 @@ export class CodexPluginBridge {
         type: 'notice',
         tabSessionId: req.tabSessionId,
         level: 'warn',
-        text: `작업 폴더가 존재하지 않아 홈 폴더(${cwd})로 대체되었습니다: ${req.cwd}`,
+        text: `작업 폴더가 존재하지 않아 임시 작업공간(scratch)을 사용합니다: ${req.cwd}`,
       });
     }
     const effectiveModel = req.model && req.model !== 'default' ? req.model : cfg.defaultModel || 'default';

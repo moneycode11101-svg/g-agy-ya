@@ -58,6 +58,61 @@ function fixture(t: TestContext) {
   return { root, accounts, storage, bridge, request, children, events, urls };
 }
 
+test('migrated Pi vaults retain their profile ID across login and reject account substitution', t => {
+  const { root, storage } = fixture(t);
+  t.mock.method(os, 'homedir', () => root);
+  const legacy = new PiAccounts(path.join(root, '.gemini/antigravity/plugin-data/agent-pi'), storage);
+  const current = new PiAccounts(path.join(root, '.jagya/userdata/plugins/agent-pi'), storage);
+  const original = subscription('one');
+  const id = legacy.save('studio', original);
+  fs.cpSync(legacy.root, current.root, { recursive: true });
+  fs.rmSync(legacy.root, { recursive: true });
+  assert.deepEqual(current.read(id), original);
+  assert.throws(() => current.save('other', original));
+  assert.throws(() => current.save('studio', subscription('two'), id));
+  const next = subscription('one');
+  assert.equal(current.save('studio', next, id), id);
+  assert.deepEqual(current.read(id), next);
+  assert.deepEqual(current.list().map(p => p.id), [id]);
+  const fresh = subscription('fresh');
+  assert.notEqual(current.save('fresh', fresh), legacy.save('fresh', fresh));
+});
+
+test('workerEnv resolves relative JAGYA_HOME before the worker changes cwd', t => {
+  const { root } = fixture(t);
+  const old = process.env.JAGYA_HOME;
+  t.after(() => {
+    if (old === undefined) delete process.env.JAGYA_HOME;
+    else process.env.JAGYA_HOME = old;
+  });
+  process.env.JAGYA_HOME = './isolated';
+  assert.equal(workerEnv('', root).JAGYA_HOME, path.resolve('isolated'));
+});
+
+test('Pi denies real targets of linked private trees, including recursive parent searches', t => {
+  const { root } = fixture(t);
+  const home = path.join(root, 'home');
+  t.mock.method(os, 'homedir', () => home);
+  const old = process.env.JAGYA_HOME;
+  t.after(() => {
+    if (old === undefined) delete process.env.JAGYA_HOME;
+    else process.env.JAGYA_HOME = old;
+  });
+  process.env.JAGYA_HOME = path.join(home, 'active');
+  const names = ['.jagya/userdata', 'active/userdata', '.pi/agent', '.codex-work', '.gemini/antigravity/plugin-data/agent-pi'];
+  for (const [i, name] of names.entries()) {
+    const link = path.join(home, name);
+    const target = path.join(root, String(i), 'private');
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.mkdirSync(target, { recursive: true });
+    fs.symlinkSync(target, link, 'junction');
+    fs.writeFileSync(path.join(target, 'data'), 'test');
+    assert.equal(toolPolicy([root], 'strict', 'read', { path: path.join(target, 'data') }), 'deny', name);
+    assert.equal(toolPolicy([root], 'strict', 'grep', { path: path.dirname(target) }), 'deny', name);
+  }
+  assert.equal(toolPolicy([home], 'strict', 'read', { path: '.PI\\AGENT\\data' }), 'deny');
+});
+
 test('Pi account metadata is passive and a locked keychain never falls back to plaintext', t => {
   const { accounts, storage } = fixture(t);
   assert.deepEqual(accounts.list(), []);
@@ -361,7 +416,8 @@ test('Pi attachments carry bounded images and scoped media paths without transfe
   for (const file of [outside, linked, '../movie.mp4']) {
     assert.throws(() => prepareInput({ ...msg, images: [file] }, { ...options, addDirs: [root] }, true), /attachment/);
   }
-  for (const relative of ['.codex', '.codex-misc-app', '.codex-workers', '.pi/agent', '.gemini/antigravity/plugin-data/agent-pi']) {
+  for (const relative of ['.codex', '.codex-misc-app', '.codex-workers', '.pi/agent', '.gemini/antigravity/plugin-data/agent-pi',
+    '.jagya/userdata/plugins/agent-pi', '.jagya/userdata']) {
     for (const tool of ['read', 'write', 'edit', 'ls', 'grep', 'find']) {
       assert.equal(toolPolicy([os.homedir()], 'accept-edits', tool, { path: relative + '/unused' }), 'deny');
     }

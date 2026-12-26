@@ -1,3 +1,4 @@
+import { getJagyaPaths } from '../shared/jagyaMigration';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -80,7 +81,7 @@ export interface BundledSeedResult {
  * rules and Token Band skills/hooks/MCP out of the box.
  *
  * - Never overwrites an already-installed user plugin unless `force: true`.
- * - Records seeded IDs in `~/.gemini/antigravity/agy-desk-bundled-plugins.json`
+ * - Records seeded IDs in `~/.jagya/userdata/bundled-plugins.json`
  *   so if a user intentionally removes a bundled plugin later, it is not forced back.
  */
 export function ensureBundledAgyPluginsInstalled(opts?: {
@@ -100,7 +101,7 @@ export function ensureBundledAgyPluginsInstalled(opts?: {
   }
 
   const pluginsDestRoot = path.join(homeDir, '.gemini', 'config', 'plugins');
-  const markerPath = path.join(homeDir, '.gemini', 'antigravity', 'agy-desk-bundled-plugins.json');
+  const markerPath = getJagyaPaths({ homeDir: opts?.homeDir }).bundledPluginsMarkerPath;
   const marker = readMarker(markerPath);
   let markerDirty = false;
 
