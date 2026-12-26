@@ -1,3 +1,4 @@
+import { loadHarnessConfig } from './harnessConfig';
 import { PiEventCoalescer } from './coalescer';
 import { PiConfirmationRegistry } from './confirmation';
 import { fetchPiQuota } from './quota';
@@ -403,6 +404,7 @@ export class PiBridge {
           type: 'run', turn, tab: sid, cwd, addDirs, prompt: req.prompt, images: req.images,
           id, conversationId, dir, file, modelId: model, mode: req.mode, effort,
           mcpServers: req.mcpServers, delegatedFrom: req.delegatedFrom, systemPromptAppend: req.systemPromptAppend,
+          harnessConfig: loadHarnessConfig(),
           piHarness: piHarnessMode(req.piHarness),
           multiAgentEffort: selected.multiAgentEffort, persistentBudget: selected.persistentBudget,
         });

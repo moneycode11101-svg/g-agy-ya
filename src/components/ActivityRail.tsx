@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Blocks,
+  Cpu,
   Gauge,
   Layers,
   MessageSquare,
@@ -27,6 +28,7 @@ const PRIMARY_ITEMS: readonly RailItemDef[] = [
   { id: 'chats', label: '대화', icon: MessageSquare },
   { id: 'workflow', label: '워크플로우', icon: Layers },
   { id: 'extensions', label: '익스텐션', icon: Blocks },
+  { id: 'harness', label: '하네스', icon: Cpu },
 ];
 
 interface OrchTaskMini {

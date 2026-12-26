@@ -1,5 +1,6 @@
 import React from 'react';
-import { Blocks, X } from 'lucide-react';
+import { openHarnessPane } from '../harness-hub/harnessStore';
+import { Blocks, Cpu, X } from 'lucide-react';
 import {
   useIntrospectionStore,
   useLayoutStore,
@@ -9,6 +10,8 @@ import {
 } from '../../kernel/client';
 import { PLUGIN_STUDIO_MANIFEST } from './manifest';
 import { useShellNavStore } from '../../store/shellNavStore';
+
+const HarnessDetailPane = React.lazy(() => import('../harness-hub/HarnessDetailPane'));
 
 const ExtensionsDetailPane = React.lazy(() =>
   import('../extensions-hub/ExtensionsDetailPane').then(({ ExtensionsDetailPane }) => ({
@@ -59,6 +62,18 @@ const StudioToastHud: React.FC = () => {
 
 const pluginStudioClient: ClientPluginModule = {
   activate(ctx: DeskClientContext) {
+    ctx.panes.registerType({
+      type: 'harness', label: '하네스', description: 'Pi 런타임 레이어와 최근 도구 실행 관측',
+      icon: Cpu, accentColor: '#e56b1f', shortcut: '⌘⇧H', order: 51, keepAlive: 'never',
+      showInLauncher: true, showInOmnibox: true,
+      matchOmnibox: query => /^(harness|하네스)$/i.test(query.trim())
+        ? { score: 95, label: '하네스 열기', init: {} } : null,
+      createDefaultState: () => ({ title: '하네스', state: {} }),
+      Component: HarnessDetailPane,
+    });
+    ctx.commands.register({
+      id: 'harness:open', title: '하네스 열기', shortcut: 'Mod+Shift+H', run: openHarnessPane,
+    });
     const pane = {
       label: '익스텐션',
       description: '내장 기능, 로컬 플러그인 및 MCP 커넥터 관리',

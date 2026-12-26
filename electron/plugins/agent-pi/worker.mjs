@@ -245,7 +245,9 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
     transport: 'auto', cacheWarming: 'streaming', retry: { enabled: false, maxRetries: 1, baseDelayMs: 800 },
   });
   const roots = [cwd, ...addDirs];
-  const { rules } = loadGlobalToolGates({ projectDir: cwd });
+  const layerEnabled = key => options.harnessConfig?.mode !== 'raw' && options.harnessConfig?.modules?.[key] !== false;
+  const routing = layerEnabled('router');
+  const rules = layerEnabled('toolGate') ? loadGlobalToolGates({ projectDir: cwd }).rules : [];
   const audio = modelId === 'gpt-6.3-astra';
   const log = (kind, data) => {
     const customType = 'desk.pi.' + kind;
@@ -272,13 +274,13 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   if (!file && agentsFiles.length) sessionManager.appendCustomEntry(contextMarker, {});
   const router = routerDefinition(groups, legacy);
   const deferred = deferredPrompt(groups, legacy);
-  const tools = [router.name, ...Object.values(groups).flat()];
+  const tools = [...(routing ? [router.name] : []), ...Object.values(groups).flat()];
   const memory = contextTool(history, data => log('fold', data));
   const jobs = groups.jobs && jobTools(cwd);
   const resources = resourceTools(cwd, approve);
   let mcpRuntime, mcpInit, registerMcpTools;
   let mcpDegraded = false;
-  if (Array.isArray(options.mcpServers) && options.mcpServers.length > 0) {
+  if (layerEnabled('mcpProxy') && Array.isArray(options.mcpServers) && options.mcpServers.length > 0) {
     try {
       mcpRuntime = createPiMcpRuntime(options.mcpServers, {
         cwd, getTurnSignal: options.getTurnSignal,
@@ -295,10 +297,12 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   const mcpTools = [...(mcpInit?.directTools ?? []), ...(mcpInit?.proxyTool ? [mcpInit.proxyTool] : [])];
   const mcpNames = mcpTools.map(tool => tool.name);
   tools.push(...mcpNames);
-  const allowedTools = options.mcpServers?.some(server => server.internalOrchestrator)
+  const allowedTools = layerEnabled('mcpProxy') && options.mcpServers?.some(server => server.internalOrchestrator)
     ? [...new Set([...tools, ...orchestratorToolNames])] : tools;
   let required = [];
-  let active = new Set([router.name, ...mcpNames]);
+  // Never expand a read-only workspace's permission surface.
+  const directTools = ['read', 'edit', 'write', 'bash'].filter(name => tools.includes(name));
+  let active = new Set([...(routing ? [router.name] : directTools), ...mcpNames]);
   let append = '';
   let systemPrompt = '';
   let reads = [];
@@ -328,13 +332,18 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         if (notify) reportContext();
       };
       if (groups.shell && sdk.createBashToolDefinition) {
-        pi.registerTool(withBashDefaultTimeout(withLineSelection(sdk.createBashToolDefinition(cwd))));
+        const bash = sdk.createBashToolDefinition(cwd);
+        const selected = layerEnabled('resultPages') ? withLineSelection(bash) : bash;
+        pi.registerTool(layerEnabled('oppiPlumbing') ? withBashDefaultTimeout(selected) : selected);
       }
       for (const [name, create] of [['edit', sdk.createEditToolDefinition], ['read', sdk.createReadToolDefinition],
         ['write', sdk.createWriteToolDefinition]]) {
-        if (create && tools.includes(name)) pi.registerTool(withFileFeedback(create(cwd), cwd));
+        if (create && tools.includes(name)) {
+          const tool = create(cwd);
+          pi.registerTool(layerEnabled('oppiPlumbing') ? withFileFeedback(tool, cwd) : tool);
+        }
       }
-      pi.registerTool({ ...router, prepareLoadout: deferred.prepareLoadout, async execute(_id, input) {
+      if (routing) pi.registerTool({ ...router, prepareLoadout: deferred.prepareLoadout, async execute(_id, input) {
         if (!Array.isArray(input.groups) || !input.groups.length || input.groups.some(key => !Object.hasOwn(groups, key))) {
           throw Error('Select an available group.');
         }
@@ -386,7 +395,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         // Keep the tab's loadout across turns. Attachments may add tools.
         enable(required, false);
         event.systemPromptOptions.selectedTools = [...active];
-        deferred.apply(event.systemPromptOptions);
+        if (routing) deferred.apply(event.systemPromptOptions);
         // Keep dynamic mode instructions separate from the conversation preamble.
         event.systemPromptOptions.appendSystemPrompt = [
           mode === 'plan' ? 'Read and plan only. Do not make changes.' : '',
@@ -420,6 +429,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
           checkRecorded = true;
           return { details: { ...event.details, deskCheck: harness } };
         }
+        if (!layerEnabled('resultPages')) return;
         const policy = resultPolicy(event) ?? errorResultPolicy(event);
         if (!policy) return;
         // Make retrieval available in the very next request. No tool call,
@@ -436,10 +446,12 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
       });
       pi.on('tool_call', async event => {
         if (!active.has(event.toolName)) return { block: true, reason: 'Load the tool first.' };
-        const gate = await evaluateToolGate({ toolName: event.toolName, toolCallId: event.toolCallId,
-          input: event.input, cwd, adapter: 'pi', rules, allowedScopeRoots: options.allowedScopeRoots ?? roots });
-        if (!gate.allow) return { block: true, reason: 'Blocked by ' + gate.ruleId + ': ' + gate.reason };
-        if (gate.warning) emit({ type: 'notice', level: 'warn', text: gate.warning });
+        if (layerEnabled('toolGate')) {
+          const gate = await evaluateToolGate({ toolName: event.toolName, toolCallId: event.toolCallId,
+            input: event.input, cwd, adapter: 'pi', rules, allowedScopeRoots: options.allowedScopeRoots ?? roots });
+          if (!gate.allow) return { block: true, reason: 'Blocked by ' + gate.ruleId + ': ' + gate.reason };
+          if (gate.warning) emit({ type: 'notice', level: 'warn', text: gate.warning });
+        }
         if (event.toolName === 'wait_jobs' && jobs) return;
         if (event.toolName === 'run_job' && !jobs) return { block: true, reason: 'Shell unavailable.' };
         if (!['bash', 'run_job'].includes(event.toolName) &&
@@ -471,7 +483,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
       cwd, agentDir, modelRuntime, model, thinkingLevel: plan.thinkingLevel, resourceLoader, sessionManager, settingsManager, tools: allowedTools,
     }));
     await session.bindExtensions({});
-    active = sessionTools(groups, session.messages, legacy);
+    active = routing ? sessionTools(groups, session.messages, legacy) : new Set(directTools);
     for (const name of mcpNames) active.add(name);
     // Pi keeps the order of already active names. Start from an empty set so
     // reopening a worker uses the same order as the original conversation.
@@ -649,7 +661,7 @@ function startWorker() {
       current.prepare = value => prepareInput(value, options, mediaEntry);
       const input = current.prepare(message);
       const key = JSON.stringify([options.id, options.cwd, options.addDirs, options.mode, options.modelId, piHarnessMode(options.piHarness),
-        options.effort, options.multiAgentEffort, options.persistentBudget,
+        options.effort, options.multiAgentEffort, options.persistentBudget, options.harnessConfig,
         createHash('sha256').update(JSON.stringify([options.systemPromptAppend, options.mcpServers])).digest('hex')]);
       const cached = sessions.get(tab);
       if (cached && cached.key !== key) await release(tab);

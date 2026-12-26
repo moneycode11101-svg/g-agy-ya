@@ -110,5 +110,15 @@ export class TrajectoryStore {
     return { groups, failures };
   }
 
+  getRecentEvents(limit = 20) {
+    return this.db.prepare(`SELECT id, adapter, model, tool_name AS toolName, status,
+      failure_class AS failureClass, duration_ms AS durationMs, error_snippet AS errorSnippet,
+      created_at AS createdAt FROM tool_events ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .all(Number.isSafeInteger(limit) && limit >= 0 ? limit : 20) as {
+        id: number; adapter: string; model: string | null; toolName: string; status: string;
+        failureClass: FailureClass | null; durationMs: number | null; errorSnippet: string | null; createdAt: number;
+      }[];
+  }
+
   close() { this.db.close(); }
 }

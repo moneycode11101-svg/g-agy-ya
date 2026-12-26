@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { OrchestratorRole } from '../plugins/agent-orchestrator/types';
 
-export type RailSection = 'chats' | 'runs' | 'workflow' | 'extensions';
+export type RailSection = 'chats' | 'runs' | 'workflow' | 'extensions' | 'harness';
 export type ExtensionsSubTab = 'extensions' | 'connectors';
 
 export interface SelectedExtensionTarget {

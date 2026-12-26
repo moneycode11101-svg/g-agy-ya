@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ScanEye, PanelLeft, PanelRight, RotateCcw, ShieldAlert } from 'lucide-react';
 import { ActivityRail } from './components/ActivityRail';
+import { HarnessSidebarPanel } from './plugins/harness-hub/HarnessSidebarPanel';
 import { ExtensionsSidebarPanel } from './plugins/extensions-hub/ExtensionsSidebarPanel';
 import { WorkflowSidebarPanel } from './plugins/workflow-hub/WorkflowSidebarPanel';
 import { useShellNavStore } from './store/shellNavStore';
@@ -320,10 +321,11 @@ export const App: React.FC = () => {
               className="w-[232px] shrink-0 border-r border-[var(--border)] bg-[var(--sidebar)] flex flex-col select-none min-h-0"
               data-desk-slot="sidebar.section"
             >
-              {activeRail === 'workflow' || activeRail === 'extensions' ? (
-                // Both hubs use their first child as the drawer header.
+              {activeRail === 'workflow' || activeRail === 'extensions' || activeRail === 'harness' ? (
+                // These hubs use their first child as the drawer header.
                 <div className="h-full min-h-0 [&>div>div:first-child]:h-11 [&>div>div:first-child]:shrink-0 [&>div>div:first-child]:px-3.5 [&>div>div:first-child]:py-0">
-                  {activeRail === 'workflow' ? <WorkflowSidebarPanel /> : <ExtensionsSidebarPanel />}
+                  {activeRail === 'workflow' ? <WorkflowSidebarPanel /> :
+                    activeRail === 'harness' ? <HarnessSidebarPanel /> : <ExtensionsSidebarPanel />}
                 </div>
               ) : (
                 <SlotOutlet slotId="sidebar.section" zone="body" />
