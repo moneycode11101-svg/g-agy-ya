@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { create } from 'zustand';
 import { getDeskKernelBridge, useLayoutStore } from '../../kernel/client';
 import { useShellNavStore } from '../../store/shellNavStore';
-import { isModule, type HarnessSnapshot, type ModuleId, type NodeId } from './types';
+import type { HarnessSnapshot, ModuleId, NodeId } from './types';
 
 export function openHarnessPane() {
   useShellNavStore.getState().setActiveRail('harness');
@@ -53,19 +53,12 @@ export const useHarnessStore = create<State>((set, get) => {
     selected: 'core', saving: false,
     receive(snapshot) {
       revision++;
-      const selected = get().selected;
-      set({ snapshot, error: undefined, selected: snapshot.config.mode === 'raw' && isModule(selected) ? 'core' : selected });
+      set({ snapshot, error: undefined });
     },
     refresh: () => request(),
     setMode: mode => request({ mode }),
     toggleModule: id => request({ modules: { [id]: !get().snapshot?.config.modules[id] } }),
-    async selectNode(id) {
-      if (isModule(id) && get().snapshot?.config.mode === 'raw') {
-        await get().setMode('custom');
-        if (get().snapshot?.config.mode !== 'custom') return;
-      }
-      set({ selected: id });
-    },
+    selectNode: selected => set({ selected }),
   };
 });
 

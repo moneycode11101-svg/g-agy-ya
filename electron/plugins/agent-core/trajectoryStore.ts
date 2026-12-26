@@ -64,6 +64,7 @@ export class TrajectoryStore {
         );
         CREATE INDEX IF NOT EXISTS turns_time ON turns(started_at);
         CREATE INDEX IF NOT EXISTS events_turn ON tool_events(turn_id);
+        CREATE INDEX IF NOT EXISTS events_created_id ON tool_events(created_at DESC, id DESC);
       `);
     } catch (error) {
       this.db.close();
@@ -111,14 +112,18 @@ export class TrajectoryStore {
   }
 
   getRecentEvents(limit = 20) {
-    return this.db.prepare(`SELECT id, adapter, model, tool_name AS toolName, status,
-      failure_class AS failureClass, duration_ms AS durationMs, error_snippet AS errorSnippet,
-      created_at AS createdAt FROM tool_events ORDER BY created_at DESC, id DESC LIMIT ?`)
-      .all(Number.isSafeInteger(limit) && limit >= 0 ? limit : 20) as {
-        id: number; adapter: string; model: string | null; toolName: string; status: string;
-        failureClass: FailureClass | null; durationMs: number | null; errorSnippet: string | null; createdAt: number;
-      }[];
+    return readRecentEvents(this.db, limit);
   }
 
   close() { this.db.close(); }
+}
+
+export function readRecentEvents(db: DatabaseSync, limit = 20) {
+  return db.prepare(`SELECT id, adapter, model, tool_name AS toolName, status,
+    failure_class AS failureClass, duration_ms AS durationMs, error_snippet AS errorSnippet,
+    created_at AS createdAt FROM tool_events ORDER BY created_at DESC, id DESC LIMIT ?`)
+    .all(Number.isSafeInteger(limit) && limit >= 0 ? limit : 20) as {
+      id: number; adapter: string; model: string | null; toolName: string; status: string;
+      failureClass: FailureClass | null; durationMs: number | null; errorSnippet: string | null; createdAt: number;
+    }[];
 }

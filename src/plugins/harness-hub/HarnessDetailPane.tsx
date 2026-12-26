@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Cpu, RefreshCw } from 'lucide-react';
 import { useHarness, useHarnessStore } from './harnessStore';
-import { active, chips, colors, isModule, nodes, tools, type HarnessSnapshot, type NodeId } from './types';
+import { active, badgeColors, chips, colors, isModule, nodes, tools, type HarnessSnapshot, type NodeId } from './types';
 
 type Config = HarnessSnapshot['config'];
 type Column = [string, readonly NodeId[]];
@@ -89,12 +89,12 @@ function Graph({ config }: { config: Config }) {
             <span className="flex items-center gap-1.5">
               <span className="rounded-md p-1" style={{ color, background: tint(11) }}><node.icon size={15} /></span>
               <strong className="text-[13px] tracking-tight">{node.name}</strong>
-              {on && <span className="ml-auto rounded px-1 font-mono text-[10px] font-semibold" style={{ color, background: tint(10) }}>{node.badge}</span>}
+              {on && <span className="ml-auto rounded px-1 font-mono text-[10px] font-semibold" style={{ color: badgeColors[node.kind], background: tint(10) }}>{node.badge}</span>}
             </span>
             <span className="mt-1 block pl-7 text-[11px] text-[var(--muted)]">{on ? node.sub : 'BYPASS'}</span>
             {layers.length > 0 && <span className="mt-1.5 flex gap-1">
               {layers.map(layer => <span key={layer} className="rounded px-1 font-mono text-[10px] font-semibold"
-                style={{ color: colors[nodes[layer].kind], background: `color-mix(in srgb, ${colors[nodes[layer].kind]} 10%, transparent)` }}>
+                style={{ color: badgeColors[nodes[layer].kind], background: `color-mix(in srgb, ${colors[nodes[layer].kind]} 10%, transparent)` }}>
                 {chips[layer]}
               </span>)}
             </span>}
@@ -106,7 +106,7 @@ function Graph({ config }: { config: Config }) {
 }
 
 function Inspector({ snapshot }: { snapshot: HarnessSnapshot }) {
-  const { selected, selectNode, toggleModule, saving } = useHarnessStore();
+  const { selected, selectNode, toggleModule, setMode, saving } = useHarnessStore();
   const { config, recentEvents, sdkVersion } = snapshot;
   const node = nodes[selected];
   const on = active(selected, config);
@@ -116,7 +116,7 @@ function Inspector({ snapshot }: { snapshot: HarnessSnapshot }) {
       <div className="flex flex-wrap items-center gap-2">
         <strong className="text-base">{node.name}</strong>
         <code className="rounded bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--muted)]">{node.file}</code>
-        {isModule(selected) && <button role="switch" aria-label={node.name + ' 활성화'} aria-checked={on} disabled={saving}
+        {isModule(selected) && config.mode === 'custom' && <button role="switch" aria-label={node.name + ' 활성화'} aria-checked={on} disabled={saving}
           className="ml-auto flex h-6 w-11 items-center rounded-full px-1 transition-colors"
           style={{ background: on ? colors[node.kind] : 'var(--muted)' }} onClick={() => toggleModule(selected)}>
           <span className={'size-4 rounded-full bg-white shadow transition-transform ' + (on ? 'translate-x-5' : '')} />
@@ -126,9 +126,13 @@ function Inspector({ snapshot }: { snapshot: HarnessSnapshot }) {
       <div className="flex flex-wrap gap-1.5 text-[var(--muted)]">
         {selected === 'core' && sdkVersion && <code>Pi SDK {sdkVersion}</code>}
         {'wrappers' in node && (config.mode === 'raw' ? '래핑 없음 (Raw Pi)' : layers.length ?
-          layers.map(id => <button key={id} onClick={() => selectNode(id)} style={{ color: colors[nodes[id].kind] }}
+          layers.map(id => <button key={id} onClick={() => selectNode(id)} style={{ color: badgeColors[nodes[id].kind] }}
             className="rounded-md border border-current px-2 py-1 font-mono text-[11px]">{nodes[id].name}</button>) : '활성 레이어 없음')}
-        {isModule(selected) && selected !== 'trajectoryStore' && <span>{on ? 'ON' : 'OFF'} · 변경은 다음 Pi 턴부터 적용됩니다.</span>}
+        {isModule(selected) && (config.mode === 'raw' ? <div className="flex flex-wrap items-center gap-2">
+          <span>Raw 모드에서 우회 중</span>
+          <button disabled={saving} onClick={() => setMode('custom')}
+            className="rounded-md bg-[var(--fg)] px-2 py-1 text-[var(--bg)]">커스텀 모드로 전환</button>
+        </div> : selected !== 'trajectoryStore' && <span>{on ? 'ON' : 'OFF'} · 변경은 다음 Pi 턴부터 적용됩니다.</span>)}
       </div>
     </section>
     <section className="flex min-h-0 min-w-0 flex-col gap-2">
@@ -140,7 +144,7 @@ function Inspector({ snapshot }: { snapshot: HarnessSnapshot }) {
             <time className="font-mono text-[11px] text-[var(--muted)]">{new Date(event.createdAt).toLocaleTimeString('ko-KR', { hour12: false })}</time>
             <span className="flex-1 truncate">{event.adapter} · {event.toolName} {event.errorSnippet}</span>
             {event.durationMs != null && <span className="text-[var(--muted)]">{event.durationMs}ms</span>}
-            <code style={{ color: event.status === 'success' ? 'var(--fg-soft)' : colors.sec }}>{event.failureClass ?? event.status}</code>
+            <code style={{ color: event.status === 'success' ? 'var(--fg-soft)' : badgeColors.sec }}>{event.failureClass ?? event.status}</code>
           </div>)}
       </div>
     </section>
@@ -159,7 +163,7 @@ export default function HarnessDetailPane() {
     <header className="flex min-h-[52px] flex-wrap items-center gap-3 border-b border-[var(--border)] px-5 py-2 text-xs">
       {snapshot && <>
         <Cpu size={16} /><strong className="text-[14px]">{raw ? '순정 Pi 1.10 파이프라인' : '커스텀 하네스 파이프라인'}</strong>
-        <span className="rounded-full bg-[var(--surface)] px-2 py-1 font-mono" style={{ color: raw ? colors.core : colors.pi }}>
+        <span className="rounded-full bg-[var(--surface)] px-2 py-1 font-mono" style={{ color: raw ? badgeColors.core : badgeColors.pi }}>
           {raw ? 'RAW' : 'CUSTOM · +' + count + ' 레이어'}
         </span>
         <span>활성 노드 <b>{6 + count}</b></span>

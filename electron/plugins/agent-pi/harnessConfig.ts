@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { TrajectoryStore } from '../agent-core/trajectoryStore';
-import { getJagyaPaths } from '../shared/jagyaPaths.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { readRecentEvents } from '../agent-core/trajectoryStore';
+import { assertNoSymlinkEscape, getJagyaPaths } from '../shared/jagyaPaths.mjs';
 
 export type HarnessMode = 'custom' | 'raw';
 export interface HarnessModuleFlags {
@@ -19,7 +20,15 @@ export interface HarnessConfig {
 }
 export type HarnessPatch = { mode?: HarnessMode; modules?: Partial<HarnessModuleFlags> };
 
-const configPath = () => path.join(getJagyaPaths().userdataDir, 'harness.json');
+function configPath() {
+  const { userdataDir } = getJagyaPaths();
+  const file = path.join(userdataDir, 'harness.json');
+  assertNoSymlinkEscape(userdataDir, file);
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (stat && (stat.isSymbolicLink() || !stat.isFile())) throw Error('Unsafe harness config');
+  return file;
+}
+
 function defaults(): HarnessConfig {
   return { mode: 'custom', modules: {
     router: true, mcpProxy: true, toolGate: true, oppiPlumbing: true, resultPages: true, trajectoryStore: true,
@@ -59,23 +68,18 @@ export function buildHarnessSnapshot(sdkVersion?: string) {
   const empty = {
     config, sdkVersion,
     stats: { totalTurns: 0, totalToolCalls: 0, toolErrors: 0, gateBlocks: 0, editFailures: 0 },
-    recentEvents: [] as ReturnType<TrajectoryStore['getRecentEvents']>,
+    recentEvents: [] as ReturnType<typeof readRecentEvents>,
   };
   try {
     const file = getJagyaPaths().trajectoriesDbPath;
     if (!existsSync(file)) return empty;
-    const db = new TrajectoryStore(file);
+    const db = new DatabaseSync(file, { readOnly: true });
     try {
-      const { groups } = db.getSummary({ sinceMs: Date.now() - 7 * 86400000 });
-      const stats = { ...empty.stats };
-      for (const row of groups) {
-        stats.totalTurns += Number(row.turns);
-        stats.totalToolCalls += Number(row.tool_calls);
-        stats.toolErrors += Number(row.tool_errors);
-        stats.gateBlocks += Number(row.gate_blocks);
-        stats.editFailures += Number(row.edit_failures);
-      }
-      return { config, sdkVersion, stats, recentEvents: db.getRecentEvents() };
+      const stats = db.prepare(`SELECT COUNT(*) AS totalTurns,
+        COALESCE(SUM(tool_calls), 0) AS totalToolCalls, COALESCE(SUM(tool_errors), 0) AS toolErrors,
+        COALESCE(SUM(gate_blocks), 0) AS gateBlocks, COALESCE(SUM(edit_failures), 0) AS editFailures
+        FROM turns WHERE started_at >= ?`).get(Date.now() - 7 * 86400000) as typeof empty.stats;
+      return { config, sdkVersion, stats: { ...stats }, recentEvents: readRecentEvents(db) };
     } finally { db.close(); }
   } catch { return empty; }
 }

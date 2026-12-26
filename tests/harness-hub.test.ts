@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
@@ -37,12 +37,45 @@ test('safe defaults, atomic partial updates and corrupt config recovery', () => 
   assert.equal(loadHarnessConfig().modules.resultPages, false);
 });
 
+test('config rejects symlinks at the file and userdata directory', () => {
+  const defaults = loadHarnessConfig();
+  const { userdataDir } = getJagyaPaths();
+  const file = path.join(userdataDir, 'harness.json');
+  const target = path.join(home, 'harness.json');
+  writeFileSync(target, '{"mode":"raw"}');
+  mkdirSync(userdataDir);
+  symlinkSync(target, file);
+  assert.deepEqual(loadHarnessConfig(), defaults);
+  assert.throws(() => saveHarnessConfig({ mode: 'custom' }), /symlink/i);
+  assert.ok(lstatSync(file).isSymbolicLink());
+  rmSync(userdataDir, { recursive: true });
+  symlinkSync(home, userdataDir, 'dir');
+  assert.deepEqual(loadHarnessConfig(), defaults);
+  assert.throws(() => saveHarnessConfig({ mode: 'custom' }), /symlink/i);
+});
+
+test('worker cache key tracks runtime settings but not log visibility', async () => {
+  const { harnessKey } = await import('../electron/plugins/agent-pi/worker.mjs');
+  const config = loadHarnessConfig();
+  const key = harnessKey(config);
+  assert.equal(harnessKey(saveHarnessConfig({ modules: { trajectoryStore: false } })), key);
+  assert.notEqual(harnessKey({ ...config, mode: 'raw' }), key);
+  for (const name of ['router', 'mcpProxy', 'toolGate', 'oppiPlumbing', 'resultPages']) {
+    assert.notEqual(harnessKey({ ...config, modules: { ...config.modules, [name]: false } }), key);
+  }
+});
+
 test('snapshot tolerates missing, empty and damaged databases', () => {
   const file = getJagyaPaths().trajectoriesDbPath;
+  mkdirSync(path.dirname(file), { recursive: true });
+  assert.equal(existsSync(file), false);
   const empty = buildHarnessSnapshot();
   assert.equal(existsSync(file), false);
   assert.deepEqual(empty.stats, { totalTurns: 0, totalToolCalls: 0, toolErrors: 0, gateBlocks: 0, editFailures: 0 });
   assert.deepEqual(empty.recentEvents, []);
+  writeFileSync(file, '');
+  assert.deepEqual(buildHarnessSnapshot(), empty);
+  assert.equal(statSync(file).size, 0);
   const db = new TrajectoryStore();
   try { assert.deepEqual(db.getRecentEvents(), []); } finally { db.close(); }
   assert.deepEqual(buildHarnessSnapshot(), empty);
@@ -83,14 +116,19 @@ test('Pi worker opens raw and unrouted tool sets without expanding plan permissi
   const runtime = await sdk.ModelRuntime.create({
     credentials: credentials(undefined, assert.fail), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false,
   });
-  for (const [mode, raw] of [['auto', true], ['auto', false], ['plan', true]] as const) {
+  for (const [mode, raw, effort, extra] of [
+    ['auto', true, 'medium', []], ['auto', false, 'medium', []], ['plan', true, 'medium', []],
+    ['auto', false, 'persistent', ['clock_now', 'clock_sleep']], ['auto', false, 'ultra', ['delegate_review']],
+    ['auto', true, 'persistent', []], ['auto', true, 'ultra', []],
+  ] as const) {
     const id = crypto.randomUUID();
     const chat = await openChat(sdk, runtime, {
-      id, conversationId: id, cwd: home, agentDir: home, dir: home, modelId: 'gpt-6.3-astra', effort: 'medium', mode,
+      id, conversationId: id, cwd: home, agentDir: home, dir: home, modelId: 'gpt-6.3-astra', effort, mode,
+      multiAgentEffort: 'medium', persistentBudget: { seconds: 60 },
       harnessConfig: raw ? { mode: 'raw' } : { mode: 'custom', modules: { router: false } },
     }, async () => false, () => {});
     try {
-      assert.deepEqual(chat.session.getActiveToolNames(), mode === 'plan' ? ['read'] : ['read', 'edit', 'write', 'bash']);
+      assert.deepEqual(chat.session.getActiveToolNames(), mode === 'plan' ? ['read'] : ['read', 'edit', 'write', 'bash', ...extra]);
       if (mode === 'auto') {
         const parameters = chat.session.getToolDefinition('bash').parameters;
         assert.equal('match' in parameters.properties, !raw);

@@ -10,7 +10,7 @@ import { previewPiPrompt } from './process';
 import { PiQuotaService } from './quota';
 import { PiBridge } from './bridge';
 import { listPiSessions, loadPiSession } from './history';
-import { buildHarnessSnapshot, saveHarnessConfig, type HarnessPatch } from './harnessConfig';
+import { buildHarnessSnapshot, loadHarnessConfig, saveHarnessConfig, type HarnessPatch } from './harnessConfig';
 import { discoverPi } from './runtime';
 import { referenceDraft, referenceFormats } from './reference';
 
@@ -59,6 +59,10 @@ export const agentPiHostPlugin: HostPluginModule = {
     ctx.rpc.handle('agent-pi:auth.cancel', () => bridge.login.cancel());
     const sendPrompt = async (req: AgentSendPromptRequest) => {
       if (req.mcpServers || req.delegatedFrom) return bridge.send(req);
+      const config = loadHarnessConfig();
+      if (config.mode === 'raw' || !config.modules.mcpProxy) {
+        return bridge.send({ ...req, ...localTurnPrompt(req.prompt) });
+      }
       const orchestrator = ctx.services.get<OrchestratorHostService>(ORCHESTRATOR_SERVICE_TOKEN);
       const skipTurnDirective = req.deliveryMode === 'steer' || req.prompt.trim().startsWith('/');
       let confirmDelivery: (() => void) | undefined;

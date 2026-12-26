@@ -75,6 +75,7 @@ import {
   type AttachedWebLink,
   type MentionedConversation,
 } from './composerMentions';
+import { WorkspaceFolderPopover, getFolderBaseName, loadRecentFolders, recordRecentFolder, shouldAutoRestoreRecentFolder } from './WorkspaceFolderPopover';
 import { ModelPickerPopover } from './ModelPickerPopover';
 import { QuestionPromptCard } from './QuestionPromptCard';
 import { BtwQuickAskPopover } from './BtwQuickAskPopover';
@@ -220,6 +221,16 @@ export interface ChatPaneViewProps extends PaneComponentProps<ChatTabState> {
   ctx: DeskClientContext<PaneChatConfig>;
 }
 
+// Pane switches unmount the view, but must not reset a session's folder choice.
+const folderAutoRestoreHandledSessions = new Set<string>();
+function markFolderHandled(sessionId: string) {
+  folderAutoRestoreHandledSessions.delete(sessionId);
+  folderAutoRestoreHandledSessions.add(sessionId);
+  if (folderAutoRestoreHandledSessions.size > 2048) {
+    folderAutoRestoreHandledSessions.delete(folderAutoRestoreHandledSessions.values().next().value!);
+  }
+}
+
 export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, updateState, ctx, active }) => {
   const state = tab.state;
   const sessionId = state.sessionId;
@@ -231,6 +242,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const queuedPrompts = useChatSessionStore((s) => s.queuedPromptsBySession[sessionId]) ?? EMPTY_QUEUE;
   const metrics = useChatSessionStore((s) => s.metricsBySession[sessionId]);
   const isRunning = useChatSessionStore((s) => Boolean(s.runningSessions[sessionId]));
+  const locked = !!externalSessionId || isRunning || queuedPrompts.length > 0 || messages.length > 0;
   const activeTurnId = useChatSessionStore((s) => s.activeTurnIdBySession[sessionId] ?? null);
   const isCompacting = useChatSessionStore((s) => Boolean(s.compactingSessions[sessionId]));
   const authPrompt = useChatSessionStore((s) => s.authPrompts[sessionId]);
@@ -307,6 +319,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [usageSession, setUsageSession] = useState<string>();
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [dragOverlayKind, setDragOverlayKind] = useState<'file' | 'link' | 'conversation' | null>(null);
@@ -419,7 +432,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
       if (p.tabId && p.tabId !== tab.id) return;
       if (!p.tabId && p.groupId && p.groupId !== groupId) return;
       setInput(p.prompt);
-      if (p.cwd) {
+      if (p.cwd && !locked) {
         updateState({
           cwd: p.cwd,
           ...(p.cwd !== state.cwd ? { projectLabel: undefined } : {}),
@@ -430,7 +443,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     return () => {
       void unsub();
     };
-  }, [ctx.bus, groupId, state.cwd, tab.id, updateState]);
+  }, [ctx.bus, groupId, locked, state.cwd, tab.id, updateState]);
 
   const activeStreamingMessage = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -817,11 +830,22 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
     if (!supportsProfiles(nextAdapterId)) void refreshModels(false, nextAdapterId);
   };
 
+  const folderPick = useRef<symbol | null>(null);
+  const selectFolder = (dir: string) => {
+    if (locked || !dir) return;
+    markFolderHandled(sessionId);
+    recordRecentFolder(dir);
+    updateState({ cwd: dir, projectLabel: undefined });
+  };
+
   const handlePickCwd = async () => {
+    if (locked) return;
+    const request = Symbol();
+    folderPick.current = request;
     setPlusMenuOpen(false);
     try {
       const dir = await ctx.rpc.invoke<string | null>('pane-chat:pickDirectory');
-      if (dir) updateState({ cwd: dir, projectLabel: undefined });
+      if (dir && folderPick.current === request) selectFolder(dir);
     } catch {
       // ignore
     }
@@ -1310,7 +1334,6 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const mode = pi && state.mode === 'turbo' ? 'accept-edits' : state.mode;
   const currentModeLabel = modes.find(m => m.value === mode)?.label || '실행 모드';
   const readonlyModel = isReadonlyOrchestratorModel(state.model) || state.agentProfile === READONLY_ORCHESTRATOR_AGENT_PROFILE;
-  const locked = !!externalSessionId || isRunning || queuedPrompts.length > 0 || messages.length > 0;
   const starting = !locked && adapterAvailable && !errorText;
   const totalGroups = Object.keys(groups).length;
   const env: { homeDir: string; scratchDir?: string } | undefined = window.deskKernel?.env;
@@ -1318,9 +1341,29 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
   const homeDirNormalized = normalizeDir(env?.homeDir);
   const scratchDir = normalizeDir(env?.scratchDir);
   const cwdNormalized = normalizeDir(state.cwd);
-  const cwdBaseName = cwdNormalized.split('/').pop() || '/';
+  const cwdBaseName = getFolderBaseName(state.cwd) || '/';
   const isHomeCwd = Boolean(homeDirNormalized && cwdNormalized === homeDirNormalized);
   const isScratchCwd = scratchDir && (cwdNormalized === scratchDir || cwdNormalized.startsWith(scratchDir + '/'));
+  React.useLayoutEffect(() => () => { folderPick.current = null; }, [sessionId, locked, state.cwd]);
+
+  // Restore only an untouched new conversation, never an explicit project or a running session.
+  useEffect(() => {
+    const restore = shouldAutoRestoreRecentFolder(
+      folderAutoRestoreHandledSessions, sessionId, cwdNormalized, scratchDir,
+      !locked && !input && !state.initialPrompt && !state.projectLabel,
+    );
+    markFolderHandled(sessionId);
+    if (!restore) return;
+    const [last] = loadRecentFolders();
+    if (last && normalizeDir(last) !== scratchDir) updateState({ cwd: last, projectLabel: undefined });
+  }, [sessionId, locked, input, state.initialPrompt, state.projectLabel, scratchDir, cwdNormalized, updateState]);
+
+  const extraFolders = useMemo(() => folderMenuOpen
+    ? Object.values(groups).flatMap(group => group.tabs.flatMap(other =>
+        other.id !== tab.id && other.paneType === 'chat' && typeof other.state?.cwd === 'string'
+          ? [other.state.cwd] : []))
+    : [], [folderMenuOpen, groups, tab.id]);
+
   const workspaceChipLabel = isScratchCwd
     ? '임시 작업공간'
     : isHomeCwd
@@ -2412,7 +2455,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
 
             {/* 반중력 스타일 컴포저 2줄 하단 컨트롤 바 */}
             <div className="px-2.5 pb-2 pt-0.5 flex items-center justify-between gap-2 text-[12.5px] min-w-0">
-              <div className="flex items-center gap-1 min-w-0 flex-1 relative">
+              <div className="flex items-center gap-1 min-w-0 flex-1 overflow-visible relative">
                 <div className="relative shrink-0">
                   <button
                     ref={plusBtnRef}
@@ -2422,6 +2465,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                       e.stopPropagation();
                       setModelMenuOpen(false);
                       setModeMenuOpen(false);
+                      setFolderMenuOpen(false);
                       setPlusMenuOpen((v) => !v);
                     }}
                     className="grid size-7 place-items-center rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors shrink-0"
@@ -2466,14 +2510,15 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                       )}
                       <button
                         type="button"
-                        title={workspaceChipTitle}
+                        disabled={locked}
+                        title={locked ? `작업 폴더 고정 · ${workspaceChipTitle}` : workspaceChipTitle}
                         onClick={() => void handlePickCwd()}
                         className="w-full text-left px-2.5 py-1.5 rounded-xl text-[12.5px] cursor-pointer hover:bg-[var(--surface)] flex items-center justify-between gap-2"
                         style={{ color: 'var(--fg)' }}
                       >
                         <span className="inline-flex items-center gap-2.5">
                           <FolderOpen size={14} style={{ color: 'var(--muted)' }} />
-                          <span>작업 폴더 변경</span>
+                          <span>{locked ? '작업 폴더 고정' : '작업 폴더 변경'}</span>
                         </span>
                         <span className="text-[11px] font-mono truncate max-w-[90px]" style={{ color: 'var(--accent)' }}>
                           {workspaceChipLabel}
@@ -2543,7 +2588,28 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                   )}
                 </div>
 
-                <div className="relative flex items-center gap-1 min-w-0">
+                <WorkspaceFolderPopover
+                  open={folderMenuOpen}
+                  locked={locked}
+                  cwd={state.cwd}
+                  homeDir={env?.homeDir}
+                  scratchDir={env?.scratchDir}
+                  isScratchCwd={!!isScratchCwd}
+                  extraFolders={extraFolders}
+                  onOpenChange={(open) => {
+                    if (open) {
+                      setPlusMenuOpen(false);
+                      setModelMenuOpen(false);
+                      setModeMenuOpen(false);
+                    }
+                    setFolderMenuOpen(open);
+                  }}
+                  onSelectFolder={selectFolder}
+                  onPickDirectory={handlePickCwd}
+                  onResetToScratch={() => env?.scratchDir && selectFolder(env.scratchDir)}
+                />
+
+                <div className="relative flex items-center gap-1 shrink min-w-7 overflow-hidden">
                   <button
                     ref={modelBtnRef}
                     aria-label={`모델 선택 · ${currentModelLabel}${currentEffortSuffix}${harnessSuffix}`}
@@ -2553,6 +2619,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                       setModeMenuOpen(false);
                       setPlusMenuOpen(false);
                       if (!modelMenuOpen && pi && profileId) accounts.refresh(false);
+                      setFolderMenuOpen(false);
                       setModelMenuOpen((prev) => {
                         const next = !prev;
                         if (next) {
@@ -2563,7 +2630,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                         return next;
                       });
                     }}
-                    className="inline-flex items-center h-7 gap-1.5 px-2 rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors text-[12.5px] font-medium max-w-full min-w-0"
+                    className="inline-flex items-center h-7 gap-1.5 px-2 rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors text-[12.5px] font-medium max-w-full min-w-0 overflow-hidden @max-[420px]:[&>:not(:first-child)]:hidden"
                     style={{ color: 'var(--fg-soft)' }}
                   >
                     <ProviderIcon adapterId={adapterId} size={13} tone="brand" className="shrink-0" />
@@ -2637,6 +2704,7 @@ export const ChatPaneView: React.FC<ChatPaneViewProps> = ({ groupId, tab, update
                       e.stopPropagation();
                       setModelMenuOpen(false);
                       setPlusMenuOpen(false);
+                      setFolderMenuOpen(false);
                       setModeMenuOpen((v) => !v);
                     }}
                     className="inline-flex items-center h-7 gap-1 px-2 rounded-lg hover:bg-[var(--surface)] hover:text-[var(--fg)] cursor-pointer transition-colors text-[12px] font-medium"

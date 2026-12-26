@@ -168,6 +168,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({ isMac }) => {
     } else {
       setActiveRail(id);
       setSidebarOpen(true);
+      if (id === 'harness') runCommand('harness:open');
     }
   };
 

@@ -34,7 +34,7 @@ export function HarnessSidebarPanel() {
         {ids.map(id => {
           const node = nodes[id];
           const on = config && active(id, config);
-          const pill = id === 'core' ? '고정' : node.kind === 'core' ? '기본' : !config || on ? '' : config.mode === 'raw' ? '숨김' : '꺼짐';
+          const pill = id === 'core' ? '고정' : node.kind === 'core' ? '기본' : !config || on ? '' : config.mode === 'raw' ? '우회 중' : '꺼짐';
           return <button key={id} disabled={saving} aria-current={selected === id}
             onClick={() => { selectNode(id); openHarnessPane(); }}
             className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-[13px] hover:bg-[var(--surface)] aria-[current=true]:bg-[var(--surface)] aria-[current=true]:font-semibold"

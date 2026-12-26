@@ -286,6 +286,61 @@ function buildPluginCardNode(
   return card;
 }
 
+function codeLanguage(el: Element): string | undefined {
+  return el.getAttribute('class')?.match(/(?:^|\s)language-([a-z0-9_-]+(?:\+\+|#)?)(?=\s|$)/i)?.[1];
+}
+
+function wrapCodeBlock(pre: HTMLElement, language: string): HTMLElement {
+  const doc = pre.ownerDocument;
+  const block = doc.createElement('div');
+  block.className = 'md-code-block';
+  const header = doc.createElement('div');
+  header.className = 'md-code-header';
+  const label = doc.createElement('span');
+  label.className = 'md-code-lang';
+  label.textContent = language;
+  const button = doc.createElement('button');
+  button.type = 'button';
+  button.className = 'md-code-copy';
+  button.dataset.codeCopy = 'true';
+  button.setAttribute('aria-label', '코드 복사');
+  button.textContent = '복사';
+  header.append(label, button);
+  block.append(header, pre);
+  return block;
+}
+
+const copyGenerations = new WeakMap<HTMLButtonElement, number>();
+const copyTimers = new WeakMap<HTMLButtonElement, ReturnType<typeof setTimeout>>();
+
+export function handleMarkdownCodeCopyClick(target: HTMLElement | null): boolean {
+  const button = target?.closest<HTMLButtonElement>('button[data-code-copy="true"]');
+  const block = button?.closest('.md-code-block');
+  const source = block?.querySelector('pre > code') ?? block?.querySelector('pre');
+  if (!button || !source || !navigator.clipboard?.writeText) return false;
+
+  const generation = (copyGenerations.get(button) ?? 0) + 1;
+  copyGenerations.set(button, generation);
+  const reset = () => {
+    clearTimeout(copyTimers.get(button));
+    copyTimers.delete(button);
+    button.removeAttribute('data-copied');
+    button.textContent = '복사';
+  };
+  // Preserve indentation and the final line break of nonempty fences.
+  const text = source.textContent ?? '';
+  void navigator.clipboard.writeText(text.trim() ? text : '').then(() => {
+    if (copyGenerations.get(button) !== generation) return;
+    clearTimeout(copyTimers.get(button));
+    button.dataset.copied = 'true';
+    button.textContent = '복사됨';
+    copyTimers.set(button, setTimeout(reset, 1800));
+  }, () => {
+    if (copyGenerations.get(button) === generation) reset();
+  });
+  return true;
+}
+
 function sanitizeNode(
   node: Node,
   doc: Document,
@@ -364,10 +419,9 @@ function sanitizeNode(
     const title = el.getAttribute('title');
     if (title) clean.setAttribute('title', title.slice(0, 200));
   } else if (tag === 'code' || tag === 'pre') {
-    const cls = el.getAttribute('class') || '';
-    const langMatch = cls.match(/\blanguage-[a-z0-9_-]+\b/i);
-    if (langMatch) {
-      clean.setAttribute('class', langMatch[0]);
+    const language = codeLanguage(el);
+    if (language && /^[a-z0-9_-]+$/i.test(language)) {
+      clean.setAttribute('class', 'language-' + language.toLowerCase());
     }
   } else if (tag === 'th' || tag === 'td') {
     const align = (el.getAttribute('align') || '').toLowerCase();
@@ -379,6 +433,15 @@ function sanitizeNode(
   for (const child of Array.from(el.childNodes)) {
     const sanitizedChild = sanitizeNode(child, doc, baseCwd, opts);
     if (sanitizedChild) clean.appendChild(sanitizedChild);
+  }
+  if (tag === 'pre') {
+    // Read the original label (e.g. c++), but only wrap the sanitized subtree.
+    const code = el.querySelector(':scope > code');
+    if (code && Array.from(el.childNodes).every(child =>
+      child === code || (child.nodeType === Node.TEXT_NODE && !child.textContent?.trim())
+    ) && Array.from(code.childNodes).every(child => child.nodeType === Node.TEXT_NODE)) {
+      return wrapCodeBlock(clean, codeLanguage(code) ?? 'text');
+    }
   }
   return clean;
 }

@@ -24,7 +24,7 @@ import { getDeskKernelBridge } from '../../kernel/client';
 import type { AdminPolicySnapshot } from '../../shared/adminPolicy';
 import type { ChatBlock, ChatMessage, ChatStepItem, ToolCallItem } from '../../shared/types';
 import { fmtAgo } from '../../utils/formatKo';
-import { isRenderableLocalImagePath, renderSanitizedMarkdown } from './sanitizeMarkdown';
+import { handleMarkdownCodeCopyClick, isRenderableLocalImagePath, renderSanitizedMarkdown } from './sanitizeMarkdown';
 import { MessageAttachmentGrid } from './AttachmentThumbnail';
 import { partitionAssistantTurnBlocks } from './turnPartition';
 import { InlineHtmlEmbed } from '../pane-artifact/InteractiveHtmlFrame';
@@ -106,6 +106,11 @@ function normalizeMessageBlocks(message: ChatMessage): ChatBlock[] {
     out.push({ id: `legacy-tx-${message.id}`, type: 'text', text: message.text });
   }
   return out;
+}
+
+function extractAssistantCopyText(blocks: ChatBlock[], fallback: string): string {
+  const parts = blocks.flatMap(block => block.type === 'text' && block.text.trim() ? [block.text] : []);
+  return parts.join('\n\n') || fallback;
 }
 
 const ThinkingBlockView: React.FC<{
@@ -359,6 +364,13 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
 }) => {
   const blocks = useMemo(() => normalizeMessageBlocks(message), [message]);
   const [workExpanded, setWorkExpanded] = useState(transcriptView !== 'normal');
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyGeneration = useRef(0);
+  useEffect(() => () => {
+    copyGeneration.current++;
+    if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+  }, []);
+
   const [copied, setCopied] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; alt?: string; localPath?: string } | null>(null);
 
@@ -426,6 +438,11 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
 
   const handleProseClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
+    if (handleMarkdownCodeCopyClick(target)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (!target) return;
 
     const pluginAction = target.closest('[data-plugin-card-action]') as HTMLElement | null;
@@ -516,12 +533,19 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
     return `진행 과정${durPart}`;
   })();
 
-  const handleCopy = () => {
-    const copyText = finalTextBlock?.text || message.text;
+  const copyText = message.streaming ? '' : extractAssistantCopyText(blocks, message.text);
+  const handleCopy = async () => {
     if (!copyText) return;
-    void navigator.clipboard.writeText(copyText);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1600);
+    const generation = ++copyGeneration.current;
+    if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+    try {
+      await navigator.clipboard.writeText(copyText);
+      if (generation !== copyGeneration.current) return;
+      setCopied(true);
+      copyTimer.current = setTimeout(() => setCopied(false), 1600);
+    } catch {
+      if (generation === copyGeneration.current) setCopied(false);
+    }
   };
 
   const renderBlockItem = (block: ChatBlock, idx: number, isStreaming: boolean) => {
@@ -672,15 +696,15 @@ export const AssistantTurnView: React.FC<AssistantTurnViewProps> = ({
       )}
 
       {/* 4. 완료된 응답 하단 액션 바 (복사 · 타임스탬프 · 소요 시간) */}
-      {!message.streaming && (finalTextBlock || message.text) && (
+      {copyText && (
         <div
-          className="pt-0.5 flex items-center gap-2 text-[11px] select-none opacity-65 group-hover/assistant-turn:opacity-100 transition-opacity"
+          className="pt-0.5 flex items-center gap-2 text-[11px] select-none opacity-75 group-hover/assistant-turn:opacity-100 transition-opacity"
           style={{ color: 'var(--muted)' }}
         >
           <button
             type="button"
             onClick={handleCopy}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 -ml-1.5 rounded-md hover:bg-[var(--surface)] cursor-pointer transition-opacity opacity-70 hover:opacity-100"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 -ml-1.5 rounded-md hover:bg-[var(--surface)] cursor-pointer"
             title="응답 복사"
           >
             {copied ? <Check size={11} style={{ color: '#22c55e' }} /> : <Copy size={11} />}

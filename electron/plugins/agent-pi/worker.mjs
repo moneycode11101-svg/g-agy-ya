@@ -219,6 +219,11 @@ export function prepareInput(message, options, mediaEntry) {
   return { prompt, images, preload: [...new Set(files.flatMap(file => file.tools))] };
 }
 
+export function harnessKey({ mode = 'custom', modules = {} } = {}) {
+  const { router = true, mcpProxy = true, toolGate = true, oppiPlumbing = true, resultPages = true } = modules;
+  return JSON.stringify([mode, router, mcpProxy, toolGate, oppiPlumbing, resultPages]);
+}
+
 export async function openChat(sdk, modelRuntime, options, approve, emit) {
   const { cwd, agentDir, id, dir, file, mediaEntry, modelId, mode, addDirs } = canonicalOptions(options);
   const model = modelRuntime.getModel(provider, modelId);
@@ -228,24 +233,25 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   const procedure = specialistInstructions(harness);
   const check = specialistCheck(harness);
   let checkRecorded = false;
-  const clock = plan.budget && createClock(plan.budget);
+  const raw = options.harnessConfig?.mode === 'raw';
+  const clock = !raw && plan.budget ? createClock(plan.budget) : undefined;
   const usage = new PiUsage(options.conversationId);
   const sessionManager = file ? sdk.SessionManager.open(file, dir) : sdk.SessionManager.create(cwd, dir, { id });
   if (sessionManager.getSessionId() !== id || canonicalDir(sessionManager.getCwd()) !== cwd) throw Error('workspace');
-  const review = plan.reviewers && createReview(modelRuntime, model, plan, result => {
+  const review = !raw && plan.reviewers ? createReview(modelRuntime, model, plan, result => {
     const customType = 'desk.pi.review';
     const data = { usage: result };
     sessionManager.appendCustomEntry(customType, data);
     const metrics = usage.record({ type: 'custom', customType, data });
     if (metrics) emit({ type: 'metrics', metrics });
-  });
+  }) : undefined;
   const modeTools = clock?.tools ?? (review ? [review.tool] : []);
   const recovery = streamRecovery();
   const settingsManager = sdk.SettingsManager.inMemory({
     transport: 'auto', cacheWarming: 'streaming', retry: { enabled: false, maxRetries: 1, baseDelayMs: 800 },
   });
   const roots = [cwd, ...addDirs];
-  const layerEnabled = key => options.harnessConfig?.mode !== 'raw' && options.harnessConfig?.modules?.[key] !== false;
+  const layerEnabled = key => !raw && options.harnessConfig?.modules?.[key] !== false;
   const routing = layerEnabled('router');
   const rules = layerEnabled('toolGate') ? loadGlobalToolGates({ projectDir: cwd }).rules : [];
   const audio = modelId === 'gpt-6.3-astra';
@@ -302,6 +308,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
   let required = [];
   // Never expand a read-only workspace's permission surface.
   const directTools = ['read', 'edit', 'write', 'bash'].filter(name => tools.includes(name));
+  directTools.push(...modeTools.map(tool => tool.name));
   let active = new Set([...(routing ? [router.name] : directTools), ...mcpNames]);
   let append = '';
   let systemPrompt = '';
@@ -399,7 +406,7 @@ export async function openChat(sdk, modelRuntime, options, approve, emit) {
         // Keep dynamic mode instructions separate from the conversation preamble.
         event.systemPromptOptions.appendSystemPrompt = [
           mode === 'plan' ? 'Read and plan only. Do not make changes.' : '',
-          modeInstructions(plan), options.systemPromptAppend,
+          raw ? '' : modeInstructions(plan), options.systemPromptAppend,
         ].filter(Boolean).join('\n');
         systemPrompt = '';
         reads = [];
@@ -661,7 +668,7 @@ function startWorker() {
       current.prepare = value => prepareInput(value, options, mediaEntry);
       const input = current.prepare(message);
       const key = JSON.stringify([options.id, options.cwd, options.addDirs, options.mode, options.modelId, piHarnessMode(options.piHarness),
-        options.effort, options.multiAgentEffort, options.persistentBudget, options.harnessConfig,
+        options.effort, options.multiAgentEffort, options.persistentBudget, harnessKey(options.harnessConfig),
         createHash('sha256').update(JSON.stringify([options.systemPromptAppend, options.mcpServers])).digest('hex')]);
       const cached = sessions.get(tab);
       if (cached && cached.key !== key) await release(tab);

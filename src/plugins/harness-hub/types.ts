@@ -7,6 +7,12 @@ export const tools = ['read', 'edit', 'write', 'bash'] as const;
 export type ToolId = typeof tools[number];
 export type NodeId = ModuleId | ToolId | 'prompt' | 'core';
 export const colors = { core: 'var(--fg-soft)', pi: '#e56b1f', sec: '#e34b50', obs: '#4384ef' };
+export const badgeColors = {
+  core: colors.core,
+  pi: 'color-mix(in srgb, var(--warn) 80%, var(--fg))',
+  sec: 'color-mix(in srgb, var(--danger) 80%, var(--fg))',
+  obs: 'color-mix(in srgb, var(--ws-layers) 80%, var(--fg))',
+};
 export const chips = { toolGate: 'gate', oppiPlumbing: 'oppi', resultPages: 'page', trajectoryStore: 'log' };
 export type Wrapper = keyof typeof chips;
 

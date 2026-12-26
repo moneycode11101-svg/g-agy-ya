@@ -4,6 +4,31 @@
 
 ---
 
+## 2026-12-26 · 4번째 레일 `하네스` 라이브 노드 맵 + 컴포저 작업 폴더 선택기 + 마크다운 코드블록 원클릭 복사
+
+- **목적**　순정 Pi 1.10 코어 위에 부착된 커스텀 하네스 레이어를 블랙박스 없이 한눈에 파악·제어할 수 있도록 좌측 4번째 레일 **`하네스`** 라이브 노드 맵을 신설하고, 채팅 컴포저의 작업 폴더 선택기(하단 툴바 통합형) 및 마크다운 코드블록·응답 원클릭 복사 기능을 동시 적용했다.
+- **변화**
+  - **4번째 레일 `하네스` 백엔드·워커 실배선 (`electron/plugins/agent-pi/harnessConfig.ts`, `host.ts`, `bridge.ts`, `worker.mjs`, `agent-core/trajectoryStore.ts`)**:
+    - `~/.jagya/userdata/harness.json` 원자적 저장·복구 및 `assertNoSymlinkEscape`/비일반파일 심링크 방어 구현.
+    - `harness:snapshot` / `harness:update` RPC와 `harness:updated` 버스 이벤트 추가. 스냅샷 조회는 SQLite 읽기 전용 연결(`{ readOnly: true }`)과 `events_created_id` 복합 인덱스로 DB 파일 미생성·고속 조회 보장.
+    - `bridge.ts` → `worker.mjs` 실배선으로 `raw` 모드 및 개별 모듈(`router`, `mcpProxy`, `toolGate`, `oppiPlumbing`, `resultPages`) ON/OFF를 다음 턴부터 실제 반영(`trajectoryStore` 표시 토글은 세션 캐시 키에서 제외, `raw`/`mcpProxy: false` 시 호스트 오케스트레이터 주입·`modeInstructions`도 일관 차단, Custom `router: false` 시 `modeTools` 유지).
+  - **하네스 라이브 노드 맵 UI (`src/plugins/harness-hub/`, `ActivityRail.tsx`, `App.tsx`, `shellNavStore.ts`, `plugin-studio/index.tsx`)**:
+    - 좌측 레일 4번째 `하네스` 최초 클릭 시 사이드바와 메인 노드 맵 탭 동시 오픈, `순정`(6노드 직결: `Prompt → Pi 1.10 Core → read/edit/write/bash`) ↔ `커스텀`(12노드 5단 파이프라인 + SVG 베지어 곡선 + 비활성 `BYPASS` 점선) 실시간 전환 및 하단 슬림 인스펙터(파일명·토글·래퍼 칩·실제 SQLite 개입 로그) 구현.
+  - **컴포저 작업 폴더 선택기 (`src/plugins/pane-chat/WorkspaceFolderPopover.tsx`, `ChatPaneView.tsx`)**:
+    - `+` 버튼과 모델 선택기 사이에 Portal 기반 폴더 드롭다운 통합(최근 폴더 최대 8개 영속화·열린 탭 병합·OS 네이티브 다이얼로그·임시 작업공간 복귀, 세션별 최초 1회 자동 복원으로 재마운트 덮어쓰기 방지, 대화 시작 후 `locked` 읽기 전용 잠금 및 `chat:prefill-prompt` 잠금 가드).
+  - **마크다운 코드블록 & 응답 복사 (`src/plugins/pane-chat/sanitizeMarkdown.ts`, `AssistantTurnView.tsx`, `pane-artifact/index.tsx`, `src/index.css`)**:
+    - `ALLOWED_TAGS`에 `<button>`을 열지 않고 순수 단일 텍스트 `<code>`만 포함한 `<pre>`에만 신뢰 헤더(`.md-code-block` / `.md-code-header` sticky) 생성, 중첩 백틱 원문 무손실 복사, 세대 번호 기반 실패 초기화·연타 타이머 정리, 라이트/다크 WCAG AA 대비 확보.
+- **검증**
+  - **독립 읽기 전용 교차 감사(`r1-harness-audit`, `r2-chat-ui-audit`)**: P0 0건 · P1 7건(심링크 검증, `modeTools` 소실, MCP 비활성 시 오케스트레이터 주입, Raw 클릭 시 전역 모드 변경, 탭 재마운트 임시 작업공간 덮어쓰기, 혼합 HTML `<pre>` 복사 불일치, `prefill-prompt` 잠금 우회) + 핵심 P2 10건 전량 수정 및 회귀 테스트 추가.
+  - `npx tsc --noEmit`: 통과 (`0 errors`).
+  - `npm run build` (`build:electron` + `build:web`, `HarnessDetailPane` 청크 포함): 통과.
+  - `npm test`: **633 / 633 통과** (`0 fail`, 63 suites; 신규 `harness-hub.test.ts`, `composer-folder-picker.test.ts`, `markdown-codeblock-copy.test.ts` 포함).
+  - `node scripts/verify-engines.mjs`: 4/4 PASS (`agent-agy`, `agent-codex`, `agent-claude`, `agent-pi 1.10.0 sdk=true factories=5/5 workerBuilt=true`).
+  - 미확인: Electron 앱 재실행 후 실제 화면에서의 좁은 분할 패인/다크모드 시각 검증은 사용자 재기동 시 확인.
+- **근거**　[`PROJECT_MAP.md`](PROJECT_MAP.md), [`tests/harness-hub.test.ts`](tests/harness-hub.test.ts), [`tests/composer-folder-picker.test.ts`](tests/composer-folder-picker.test.ts), [`tests/markdown-codeblock-copy.test.ts`](tests/markdown-codeblock-copy.test.ts).
+
+---
+
 ## 2026-12-26 · `~/.jagya` (`JAGYA_HOME`) 독립 루트 전환: `.gemini` 기생 탈피 · 1회 무손실 이관 · `scratch` 기본 cwd · `bin/rg` & 셸 환경 캐시
 
 - **목적**　제제이야 자체 설정·캐시·DB·게이트가 `~/.gemini/antigravity/` 11곳과 `Application Support/agy-desk`에 흩어져 반중력 전역 환경과 경계가 흐려지고, 미지정 새 채팅이 홈(`~`)에서 열려 에이전트가 홈 전체를 과탐색하며, `agy` CLI에 `rg`가 빠져 검색 효율이 떨어지는 구조적 문제를 T3 Code(`~/.t3`) 5분할 아키텍처로 근본 해결했다.
