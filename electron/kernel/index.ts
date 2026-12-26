@@ -16,6 +16,8 @@ import {
   type SlotKind,
 } from '../../src/kernel/shared/types';
 import { attachTrajectoryObserver } from '../plugins/agent-core/trajectoryObserver';
+import { buildHarnessSnapshot, saveHarnessConfig, type HarnessPatch } from '../plugins/agent-pi/harnessConfig';
+import { discoverPi } from '../plugins/agent-pi/runtime';
 import { KernelConfigStore } from './configStore';
 import { KernelEffectScope } from './effectScope';
 import { KernelEventBus } from './eventBus';
@@ -349,6 +351,13 @@ export function createHostKernel(opts: {
       } catch {
         // non-fatal backup write failure
       }
+    }),
+    rpc.handle('kernel', 'harness:snapshot', () => buildHarnessSnapshot(discoverPi().version || undefined)),
+    rpc.handle<HarnessPatch>('kernel', 'harness:update', (patch) => {
+      saveHarnessConfig(patch);
+      const updated = buildHarnessSnapshot(discoverPi().version || undefined);
+      bus.publish('harness:updated', updated, 'kernel');
+      return updated;
     })
   );
 

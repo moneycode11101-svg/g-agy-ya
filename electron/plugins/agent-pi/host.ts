@@ -10,20 +10,12 @@ import { previewPiPrompt } from './process';
 import { PiQuotaService } from './quota';
 import { PiBridge } from './bridge';
 import { listPiSessions, loadPiSession } from './history';
-import { buildHarnessSnapshot, loadHarnessConfig, saveHarnessConfig, type HarnessPatch } from './harnessConfig';
+import { loadHarnessConfig } from './harnessConfig';
 import { discoverPi } from './runtime';
 import { referenceDraft, referenceFormats } from './reference';
 
 export const agentPiHostPlugin: HostPluginModule = {
   activate(ctx) {
-    const snapshot = () => buildHarnessSnapshot(discoverPi().version || undefined);
-    ctx.rpc.handle('harness:snapshot', snapshot);
-    ctx.rpc.handle('harness:update', (patch: HarnessPatch) => {
-      saveHarnessConfig(patch);
-      const updated = snapshot();
-      ctx.bus.publish('harness:updated', updated);
-      return updated;
-    });
     const accounts = new PiAccounts(path.join(ctx.host.dataDir, 'profiles'), safeStorage);
     const bridge = new PiBridge(accounts, event => {
       ctx.bus.publish(PI_ADAPTER.busEventTopic, event);

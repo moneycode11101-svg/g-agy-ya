@@ -44,7 +44,7 @@ export const useHarnessStore = create<State>((set, get) => {
       if (!result) throw Error('Pi unavailable');
       if (revision === current) get().receive(result);
     } catch {
-      if (revision === current) set({ error: patch ? '하네스 설정 저장 실패' : '하네스를 불러올 수 없습니다. Pi 익스텐션을 확인하세요.' });
+      if (revision === current) set({ error: patch ? '하네스 설정 저장 실패' : '하네스 상태를 불러올 수 없습니다.' });
     } finally {
       if (patch) set({ saving: false });
     }
